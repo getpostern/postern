@@ -6,6 +6,15 @@ Neutral gateway for **Postern** (the Personal Context Gateway): connect the sect
 
 *This file is for an agent working on the code. If you are setting a gateway up for someone, read [`setup-with-your-agent.md`](setup-with-your-agent.md). If you are sending a patch, read [`CONTRIBUTING.md`](CONTRIBUTING.md).*
 
+## This repository is public
+
+A push publishes, and so does an issue, a pull request, a branch name or a comment. Deleting it afterwards does not take it back.
+
+- **Nothing from a real person's data goes in**: no names, addresses, machine or network names, account details, amounts, device names, message text or log lines. Use invented values in tests and examples.
+- **Describe evidence in general words.** Write "a slow action on a cloud-connected device took 19 s", not which device or whose.
+- **Read your own diff and commit message for this before you push**, and run `.github/scripts/scrub-shapes.sh`. It finds home folders, tailnet names and row ids. CI runs it too, but only after the push, and neither can know a name.
+- Some checkouts also have a pre-push hook with the owner's own word list. If it refuses a push, fix the commit. Do not use `--no-verify`.
+
 ## Gotchas
 
 The things that are expensive to learn the hard way. Most were.
@@ -58,10 +67,13 @@ Load these when the work calls for them, not before.
 | Why something is the way it is | `docs/specs/decisions/` — the ADRs, indexed in that directory's README |
 | Installing and connecting sources | `docs/SETUP.md` |
 | The trust boundary | `SECURITY.md` |
+| Plan a feature or a larger fix | skill `write-plan` (`.claude/skills/write-plan/`) |
+| Review a branch or a pull request | skill `review-change` (`.claude/skills/review-change/`) |
 | Sending a patch | `CONTRIBUTING.md` |
 
 ## Working in here
 
+- **The order is: plan, branch, build, review, merge.** A larger change starts with a short plan. Every change goes through a pull request. Somebody other than the author reviews it; a second agent with a fresh context counts. A maintainer merges, and only when CI is green and no blocker is open.
 - **Decisions are written down before they are built.** Anything that binds the build — a shape, a constraint, a rejected alternative — belongs in an ADR under `docs/specs/decisions/`, numbered next after the highest. An ADR states the *why* and what may not change without a new decision; it is not a tutorial.
 - **A claim in a doc that the code has made false is a defect,** not a chore. Fix it in the same change that made it false.
 - **Verify before you report done:** `npm run typecheck`, `npm test`, `npm run lint`, and `npm run test:db` for anything database-backed. Run the mutation on any test you added.

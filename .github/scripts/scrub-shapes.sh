@@ -2,17 +2,15 @@
 #
 # scrub-shapes.sh — the standing leak gate for this repository.
 #
-# WHAT THIS IS. Postern is published as a snapshot: a private working repository is filtered and
-# re-emitted here. The filter runs once per release and it is only as good as the list it was given.
-# This script is the part that keeps running afterwards, on every push and every pull request, and it
-# checks SHAPES — patterns that identify one particular person's machine, network or account, no
-# matter whose machine it is. It needs no list of secrets, which is exactly why it can live in a
-# public repository and be read by anyone.
+# WHAT THIS IS. This repository is public, so a push is a publication. This script checks SHAPES:
+# patterns that identify one particular person's machine, network or account, no matter whose it is.
+# It runs on every push and every pull request. It needs no list of secrets, which is exactly why it
+# can live in a public repository and be read by anyone.
 #
 # WHAT IT DELIBERATELY DOES NOT DO. It does not scan for any specific real value. A denylist of the
 # tokens it exists to keep out would publish them; that is not hypothetical, it is a mistake this
-# project made once and fixed. Exact-token scanning happens on the private side, before the snapshot
-# is emitted, against a file that never enters git.
+# project made once and fixed. Exact-token scanning happens on a maintainer's own machine, before the
+# push, against a file that never enters git.
 #
 # SO NEITHER LAYER IS SUFFICIENT AND BOTH RUN. A shape catches a hostname nobody has ever seen, which
 # a denylist by construction cannot. A denylist catches a bare machine label or a person's name in
@@ -34,8 +32,8 @@ cd "$ROOT" || { printf 'scrub-shapes: no such directory: %s\n' "$ROOT" >&2; exit
 
 # This script's own path, relative to the root it scans. It necessarily CONTAINS every pattern it
 # forbids, so scanning it would report itself forever. The exemption is one exact path, and it is
-# covered from the other side: the private-side pipeline runs its exact-token needle scan over the
-# whole emitted tree with nothing exempted, this file included.
+# covered from the other side: a maintainer's exact-token check reads every changed file
+# before the push, this one included.
 SELF=".github/scripts/scrub-shapes.sh"
 
 # ── Allowlists, and the reasoning behind each one ──────────────────────────────────────────────────
@@ -49,9 +47,9 @@ SELF=".github/scripts/scrub-shapes.sh"
 # contain tailnet-shaped strings that are not placeholders. Forbidding them would mean deleting the
 # tests that prove the feature works, which is not a security improvement.
 #
-# What covers the hole: the private-side needle scan runs over the whole tree, tests included, with
-# the real token list, and nothing is exempt from it. A real hostname pasted into a test is caught
-# there — before the snapshot is emitted — rather than here.
+# What covers the hole: a maintainer's exact-token check reads tests too, so a real hostname of
+# theirs is caught there, before the push. For anybody else's hostname in a test, the reviewer is the
+# check: see the `review-change` skill.
 is_test_file() {
   case "$1" in
     *.test.ts | *.test.tsx | *.test.js | *.test.jsx | *.test.mjs | *.spec.ts | *.spec.tsx) return 0 ;;
@@ -227,8 +225,8 @@ EOF
 done < <(scan -E -o -i '\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b')
 
 # ── Rule 5 — links into the private source repository ──────────────────────────────────────────────
-# The repository this tree is filtered out of is private and its issue numbers are not these issue
-# numbers. A link to it is dead for every reader and it names the account that owns it.
+# The repository this code lived in before December 2026 is private, and its issue numbers are not
+# these issue numbers. A link to it is dead for every reader and it names the account that owns it.
 while IFS= read -r hit; do
   [ -n "$hit" ] || continue
   report "$(hit_path "$hit"):$(hit_line "$hit")" \
