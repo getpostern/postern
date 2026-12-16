@@ -19,6 +19,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { SyncContext } from "./types.js";
 import { IcloudMailConnector } from "./icloud-mail.js";
+import { WarmImapPool } from "./imap-warm.js";
 import {
   INBOX_MSG_1,
   SENT_MSG_1,
@@ -90,11 +91,19 @@ function sent(over: Partial<FakeRound["folders"][number]>): FakeRound["folders"]
   return { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 77n, ...over };
 }
 
+// The connector skips mail older than the sync window, and that window slides with the clock. A fixture
+// with a fixed INTERNALDATE therefore passes for 180 days and then fails with no code change, which is
+// what happened to round 3 in December 2026. Stamp these relative to now.
+function recent<M extends typeof INBOX_MSG_1>(msg: M): M {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return { ...msg, internalDate: d, envelope: { ...msg.envelope, date: d } };
+}
+
 // Three sync rounds against ONE registered connector: initial → VANISHED → re-sighting.
 const ROUNDS: FakeRound[] = [
-  { folders: [inbox({ highestModseq: 55n, messages: [INBOX_MSG_1] }), sent({ messages: [SENT_MSG_1] })] },
+  { folders: [inbox({ highestModseq: 55n, messages: [recent(INBOX_MSG_1)] }), sent({ messages: [recent(SENT_MSG_1)] })] },
   { folders: [inbox({ highestModseq: 60n, messages: [], vanished: [501] }), sent({ messages: [] })] },
-  { folders: [inbox({ highestModseq: 65n, messages: [INBOX_MSG_1] }), sent({ messages: [] })] },
+  { folders: [inbox({ highestModseq: 65n, messages: [recent(INBOX_MSG_1)] }), sent({ messages: [] })] },
 ];
 
 describe.skipIf(!HAS_DB)("iCloud Mail DB round-trip (imapflow mocked)", () => {
@@ -266,10 +275,19 @@ describe.skipIf(!HAS_DB)("iCloud Mail fetchRecordLive stores nothing", () => {
       secret: ASP,
       username: APPLE_ID,
     };
-    const body = (await new IcloudMailConnector(fake.factory).fetchRecordLive(
-      ctx,
-      `inbox:${INBOX_MSG_1.uid}`,
-    )) as { source: string };
+    // A test-owned warm pool with no consent probe: the drill's held session must not outlive this
+    // test, and a DB-backed watchdog has no business running against the test database.
+    const warm = new WarmImapPool({ liveness: null });
+    let body: { source: string };
+    try {
+      body = (await new IcloudMailConnector(fake.factory, warm).fetchRecordLive(
+        ctx,
+        `inbox:${INBOX_MSG_1.uid}`,
+      )) as { source: string };
+    } finally {
+      // In a FINALLY — see the Gmail db-test note.
+      await warm.closeAll();
+    }
     expect(body.source).toContain("Family trip itinerary");
 
     const after = await pool.query(

@@ -28,8 +28,18 @@ RUN npm run build
 # here — baking an absolute origin into the image is what made the Console accuse itself of being
 # down at every address but one. The default lives in the client, not on this line, so no build path
 # anywhere (CI, a contributor's box, a future packaging step) can re-bake one.
+#
+# LOCKFILE FIRST, SOURCE SECOND — the same split the gateway stage does at :13-14, and for the same
+# reason. This used to be one `COPY apps/web ./apps/web` followed by `npm ci && npm run build`, which
+# put every Console source file into the install layer's cache key: a one-character edit to
+# apps/web/src re-resolved and re-installed 90 packages / 106 MB before vite could start, on a deploy
+# the operator waits on synchronously (`docker compose up -d --build`).
+# apps/web is among the most-edited parts of the tree, so that was nearly every deploy. Split this
+# way the install layer busts only when apps/web/package-lock.json changes.
+COPY apps/web/package.json apps/web/package-lock.json ./apps/web/
+RUN cd apps/web && npm ci
 COPY apps/web ./apps/web
-RUN cd apps/web && npm ci && npm run build
+RUN cd apps/web && npm run build
 
 # ── Runner ──────────────────────────────────────────────────────────────────────
 FROM node:22-slim AS runner

@@ -5,7 +5,7 @@
 // (the MCP JSON-RPC channel on stdio) is never touched.
 
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { timed } from "./duration.js";
+import { timed, timedSync, emitDuration } from "./duration.js";
 
 describe("timed — off-hot-path duration instrumentation", () => {
   afterEach(() => vi.restoreAllMocks());
@@ -53,6 +53,24 @@ describe("timed — off-hot-path duration instrumentation", () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
+  it("emitDuration is the ONE line shape — same keys, caller-supplied duration", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    emitDuration("invokeAction.late", { provider: "home_assistant", conclusion: "late_completed" }, 7_200_000);
+    expect(JSON.parse(spy.mock.calls[0][0] as string)).toEqual({
+      label: "invokeAction.late",
+      provider: "home_assistant",
+      conclusion: "late_completed",
+      duration_ms: 7_200_000,
+    });
+  });
+
+  it("a THROWN logger is swallowed by emitDuration too (the action path calls it off any promise)", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {
+      throw new Error("logger boom");
+    });
+    expect(() => emitDuration("invokeAction.late", {}, 1)).not.toThrow();
+  });
+
   it("logs only AFTER fn resolves (not before the read does its work)", async () => {
     const order: string[] = [];
     const spy = vi.spyOn(console, "error").mockImplementation(() => {
@@ -64,5 +82,34 @@ describe("timed — off-hot-path duration instrumentation", () => {
     });
     expect(order).toEqual(["read", "log"]);
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+// timedSync exists for get_schema: a pure in-memory REGISTRY read that must stay synchronous. Same
+// contract as timed(), so an operator greps ONE line shape across every tool.
+describe("timedSync — the synchronous twin", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("returns fn's value unchanged and logs {label, ...meta, duration_ms}", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const meta: Record<string, unknown> = { sector: "finance", objects: 0 };
+    const out = timedSync("getSchema", meta, () => {
+      meta.objects = 3; // stamped inside, exactly like query() stamping its row count
+      return { a: 1 };
+    });
+    expect(out).toEqual({ a: 1 });
+    const line = JSON.parse(spy.mock.calls[0][0] as string);
+    expect(line).toMatchObject({ label: "getSchema", sector: "finance", objects: 3 });
+    expect(typeof line.duration_ms).toBe("number");
+  });
+
+  it("a throwing fn propagates its OWN error and logs nothing (same rule as timed)", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(() =>
+      timedSync("getSchema", { sector: "nope" }, () => {
+        throw new Error("unknown sector: nope");
+      }),
+    ).toThrow("unknown sector: nope");
+    expect(spy).not.toHaveBeenCalled();
   });
 });

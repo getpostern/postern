@@ -17,6 +17,7 @@ export type {
   ActionParam,
   ActionContext,
   ActionResult,
+  ActionStatus,
 } from "../connectors/types.js";
 
 /** Where an obligation is enforced today: the runner throws on a violation, or it is convention-only. */

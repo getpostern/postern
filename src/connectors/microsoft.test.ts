@@ -84,14 +84,19 @@ function ctx(over: Partial<SyncContext> = {}): SyncContext {
   };
 }
 
-type Handler = (url: string, init?: RequestInit) => Record<string, unknown> | Response;
+// A handler may be async (and take time), which is what the bounded-concurrency tests need: a
+// synchronous stub can never show whether two requests were in flight at once.
+type Handler = (
+  url: string,
+  init?: RequestInit,
+) => Record<string, unknown> | Response | Promise<Record<string, unknown> | Response>;
 
 /** Install a fetch mock; returns the captured calls (url + init) for assertions. */
 function installFetch(handler: Handler): Array<{ url: string; init?: RequestInit }> {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const fn = vi.fn(async (url: string, init?: RequestInit) => {
     calls.push({ url, init });
-    const out = handler(url, init);
+    const out = await handler(url, init);
     if (out instanceof Response) return out;
     return new Response(JSON.stringify(out), { status: 200 });
   });
@@ -1495,6 +1500,145 @@ describe("MicrosoftConnector.sync — delta UPDATE partials (#138)", () => {
     expect(rereads).toBeLessThan(1000);
     // …and a page always COMPLETES before the budget trips, so the checkpoint always advances.
     expect(rereads % 50).toBe(0);
+  });
+
+  // ── perf-ingest-batching (finding sync-6): the re-reads run with bounded concurrency now. What
+  // must NOT change: emission order, the 404→tombstone, the missing-id throw, and abandoning the
+  // whole page uncommitted on any rejection. ──────────────────────────────────────────────────────
+  const idFromUrl = (url: string) =>
+    decodeURIComponent(url.slice(url.indexOf("/me/messages/") + "/me/messages/".length).split("?")[0]);
+
+  /** Inbox serves `entries` once; sentitems is empty; by-id re-reads go through `byId`. */
+  function asyncPartialRouter(
+    entries: ReadonlyArray<unknown>,
+    byId: (id: string) => Promise<Record<string, unknown> | Response>,
+  ): Handler {
+    return (url: string) => {
+      if (url.includes("/mailFolders/inbox/messages/delta")) {
+        return deltaPageWithDelta("inbox", entries, "INBOX_AFTER_CONC");
+      }
+      if (url.includes("/mailFolders/sentitems/messages/delta")) {
+        return deltaPageWithDelta("sentitems", [], "SENT_AFTER_CONC");
+      }
+      if (url.includes("/me/messages/")) return byId(idFromUrl(url));
+      throw new Error(`unexpected url: ${url}`);
+    };
+  }
+
+  const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it("a page of partials hydrates with BOUNDED concurrency — several in flight, never unbounded", async () => {
+    const entries = Array.from({ length: 30 }, (_, i) => ({
+      ...MSG_UNSEEN_READ_FLIP_PARTIAL,
+      id: `CONC-${String(i).padStart(2, "0")}`,
+    }));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let served = 0;
+    installFetch(
+      asyncPartialRouter(entries, async (id) => {
+        inFlight++;
+        served++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await tick(3);
+        inFlight--;
+        return { ...MSG_UNSEEN_FULL, id };
+      }),
+    );
+
+    const recs = await collect(c.sync(ctx()));
+
+    expect(served).toBe(30); // every partial was still re-read — none skipped
+    expect(maxInFlight).toBeGreaterThan(1); // the serialized loop could only ever reach 1
+    expect(maxInFlight).toBeLessThanOrEqual(6); // …and Graph is never flooded either
+    // Emission order is the DELTA's order, not the order the re-reads happened to finish in.
+    expect(recs.map((r) => r.externalId)).toEqual(entries.map((e) => e.id));
+  });
+
+  it("a slow first re-read cannot reorder the page — slots are assigned before any request", async () => {
+    // The falsifier for order: the FIRST partial is the slowest, so completion order is inverted.
+    const entries = [
+      MSG_INBOX_1, // complete — no re-read
+      { ...MSG_UNSEEN_READ_FLIP_PARTIAL, id: "SLOW-1" },
+      REMOVED_INBOX_1, // tombstone — never re-read
+      { ...MSG_UNSEEN_READ_FLIP_PARTIAL, id: "FAST-1" },
+      MSG_INBOX_2, // complete
+    ];
+    installFetch(
+      asyncPartialRouter(entries, async (id) => {
+        if (id === "SLOW-1") await tick(25);
+        return { ...MSG_UNSEEN_FULL, id };
+      }),
+    );
+
+    const recs = await collect(c.sync(ctx()));
+    expect(recs.map((r) => r.externalId)).toEqual([
+      MSG_INBOX_1.id,
+      "SLOW-1",
+      REMOVED_INBOX_1.id,
+      "FAST-1",
+      MSG_INBOX_2.id,
+    ]);
+    expect(recs[2].deleted).toBe(true); // the tombstone kept its slot and its meaning
+    expect(recs[1].deleted).toBeUndefined();
+  });
+
+  it("a mix of 404s and hits keeps every slot: tombstones and envelopes land where the delta put them", async () => {
+    const entries = Array.from({ length: 12 }, (_, i) => ({
+      ...MSG_UNSEEN_READ_FLIP_PARTIAL,
+      id: `MIX-${String(i).padStart(2, "0")}`,
+    }));
+    installFetch(
+      asyncPartialRouter(entries, async (id) => {
+        const n = Number(id.slice(-2));
+        await tick(n % 3); // finish out of order on purpose
+        return n % 2 === 0 ? { ...MSG_UNSEEN_FULL, id } : new Response("gone", { status: 404 });
+      }),
+    );
+
+    const recs = await collect(c.sync(ctx()));
+    expect(recs.map((r) => r.externalId)).toEqual(entries.map((e) => e.id));
+    for (const [i, rec] of recs.entries()) {
+      if (i % 2 === 0) {
+        expect(rec.deleted).toBeUndefined();
+        expect((rec.raw as { subject?: string }).subject).toBe(MSG_UNSEEN_FULL.subject);
+      } else {
+        expect(rec.deleted).toBe(true); // 404 → tombstone, still slot-accurate
+        expect(rec.raw).toBeNull();
+      }
+    }
+  });
+
+  it("a partial with no id throws BEFORE a single by-id request is made", async () => {
+    const calls = installFetch(
+      asyncPartialRouter(
+        [{ ...MSG_UNSEEN_READ_FLIP_PARTIAL, id: "OK-1" }, { isRead: true }],
+        async (id) => ({ ...MSG_UNSEEN_FULL, id }),
+      ),
+    );
+    await expect(collect(c.sync(ctx()))).rejects.toThrow(/no id/);
+    // Classification is a whole pass now, so a malformed page costs zero Graph requests.
+    expect(calls.filter((k) => k.url.includes("/me/messages/"))).toHaveLength(0);
+  });
+
+  it("one rejection abandons the whole page uncommitted — nothing is yielded and no new re-reads start", async () => {
+    const entries = Array.from({ length: 20 }, (_, i) => ({
+      ...MSG_UNSEEN_READ_FLIP_PARTIAL,
+      id: `ABORT-${String(i).padStart(2, "0")}`,
+    }));
+    let started = 0;
+    installFetch(
+      asyncPartialRouter(entries, async (id) => {
+        started++;
+        if (id === "ABORT-00") return new Response("forbidden", { status: 403 });
+        await tick(20);
+        return { ...MSG_UNSEEN_FULL, id };
+      }),
+    );
+
+    await expect(collect(c.sync(ctx()))).rejects.toThrow(/403/);
+    // The pool stops handing out work once one worker fails: nowhere near all 20 were attempted.
+    expect(started).toBeLessThanOrEqual(6);
   });
 
   it("@removed entries are never re-read — a tombstone carries no content by design", async () => {

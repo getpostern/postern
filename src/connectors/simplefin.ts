@@ -311,8 +311,9 @@ export class SimpleFinConnector implements Connector<AccountRow | TransactionRow
     // (incomplete enumeration) emits its records but SKIPS the sweep entirely. Runs when every window
     // succeeded WITH an empty errors[] — positions absent from the fresh snapshot are tombstoned
     // (ADR 0004); a genuinely-empty holdings set DOES reconcile (the positions are gone — truthful).
-    // By the time the runner drains the stream to this point, every yielded record has already been
-    // upserted (streaming applyRecords).
+    // By the time the sweep runs, every yielded record is durable inside the ingested_at fence: the
+    // runner batches its writes, so reconcileObjectSnapshot flushes this connection's open write
+    // buffer before sweeping (perf-ingest-batching).
     if (!sawErrors) {
       await reconcileObjectSnapshot(ctx.connectionId, "finance", "holding", holdingIds, syncStartedAt);
     }

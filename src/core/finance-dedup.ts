@@ -713,10 +713,20 @@ async function reconcileTransactions(
   );
 
   // Load this run's candidate txns (live, non-synthetic, belonging to an included group's accounts).
+  // NO `t.raw`. This pass never reads it — bucketing is (group, amount, currency), clustering is
+  // ±1 day on posted_at, the winner is computeTxnWinner over ENRICHED_COLUMNS.transaction, and the
+  // tiebreak is provider-rank → source_object_id → id. The ACCOUNT pass is the only one that needs
+  // the payload (classifyAccount reads raw.holdings), and the synthetic written below passes a
+  // literal null for raw. Selecting it anyway hauled the byte-faithful provider document — 1-3 KB of
+  // JSON per transaction — out of Postgres and through JSON.parse for EVERY transaction in every
+  // cross-provider group, on EVERY finance sync (runner.ts awaits reconcile as the final step) plus
+  // disconnect, revoke and erase, all inside the per-user advisory-lock transaction. Megabytes moved
+  // and parsed to decide nothing. A finance-dedup.db.test.ts cell holds this true: mutating the raw
+  // of every candidate transaction must not move a single marker.
   const candidates: Member[] = [];
   if (pairKeys.length > 0) {
     const candRes = await client.query(
-      `select t.id, t.connection_id, t.source_object_id, t.account_source_id, t.raw, c.provider,
+      `select t.id, t.connection_id, t.source_object_id, t.account_source_id, c.provider,
               t.dedup_status, t.shadowed_by_id,
               ${txnCols.map((col) => `t."${col}"`).join(", ")}
          from finance_transactions t
@@ -971,10 +981,14 @@ async function reconcileHoldings(
   );
 
   // Load this run's candidates (live, non-synthetic, parent account inside a group).
+  // NO `h.raw`, for the same reason as the txn pass above: this pass buckets on the normalized
+  // symbol, picks the tuple with freshestMember(as_of) and computes the winner over
+  // ENRICHED_COLUMNS.holding — none of which touch the payload — and the synthetic it writes passes
+  // a literal null for raw. Only the ACCOUNT pass reads it.
   const candidates: Member[] = [];
   if (pairKeys.length > 0) {
     const candRes = await client.query(
-      `select h.id, h.connection_id, h.source_object_id, h.account_source_id, h.raw, c.provider,
+      `select h.id, h.connection_id, h.source_object_id, h.account_source_id, c.provider,
               h.dedup_status, h.dedup_group_id, h.shadowed_by_id,
               ${holdCols.map((col) => `h."${col}"`).join(", ")}
          from finance_holdings h

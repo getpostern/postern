@@ -1,15 +1,60 @@
 import pg from "pg";
 import { config } from "./config.js";
 
-// The one process-wide pool. Tuned for a self-host single box: a small connection cap (the audit
-// flusher holds at most one connection; reads are short), a bounded idle lifetime, and a bounded
-// connect wait so awaitDbReady fails fast per attempt instead of hanging on a dead DB.
-export const pool = new pg.Pool({
-  connectionString: config.databaseUrl,
+/**
+ * Tuning for the one process-wide pool, separated from the DSN so a test can read it without ever
+ * touching the credential-bearing connection string.
+ *
+ * KEEP ONE CONNECTION WARM. This used to be `max: 10, idleTimeoutMillis: 10_000` and no `min`, which
+ * meant pg-pool reaped the LAST idle client ten seconds after it was released (pg-pool 3.14
+ * index.js: `_isAboveMin()` is `clients.length > min`, and `min` defaults to 0, so every client is
+ * always "above min" and always gets an idle timer). Nothing this gateway does on its own keeps a
+ * connection inside that window — the Console's freshness poll is 15 s and the sync scheduler's scan
+ * is 60 s — so on an idle single-user box essentially every agent read after a quiet moment paid a
+ * fresh TCP connect + a SCRAM-SHA-256 handshake (PBKDF2, 4096 iterations, both sides — postgres:16
+ * defaults to scram) + a backend fork BEFORE the first byte of its SQL was planned. Measured against
+ * the compose Postgres: 2.6–4 ms of setup in front of the 0.33 ms query it preceded. That is the
+ * single largest term in a cached read for a loopback or tailnet agent, and it sits directly under
+ * the product's "reads from local cache in ms" claim. (Behind claude.ai's WAN hop the Funnel RTT
+ * hides it — which is exactly why it survived this long.)
+ *
+ * `min: 1` is what fixes it: pg-pool only schedules the idle reaper while `_isAboveMin()` holds, so
+ * the last client is kept and the next read finds a live backend. `min` does NOT pre-open anything —
+ * pg-pool never eagerly fills to `min` — so boot is unchanged and a process that never queries never
+ * connects. The raised `idleTimeoutMillis` covers the clients ABOVE min: a burst that opens four
+ * connections should not have three of them thrown away ten seconds later, because the next burst is
+ * usually seconds behind. Do NOT express this as `idleTimeoutMillis: 0`; that disables reaping
+ * entirely and lets a burst pin `max` connections open forever.
+ *
+ * `keepAlive` is the price of holding a socket open for minutes-to-forever: without it, a NAT,
+ * conntrack or Docker idle timer can drop the connection silently, and the next query then blocks on
+ * TCP retransmits (minutes) instead of failing. TCP keepalive probes turn that into a prompt reset,
+ * which the pool's `error` handler below already absorbs — the pool drops the dead client and the
+ * next query opens a fresh one.
+ *
+ * TRAP: with `min: 1` an idle client holds a REF'D socket, so a process that queries and then just
+ * falls off the end of main() will NOT exit on its own — it must call `closePool()`. The gateway
+ * does (src/index.ts shutdown), `rotate` ends with `process.exit`, and the migrator opens its own
+ * `pg.Client` rather than this pool, so every shipped entry point is covered. A new script that
+ * imports this pool must close it.
+ */
+export const POOL_TUNING: pg.PoolConfig = {
+  // The audit flusher holds at most one connection and reads are short, so a small cap is right for
+  // a single-user box — unchanged, and deliberately so: the measured problem was cold connects, not
+  // contention.
   max: 10,
-  idleTimeoutMillis: 10_000,
+  // Never reap the last connection — see above.
+  min: 1,
+  // Clients above `min` survive a quiet gap between bursts instead of being rebuilt every 10 s.
+  idleTimeoutMillis: 5 * 60_000,
+  // Bounded connect wait so awaitDbReady fails fast per attempt instead of hanging on a dead DB.
   connectionTimeoutMillis: 10_000,
-});
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 30_000,
+};
+
+// The one process-wide pool.
+export const pool = new pg.Pool({ connectionString: config.databaseUrl, ...POOL_TUNING });
 
 // An idle client can emit 'error' asynchronously (DB restart, network blip, server-side disconnect).
 // Without a listener Node treats a pool 'error' as an UNHANDLED error event and CRASHES the process.

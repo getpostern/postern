@@ -6,26 +6,181 @@
 // Reveal-once is a STATE of `/agents/new` after minting, NEVER a route: a plaintext key must not be
 // able to reach a URL, a history entry, or a referer.
 
+import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
 import { createBrowserRouter, Outlet, RouterProvider } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 import { AppShell } from "./shell";
+import { AttentionBanner, Skeleton } from "./kit";
 import { PlaceholderBody } from "./pages/_placeholder/PlaceholderBody";
-// Phase-2 page groups, wired in by the mother as each lands (replacing its PlaceholderBody).
-import { Gatehouse } from "./pages/gatehouse";
-import { AgentsPage, MintKeyPage, AgentDetailPage, ConnectHostedPage } from "./pages/agents";
-import { LedgerPage, SettingsPage, EraseConfirmPage } from "./pages/records";
-import { SectorLensPage, ConfirmMergePage } from "./pages/lenses";
-import { InspectorPage, RecordDrillPage } from "./pages/inspector";
-import { SourcesPage, ConnectionDetail } from "./pages/sources";
-import { AddASource, ConnectProvider } from "./pages/connect";
 
-/** The layout route: the shell wraps every page via its <Outlet />. */
+// ── A page that fails to arrive must never take the Console with it ───────────────────────────────
+//
+// Every page group below is its own chunk, and a chunk is a network request that can fail. The
+// failure that WILL happen: a deploy replaces the hashed filenames while a tab is open, so the next
+// rail click asks for a chunk that is no longer on disk. React.lazy turns that rejection into a
+// render error, and react-router's DEFAULT error element then replaces the entire app — rail and
+// masthead included — with "Unexpected Application Error!" over a raw stack that is not dev-gated in
+// a production bundle. apps/web carries no ErrorBoundary anywhere, deliberately (pages never throw),
+// so the guard belongs here, at the split that introduced the failure mode.
+
+/** What a page module looks like once its named export has been shimmed to a default. */
+type PageModule = { default: ComponentType };
+
+/** One reload per stale build. Without the mark, a chunk that is genuinely gone loops forever. */
+const RELOAD_MARK = "postern.chunk-reload";
+const RELOAD_COOLDOWN_MS = 30_000;
+
+/**
+ * Recover from a chunk that is not there any more by reloading: index.html is the ONE file served
+ * `no-cache`, so a reload lands on the new build's shell and its new filenames. Returns whether a
+ * reload was started — false means one was spent recently (or sessionStorage is unavailable, in
+ * which case there is no way to bound the loop, so we never start one).
+ *
+ * `reload` is a parameter only so the test can watch it; production always uses the default.
+ */
+export function attemptStaleBuildReload(reload: () => void = () => window.location.reload()): boolean {
+  try {
+    const last = Number(window.sessionStorage.getItem(RELOAD_MARK) ?? "");
+    if (Number.isFinite(last) && Date.now() - last < RELOAD_COOLDOWN_MS) return false;
+    window.sessionStorage.setItem(RELOAD_MARK, String(Date.now()));
+  } catch {
+    return false;
+  }
+  reload();
+  return true;
+}
+
+/**
+ * The body while a page chunk is on the wire. Nothing for the first breath — a chunk that is already
+ * in the immutable cache arrives faster than an eye moves, and flashing a placeholder at it is noise
+ * — then the kit's load placeholder, so a slow tailnet fetch is visibly PENDING rather than blank.
+ */
+const PENDING_AFTER_MS = 150;
+
+function PendingBody(): JSX.Element | null {
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setShow(true), PENDING_AFTER_MS);
+    return () => clearTimeout(t);
+  }, []);
+  return show ? <Skeleton lines={3} height={18} /> : null;
+}
+
+/**
+ * The body when a page cannot be shown. `recover` separates the two causes: a chunk that failed to
+ * load is almost always a build that moved under an open tab, so it reloads once and the person sees
+ * a flicker instead of an error; a page that THREW is a bug, and reloading would only hit it again,
+ * so it goes straight to the sentence. Either way this renders inside the shell and never shows a
+ * stack.
+ */
+function PageUnavailable({ recover }: { recover: boolean }): JSX.Element {
+  const [recovering, setRecovering] = useState(recover);
+  useEffect(() => {
+    if (!recover) return;
+    if (!attemptStaleBuildReload()) setRecovering(false);
+  }, [recover]);
+
+  // The reload is in flight — keep the pending face rather than flashing a problem the user is about
+  // to stop having.
+  if (recovering) return <PendingBody />;
+  return (
+    <AttentionBanner
+      cause="This page did not load."
+      detail="Its code did not arrive. The gate may have been updated while this tab was open."
+      action={{ label: "Try again →", onAct: () => window.location.reload() }}
+    />
+  );
+}
+
+function StaleChunkBody(): JSX.Element {
+  return <PageUnavailable recover />;
+}
+
+/**
+ * A page group behind a chunk boundary, wrapped so the import NEVER rejects: one retry (a single
+ * dropped request is not a deploy), then the recovering body. React.lazy caches what this resolves
+ * to, so the retry happens once per component, not once per render.
+ */
+function lazyPage(load: () => Promise<PageModule>): ComponentType {
+  return lazy(async () => {
+    try {
+      return await load();
+    } catch {
+      try {
+        return await load();
+      } catch {
+        return { default: StaleChunkBody };
+      }
+    }
+  });
+}
+
+// Phase-2 page groups, wired in by the mother as each lands (replacing its PlaceholderBody).
+//
+// LAZY, one dynamic import per group (perf wave 2026-08, finding console-1). Statically imported,
+// all seven groups were one 556 kB chunk, so opening the Gatehouse downloaded, parsed and executed
+// the Inspector, Ledger, Settings, Connect, Agents and Sources code as well. Each `import()` below is
+// a rollup split point; components from the SAME group share one chunk, so a route and its siblings
+// arrive together and no group is fetched until a route asks for it.
+//
+// The `.then(m => ({ default: … }))` shim is because these modules export NAMED components (a group's
+// index.ts exports several) while React.lazy resolves a module's default export. ROUTE_TABLE stays
+// plain data either way — `pages/connect/route-contract.test.ts` matches routes, never renders them.
+const Gatehouse = lazyPage(() => import("./pages/gatehouse").then((m) => ({ default: m.Gatehouse })));
+const AgentsPage = lazyPage(() => import("./pages/agents").then((m) => ({ default: m.AgentsPage })));
+const MintKeyPage = lazyPage(() => import("./pages/agents").then((m) => ({ default: m.MintKeyPage })));
+const AgentDetailPage = lazyPage(() =>
+  import("./pages/agents").then((m) => ({ default: m.AgentDetailPage })),
+);
+const ConnectHostedPage = lazyPage(() =>
+  import("./pages/agents").then((m) => ({ default: m.ConnectHostedPage })),
+);
+const LedgerPage = lazyPage(() => import("./pages/records").then((m) => ({ default: m.LedgerPage })));
+const SettingsPage = lazyPage(() => import("./pages/records").then((m) => ({ default: m.SettingsPage })));
+const EraseConfirmPage = lazyPage(() =>
+  import("./pages/records").then((m) => ({ default: m.EraseConfirmPage })),
+);
+const SectorLensPage = lazyPage(() => import("./pages/lenses").then((m) => ({ default: m.SectorLensPage })));
+const ConfirmMergePage = lazyPage(() =>
+  import("./pages/lenses").then((m) => ({ default: m.ConfirmMergePage })),
+);
+const InspectorPage = lazyPage(() => import("./pages/inspector").then((m) => ({ default: m.InspectorPage })));
+const RecordDrillPage = lazyPage(() =>
+  import("./pages/inspector").then((m) => ({ default: m.RecordDrillPage })),
+);
+const SourcesPage = lazyPage(() => import("./pages/sources").then((m) => ({ default: m.SourcesPage })));
+const ConnectionDetail = lazyPage(() =>
+  import("./pages/sources").then((m) => ({ default: m.ConnectionDetail })),
+);
+const AddASource = lazyPage(() => import("./pages/connect").then((m) => ({ default: m.AddASource })));
+const ConnectProvider = lazyPage(() =>
+  import("./pages/connect").then((m) => ({ default: m.ConnectProvider })),
+);
+
+/**
+ * The layout route: the shell wraps every page via its <Outlet />.
+ *
+ * The <Suspense> boundary sits INSIDE the shell, so the rail and the masthead paint immediately and
+ * only the body waits on its chunk.
+ */
 function ShellLayout() {
   return (
     <AppShell>
-      <Outlet />
+      <Suspense fallback={<PendingBody />}>
+        <Outlet />
+      </Suspense>
     </AppShell>
   );
+}
+
+/**
+ * Every page route carries the same error element. It has to be on the CHILD routes: react-router
+ * renders the error element in place of the route that owns it, so on a child the shell above it
+ * survives, while on the layout (or absent, which is the framework default) the whole Console is
+ * replaced by the framework's stack-printing screen.
+ */
+function guarded(routes: RouteObject[]): RouteObject[] {
+  return routes.map((route) => ({ errorElement: <PageUnavailable recover={false} />, ...route }));
 }
 
 /**
@@ -39,7 +194,7 @@ function ShellLayout() {
 export const ROUTE_TABLE: RouteObject[] = [
   {
     element: <ShellLayout />,
-    children: [
+    children: guarded([
       { index: true, element: <Gatehouse /> },
 
       // Sector lenses + confirm-a-merge — P2c (lenses)
@@ -76,7 +231,7 @@ export const ROUTE_TABLE: RouteObject[] = [
       { path: "settings/erase", element: <EraseConfirmPage /> },
 
       { path: "*", element: <PlaceholderBody unit="— not found" /> },
-    ],
+    ]),
   },
 ];
 

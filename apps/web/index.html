@@ -13,7 +13,18 @@
     <!-- Fonts are vendored, never fetched (#81): apps/web/public/fonts/*.woff2, declared in
          src/styles/fonts.css. A private, user-owned gateway must make ZERO third-party requests —
          no CDN for fonts, icons, scripts or logos. Do not add a <link> to another company's
-         domain here. -->
+         domain here.
+
+         The three below are PRELOADED (console-4): declared only inside the bundled stylesheet they
+         are discovered a round trip late, which shows as the fallback-serif → Garamond swap on the
+         masthead. Same-origin, so the law above holds. `crossorigin` is REQUIRED even same-origin —
+         fonts fetch in CORS mode, and without it the preload is a second download, not a hit.
+         EXACTLY these three: the two italics and courier-prime-700 are not on the first paint.
+         (Kept terse on purpose — this file is `no-cache`, so every comment here is bytes on the
+         wire on every cold load. The long version lives in the perf audit, finding console-4.) -->
+    <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/eb-garamond-var.woff2" />
+    <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/cormorant-garamond-var.woff2" />
+    <link rel="preload" as="font" type="font/woff2" crossorigin href="/fonts/courier-prime-400.woff2" />
   </head>
   <body>
     <div id="root"></div>

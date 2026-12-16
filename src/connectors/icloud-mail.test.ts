@@ -17,10 +17,18 @@ import { reconcileObjectSnapshot } from "../sync/runner.js";
 import type { RawRecord, SyncContext } from "./types.js";
 import { IcloudMailConnector, type MailMessageRow } from "./icloud-mail.js";
 import {
+  WarmImapPool,
+  credentialFingerprint,
+  type WarmImapPoolOptions,
+  type WarmLiveness,
+} from "./imap-warm.js";
+import {
   INBOX_MSG_1,
   INBOX_MSG_2,
   SENT_MSG_1,
   MESSAGE_BODY_RESULT,
+  SECOND_BODY_RESULT,
+  SENT_BODY_RESULT,
   INBOX_PATH,
   SENT_PATH,
   ARCHIVE_PATH,
@@ -62,6 +70,15 @@ function ctx(over: Partial<SyncContext> = {}): SyncContext {
     sector: "mail",
     ...over,
   };
+}
+
+/**
+ * A warm-session pool for ONE test. Never the process-wide `warmImap`: a held session is process
+ * state, so a shared pool would let one test's session serve another test's drill. The consent probe
+ * is null by default so a unit test never reaches the database; the revocation tests pass their own.
+ */
+function warmPool(over: WarmImapPoolOptions = {}): WarmImapPool {
+  return new WarmImapPool({ idleMs: 30_000, watchdogMs: 5_000, liveness: null, ...over });
 }
 
 /** A first-run (no cursor) two-folder fake: INBOX (2 msgs) + Sent (1 msg), plus an Archive decoy. */
@@ -413,10 +430,14 @@ describe("IcloudMailConnector — fetchRecordLive", () => {
       rounds: [{ folders: [{ path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 55n }] }],
       bodyByUid: { 501: MESSAGE_BODY_RESULT },
     });
-    const c = new IcloudMailConnector(fake.factory);
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
     const body = (await c.fetchRecordLive(ctx(), "inbox:501")) as { source: string; uid: number };
     expect(body.uid).toBe(501);
     expect(body.source).toContain("Subject: Family trip itinerary");
+    // The session is HELD, not logged out — that is the warm-drill change. Teardown logs it out.
+    expect(fake.logouts).toBe(0);
+    await warm.closeAll();
     expect(fake.logouts).toBe(1);
   });
 
@@ -425,14 +446,405 @@ describe("IcloudMailConnector — fetchRecordLive", () => {
       rounds: [{ folders: [{ path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 55n }] }],
       bodyByUid: { 501: false },
     });
-    const c = new IcloudMailConnector(fake.factory);
+    const c = new IcloudMailConnector(fake.factory, warmPool());
     expect(await c.fetchRecordLive(ctx(), "inbox:501")).toBeNull();
   });
 
   it("rejects a malformed id and an unknown folder", async () => {
-    const c = new IcloudMailConnector(makeFakeImap({ rounds: [{ folders: [] }] }).factory);
+    const c = new IcloudMailConnector(
+      makeFakeImap({ rounds: [{ folders: [] }] }).factory,
+      warmPool(),
+    );
     await expect(c.fetchRecordLive(ctx(), "inbox:notanum")).rejects.toThrow(/malformed record id/);
     await expect(c.fetchRecordLive(ctx(), "junk:1")).rejects.toThrow(/unknown folder/);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// Warm IMAP session (perf `live-2`) — the same properties the Gmail connector pins, over the
+// iCloud connector's own fake: one dial per burst, the localized Sent path discovered once, a
+// stale session degraded to a fresh dial, and a held session that never outlives its consent.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+/** The two-folder mailbox the warm drills share: INBOX + the localized Sent, both with bodies. */
+function drillFake(): ReturnType<typeof makeFakeImap> {
+  return makeFakeImap({
+    rounds: [
+      {
+        folders: [
+          { path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 55n },
+          { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 77n },
+        ],
+      },
+    ],
+    bodyByUid: { 501: MESSAGE_BODY_RESULT, 502: SECOND_BODY_RESULT, 601: SENT_BODY_RESULT },
+  });
+}
+
+describe("IcloudMailConnector — the warm session (perf live-2)", () => {
+  it("two drills on different ids inside the idle window share ONE connection", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    const first = (await c.fetchRecordLive(ctx(), "inbox:501")) as { uid: number };
+    const second = (await c.fetchRecordLive(ctx(), "inbox:502")) as { uid: number };
+
+    expect(first.uid).toBe(501);
+    expect(second.uid).toBe(502); // the SECOND body, not a stale replay of the first
+    // MUTATION: make `use()` always take the cold path (skip the reuse branch) → connects becomes 2.
+    expect(fake.connects).toBe(1);
+    expect(fake.opens.map((o) => o.path)).toEqual([INBOX_PATH, INBOX_PATH]); // re-opened per drill
+    await warm.closeAll();
+  });
+
+  it("a drill after the idle window closes the old session and dials fresh", async () => {
+    const fake = drillFake();
+    const warm = warmPool({ idleMs: 5 });
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+
+    const again = (await c.fetchRecordLive(ctx(), "inbox:502")) as { uid: number };
+    expect(again.uid).toBe(502);
+    expect(fake.connects).toBe(2);
+    await warm.closeAll();
+  });
+
+  it("the localized Sent path is discovered ONCE — the second Sent drill issues no LIST", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "sent:601");
+    expect(fake.listCalls).toBe(1);
+    await c.fetchRecordLive(ctx(), "sent:601");
+    // MUTATION: drop the memo lookup in openDrillMailbox → listCalls becomes 2.
+    expect(fake.listCalls).toBe(1);
+    expect(fake.opens.map((o) => o.path)).toEqual([SENT_PATH, SENT_PATH]);
+    await warm.closeAll();
+  });
+
+  it("a memoized Sent path that no longer opens falls back to rediscovery and still serves the body", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "sent:601");
+    fake.renameFolder(SENT_PATH, "Enviados");
+    const out = (await c.fetchRecordLive(ctx(), "sent:601")) as { uid: number };
+
+    expect(out.uid).toBe(601); // a stale memo is never a permanent break
+    expect(fake.listCalls).toBe(2);
+    expect(fake.opens.map((o) => o.path)).toEqual([SENT_PATH, "Enviados"]);
+    expect(fake.connects).toBe(1); // rediscovery, not a re-dial
+    await warm.closeAll();
+  });
+
+  it("a dead held session degrades to a fresh dial — the agent still gets the body", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    fake.killOpenConnections();
+
+    const out = (await c.fetchRecordLive(ctx(), "inbox:502")) as { uid: number };
+    // MUTATION: delete the reuse-failure retry in WarmImapPool.use → this rejects instead.
+    expect(out.uid).toBe(502);
+    expect(fake.connects).toBe(2);
+    await warm.closeAll();
+  });
+
+  it("REVOCATION: a session whose credential is no longer consented is closed by the watchdog", async () => {
+    const fake = drillFake();
+    let consented = true;
+    const liveness: WarmLiveness = async () => consented;
+    const warm = warmPool({ liveness });
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    expect(warm.heldKeys()).toEqual(["apple-mail:33333333-3333-3333-3333-333333333333"]);
+
+    // MUTATION: make sweep() skip eviction (or return true unconditionally) → heldKeys stays 1.
+    consented = false;
+    await warm.checkLivenessNow();
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("never reuses a session authenticated with a superseded app-specific password", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    // MUTATION: drop the fingerprint comparison in use() → connects stays 1.
+    await c.fetchRecordLive(ctx({ secret: "asp-ROTATED-1111-2222-3333-4444" }), "inbox:502");
+    expect(fake.connects).toBe(2);
+    expect(fake.logouts).toBe(1); // the superseded session was closed, not leaked
+    await warm.closeAll();
+  });
+
+  it("REVOCATION IS FAIL-CLOSED: a consent probe that throws closes the session too", async () => {
+    const fake = drillFake();
+    let broken = false;
+    const liveness: WarmLiveness = async () => {
+      if (broken) throw new Error("db unreachable");
+      return true;
+    };
+    const warm = warmPool({ liveness });
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    await warm.checkLivenessNow();
+    expect(warm.heldKeys()).toHaveLength(1);
+
+    broken = true;
+    await warm.checkLivenessNow();
+    // MUTATION: catch the probe error and treat it as `true` → heldKeys stays 1.
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("a UID miss on a REUSED session still returns null, never an error", async () => {
+    const fake = makeFakeImap({
+      rounds: [{ folders: [{ path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 55n }] }],
+      bodyByUid: { 501: MESSAGE_BODY_RESULT, 502: false },
+    });
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    expect(await c.fetchRecordLive(ctx(), "inbox:502")).toBeNull();
+    expect(fake.connects).toBe(1); // a truthful "gone" is not a session failure — no re-dial
+    await warm.closeAll();
+  });
+
+  it("closeForConnection closes that connection's session and nothing else", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+    const other = "55555555-5555-5555-5555-555555555555";
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    await c.fetchRecordLive(ctx({ connectionId: other }), "inbox:502");
+    expect(warm.heldKeys()).toHaveLength(2); // one session per CONNECTION, not per provider
+
+    await warm.closeForConnection("33333333-3333-3333-3333-333333333333");
+    expect(warm.heldKeys()).toEqual([`apple-mail:${other}`]);
+    expect(fake.logouts).toBe(1);
+    await warm.closeAll();
+    expect(fake.logouts).toBe(2);
+  });
+
+  it("a teardown whose LOGOUT rejects (dead socket) still drops the session", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    fake.killOpenConnections(); // logout() will now reject, as a real dead socket does
+    await expect(warm.closeAll()).resolves.toBeUndefined();
+    expect(warm.heldKeys()).toEqual([]);
+  });
+
+  it("CRASH GUARD: a socket 'error' on a parked session evicts it instead of killing the process", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    // MUTATION: delete attachErrorGuard's `emitter.on("error", handler)` → the fake throws here,
+    // which is what the real ImapFlow does to the whole process.
+    expect(() => fake.emitSocketError()).not.toThrow();
+    await Promise.resolve();
+
+    expect(warm.heldKeys()).toEqual([]);
+    expect(String(errSpy.mock.calls[0][0])).not.toContain(PASS);
+    errSpy.mockRestore();
+    await warm.closeAll();
+  });
+
+  it("TEARDOWN MID-DRILL: the in-flight session is visible and is never retained afterwards", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    fake.blockNextFetchOne(held);
+    const drill = c.fetchRecordLive(ctx(), "inbox:501");
+    await Promise.resolve();
+
+    expect(warm.heldKeys()).toHaveLength(1); // an authenticated socket is never invisible
+    await warm.closeForConnection("33333333-3333-3333-3333-333333333333");
+    expect(fake.logouts).toBe(0); // not yanked out from under the drill
+    expect(warm.doomedKeys()).toHaveLength(1);
+
+    release();
+    const out = (await drill) as { uid: number };
+    expect(out.uid).toBe(501);
+    expect(warm.heldKeys()).toEqual([]); // no idle window for a withdrawn credential
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("REVOCATION MID-DRILL: a consent sweep during a drill dooms the session (no window after)", async () => {
+    const fake = drillFake();
+    let consented = true;
+    const warm = warmPool({ liveness: async () => consented });
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    fake.blockNextFetchOne(gate);
+    const drill = c.fetchRecordLive(ctx(), "inbox:501");
+    await Promise.resolve();
+
+    consented = false;
+    // MUTATION: restore sweep()'s `if (entry.busy) continue` → the in-flight session survives the
+    // revoke and gets a fresh idle window below.
+    await warm.checkLivenessNow();
+    expect(warm.doomedKeys()).toHaveLength(1);
+
+    release();
+    await drill;
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("TEARDOWN MID-DRILL, reused socket then FAILS: refuses rather than re-dialling the withdrawn credential", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    fake.blockNextFetchOne(gate);
+    const drill = c.fetchRecordLive(ctx(), "inbox:502");
+    await Promise.resolve();
+
+    await warm.closeForConnection("33333333-3333-3333-3333-333333333333");
+    fake.killOpenConnections();
+    release();
+
+    // MUTATION: drop the captured-doom check in the reuse-failure catch → this resolves with the
+    // body and a fresh session is dialled on the credential the operator just withdrew.
+    await expect(drill).rejects.toThrow(/^icloud-mail: live record fetch failed$/);
+    expect(fake.connects).toBe(1);
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("PROCESS EXIT: the registered exit destroyer hard-closes every held socket", async () => {
+    const fake = drillFake();
+    const warm = warmPool({ installExitHook: true });
+    const before = process.listeners("exit").length;
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    const listeners = process.listeners("exit");
+    // MUTATION: make installExit() a no-op → no listener is registered.
+    expect(listeners.length).toBe(before + 1);
+
+    const destroyer = listeners[listeners.length - 1] as () => void;
+    destroyer();
+    // MUTATION: drop `client.close?.()` from the destroyer → closes stays 0.
+    expect(fake.closes).toBe(1);
+    expect(warm.heldKeys()).toEqual([]);
+
+    process.off("exit", destroyer);
+    await warm.closeAll();
+  });
+
+  it("a client ImapFlow has marked UNUSABLE is evicted on discovery, not quietly bypassed", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:501");
+    fake.markUnusable();
+    const out = (await c.fetchRecordLive(ctx(), "inbox:502")) as { uid: number };
+
+    expect(out.uid).toBe(502);
+    // MUTATION: drop `held.client?.usable === false` from the pre-reuse guard → connects stays 1.
+    expect(fake.connects).toBe(2);
+    expect(fake.logouts).toBe(1); // the dead client was CLOSED, not left holding the ASP
+    await warm.closeAll();
+  });
+
+  it("the fingerprint separator is a character no Apple ID or app-specific password can contain", () => {
+    expect(credentialFingerprint("ab", "c")).not.toBe(credentialFingerprint("a", "bc"));
+    for (const joiner of [" ", ":", "|", "-", "/", "@", "."]) {
+      expect(credentialFingerprint(`a${joiner}b`, "c")).not.toBe(
+        credentialFingerprint("a", `b${joiner}c`),
+      );
+    }
+  });
+
+  it("a genuine Sent miss still returns null and costs exactly ONE extra LIST", async () => {
+    // fetchBodyByUid is duplicated verbatim in this connector, so its cost accounting is pinned
+    // here too — an unpinned copy is how the two drift.
+    const fake = makeFakeImap({
+      rounds: [
+        {
+          folders: [
+            { path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 55n },
+            { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 77n, uids: [601] },
+          ],
+        },
+      ],
+      bodyByUid: { 601: SENT_BODY_RESULT },
+    });
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "sent:601"); // memoize
+    // uid 999 is in no folder: rediscovery finds the SAME path, so the retry fetch is skipped.
+    expect(await c.fetchRecordLive(ctx(), "sent:999")).toBeNull();
+    expect(fake.listCalls).toBe(2);
+    await warm.closeAll();
+  });
+
+  it("SENT RENAME-OVER: a memoized path that opens the WRONG mailbox never reports a live message gone", async () => {
+    const fake = makeFakeImap({
+      rounds: [
+        {
+          folders: [
+            { path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 55n, uids: [501] },
+            { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 77n, uids: [601] },
+            { path: ARCHIVE_PATH, uidValidity: 1n, highestModseq: 1n, uids: [] },
+          ],
+        },
+      ],
+      bodyByUid: { 501: MESSAGE_BODY_RESULT, 601: SENT_BODY_RESULT },
+    });
+    const warm = warmPool();
+    const c = new IcloudMailConnector(fake.factory, warm);
+
+    expect(((await c.fetchRecordLive(ctx(), "sent:601")) as { uid: number }).uid).toBe(601);
+    expect(fake.listCalls).toBe(1);
+
+    fake.renameFolder(SENT_PATH, "Sent Messages (old)");
+    fake.renameFolder(ARCHIVE_PATH, SENT_PATH);
+
+    // MUTATION: return null on the memoized miss instead of re-discovering → this is null.
+    const second = (await c.fetchRecordLive(ctx(), "sent:601")) as { uid: number };
+    expect(second.uid).toBe(601);
+    expect(fake.listCalls).toBe(2);
+    expect(fake.connects).toBe(1);
+    await warm.closeAll();
   });
 });
 

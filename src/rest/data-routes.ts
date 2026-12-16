@@ -22,7 +22,7 @@ import { readJson, sendJson, type RouteContext } from "./router.js";
 // 400 names the key so they can fix it (the path sector still wins for every valid body).
 const dataQueryBody = z
   .object({
-    where: z.record(z.unknown()).optional(),
+    where: z.record(z.string(), z.unknown()).optional(),
     select: z.array(z.string()).optional(),
     limit: z.number().int().positive().optional(),
     offset: z.number().int().min(0).optional(),

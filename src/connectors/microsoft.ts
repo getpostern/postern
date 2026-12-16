@@ -99,6 +99,47 @@ const ENVELOPE_REQUIRED_KEYS: ReadonlyArray<string> = [
 // the next poll resumes from the checkpointed cursor), which is progress, not a wedge.
 const MAX_HYDRATIONS_PER_RUN = 200;
 
+/**
+ * How many of a page's by-id re-reads may be in flight at once (finding sync-6). They used to run
+ * strictly one at a time inside the per-entry loop, so a run that hit the budget spent up to 200
+ * SERIALIZED WAN round trips — 20-40 s of nothing but latency — before it could yield anything.
+ * Small on purpose: Graph's Outlook throttle is 10,000 requests per 10 minutes per app-per-mailbox,
+ * so single digits are nowhere near it, and the win is already asymptotic here (a page holds at most
+ * 50 entries). Emission ORDER is preserved independently of this — see the two-pass hydration below.
+ */
+const HYDRATION_CONCURRENCY = 6;
+
+/**
+ * Run `fn` over `items` with at most `limit` in flight. Never rejects before every started worker
+ * has settled (a floating rejection from an abandoned in-flight request is an unhandled rejection,
+ * i.e. a process-level crash risk), then rethrows the FIRST failure. On a failure no worker picks up
+ * new items — the caller is going to abandon the page anyway.
+ */
+async function mapWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  let firstError: unknown;
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const i = next++;
+      if (failed || i >= items.length) return;
+      try {
+        await fn(items[i]);
+      } catch (err) {
+        failed = true;
+        if (firstError === undefined) firstError = err;
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (firstError !== undefined) throw firstError;
+}
+
 // Fixed synced set this wave (operator-decided: Inbox + Sent only). Well-known names need no GUID
 // resolution. Map each to the neutral REGISTRY `folder` enum. drafts|spam|trash|archive|other are
 // reserved for deferred folders / future connectors but are not produced here.
@@ -835,7 +876,13 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
         // not a COMPLETE envelope is Graph's documented UPDATE shape (#138) and is re-read from the
         // source by id here — BEFORE the checkpoint advances and before anything is yielded, so a
         // failed re-read leaves this page uncommitted and the next run replays it.
-        const pageRecs: RawRecord[] = [];
+        //
+        // TWO PASSES (finding sync-6). Pass 1 classifies every entry and gives each one its SLOT in
+        // the page, so emission order is fixed before any network call is made. Pass 2 fills the
+        // partials' slots with BOUNDED CONCURRENCY instead of one serialized WAN round trip each.
+        // Order is a property of the slots, not of completion order, so it is unaffected.
+        const pageRecs: (RawRecord | null)[] = [];
+        const partials: { slot: number; id: string }[] = [];
         for (const entry of page.value ?? []) {
           if (isRemoved(entry)) {
             pageRecs.push(toRawRecord(entry, folder.name));
@@ -847,21 +894,30 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
             continue;
           }
           // A partial with no usable id cannot be re-read OR applied — loud, never a silent skip.
+          // Raised in pass 1, so a malformed page costs no Graph requests at all.
           if (typeof msg.id !== "string" || msg.id === "") {
             throw new Error("microsoft: delta entry has no id; cannot re-read a partial payload");
           }
           hydrations++;
-          const full = await fetchEnvelopeById(msg.id, token);
-          if (full == null) {
-            // 404 — the source no longer has this message. A tombstone (ADR 0004) is the faithful
-            // answer; a blank row is not. Matches 0 rows harmlessly if we never stored it.
-            pageRecs.push({ object: "message", deleted: true, externalId: msg.id, raw: null });
-            continue;
-          }
-          // The re-read is the source's own representation; keep the folder the DELTA attributed it
-          // to (the by-id resource carries only a GUID parentFolderId, and a message that moved
-          // between synced folders is re-reported by the target folder's own delta next round).
-          pageRecs.push(toRawRecord(full, folder.name));
+          partials.push({ slot: pageRecs.length, id: msg.id });
+          pageRecs.push(null); // reserved — filled by pass 2 below
+        }
+        if (partials.length > 0) {
+          // Any rejection here propagates: the page is abandoned UNCOMMITTED (the checkpoint below
+          // never runs, nothing is yielded) and the next run replays it — unchanged behaviour.
+          await mapWithConcurrency(partials, HYDRATION_CONCURRENCY, async (p) => {
+            const full = await fetchEnvelopeById(p.id, token);
+            if (full == null) {
+              // 404 — the source no longer has this message. A tombstone (ADR 0004) is the faithful
+              // answer; a blank row is not. Matches 0 rows harmlessly if we never stored it.
+              pageRecs[p.slot] = { object: "message", deleted: true, externalId: p.id, raw: null };
+              return;
+            }
+            // The re-read is the source's own representation; keep the folder the DELTA attributed
+            // it to (the by-id resource carries only a GUID parentFolderId, and a message that moved
+            // between synced folders is re-reported by the target folder's own delta next round).
+            pageRecs[p.slot] = toRawRecord(full, folder.name);
+          });
         }
 
         // Advance this folder's resumable checkpoint BEFORE emitting, so the cursor we attach is the
@@ -878,8 +934,10 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
 
         // Emit the cursor map on the LAST record of this page (a record-less page can't carry one).
         if (pageRecs.length > 0) {
-          pageRecs[pageRecs.length - 1].cursor = JSON.stringify(nextMap);
-          for (const rec of pageRecs) yield rec;
+          // Every slot is filled: pass 2 either wrote each one or threw, and a throw never gets here.
+          const recs = pageRecs as RawRecord[];
+          recs[recs.length - 1].cursor = JSON.stringify(nextMap);
+          for (const rec of recs) yield rec;
         }
       }
     }
@@ -1006,9 +1064,9 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
       }
     }
 
-    // Complete one-run fresh chain → window-scoped sweep. (Generator code after the last yield runs
-    // once the consumer has upserted every yielded record; the ingested_at < chainStartedAt fence
-    // additionally protects rows written during this run.)
+    // Complete one-run fresh chain → window-scoped sweep. (The runner batches its writes, so
+    // reconcileObjectSnapshot flushes this connection's open write buffer before sweeping — that is
+    // what makes the ingested_at < chainStartedAt fence protect every record yielded above.)
     if (sweepEligible && completed) {
       await reconcileObjectSnapshot(ctx.connectionId, "calendar", "calendar_event", soids, chainStartedAt, {
         column: "starts_at",
@@ -1121,6 +1179,8 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
     }
 
     // Complete one-run fresh chain → full-folder sweep (no window: the chain enumerated it all).
+    // Same fence mechanics as the calendar chain above: reconcileObjectSnapshot flushes this
+    // connection's open write buffer before sweeping, so every record yielded here is inside it.
     if (sweepEligible && completed) {
       await reconcileObjectSnapshot(ctx.connectionId, "contacts", "contact", soids, chainStartedAt);
     }

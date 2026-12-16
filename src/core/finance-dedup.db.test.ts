@@ -32,6 +32,7 @@ import { ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import { queue } from "../audit/queue.js";
 import type { AuditEntry } from "../audit/index.js";
 import type { Connector, RawRecord, SyncPolicy } from "../connectors/types.js";
+import type { PoolClient, QueryResult } from "pg";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 const TEST_USER = "00000000-0000-0000-0000-0000000034b0";
@@ -195,6 +196,75 @@ async function allHoldings(): Promise<Array<Record<string, unknown>>> {
     [TEST_USER],
   );
   return r.rows;
+}
+
+/**
+ * One `reconcileFinance` run with every statement its client issued captured — the SQL text and, more
+ * to the point, the column names the result actually carried. pg reports `QueryResult.fields` from the
+ * server's RowDescription, so this is the PROJECTION as executed, not a re-reading of the source.
+ *
+ * The interception is on `pool.connect`, because reconcileFinance takes one client and runs the whole
+ * transaction on it. The patch is installed for the duration of a single call and removed in a
+ * `finally`, so nothing leaks into another cell.
+ */
+async function reconcileCapturingProjections(): Promise<Array<{ sql: string; fields: string[] }>> {
+  const captured: Array<{ sql: string; fields: string[] }> = [];
+  const patchTarget = pool as unknown as { connect: () => Promise<PoolClient> };
+  const realConnect = patchTarget.connect.bind(pool);
+  patchTarget.connect = async () => {
+    const client = await realConnect();
+    const realQuery = client.query.bind(client) as (...args: unknown[]) => Promise<QueryResult>;
+    (client as unknown as { query: unknown }).query = async (...args: unknown[]) => {
+      const res = await realQuery(...args);
+      const head = args[0];
+      const sql = typeof head === "string" ? head : String((head as { text?: string } | undefined)?.text ?? "");
+      captured.push({ sql, fields: (res?.fields ?? []).map((f) => f.name) });
+      return res;
+    };
+    return client;
+  };
+  try {
+    await reconcileFinance(TEST_USER);
+  } finally {
+    patchTarget.connect = realConnect;
+  }
+  return captured;
+}
+
+/**
+ * Everything the TRANSACTION and HOLDING dedup passes decide, in a deterministic order: every row's
+ * identity + markers, plus the enriched columns the synthetic winners carry. Values are normalized to
+ * strings (pg returns numerics as strings and timestamps as Date objects, so two structurally equal
+ * rows are not `toEqual` without this) — the accounts pass is out of scope here on purpose.
+ * Used by the `raw`-blindness cell to compare two whole reconciles.
+ */
+async function dedupMarkerSnapshot(): Promise<Array<Record<string, string | null>>> {
+  const norm = (v: unknown): string | null =>
+    v == null ? null : v instanceof Date ? v.toISOString() : String(v);
+  const shape = (kind: string, rows: Array<Record<string, unknown>>, cols: readonly string[]) =>
+    rows.map((r) => {
+      const o: Record<string, string | null> = { kind };
+      for (const k of ["id", "connection_id", "source_object_id", "account_source_id", "dedup_status", "shadowed_by_id", "dedup_group_id", ...cols]) {
+        if (k in r) o[k] = norm(r[k]);
+      }
+      return o;
+    });
+  const t = await pool.query(
+    `select id, connection_id, source_object_id, account_source_id, dedup_status, shadowed_by_id,
+            ${ENRICHED_COLUMNS.transaction.map((c) => `"${c}"`).join(", ")}
+       from finance_transactions where user_id = $1 order by source_object_id, connection_id`,
+    [TEST_USER],
+  );
+  const h = await pool.query(
+    `select id, connection_id, source_object_id, account_source_id, dedup_status, shadowed_by_id, dedup_group_id,
+            ${ENRICHED_COLUMNS.holding.map((c) => `"${c}"`).join(", ")}
+       from finance_holdings where user_id = $1 order by source_object_id, connection_id`,
+    [TEST_USER],
+  );
+  return [
+    ...shape("transaction", t.rows, ENRICHED_COLUMNS.transaction),
+    ...shape("holding", h.rows, ENRICHED_COLUMNS.holding),
+  ];
 }
 
 describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
@@ -985,6 +1055,134 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
       ].sort(),
     );
     expect(PROVIDER_RANK.plaid).toBeLessThan(PROVIDER_RANK.simplefin);
+  });
+
+  // ── perf-quick-wins (sync-2): the txn + holdings candidate loads no longer project `raw` ──────────
+  // The projection was pure payload waste — the byte-faithful provider document (1-3 KB of JSON per
+  // row) pulled out of Postgres and JSON.parsed for every transaction and holding in every
+  // cross-provider group, on every finance sync, to decide nothing.
+  //
+  // WHAT THIS CELL PROVES, AND WHY IT IS SHAPED THIS WAY (correction, adversarial review of 5286703).
+  // The first version of this cell asserted "payload-blindness": rewrite every candidate's `raw` in
+  // the database, re-reconcile, require no marker to move. That assertion CANNOT FAIL for the risk it
+  // names, and the review proved it. Once `raw` is out of the projection the loaded row has no `raw`
+  // key at all, so a future payload-consuming rule reads `undefined` — `Member` declares
+  // `raw?: unknown`, so it even typechecks — and it reads `undefined` no matter what the database
+  // holds. Rewriting the stored payload therefore cannot reach the code under test. (The two
+  // mutations the original commit message cited as proof both silently re-added the column to the
+  // SELECT as well; the guard alone, applied to shipped code, stays green.)
+  //
+  // So the primary assertion is the invariant actually relied upon: THE CANDIDATE ROWS CARRY NO `raw`
+  // KEY. pg's QueryResult.fields IS the projection, so intercepting the pass's own statements
+  // observes exactly what it loaded. Re-adding `t.raw`/`h.raw` to either SELECT turns this red on the
+  // spot, and a payload-consuming rule written against the absent column is caught here — as a
+  // missing projection — rather than by pretending blindness is testable after the drop.
+  //
+  // The accounts leg is asserted POSITIVELY on purpose: the ACCOUNT pass legitimately reads the
+  // payload (classifyAccount inspects raw.holdings), so `raw` must still be there. Without it, this
+  // cell would also pass if someone stripped the column from all three passes and broke account
+  // classification.
+  //
+  // The marker legs below are SECONDARY and are labelled as such: they cannot prove blindness, but a
+  // rewrite of the stored payload must still not disturb a converged state, and the engine must never
+  // author `raw` back onto a provider row. Those are worth holding.
+  it("txn + holdings candidate loads project NO `raw` (and the accounts load still does)", async () => {
+    const plaid = await makeConn("plaid");
+    const sfin = await makeConn("simplefin");
+
+    // One credit-card group (exercises the txn pass) and one brokerage group (the holdings pass).
+    await insAccount(plaid, { sid: "p-4318", name: "Platinum Card", account_type: "credit", current_balance: "-742.19", institution_name: "American Express", mask: "4318", raw: { mask: "4318" } });
+    await insAccount(sfin, { sid: "s-4318", name: "Platinum Card (4318)", current_balance: "-742.19", institution_name: "American Express", mask: "4318", org_domain: "americanexpress.com" });
+    await insAccount(plaid, { sid: "p-brok", name: "Brokerage", account_type: "investment", current_balance: "3000", institution_name: "Fidelity", mask: "4444", raw: { mask: "4444" } });
+    await insAccount(sfin, { sid: "s-brok", name: "Brokerage (4444)", current_balance: "3000", institution_name: "Fidelity", mask: "4444", org_domain: "fidelity.com" });
+
+    // 3 matched txn pairs (one across a ±1-day boundary) + a plaid-only leading edge that must stay LIVE.
+    for (let i = 0; i < 3; i++) {
+      const amt = `-${20 + i}.00`;
+      await insTxn(sfin, { sid: `s-t${i}`, account_source_id: "s-4318", posted_at: `2026-06-1${i}T23:30:00Z`, amount: amt });
+      await insTxn(plaid, { sid: `p-t${i}`, account_source_id: "p-4318", posted_at: `2026-06-1${i + 1}T00:30:00Z`, amount: amt });
+    }
+    await insTxn(plaid, { sid: "p-lead", account_source_id: "p-4318", posted_at: "2026-06-22T12:00:00Z", amount: "-999.00" });
+
+    // A matched holdings pair + an empty-symbol cash row that must never merge.
+    await insHolding(plaid, { sid: "p-brok:ctso", account_source_id: "p-brok", symbol: "CTSO", name: "Contoso Semiconductor Inc", security_type: "equity", quantity: "10", market_value: "2000", cost_basis: "1500", currency: "USD", as_of: "2026-06-25T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "ctso ", name: "CONTOSO SEMICONDUCTOR INC", quantity: "10", market_value: "1990", currency: "USD", as_of: "2026-06-26T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-cash", account_source_id: "s-brok", symbol: "", name: "Cash", market_value: "12.34", currency: "USD", as_of: "2026-06-26T00:00:00Z" });
+
+    // PRIMARY — run the reconcile with every statement its client issues captured, and read the
+    // projections straight off the results.
+    const stmts = await reconcileCapturingProjections();
+    const txnLoad = stmts.find((s) => /\bfrom finance_transactions t\b/.test(s.sql) && /\bjoin connectors c\b/.test(s.sql));
+    const holdLoad = stmts.find((s) => /\bfrom finance_holdings h\b/.test(s.sql) && /\bjoin connectors c\b/.test(s.sql));
+    const acctLoad = stmts.find((s) => /\bfrom finance_accounts a\b/.test(s.sql) && /\bjoin connectors c\b/.test(s.sql));
+    // Fail loudly if the capture missed the statement entirely — an assertion about a SELECT that
+    // never ran is the exact shape of a test that cannot fail.
+    expect(txnLoad, "the txn candidate SELECT did not run").toBeDefined();
+    expect(holdLoad, "the holdings candidate SELECT did not run").toBeDefined();
+    expect(acctLoad, "the accounts candidate SELECT did not run").toBeDefined();
+    expect(txnLoad!.fields.length).toBeGreaterThan(5); // it really is the wide candidate load
+    expect(holdLoad!.fields.length).toBeGreaterThan(5);
+    // THE INVARIANT the projection drop rests on.
+    expect(txnLoad!.fields).not.toContain("raw");
+    expect(holdLoad!.fields).not.toContain("raw");
+    // …and the pass that genuinely needs the payload still receives it.
+    expect(acctLoad!.fields).toContain("raw");
+
+    const first = await reconcileFinance(TEST_USER);
+    expect(first.syntheticTxns).toBe(3);
+    expect(first.syntheticHoldings).toBe(1);
+
+    const before = await dedupMarkerSnapshot();
+    // Sanity: the snapshot is actually looking at a deduped world, not an empty one.
+    expect(before.filter((r) => r.dedup_status === "shadow").length).toBe(8); // 6 txns + 2 holdings
+    expect(before.filter((r) => r.dedup_status === "winner").length).toBe(4); // 3 txn + 1 holding synthetics
+
+    // SECONDARY (see the header): rewrite the payload of every REAL candidate — a fat decoy document
+    // on the transactions, NULL on the holdings, the two most different things `raw` can be. This
+    // does NOT prove the passes ignore the payload (they cannot even see it now); what it holds is
+    // that a converged state stays converged when stored payloads churn, which would catch a rule
+    // that went and re-read `raw` in a SEPARATE query.
+    // Deliberately NOT rewritten: finance_accounts.raw. The ACCOUNT pass reads it, so changing it
+    // there would move the group memberships that anchor both passes under test — a false red.
+    const decoy = JSON.stringify({ holdings: [{ symbol: "DECOY" }], amount: 999999, pending: true, posted_at: "1999-01-01T00:00:00Z" });
+    const txnMutated = await pool.query(
+      `update finance_transactions set raw = $2 where user_id = $1 and source_object_id not like 'union:%'`,
+      [TEST_USER, decoy],
+    );
+    const holdMutated = await pool.query(
+      `update finance_holdings set raw = null where user_id = $1 and source_object_id not like 'union:%'`,
+      [TEST_USER],
+    );
+    expect(txnMutated.rowCount).toBe(7);
+    expect(holdMutated.rowCount).toBe(3);
+
+    const second = await reconcileFinance(TEST_USER);
+    // A converged re-run over mutated payloads writes NOTHING — no create, no recompute, no drop.
+    expect(second.created).toBe(0);
+    expect(second.recomputed).toBe(0);
+    expect(second.dropped).toBe(0);
+    expect(await dedupMarkerSnapshot()).toEqual(before);
+
+    // …and the engine never wrote a provider payload back (a faithful cache does not author `raw`).
+    const rawAfter = await pool.query(
+      `select raw from finance_transactions where user_id = $1 and source_object_id not like 'union:%'`,
+      [TEST_USER],
+    );
+    for (const r of rawAfter.rows) expect((r.raw as { amount?: number }).amount).toBe(999999);
+
+    // CONTROL for the secondary legs — the reconcile must still REACT to a field the pass does read.
+    // Move one member of a matched pair off its partner's amount: the cluster breaks and that pair's
+    // synthetic must be dropped. `dropped > 0` is the assertion that carries this leg — it is the one
+    // that reports the engine's own behaviour. The snapshot inequality below is NOT evidence on its
+    // own (the UPDATE writes `amount`, which the snapshot includes, so it differs either way); it is
+    // kept only as a cheap smoke check that the snapshot is reading live rows.
+    await pool.query(
+      `update finance_transactions set amount = '-777.00' where user_id = $1 and source_object_id = 'p-t0'`,
+      [TEST_USER],
+    );
+    const third = await reconcileFinance(TEST_USER);
+    expect(third.dropped).toBeGreaterThan(0);
+    expect(await dedupMarkerSnapshot()).not.toEqual(before);
   });
 });
 

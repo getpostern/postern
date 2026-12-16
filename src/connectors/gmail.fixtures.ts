@@ -13,6 +13,12 @@
 // or `searchThrows` (rejects, embedding the password to prove masking) — and every search call is
 // recorded on the handle ({path, query}) so tests assert the issued SINCE date and its 1-day pad.
 // fetch() honors the requested UID range, so exact-set windowed fetches are meaningfully asserted.
+//
+// WARM-SESSION SUPPORT: `handle.connects` / `handle.listCalls` are the counters the warm-client tests
+// read (a reused session dials zero more times and re-LISTs zero more times);
+// `handle.killOpenConnections()` drops every live client the way a server-side idle disconnect does,
+// and `handle.renameFolder()` mutates a folder path in place so a memoized Sent path can be falsified
+// against a session that is still open.
 
 import type {
   ImapFlowOptions,
@@ -150,6 +156,32 @@ export const MESSAGE_BODY_RESULT: FetchMessageObject = {
   bodyStructure: INBOX_MSG_1.bodyStructure,
 };
 
+/** A SECOND inbox body (uid 102) — two drills on DIFFERENT ids is the warm-reuse shape. */
+export const SECOND_BODY_RFC822 =
+  "From: Carol Friend <carol@partner.example.org>\r\n" +
+  "To: Operator <operator@example.com>\r\n" +
+  "Subject: Lunch?\r\n" +
+  "Message-ID: <CY4PR01MB-inbox-0002@partner.example.org>\r\n" +
+  "\r\n" +
+  "Are you free for lunch on Thursday?\r\n";
+
+export const SECOND_BODY_RESULT: FetchMessageObject = {
+  seq: 2,
+  uid: 102,
+  source: Buffer.from(SECOND_BODY_RFC822, "utf8"),
+  envelope: INBOX_MSG_2.envelope,
+  bodyStructure: INBOX_MSG_2.bodyStructure,
+};
+
+/** The Sent-folder body (uid 201) — the drill that used to pay a LIST on every call. */
+export const SENT_BODY_RESULT: FetchMessageObject = {
+  seq: 1,
+  uid: 201,
+  source: Buffer.from("Subject: RE: Lunch?\r\n\r\nThursday works.\r\n", "utf8"),
+  envelope: SENT_MSG_1.envelope,
+  bodyStructure: SENT_MSG_1.bodyStructure,
+};
+
 // ── A configurable fake imapflow client ─────────────────────────────────────────────────
 
 /** One folder's per-run state for the fake. */
@@ -161,6 +193,13 @@ export interface FakeFolder {
   highestModseq: bigint;
   /** Messages the `fetch` call yields for this folder this run (filtered by the requested range). */
   messages?: FetchMessageObject[];
+  /**
+   * The UIDs this mailbox actually CONTAINS, for the by-id body drill. When set, fetchOne serves a
+   * body only if the OPEN mailbox holds that uid — which is what makes a folder renamed OVER a
+   * remembered path observable (the open succeeds, the message is not there). Unset ⇒ the historic
+   * behaviour: fetchOne answers from bodyByUid regardless of which mailbox is open.
+   */
+  uids?: number[];
   /** UIDs reported as VANISHED (EARLIER) on an incremental open (when UIDVALIDITY matches). */
   vanished?: number[];
   /** UID SEARCH result for this folder this run; default = the uids of `messages`. */
@@ -211,6 +250,40 @@ export interface FakeImapHandle {
   /** Every UID SEARCH: the open folder path + the query (tests assert the SINCE date and the pad). */
   searches: Array<{ path: string | null; query: SearchObject; uid?: boolean }>;
   listCalls: number;
+  /**
+   * Emit a socket-level 'error' on every live client, the way ImapFlow does after connect() resolves
+   * (ECONNRESET / EPIPE / an idle reap). With no listener that event is an UNCAUGHT EXCEPTION that
+   * kills the process, so the warm pool must have attached one.
+   */
+  emitSocketError(): void;
+  /** How many times a client's hard close() ran — the process-exit destroyer's witness. */
+  closes: number;
+  /**
+   * Make the NEXT fetchOne wait on `gate` before answering, so a test can hold a drill open and
+   * land a revoke/teardown while the socket is authenticated and in flight.
+   */
+  blockNextFetchOne(gate: Promise<void>): void;
+  /**
+   * Flip ImapFlow's own `usable` flag to false on every live client WITHOUT breaking its commands —
+   * the library gives up on a socket before the next command necessarily fails. A pool that ignores
+   * the flag would happily reuse the client and this stays invisible, which is why the witness
+   * asserts a fresh dial rather than an error.
+   */
+  markUnusable(): void;
+
+  /**
+   * Kill every client this factory has handed out: subsequent IMAP commands reject the way a
+   * server-side idle disconnect does. The warm-session tests use it to prove a stale held session
+   * degrades to a fresh dial instead of surfacing as an error. `logout()` still counts (and then
+   * throws, like a real dead socket) so teardown tolerance is observable, not narrated.
+   */
+  killOpenConnections(): void;
+  /**
+   * Rename a folder IN PLACE, as a re-localized or user-renamed Sent folder does. The live clients
+   * share the folder objects, so a warm session sees the rename immediately — which is exactly how
+   * the memoized Sent path is falsified.
+   */
+  renameFolder(from: string, to: string): void;
 }
 
 /** Does `uid` fall inside an IMAP UID-set range string ("1:*", "101:103,107", "5")? */
@@ -265,6 +338,14 @@ function fakeMailbox(f: FakeFolder): MailboxObject {
  * aggregate across all clients so a multi-round DB test can assert connect/logout/open totals.
  */
 export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
+  // One killer per handed-out client, so a test can drop every live connection at once.
+  const killers: Array<() => void> = [];
+  // One error-emitter per handed-out client, so a test can fire the crash-vector event.
+  const errorEmitters: Array<() => void> = [];
+  // A one-shot gate the next fetchOne awaits (teardown-mid-drill tests).
+  let fetchOneGate: Promise<void> | null = null;
+  // One per handed-out client, so a test can flip ImapFlow's `usable` flag on all of them.
+  const unusables: Array<() => void> = [];
   const handle: FakeImapHandle = {
     factory: () => {
       throw new Error("factory not wired");
@@ -276,6 +357,26 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
     fetches: [],
     searches: [],
     listCalls: 0,
+    closes: 0,
+    blockNextFetchOne(gate: Promise<void>) {
+      fetchOneGate = gate;
+    },
+    markUnusable() {
+      for (const flag of unusables) flag();
+    },
+    emitSocketError() {
+      for (const emit of errorEmitters) emit();
+    },
+    killOpenConnections() {
+      for (const kill of killers) kill();
+    },
+    renameFolder(from: string, to: string) {
+      // Mutate the folder object itself — every live client holds the same reference, so a warm
+      // session observes the rename exactly as it would observe a server-side one.
+      for (const round of config.rounds) {
+        for (const f of round.folders) if (f.path === from) f.path = to;
+      }
+    },
   };
   let roundIndex = 0;
 
@@ -286,8 +387,33 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
     const folders = round.folders;
     let expungeListener: ((e: ExpungeEvent) => void) | null = null;
     let current: FakeFolder | null = null;
+    let dead = false;
+    killers.push(() => {
+      dead = true;
+    });
+    unusables.push(() => {
+      client.usable = false;
+    });
+    /** A dropped connection: every command after the drop rejects, like a real closed socket. */
+    const assertLive = (): void => {
+      if (dead) throw new Error("FAKE-IMAP connection closed unexpectedly");
+    };
+    // Whatever subscribed to 'error'. ImapFlow is an EventEmitter and the pool attaches here; with
+    // NOTHING attached, emitting would be an uncaught exception in the real library.
+    const errorListeners: Array<(err: unknown) => void> = [];
+    errorEmitters.push(() => {
+      if (errorListeners.length === 0) {
+        throw new Error(
+          "FAKE-IMAP emitted 'error' with no listener — in the real ImapFlow this is an " +
+            "UNCAUGHT EXCEPTION that kills the gateway process",
+        );
+      }
+      for (const l of errorListeners) l(new Error("ECONNRESET"));
+    });
 
     const client: ImapClient = {
+      // ImapFlow exposes this; a real client flips it to false when its socket dies.
+      usable: true,
       async connect() {
         if (config.failConnect) {
           // Deliberately leak the password so the test can prove the connector MASKS it.
@@ -316,14 +442,22 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
         }
         handle.connects++;
       },
+      close() {
+        handle.closes++;
+      },
       async logout() {
         handle.logouts++;
+        // A real dead socket rejects its LOGOUT — teardown must swallow that, and the counter above
+        // proves the attempt was made rather than skipped.
+        assertLive();
       },
       async list() {
+        assertLive();
         handle.listCalls++;
         return folders.map(fakeListResponse);
       },
       async mailboxOpen(path, openOpts) {
+        assertLive();
         const f = folders.find((x) => x.path === path);
         if (!f) throw new Error("FAKE-IMAP no such mailbox");
         current = f;
@@ -338,6 +472,7 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
         return fakeMailbox(f);
       },
       async search(query: SearchObject, searchOpts?: { uid?: boolean }) {
+        assertLive();
         const f = current;
         handle.searches.push({ path: f?.path ?? null, query, uid: searchOpts?.uid });
         if (f?.searchThrows) {
@@ -358,11 +493,24 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
         })();
       },
       async fetchOne(seq) {
+        assertLive();
+        if (fetchOneGate) {
+          const gate = fetchOneGate;
+          fetchOneGate = null;
+          await gate;
+        }
+        assertLive(); // the socket can die WHILE a FETCH is in flight — the command then rejects
+        // Mailbox-aware when the open folder declares its contents: a folder renamed OVER a
+        // remembered path opens fine and then simply does not hold the uid.
+        if (current?.uids && !current.uids.includes(Number(seq))) return false;
         const body = config.bodyByUid?.[Number(seq)];
         return body ?? false;
       },
-      on(_event, listener) {
-        expungeListener = listener;
+      on(event: string, listener: (arg: ExpungeEvent) => void) {
+        // The pool subscribes to 'error' through ImapFlow's inherited EventEmitter surface; sync
+        // subscribes to 'expunge'. Route by name so both are real here.
+        if (event === "error") errorListeners.push(listener as unknown as (err: unknown) => void);
+        else expungeListener = listener;
         return client;
       },
     };

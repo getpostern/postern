@@ -73,6 +73,20 @@ interface SessionEntry {
   lastSeen: number;
 }
 
+/**
+ * The edge's own JSON writer — 401/404/400/500/503 envelopes only. Everything an agent actually
+ * reads is written by the SDK transport, not here.
+ *
+ * Uncompressed, on purpose. Two reasons, and neither is an oversight:
+ *  - Every body this writes is a JSON-RPC error envelope well under 200 bytes. gzip on that is
+ *    strictly negative: a deflate header alone is most of it, and it cannot save a round trip.
+ *  - Tool results leave over an SSE stream (see the transport below), and gzip over SSE needs a
+ *    Z_SYNC_FLUSH per event or the client waits on a buffer that never fills. That is a transport
+ *    change, and it is deliberately NOT in this wave.
+ *
+ * The wire-byte win on this edge came from serializing tool results compact (src/mcp/server.ts) —
+ * that one lands in the agent's token budget as well as on the wire, which compression never would.
+ */
 function json(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, { "content-type": "application/json" });
@@ -319,6 +333,12 @@ export function startHttpEdge(opts: {
     // no request after this one can reach it — it is never served.
     let bindRefused = false;
 
+    // `enableJsonResponse` is left at its default (false), so POST responses stay SSE streams. That
+    // is the mode claude.ai and the ChatGPT connector are connected on today; flipping it is a
+    // transport-mode change on a live public edge, and it is the prerequisite for compressing tool
+    // results here at all. Both are deferred (BACKLOG), and the follow-on is witness-gated: log one
+    // real hosted-client session's `accept-encoding` first — if the client never advertises gzip,
+    // there is nothing to build.
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sessionId: string) => {

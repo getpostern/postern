@@ -15,7 +15,7 @@
 import { pool } from "../db.js";
 import { NotFoundError } from "./context.js";
 import { QueryValidationError } from "./query.js";
-import { tablesForSector, allDomainTables } from "./schema.js";
+import { tablesForSector, allDomainTables, type DomainTableRef } from "./schema.js";
 import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
 import { reconcileFinance } from "./finance-dedup.js";
 import {
@@ -241,21 +241,46 @@ const STATUS_SELECT = `
     join provider_credentials pc on pc.id = c.credential_id`;
 
 /**
- * Count LIVE domain rows (deleted_at is null) cached for one connection across its sector's tables.
- * A connection only holds rows in its OWN sector's tables; table names come from the frozen REGISTRY
- * (never raw input) and all values are parameterized. One query per sector table (single-operator
- * scale — every sector has 1–2 tables). The cached-count progress signal (wave 12a).
+ * LIVE domain-row counts (deleted_at is null) for ALL of one user's connections, as
+ * table → connection_id → count. The cached-count progress signal (wave 12a), re-shaped.
+ *
+ * ONE grouped statement per DISTINCT domain table — never one per connection × table. The old shape
+ * awaited a per-connection, per-table `count(*)` serially, so the connectors surface cost
+ * 1 + Σ(tables per connector) sequential round trips *every 15 seconds* (the Console polls it), and
+ * every one of those counts had to heap-fetch each row just to test the tombstone (perf audit
+ * `sql-1`/`sync-3`). Now the work is bounded by the REGISTRY (≤ 10 domain tables) instead of by how
+ * many connections the operator owns, and migration 0017's
+ * `(user_id, connection_id) where deleted_at is null` partial index serves each statement
+ * index-only.
+ *
+ * Invariants untouched: `user_id` is parameterized and every statement is user-scoped, and the ONE
+ * interpolated identifier is `DomainTableRef.table` — so the only thing that can reach SQL here is a
+ * REGISTRY row, structurally, not by convention (the parameter type is the guard: a bare string is
+ * not accepted). Keyed BY TABLE (not flattened to a per-connection total) so a caller sums only over
+ * its connection's OWN sector's tables — the same arithmetic the per-connection loop did, so the
+ * returned numbers are value-identical.
+ *
+ * Concurrency: `Promise.all` over a set bounded by the REGISTRY, each an index-only aggregate that
+ * holds a pool connection for a fraction of the time the old serial walk did.
  */
-async function cachedRowCount(userId: string, connectionId: string, sector: string): Promise<number> {
-  let total = 0;
-  for (const t of tablesForSector(sector)) {
-    const cr = await pool.query(
-      `select count(*)::int as n from "${t.table}" where connection_id = $1 and user_id = $2 and deleted_at is null`,
-      [connectionId, userId],
-    );
-    total += cr.rows[0].n as number;
-  }
-  return total;
+async function cachedCountsByTable(
+  userId: string,
+  tables: readonly DomainTableRef[],
+): Promise<Map<string, Map<string, number>>> {
+  const perTable = await Promise.all(
+    tables.map(async (t) => {
+      const cr = await pool.query(
+        `select connection_id, count(*)::int as n from "${t.table}"
+          where user_id = $1 and deleted_at is null
+          group by connection_id`,
+        [userId],
+      );
+      const byConnection = new Map<string, number>();
+      for (const row of cr.rows) byConnection.set(row.connection_id as string, row.n as number);
+      return [t.table, byConnection] as const;
+    }),
+  );
+  return new Map(perTable);
 }
 
 /** Map one row (+ its live cached-row count) to a ConnectorStatus, resolving policy_mode + next_sync_at. */
@@ -330,15 +355,21 @@ export async function listConnectorsEnriched(ctx: AuthContext): Promise<Connecto
   const res = await pool.query(`${STATUS_SELECT} where c.user_id = $1 order by c.created_at desc`, [
     ctx.userId,
   ]);
-  // Per-connector live cached-row count (the progress signal). One count query per connector's
-  // sector table(s) — single-operator scale; fine. Serialized to keep the pool calm.
-  const out: ConnectorStatus[] = [];
-  for (const raw of res.rows) {
-    const r = raw as StatusRow;
-    const count = await cachedRowCount(ctx.userId, r.id, r.sector);
-    out.push(toStatus(r, count));
-  }
-  return out;
+  const rows = res.rows as StatusRow[];
+  // Per-connector live cached-row count (the progress signal), in 1 + (DISTINCT domain tables)
+  // statements rather than 1 + Σ(tables per connector): the count fan-out is bounded by the REGISTRY,
+  // not by how many connections exist. Each connector still sums ONLY its own sector's tables, so the
+  // numbers are identical to the per-connection loop this replaces.
+  // REGISTRY rows, deduped by table name (two mail connections share one table, one finance
+  // connection reaches three) — never bare strings, so nothing but a REGISTRY table can reach SQL.
+  const tables = new Map<string, DomainTableRef>();
+  for (const r of rows) for (const t of tablesForSector(r.sector)) tables.set(t.table, t);
+  const counts = await cachedCountsByTable(ctx.userId, [...tables.values()]);
+  return rows.map((r) => {
+    let cachedCount = 0;
+    for (const t of tablesForSector(r.sector)) cachedCount += counts.get(t.table)?.get(r.id) ?? 0;
+    return toStatus(r, cachedCount);
+  });
 }
 
 /** One connection's enriched status PLUS per-domain-table live-row counts (the detail-only count). */
@@ -356,16 +387,26 @@ export async function getConnectionDetail(
 
   // A connection only ever holds rows in its OWN sector's tables; count live rows there (tombstones
   // excluded). Table names come from the frozen REGISTRY (never raw input); values are parameterized.
+  // The detail read wants ONE connection, so it keeps the tight `connection_id = $1` equality (a
+  // narrow range on migration 0017's (user_id, connection_id) partial index, served index-only)
+  // rather than the list's grouped scan — but the sector's 1–3 statements now go out CONCURRENTLY,
+  // so the drill costs one round trip instead of one per table.
+  const tables = tablesForSector(row.sector);
+  const perTable = await Promise.all(
+    tables.map((t) =>
+      pool.query(
+        `select count(*)::int as n from "${t.table}" where connection_id = $1 and user_id = $2 and deleted_at is null`,
+        [connectionId, ctx.userId],
+      ),
+    ),
+  );
   const counts: Record<string, number> = {};
   let cachedCount = 0;
-  for (const t of tablesForSector(row.sector)) {
-    const cr = await pool.query(
-      `select count(*)::int as n from "${t.table}" where connection_id = $1 and user_id = $2 and deleted_at is null`,
-      [connectionId, ctx.userId],
-    );
-    counts[t.key] = cr.rows[0].n as number;
-    cachedCount += cr.rows[0].n as number;
-  }
+  perTable.forEach((cr, i) => {
+    const n = cr.rows[0].n as number;
+    counts[tables[i].key] = n;
+    cachedCount += n;
+  });
   const status = toStatus(row, cachedCount);
   return { ...status, counts };
 }

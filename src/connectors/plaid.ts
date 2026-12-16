@@ -767,8 +767,11 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
       yield { object: "transaction", externalId: id, deleted: true, raw: { transaction_id: id }, cursor: finalCursor };
     }
 
-    // ── Holdings snapshot-tombstone reconcile (ADR 0004 / #36) — runs AFTER the final yield, i.e.
-    // after the runner has consumed (upserted) every record above. Fires ONLY on:
+    // ── Holdings snapshot-tombstone reconcile (ADR 0004 / #36) — runs AFTER the final yield. The
+    // runner CONSUMES each record as it is yielded but writes in batches, so "consumed" is not
+    // "durable"; reconcileObjectSnapshot flushes this connection's open write buffer before it
+    // sweeps (perf-ingest-batching), which is what puts every record above inside the
+    // ingested_at ≥ syncStartedAt fence. Fires ONLY on:
     //   (a) a COMPLETE successful holdings enumeration — positions absent from the fresh snapshot
     //       are tombstoned; or
     //   (b) a successful NON-EMPTY accounts snapshot whose gate evaluated FALSE (holdings fetch never

@@ -16,6 +16,7 @@ export default defineConfig({
     // from the private root it double-runs 2700+ tests at best and, with the tree's deps absent, turns
     // every bare `npm test` after a `publish.sh` run into dozens of ENOENT-red suites that look like
     // real failures. This excludes only the generated ARTIFACT — never apps/web or any authored suite.
-    exclude: [...configDefaults.exclude, ".claude/**", "**/.claude/**", "release/out/**"],
+    // `dist` is named here because vitest 4 took it out of its own defaults.
+    exclude: [...configDefaults.exclude, "**/dist/**", ".claude/**", "**/.claude/**", "release/out/**"],
   },
 });

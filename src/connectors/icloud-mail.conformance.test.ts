@@ -9,6 +9,7 @@
 import { describeConformance, type ConformanceIntegrationCtx } from "../sdk/index.js";
 import type { SyncContext } from "./types.js";
 import { IcloudMailConnector } from "./icloud-mail.js";
+import { WarmImapPool } from "./imap-warm.js";
 import { ICLOUD_MAIL_CONFORMANCE } from "./icloud-mail.conformance.js";
 import {
   INBOX_MSG_1,
@@ -98,7 +99,13 @@ describeConformance(new IcloudMailConnector(), ICLOUD_MAIL_CONFORMANCE, {
           secret: ASP,
           username: APPLE_ID,
         };
-        return new IcloudMailConnector(fake.factory).fetchRecordLive(ctx, `inbox:${INBOX_MSG_1.uid}`);
+        // A test-owned warm pool with NO consent probe — see the Gmail conformance note.
+        const warm = new WarmImapPool({ liveness: null });
+        try {
+          return await new IcloudMailConnector(fake.factory, warm).fetchRecordLive(ctx, `inbox:${INBOX_MSG_1.uid}`);
+        } finally {
+          await warm.closeAll();
+        }
       },
       runLeakySync: async () => {
         const { registerConnector, syncConnection } = await import("../sync/index.js");

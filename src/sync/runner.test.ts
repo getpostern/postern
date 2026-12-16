@@ -429,9 +429,11 @@ describe("syncConnection — deletion records (tombstones)", () => {
     );
     expect(tomb).toBeTruthy();
     expect((tomb as unknown[])[0]).toContain('update "finance_transactions"');
-    expect((tomb as unknown[])[0]).toContain("connection_id = $1 and source_object_id = $2");
+    // perf-ingest-batching: one UPDATE per BATCH of tombstones — the id set is a parameterized
+    // array, never interpolated, and the deleted_at-is-null guard is unchanged.
+    expect((tomb as unknown[])[0]).toContain("connection_id = $1 and source_object_id = any($2)");
     expect((tomb as unknown[])[0]).toContain("deleted_at is null");
-    expect((tomb as unknown[])[1]).toEqual([CONN, "gone-1"]);
+    expect((tomb as unknown[])[1]).toEqual([CONN, ["gone-1"]]);
 
     // Never the upsert path: no insert SQL means no ghost row can ever be created.
     const inserted = query.mock.calls.some(
@@ -635,8 +637,254 @@ describe("syncConnection — happy path bookkeeping", () => {
   });
 });
 
+// ── perf-ingest-batching: the write pattern changed, the semantics did not. These pin the traps
+// the batch introduces — the ones that would corrupt data rather than merely slow it down. ────────
+describe("applyRecords — batched writes (perf-ingest-batching)", () => {
+  /** Every SQL string the mocked pool saw, in order. */
+  const sqls = (): string[] => query.mock.calls.map(([sql]) => String(sql));
+  const upsertCalls = () =>
+    query.mock.calls.filter(([sql]) => typeof sql === "string" && sql.includes("insert into"));
+
+  it("N records become ONE multi-row statement, not N statements", async () => {
+    registerConnector(
+      fakeConnector({
+        provider: "batchoneprov",
+        records: Array.from({ length: 12 }, (_, i) => ({ externalId: `b-${i}`, raw: { i } })),
+      }),
+    );
+    mockConnRow({ provider: "batchoneprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+    expect(res.upserted).toBe(12);
+
+    const inserts = upsertCalls();
+    expect(inserts).toHaveLength(1); // the whole page in one round trip
+    const [sql, values] = inserts[0] as [string, unknown[]];
+    // 12 value tuples, every one of them parameterized (no literal ever reaches the SQL text).
+    expect(sql.match(/\(\$\d+(?:, \$\d+)*\)/g)).toHaveLength(12);
+    expect(values).toHaveLength(12 * (values.length / 12));
+    expect(sql).toContain('on conflict ("connection_id", "source_object_id") do update set');
+    expect(sql).not.toContain("b-0"); // ids are bound, never interpolated
+  });
+
+  it("a batch that fills flushes immediately; the remainder flushes at the tail", async () => {
+    registerConnector(
+      fakeConnector({
+        provider: "batchfillprov",
+        records: Array.from({ length: 5 }, (_, i) => ({ externalId: `f-${i}`, raw: { i } })),
+      }),
+    );
+    mockConnRow({ provider: "batchfillprov" });
+
+    const res = await syncConnection(CONN, { batchRows: 2 });
+    expect(res.ok).toBe(true);
+    expect(res.upserted).toBe(5);
+    expect(upsertCalls()).toHaveLength(3); // 2 + 2 + 1
+  });
+
+  it("a repeated source_object_id inside ONE batch collapses last-writer-wins (Postgres refuses two hits on one row)", async () => {
+    // Without this the statement raises 'ON CONFLICT DO UPDATE command cannot affect row a second
+    // time' and the whole page fails — the single-row loop simply overwrote, so must this.
+    registerConnector(
+      fakeConnector({
+        provider: "batchdupeprov",
+        records: [
+          { externalId: "dup", raw: { v: 1 } },
+          { externalId: "other", raw: { v: 9 } },
+          { externalId: "dup", raw: { v: 2 } },
+        ],
+        normalizeFn: (r) => ({ source_object_id: r.externalId, amount: (r.raw as { v: number }).v }),
+      }),
+    );
+    mockConnRow({ provider: "batchdupeprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+    expect(res.upserted).toBe(3); // counts RECORDS applied, exactly as the per-record loop did
+
+    const inserts = upsertCalls();
+    expect(inserts).toHaveLength(1);
+    const [sql, values] = inserts[0] as [string, unknown[]];
+    expect(sql.match(/\(\$\d+(?:, \$\d+)*\)/g)).toHaveLength(2); // 2 rows, not 3
+    // The LAST value for 'dup' is the one bound (last writer wins), and it kept its position.
+    const cols = sql.slice(sql.indexOf("(") + 1, sql.indexOf(")")).split(", ");
+    const width = cols.length;
+    const soidCol = cols.indexOf('"source_object_id"');
+    const amountCol = cols.indexOf('"amount"');
+    expect(values[soidCol]).toBe("dup");
+    expect(values[amountCol]).toBe(2); // v:2, not v:1
+    expect(values[width + soidCol]).toBe("other");
+  });
+
+  it("a repeated deletion id inside ONE batch is deduped into a single array member", async () => {
+    registerConnector(
+      fakeConnector({
+        provider: "batchdupedelprov",
+        records: [
+          { externalId: "gone", raw: {}, deleted: true },
+          { externalId: "gone", raw: {}, deleted: true },
+        ],
+      }),
+    );
+    mockConnRow({ provider: "batchdupedelprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+    const tombs = query.mock.calls.filter(
+      ([sql]) => typeof sql === "string" && sql.includes("set deleted_at = now()"),
+    );
+    expect(tombs).toHaveLength(1);
+    expect((tombs[0] as unknown[])[1]).toEqual([CONN, ["gone"]]);
+  });
+
+  it("a table change mid-stream FLUSHES first — the destination is still resolved per record", async () => {
+    registerConnector(
+      fakeConnector({
+        provider: "batchtableprov",
+        records: [
+          { externalId: "acct-1", raw: {}, object: "account" },
+          { externalId: "txn-1", raw: {}, object: "transaction" },
+          { externalId: "acct-2", raw: {}, object: "account" },
+        ],
+        normalizeFn: (r) => ({ source_object_id: r.externalId }),
+      }),
+    );
+    mockConnRow({ provider: "batchtableprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+    const inserts = upsertCalls().map(([sql]) => String(sql));
+    // Three statements in stream order — never one statement mixing two tables, never a reorder.
+    expect(inserts).toHaveLength(3);
+    expect(inserts[0]).toContain('insert into "finance_accounts"');
+    expect(inserts[1]).toContain('insert into "finance_transactions"');
+    expect(inserts[2]).toContain('insert into "finance_accounts"');
+  });
+
+  it("a COLUMN-SET change flushes rather than unioning — an absent column must never be written as null", async () => {
+    // The single-row upsert only writes the columns the row HAS, so a row omitting `description`
+    // leaves the stored description alone. Unioning shapes into one statement would bind null for it
+    // and wipe real data — so the batch flushes on the shape change instead.
+    registerConnector(
+      fakeConnector({
+        provider: "batchshapeprov",
+        records: [
+          { externalId: "wide", raw: {} },
+          { externalId: "narrow", raw: {} },
+        ],
+        normalizeFn: (r) =>
+          r.externalId === "wide"
+            ? { source_object_id: r.externalId, amount: -1, description: "coffee" }
+            : { source_object_id: r.externalId, amount: -2 },
+      }),
+    );
+    mockConnRow({ provider: "batchshapeprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+    const inserts = upsertCalls().map(([sql]) => String(sql));
+    expect(inserts).toHaveLength(2);
+    expect(inserts[0]).toContain('"description"');
+    expect(inserts[1]).not.toContain('"description"'); // the narrow row never mentions it at all
+  });
+
+  it("an upsert and a tombstone for the same id are never reordered across the batch boundary", async () => {
+    registerConnector(
+      fakeConnector({
+        provider: "batchorderprov",
+        records: [
+          { externalId: "x", raw: {} },
+          { externalId: "x", raw: {}, deleted: true },
+          { externalId: "x", raw: {} },
+        ],
+      }),
+    );
+    mockConnRow({ provider: "batchorderprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+    const writes = sqls().filter((s) => s.includes("insert into") || s.includes("set deleted_at = now()"));
+    expect(writes).toHaveLength(3);
+    expect(writes[0]).toContain("insert into");
+    expect(writes[1]).toContain("set deleted_at = now()");
+    expect(writes[2]).toContain("insert into");
+  });
+
+  it("a 'union:' record in the MIDDLE of a batch is rejected before the batch can carry it — no insert runs at all", async () => {
+    registerConnector(
+      fakeConnector({
+        provider: "batchunionprov",
+        records: [
+          { externalId: "clean-1", raw: {} },
+          { externalId: "clean-2", raw: {} },
+          { externalId: "forged", raw: {} },
+        ],
+        normalizeFn: (r) => ({
+          source_object_id: r.externalId === "forged" ? "union:forged" : r.externalId,
+          amount: -1,
+        }),
+      }),
+    );
+    mockConnRow({ provider: "batchunionprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("reserved 'union:' namespace");
+    // The check is per record and runs BEFORE the buffer, so the forged soid never reaches SQL —
+    // and the unflushed batch it would have ridden in never runs either.
+    expect(upsertCalls()).toHaveLength(0);
+    expect(sqls().some((s) => s.includes("union:"))).toBe(false);
+  });
+
+  it("a flush that THROWS leaves nothing replayable — no orphan checkpoint on a later flush", async () => {
+    // IngestBatcher is an exported primitive (HA's snapshot writer uses it too), so this drives it
+    // directly. The guard: flush() takes both the buffer AND the pending checkpoint before its first
+    // await, so a failed row write can never leave a cursor behind for a later flush to persist for
+    // rows that never landed.
+    const { IngestBatcher } = await import("./runner.js");
+    query.mockReset();
+    query.mockImplementation((sql: string) => {
+      if (typeof sql === "string" && sql.includes("insert into")) {
+        return Promise.reject(new Error("pg: insert exploded"));
+      }
+      return Promise.resolve({ rows: [] });
+    });
+
+    const batcher = new IngestBatcher(CONN, 10);
+    // A cursor-bearing record closes the batch, so this add IS the failing flush.
+    await expect(
+      batcher.addUpsert("finance_transactions", { source_object_id: "x", amount: -1 }, "c-doomed"),
+    ).rejects.toThrow(/insert exploded/);
+
+    // Whatever happens next, the doomed cursor is gone: a second flush writes nothing at all.
+    await batcher.flush();
+    const cursorWrites = query.mock.calls.filter(
+      ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor = $2 where id = $1"),
+    );
+    expect(cursorWrites).toHaveLength(0);
+    // …and the failed batch is not re-issued either (the buffer was cleared with it).
+    expect(query.mock.calls.filter(([sql]) => typeof sql === "string" && sql.includes("insert into"))).toHaveLength(1);
+  });
+
+  it("the tail batch is flushed — a stream shorter than one batch still lands", async () => {
+    registerConnector(
+      fakeConnector({ provider: "batchtailprov", records: [{ externalId: "only", raw: {} }] }),
+    );
+    mockConnRow({ provider: "batchtailprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+    expect(res.upserted).toBe(1);
+    expect(upsertCalls()).toHaveLength(1);
+  });
+});
+
 describe("syncConnection — incremental cursor checkpointing + retryable classification (wave 11c)", () => {
-  it("OPT-IN (cursorCommittedThrough=true): persists connectors.cursor IMMEDIATELY per cursor-bearing record (targeted, parameterized UPDATE)", async () => {
+  it("OPT-IN (cursorCommittedThrough=true): a checkpoint still lands per cursor-bearing record — never DELAYED by batching", async () => {
+    // perf-ingest-batching: a committed-through cursor CLOSES the batch. The flag exists so a large
+    // initial sync resumes near where it died, so batching must never defer a checkpoint the
+    // connector asked for — batching is never worse than what it replaced, for any connector.
     registerConnector(
       fakeConnector({
         provider: "incrcursorprov",
@@ -652,13 +900,52 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
     const res = await syncConnection(CONN);
     expect(res.ok).toBe(true);
 
-    // One immediate targeted UPDATE per cursor-bearing record, before the cycle-end write-back.
     const immediate = query.mock.calls.filter(
       ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor = $2 where id = $1"),
     );
     expect(immediate.length).toBe(2);
     expect((immediate[0] as unknown[])[1]).toEqual([CONN, "c1"]);
     expect((immediate[1] as unknown[])[1]).toEqual([CONN, "c2"]);
+
+    // …and each is written AFTER the insert it covers: the cursor can never point past durable rows.
+    const sqls = query.mock.calls.map(([sql]) => String(sql));
+    const insertAt = sqls.findIndex((s) => s.includes('insert into "finance_transactions"'));
+    const cursorAt = sqls.findIndex((s) => s.includes("update connectors set cursor = $2 where id = $1"));
+    expect(insertAt).toBeGreaterThanOrEqual(0);
+    expect(cursorAt).toBeGreaterThan(insertAt);
+  });
+
+  it("OPT-IN: records BETWEEN checkpoints ride one statement — the real shape (Microsoft checkpoints once per page)", async () => {
+    // A page of 5 records with the cursor on the last one — Graph's actual shape — costs ONE insert
+    // and ONE cursor UPDATE, where it used to cost 5 and 5.
+    registerConnector(
+      fakeConnector({
+        provider: "incrcursorpageprov",
+        committedThrough: true,
+        records: [
+          { externalId: "p1", raw: {} },
+          { externalId: "p2", raw: {} },
+          { externalId: "p3", raw: {} },
+          { externalId: "p4", raw: {} },
+          { externalId: "p5", raw: {}, cursor: "page-1-end" },
+        ],
+      }),
+    );
+    mockConnRow({ provider: "incrcursorpageprov" });
+
+    const res = await syncConnection(CONN);
+    expect(res.ok).toBe(true);
+
+    const inserts = query.mock.calls.filter(
+      ([sql]) => typeof sql === "string" && sql.includes("insert into"),
+    );
+    expect(inserts).toHaveLength(1);
+    expect(String((inserts[0] as unknown[])[0]).match(/\(\$\d+(?:, \$\d+)*\)/g)).toHaveLength(5);
+    const immediate = query.mock.calls.filter(
+      ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor = $2 where id = $1"),
+    );
+    expect(immediate.length).toBe(1);
+    expect((immediate[0] as unknown[])[1]).toEqual([CONN, "page-1-end"]);
   });
 
   it("OPT-IN (cursorCommittedThrough=true): a deletion record carrying a cursor ALSO triggers the immediate UPDATE", async () => {

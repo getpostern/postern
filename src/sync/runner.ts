@@ -106,6 +106,41 @@ export function tableForObject(
 }
 
 /**
+ * The ingest buffers currently OPEN for a connection (perf-ingest-batching, review blocker B1).
+ * Keyed by connection because that is the scope everything downstream of a buffer cares about, and
+ * because two runs of the same connection can legitimately overlap (sync-now racing the scheduler) —
+ * a Set, so the second never hides the first.
+ */
+const openIngestBuffers = new Map<string, Set<IngestBatcher>>();
+
+/** Track one open buffer for the life of an ingest run. */
+function openIngestBuffer(connectionId: string, batcher: IngestBatcher): void {
+  const open = openIngestBuffers.get(connectionId) ?? new Set<IngestBatcher>();
+  open.add(batcher);
+  openIngestBuffers.set(connectionId, open);
+}
+
+/** Stop tracking one buffer; drop the connection's entry when the last run finishes. */
+function closeIngestBuffer(connectionId: string, batcher: IngestBatcher): void {
+  const open = openIngestBuffers.get(connectionId);
+  if (!open) return;
+  open.delete(batcher);
+  if (open.size === 0) openIngestBuffers.delete(connectionId);
+}
+
+/**
+ * Make this connection's accepted-but-buffered records DURABLE before something reads the table it
+ * writes to. Exported because it is a property other write paths may need, but the caller that
+ * matters today is reconcileObjectSnapshot — see the note on its fence. A no-op when no ingest run
+ * is open (every non-sync call site: disconnect, revoke, erase).
+ */
+export async function flushPendingIngest(connectionId: string): Promise<void> {
+  const open = openIngestBuffers.get(connectionId);
+  if (!open || open.size === 0) return;
+  for (const batcher of [...open]) await batcher.flush();
+}
+
+/**
  * Generic snapshot-tombstone reconcile (finance-holding, #36) — HA's proven connection-scoped fence
  * semantics, generalized for any snapshot-complete object (both finance providers deliver the FULL
  * holdings set every sync). Tombstones (ADR 0004) every row of the object's REGISTRY-resolved table
@@ -138,6 +173,16 @@ export function tableForObject(
  * invisible to the sweep in BOTH directions). This closes the resurrect gap for UNCHANGED messages
  * (a changed message already resurrects via its upsert, so resurrect-by-census can never serve
  * stale data). The return value stays the TOMBSTONED count; existing callers are unchanged.
+ *
+ * THE FENCE NEEDS THE ROWS ON DISK (perf-ingest-batching, review blocker B1). Five of the six
+ * callers are connectors calling this from INSIDE their own sync() generator — i.e. while the runner
+ * still holds this run's most recent records in a write buffer. Their written safety argument is
+ * "every earlier record is already upserted with ingested_at ≥ runStartedAt, so the fence protects
+ * it", and that is only true if those records have actually been written: a buffered record's row in
+ * the table is the PREVIOUS run's, carrying an ingested_at from before this run started, so the
+ * fence lets the sweep tombstone something the source reported LIVE. So this flushes the
+ * connection's open ingest buffers first — the fence is then exactly as strong as it always was, for
+ * every connector, whether or not its own live set happens to cover the gap.
  */
 export async function reconcileObjectSnapshot(
   connectionId: string,
@@ -153,6 +198,9 @@ export async function reconcileObjectSnapshot(
       `reconcileObjectSnapshot: unknown window column '${window.column}' for table ${table}`,
     );
   }
+  // AFTER the fail-closed validation (nothing is written for a sweep that is going to be refused),
+  // BEFORE the first read of the table: put this run's already-accepted records inside the fence.
+  await flushPendingIngest(connectionId);
   if (window?.resurrectPresent) {
     // Resurrect census-present tombstoned rows FIRST (parameterized; column REGISTRY-validated
     // above). Window-scoped like the sweep itself; `union:%` synthetics are never touched.
@@ -182,19 +230,64 @@ export async function reconcileObjectSnapshot(
 }
 
 /**
- * Build an idempotent upsert: insert ... on conflict (connection_id, source_object_id) do update set ...
- * All values parameterized; all identifiers quoted. Requires `source_object_id` in the row, else throws.
+ * Rows per flushed statement (perf-ingest-batching). Before this, every record cost its own
+ * `pool.query` — its own round trip, its own parse, and (nothing wrapped the loop) its own implicit
+ * transaction and WAL fsync; a 500-record page was ~500 of each. The size is a balance, not a
+ * measurement: bigger batches amortize the round trip but hold more work behind one statement (and
+ * one failure), and the win is already asymptotic well below this. Overridable per call as a TEST
+ * SEAM (SyncOptions.batchRows) so a flush boundary can be forced without a 200-record fixture.
  */
-export function buildUpsert(table: string, row: Record<string, unknown>): { sql: string; values: unknown[] } {
-  const cols = Object.keys(row);
+export const DEFAULT_INGEST_BATCH_ROWS = 200;
+
+/**
+ * Hard ceiling on bind parameters in ONE statement. Postgres' wire protocol caps at 65535; a wide
+ * table (mail_messages: ~18 columns) × 200 rows is far below it, but the cap is per-STATEMENT and the
+ * column count is the connector's, not ours — so the effective batch size is min(batchRows,
+ * floor(MAX_BIND_PARAMS / columns)). Never let a wide table silently cross the protocol limit.
+ */
+const MAX_BIND_PARAMS = 30_000;
+
+/**
+ * Build an idempotent MULTI-ROW upsert: insert ... values (…),(…),… on conflict
+ * (connection_id, source_object_id) do update set ... All values parameterized; all identifiers
+ * quoted. Requires `source_object_id` in the row, else throws.
+ *
+ * Every row MUST carry the SAME column set (fail-closed check below). That is not fussiness: the
+ * single-row upsert only writes the columns the row actually has, so a row missing column X leaves
+ * the stored X untouched. Unioning divergent shapes into one statement would bind NULL for the
+ * absent ones and WIPE stored values — so the caller flushes on a column-set change instead.
+ *
+ * The caller must also dedupe by `source_object_id` within one call: two rows with the same conflict
+ * key in ONE statement raise Postgres' `ON CONFLICT DO UPDATE command cannot affect row a second
+ * time`. (applyRecords does it last-writer-wins, matching the per-record behaviour it replaces.)
+ */
+export function buildBatchUpsert(
+  table: string,
+  rows: ReadonlyArray<Record<string, unknown>>,
+): { sql: string; values: unknown[] } {
+  const first = rows[0];
+  if (!first) throw new Error("buildBatchUpsert: no rows");
+  const cols = Object.keys(first);
   if (!cols.includes("source_object_id")) {
-    throw new Error("buildUpsert: row is missing required column 'source_object_id'");
+    throw new Error("buildBatchUpsert: row is missing required column 'source_object_id'");
   }
 
-  const values = cols.map((col) => row[col]);
-  const colList = cols.map(quoteIdent).join(", ");
-  const placeholders = cols.map((_, i) => `$${i + 1}`).join(", ");
+  const values: unknown[] = [];
+  const tuples: string[] = [];
+  for (const row of rows) {
+    // Fail-closed uniformity check (see the doc comment): a divergent shape is a caller bug, and
+    // silently binding null for a missing column would erase stored data.
+    if (Object.keys(row).length !== cols.length || !cols.every((c) => Object.hasOwn(row, c))) {
+      throw new Error(`buildBatchUpsert: rows for ${table} do not share one column set`);
+    }
+    const placeholders = cols.map((col) => {
+      values.push(row[col]);
+      return `$${values.length}`;
+    });
+    tuples.push(`(${placeholders.join(", ")})`);
+  }
 
+  const colList = cols.map(quoteIdent).join(", ");
   const updateCols = cols.filter((col) => !CONFLICT_KEYS.includes(col as (typeof CONFLICT_KEYS)[number]));
   const updateSet = updateCols
     .map((col) => `${quoteIdent(col)} = excluded.${quoteIdent(col)}`)
@@ -203,10 +296,157 @@ export function buildUpsert(table: string, row: Record<string, unknown>): { sql:
   const conflictList = CONFLICT_KEYS.map(quoteIdent).join(", ");
 
   const sql =
-    `insert into ${quoteIdent(table)} (${colList}) values (${placeholders}) ` +
+    `insert into ${quoteIdent(table)} (${colList}) values ${tuples.join(", ")} ` +
     `on conflict (${conflictList}) do update set ${updateSet}`;
 
   return { sql, values };
+}
+
+/**
+ * Build an idempotent upsert for ONE row: insert ... on conflict (connection_id, source_object_id)
+ * do update set ... All values parameterized; all identifiers quoted. Requires `source_object_id` in
+ * the row, else throws. (The one-row case of buildBatchUpsert — byte-identical SQL to what it always
+ * emitted; kept as the single-row seam the SDK conformance harness and the finance db tests use.)
+ */
+export function buildUpsert(table: string, row: Record<string, unknown>): { sql: string; values: unknown[] } {
+  return buildBatchUpsert(table, [row]);
+}
+
+/** A buffered write waiting to be flushed as ONE statement. Upserts and tombstones never mix. */
+type PendingWrite =
+  | {
+      kind: "upsert";
+      table: string;
+      /** The column set this batch is bound to — a change flushes (see buildBatchUpsert). */
+      signature: string;
+      maxRows: number;
+      rows: Record<string, unknown>[];
+      /** source_object_id → index in `rows`, for intra-batch last-writer-wins dedupe. */
+      at: Map<string, number>;
+    }
+  | { kind: "tombstone"; table: string; ids: string[]; seen: Set<string> };
+
+/**
+ * The write buffer behind applyRecords: turns a stream of per-record writes into one statement per
+ * batch, WITHOUT moving any semantics except the durability boundary.
+ *
+ * What is preserved, deliberately:
+ *  - ORDER. A live upsert and a tombstone for the same soid must not be reordered relative to each
+ *    other, and the destination table is resolved PER RECORD — so a change of kind, of table, or of
+ *    column set flushes what is pending before the new record is buffered.
+ *  - COUNTS. `upserted` counts RECORDS accepted (as it always did — a repeated soid in one stream
+ *    counted twice), while `deleted` counts ROWS the tombstone UPDATE actually stamped (rowCount),
+ *    which is identical to the per-record sum: the `deleted_at is null` guard means a re-delivered
+ *    soid matched zero rows before and is deduped into one array member now.
+ *  - THE CURSOR CONTRACT (ADR 0016). A committed-through cursor CLOSES the batch: the rows are
+ *    written, then the cursor, so connectors.cursor can never point past durable rows — and the
+ *    checkpoint is never DELAYED past where the connector asked for it either. That second half
+ *    matters as much as the first: the flag exists so a large initial sync resumes near where it
+ *    died, and Microsoft (the only connector that sets it) checkpoints once per Graph page, so a
+ *    page is now one insert + one cursor UPDATE instead of 50 + 50 — the win, with the resume
+ *    granularity byte-identical to before. A connector that checkpointed on every record would keep
+ *    checkpointing on every record: batching is never worse than what it replaced, for anyone.
+ *    If the cursor write itself fails, the cursor stays BEHIND — the next run re-fetches from it and
+ *    every upsert is idempotent, so behind is always safe and ahead never is.
+ *
+ * EXPORTED so a SELF-MANAGED writer can reuse it instead of growing a twin: Home Assistant's
+ * (re)connect snapshot writes hundreds of entities the same way and now feeds them through this
+ * (cursor left null — HA holds no runner cursor). One dedupe, one chunker, one param-cap.
+ */
+export class IngestBatcher {
+  upserted = 0;
+  deleted = 0;
+  private pending: PendingWrite | null = null;
+  private pendingCursor: string | null = null;
+
+  constructor(
+    private readonly connectionId: string,
+    private readonly batchRows: number,
+  ) {}
+
+  /** Buffer one live record; `cursor` is the committed-through cursor it carries (or null). */
+  async addUpsert(table: string, row: Record<string, unknown>, cursor: string | null): Promise<void> {
+    const cols = Object.keys(row);
+    const signature = cols.join(",");
+    const p = this.pending;
+    if (p && (p.kind !== "upsert" || p.table !== table || p.signature !== signature)) await this.flush();
+    if (!this.pending) {
+      this.pending = {
+        kind: "upsert",
+        table,
+        signature,
+        // Never let a wide table cross the wire protocol's bind-parameter cap.
+        maxRows: Math.max(1, Math.min(this.batchRows, Math.floor(MAX_BIND_PARAMS / cols.length))),
+        rows: [],
+        at: new Map(),
+      };
+    }
+    const batch = this.pending as Extract<PendingWrite, { kind: "upsert" }>;
+    const soid = String(row.source_object_id);
+    const seen = batch.at.get(soid);
+    if (seen === undefined) {
+      batch.at.set(soid, batch.rows.length);
+      batch.rows.push(row);
+    } else {
+      batch.rows[seen] = row; // last writer wins, exactly like two successive single-row upserts
+    }
+    this.upserted++;
+    if (cursor != null) {
+      // A committed-through checkpoint closes the batch (see the class doc): rows first, cursor
+      // second, both now — the connector asked to be resumable from here, so don't defer it.
+      this.pendingCursor = cursor;
+      await this.flush();
+      return;
+    }
+    if (batch.rows.length >= batch.maxRows) await this.flush();
+  }
+
+  /** Buffer one deletion record (ADR 0004) — the dedicated tombstone UPDATE, never the upsert. */
+  async addTombstone(table: string, sourceObjectId: string, cursor: string | null): Promise<void> {
+    const p = this.pending;
+    if (p && (p.kind !== "tombstone" || p.table !== table)) await this.flush();
+    if (!this.pending) this.pending = { kind: "tombstone", table, ids: [], seen: new Set() };
+    const batch = this.pending as Extract<PendingWrite, { kind: "tombstone" }>;
+    if (!batch.seen.has(sourceObjectId)) {
+      batch.seen.add(sourceObjectId);
+      batch.ids.push(sourceObjectId);
+    }
+    if (cursor != null) {
+      this.pendingCursor = cursor; // a checkpoint closes the batch — see addUpsert
+      await this.flush();
+      return;
+    }
+    if (batch.ids.length >= this.batchRows) await this.flush();
+  }
+
+  /** Write what is buffered, then (and only then) the cursor those rows made durable. */
+  async flush(): Promise<void> {
+    const batch = this.pending;
+    const cursor = this.pendingCursor;
+    // Both taken BEFORE the first await: a flush that throws must leave nothing replayable behind —
+    // above all no pending checkpoint that a later flush could write for rows that never landed.
+    this.pending = null;
+    this.pendingCursor = null;
+    if (batch) {
+      if (batch.kind === "upsert") {
+        const { sql, values } = buildBatchUpsert(batch.table, batch.rows);
+        await pool.query(sql, values);
+      } else {
+        // Table name is REGISTRY-derived; both values parameterized (the SQL-safety invariant is
+        // unchanged). `deleted_at is null` keeps the original tombstone timestamp on re-delivery.
+        const res = await pool.query(
+          `update ${quoteIdent(batch.table)} set deleted_at = now() where connection_id = $1 and source_object_id = any($2) and deleted_at is null`,
+          [this.connectionId, batch.ids],
+        );
+        this.deleted += res.rowCount ?? 0;
+      }
+    }
+    if (cursor != null) {
+      // Incremental checkpoint (ADR 0016) — OPT-IN, and ONLY reached for a connector that declared
+      // its cursor committed-through. One write per flush, AFTER the batch it covers committed.
+      await pool.query(`update connectors set cursor = $2 where id = $1`, [this.connectionId, cursor]);
+    }
+  }
 }
 
 /**
@@ -222,6 +462,21 @@ export function buildUpsert(table: string, row: Record<string, unknown>): { sql:
  * (ingestRecords, recs = a pushed batch) off ONE implementation — no duplication. THROWS (fail-closed)
  * on an unknown (sector, object), a deletion record without an externalId, a normalized record missing
  * source_object_id, or an unknown normalized column; the caller's try/catch flips status='error'.
+ *
+ * WRITES ARE BATCHED (perf-ingest-batching): records are buffered and flushed as ONE multi-row
+ * statement per batch instead of one round trip + one implicit transaction per record. Every
+ * per-record CHECK stays per record and stays BEFORE the buffer — the reserved `union:%` rejection,
+ * the REGISTRY column allow-list, the missing-soid and missing-externalId throws — so a poisoned
+ * record can never enter a batch, let alone reach SQL. The durability boundary is the batch, not the
+ * record: after a mid-page failure everything up to the LAST FLUSH is durable, nothing past it is,
+ * and the cursor never points past durable rows (see IngestBatcher). That is safe because the
+ * existing semantics already require it: a failed page re-fetches from the last committed cursor and
+ * every upsert is idempotent, so replaying a flushed batch is a no-op.
+ *
+ * While the stream is running the buffer is REGISTERED as open for this connection, because the
+ * connector itself can read the table it is writing to mid-stream (reconcileObjectSnapshot's fence
+ * depends on it — review blocker B1). Deregistered in a finally: a failed run must not leave a dead
+ * buffer that a later sweep would try to flush.
  */
 async function applyRecords(
   connector: Connector,
@@ -229,95 +484,88 @@ async function applyRecords(
   userId: string,
   sector: string,
   recs: AsyncIterable<RawRecord> | Iterable<RawRecord>,
+  batchRows?: number,
 ): Promise<{ upserted: number; deleted: number; lastCursor: string | null }> {
-  let upserted = 0;
-  let deleted = 0;
+  const batcher = new IngestBatcher(
+    connectionId,
+    Math.max(1, Math.floor(batchRows ?? DEFAULT_INGEST_BATCH_ROWS)),
+  );
   let lastCursor: string | null = null;
-  for await (const rec of recs) {
-    const objectType = rec.object ?? connector.objectType;
-    // Throws (fail-closed) for an unknown (sector, object) — the caller's catch flips status='error'.
-    const { table, fields } = tableForObject(sector, objectType);
+  // Mid-stream cursor persistence is OPT-IN (ADR 0016): only a connector that declares its cursor
+  // committed-through may checkpoint before cycle end. For every other connector the cursor is
+  // written ONCE, at cycle end, on success — today's safe behaviour, unchanged by batching.
+  const committedThrough = connector.policy.cursorCommittedThrough === true;
+  openIngestBuffer(connectionId, batcher);
+  try {
+    for await (const rec of recs) {
+      const objectType = rec.object ?? connector.objectType;
+      // Throws (fail-closed) for an unknown (sector, object) — the caller's catch flips status='error'.
+      const { table, fields } = tableForObject(sector, objectType);
 
-    if (rec.deleted === true) {
-      // Deletion record (ADR 0004): skip normalize() entirely and take a dedicated UPDATE —
-      // never the upsert. A deletion stub must not overwrite normalized columns/raw, and an
-      // unknown id must not insert a ghost row. The `deleted_at is null` guard keeps the
-      // original tombstone timestamp on re-delivery. Table name is REGISTRY-derived; both
-      // values parameterized (the SQL-safety invariant is unchanged).
-      if (typeof rec.externalId !== "string" || rec.externalId === "") {
-        throw new Error("deletion record missing externalId");
+      if (rec.deleted === true) {
+        // Deletion record (ADR 0004): skip normalize() entirely and take a dedicated UPDATE —
+        // never the upsert. A deletion stub must not overwrite normalized columns/raw, and an
+        // unknown id must not insert a ghost row. The `deleted_at is null` guard keeps the
+        // original tombstone timestamp on re-delivery. Table name is REGISTRY-derived; both
+        // values parameterized (the SQL-safety invariant is unchanged).
+        if (typeof rec.externalId !== "string" || rec.externalId === "") {
+          throw new Error("deletion record missing externalId");
+        }
+        // 'union:' is the finance-dedup engine's reserved soid namespace (#37; see the sweep exemption
+        // in reconcileObjectSnapshot). A provider deletion record must never tombstone an engine-owned
+        // synthetic winner (synthetics carry a real member connection_id, so the UPDATE would match).
+        // Exact-case check on purpose: only the exact 'union:' prefix is sweep-exempt/engine-visible,
+        // so a case-variant has no forgery value.
+        if (rec.externalId.startsWith("union:")) {
+          throw new Error(`deletion externalId '${rec.externalId}' uses the reserved 'union:' namespace`);
+        }
+        if (rec.cursor != null) lastCursor = rec.cursor;
+        // A cursor on a record means everything streamed up to AND including it is committed — for a
+        // committed-through connector it rides the batch and is persisted when that batch commits, so
+        // a mid-enumeration failure resumes from the last DURABLE flush instead of restarting from
+        // zero. Connectors that emit a batch/window-END cursor on every record (Plaid/SimpleFIN/Whoop)
+        // don't set the flag → cursor written once at cycle end on success.
+        await batcher.addTombstone(table, rec.externalId, committedThrough ? (rec.cursor ?? null) : null);
+        continue;
       }
-      // 'union:' is the finance-dedup engine's reserved soid namespace (#37; see the sweep exemption
-      // in reconcileObjectSnapshot). A provider deletion record must never tombstone an engine-owned
-      // synthetic winner (synthetics carry a real member connection_id, so the UPDATE would match).
-      // Exact-case check on purpose: only the exact 'union:' prefix is sweep-exempt/engine-visible,
-      // so a case-variant has no forgery value.
-      if (rec.externalId.startsWith("union:")) {
-        throw new Error(`deletion externalId '${rec.externalId}' uses the reserved 'union:' namespace`);
+
+      const allowed = new Set(fields);
+      const norm = connector.normalize(rec) as Record<string, unknown>;
+      if (norm.source_object_id == null || norm.source_object_id === "") {
+        throw new Error("normalized record missing source_object_id");
       }
-      const res = await pool.query(
-        `update ${quoteIdent(table)} set deleted_at = now() where connection_id = $1 and source_object_id = $2 and deleted_at is null`,
-        [connectionId, rec.externalId],
-      );
-      if ((res.rowCount ?? 0) > 0) deleted++;
-      if (rec.cursor != null) {
-        lastCursor = rec.cursor;
-        // Incremental checkpoint (ADR 0016) — OPT-IN. Persist the connector cursor IMMEDIATELY as
-        // records stream (not only at cycle end) ONLY when the connector declares its cursor is
-        // committed-through, so a mid-enumeration failure resumes from here instead of restarting
-        // from zero. For that connector's contract a cursor on a record means everything streamed
-        // up to AND including it is committed. Connectors that emit a batch/window-END cursor on
-        // every record (Plaid/SimpleFIN/Whoop) DON'T set the flag → cursor written once at cycle
-        // end on success (today's safe behaviour). Parameterized; targeted to this connection.
-        if (connector.policy.cursorCommittedThrough === true) {
-          await pool.query(`update connectors set cursor = $2 where id = $1`, [connectionId, rec.cursor]);
+      // Reserved-namespace rejection (#37): a provider payload must never PLANT a 'union:%' row — a
+      // forged synthetic would be exempt from snapshot sweeps AND read as a dedup winner. Checked on
+      // the NORMALIZED soid (connectors derive it from raw, so a poisoned raw with a clean externalId
+      // would bypass an externalId-only check). Exact-case, matching the sweep's literal.
+      if (String(norm.source_object_id).startsWith("union:")) {
+        throw new Error(
+          `source_object_id '${String(norm.source_object_id)}' uses the reserved 'union:' namespace`,
+        );
+      }
+      for (const col of Object.keys(norm)) {
+        if (!allowed.has(col)) {
+          throw new Error(`normalized record has unknown column '${col}' for table ${table}`);
         }
       }
-      continue;
+      const insertRow = {
+        connection_id: connectionId,
+        user_id: userId,
+        ...norm,
+        raw: rec.raw,
+        ingested_at: new Date(),
+        deleted_at: null, // last writer of a live record RESURRECTS a tombstoned row (ADR 0004 #3)
+      };
+      if (rec.cursor != null) lastCursor = rec.cursor;
+      // See the deletion branch: the committed-through cursor rides this record's batch and is
+      // persisted only once that batch has committed.
+      await batcher.addUpsert(table, insertRow, committedThrough ? (rec.cursor ?? null) : null);
     }
-
-    const allowed = new Set(fields);
-    const norm = connector.normalize(rec) as Record<string, unknown>;
-    if (norm.source_object_id == null || norm.source_object_id === "") {
-      throw new Error("normalized record missing source_object_id");
-    }
-    // Reserved-namespace rejection (#37): a provider payload must never PLANT a 'union:%' row — a
-    // forged synthetic would be exempt from snapshot sweeps AND read as a dedup winner. Checked on
-    // the NORMALIZED soid (connectors derive it from raw, so a poisoned raw with a clean externalId
-    // would bypass an externalId-only check). Exact-case, matching the sweep's literal.
-    if (String(norm.source_object_id).startsWith("union:")) {
-      throw new Error(
-        `source_object_id '${String(norm.source_object_id)}' uses the reserved 'union:' namespace`,
-      );
-    }
-    for (const col of Object.keys(norm)) {
-      if (!allowed.has(col)) {
-        throw new Error(`normalized record has unknown column '${col}' for table ${table}`);
-      }
-    }
-    const insertRow = {
-      connection_id: connectionId,
-      user_id: userId,
-      ...norm,
-      raw: rec.raw,
-      ingested_at: new Date(),
-      deleted_at: null, // last writer of a live record RESURRECTS a tombstoned row (ADR 0004 #3)
-    };
-    const { sql, values } = buildUpsert(table, insertRow);
-    await pool.query(sql, values);
-    upserted++;
-    if (rec.cursor != null) {
-      lastCursor = rec.cursor;
-      // Incremental checkpoint (ADR 0016) — OPT-IN; see the deletion branch above. Persist the
-      // connector cursor IMMEDIATELY ONLY when the connector declares its cursor committed-through
-      // (resumable large initial syncs without restarting from zero); otherwise cursor is written
-      // once at cycle end on success (today's safe behaviour for non-opted-in connectors).
-      if (connector.policy.cursorCommittedThrough === true) {
-        await pool.query(`update connectors set cursor = $2 where id = $1`, [connectionId, rec.cursor]);
-      }
-    }
+    await batcher.flush(); // the tail batch — nothing is durable until it lands
+  } finally {
+    closeIngestBuffer(connectionId, batcher);
   }
-  return { upserted, deleted, lastCursor };
+  return { upserted: batcher.upserted, deleted: batcher.deleted, lastCursor };
 }
 
 /** Injectable seam so the retry loop is unit-testable without real elapsed time. */
@@ -326,6 +574,12 @@ export interface SyncOptions {
   attempts?: number;
   /** Backoff sleeper. Default: a real (unref'd) timer. Tests inject a recorder. */
   sleep?: (ms: number) => Promise<void>;
+  /**
+   * Rows per flushed ingest statement. Default DEFAULT_INGEST_BATCH_ROWS; clamped to >= 1. A TEST
+   * SEAM (like `sleep`): the flush boundary is where durability now lives, so a test must be able to
+   * put one in the middle of a small fixture instead of streaming 200 records to reach it.
+   */
+  batchRows?: number;
 }
 
 /** 1 initial attempt + 2 retries. */
@@ -375,7 +629,11 @@ async function stillSchedulable(connectionId: string): Promise<boolean> {
  * on failure — the retry loop in syncConnection owns classification and the status write. Reports
  * the loaded provider through `ctxOut` so the caller can name it even when a later attempt throws.
  */
-async function attemptSync(connectionId: string, ctxOut: { provider: string }): Promise<SyncResult> {
+async function attemptSync(
+  connectionId: string,
+  ctxOut: { provider: string },
+  batchRows?: number,
+): Promise<SyncResult> {
   let provider = "";
   {
     // 1. Load the connection + its credential's token refs (access/refresh) + expiry + custody. The
@@ -447,13 +705,14 @@ async function attemptSync(connectionId: string, ctxOut: { provider: string }): 
       windowDays: resolveWindowDays(provider, sector, (row.sync_window_days ?? null) as number | null),
     };
 
-    // 5. Stream raw records -> normalize -> upsert (or tombstone) via the shared per-record path.
+    // 5. Stream raw records -> normalize -> batched upsert (or tombstone) via the shared path.
     const { upserted, deleted, lastCursor } = await applyRecords(
       connector,
       connectionId,
       userId,
       sector,
       connector.sync(ctx),
+      batchRows,
     );
 
     // 6. Advance cursor + freshness, mark active, and CLEAR any prior last_error (the connection recovered).
@@ -486,10 +745,11 @@ async function attemptSync(connectionId: string, ctxOut: { provider: string }): 
  * never reaches a status write at all.
  *
  * Each retry re-runs the WHOLE attempt including the connection-row load. That is deliberate: a
- * `cursorCommittedThrough` connector (Microsoft) persists its cursor mid-stream (runner.ts:264,:307),
- * so a retry reusing attempt 1's ctx.cursor would restart the delta chain from a stale checkpoint.
- * Re-loading costs one indexed SELECT and picks up the committed cursor; every upsert is idempotent
- * (buildUpsert), so a partial attempt followed by a full one is safe by construction.
+ * `cursorCommittedThrough` connector (Microsoft) persists its cursor mid-stream (IngestBatcher: a
+ * committed-through cursor closes its batch — rows written, then the cursor), so a retry reusing
+ * attempt 1's ctx.cursor would restart the delta chain from a stale checkpoint. Re-loading costs one
+ * indexed SELECT and picks up the committed cursor; every upsert is idempotent (buildBatchUpsert),
+ * so a partial attempt followed by a full one is safe by construction.
  *
  * A TERMINAL error is retried ZERO times — a dead credential must reach "Reconnect" immediately, and
  * hammering a provider over one is strictly worse than failing fast.
@@ -507,7 +767,7 @@ export async function syncConnection(connectionId: string, opts?: SyncOptions): 
   try {
     for (let i = 0; i < attempts; i++) {
       try {
-        return await attemptSync(connectionId, ctxOut); // success (or a non-throwing early return)
+        return await attemptSync(connectionId, ctxOut, opts?.batchRows); // success (or a non-throwing early return)
       } catch (err) {
         lastErr = err;
         if (classifySyncError(ctxOut.provider, err) === "terminal") break; // never retry terminal
@@ -561,7 +821,11 @@ export async function syncConnection(connectionId: string, opts?: SyncOptions): 
  * here would make every subsequent push 401 (an unauthenticated device can't self-heal). A malformed
  * batch returns { ok:false, error } and leaves the connection ACTIVE so the next good push succeeds.
  */
-export async function ingestRecords(connectionId: string, records: RawRecord[]): Promise<SyncResult> {
+export async function ingestRecords(
+  connectionId: string,
+  records: RawRecord[],
+  opts?: Pick<SyncOptions, "batchRows">,
+): Promise<SyncResult> {
   let provider = "";
   try {
     // LIGHT load — no provider_credentials join, no token resolve.
@@ -591,7 +855,14 @@ export async function ingestRecords(connectionId: string, records: RawRecord[]):
       };
     }
 
-    const { upserted, deleted, lastCursor } = await applyRecords(connector, connectionId, userId, sector, records);
+    const { upserted, deleted, lastCursor } = await applyRecords(
+      connector,
+      connectionId,
+      userId,
+      sector,
+      records,
+      opts?.batchRows,
+    );
 
     // Same write-back as syncConnection: advance cursor + freshness ("last push landed"), mark active,
     // and clear any prior last_error (a good push means the connection recovered). Status guard (#41):

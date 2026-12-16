@@ -971,3 +971,110 @@ describe("OAuth bridge ON (mcp-auth-bridge)", () => {
     expect(denies).toHaveLength(1);
   });
 });
+
+// ── wire encoding: the MCP edge stays uncompressed SSE ─────────────────────────────────────────
+// The launch-week fence. Tool results left this edge as an uncompressed SSE stream before the
+// wire-bytes work and they still do: no Content-Encoding, no transport-mode flip, the same event
+// framing — even for a client that loudly advertises gzip (which every fetch-based client does by
+// default). If someone later sets `enableJsonResponse` or wraps the transport's response in zlib,
+// this is the cell that says so.
+
+describe("the MCP edge does not compress and does not change transport mode", () => {
+  const ACCEPT_GZIP = { "accept-encoding": "gzip, deflate, br" };
+
+  /** POST on an established session with gzip advertised. */
+  async function post(sessionId: string, body: unknown): Promise<Response> {
+    return fetch(`http://127.0.0.1:${edge.port}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-session-id": sessionId,
+        authorization: `Bearer ${GOOD}`,
+        ...ACCEPT_GZIP,
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it("a tool call answers text/event-stream with NO Content-Encoding and the same `event: message` framing", async () => {
+    resolveBearerMock.mockResolvedValue(FINANCE_CTX);
+    queryMock.mockResolvedValue({
+      sector: "finance.transaction",
+      object: "transaction",
+      count: 1,
+      has_more: false,
+      rows: [{ id: "t1", amount: "-4.20" }],
+    });
+
+    // initialize, with gzip advertised from the very first byte.
+    const init = await fetch(`http://127.0.0.1:${edge.port}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${GOOD}`,
+        ...ACCEPT_GZIP,
+      },
+      body: INIT_BODY,
+    });
+    expect(init.status).toBe(200);
+    expect(init.headers.get("content-type")).toContain("text/event-stream");
+    expect(init.headers.get("content-encoding")).toBeNull();
+    const sid = init.headers.get("mcp-session-id");
+    expect(sid).toBeTruthy();
+    await init.body?.cancel().catch(() => {});
+
+    const ready = await post(sid!, { jsonrpc: "2.0", method: "notifications/initialized" });
+    expect(ready.status).toBe(202);
+    expect(ready.headers.get("content-encoding")).toBeNull();
+    await ready.body?.cancel().catch(() => {});
+
+    const call = await post(sid!, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "query", arguments: { sector: "finance.transaction" } },
+    });
+    expect(call.status).toBe(200);
+    expect(call.headers.get("content-type")).toContain("text/event-stream");
+    // The two properties this cell exists for: not encoded, and framed exactly as before.
+    expect(call.headers.get("content-encoding")).toBeNull();
+    const framed = await call.text();
+    expect(framed.startsWith("event: message\ndata: {")).toBe(true);
+    expect(framed.endsWith("\n\n")).toBe(true);
+
+    // …and the payload inside that frame is the compact tool result the agent parses.
+    const line = framed.split("\n").find((l) => l.startsWith("data: "))!;
+    const envelope = JSON.parse(line.slice("data: ".length)) as {
+      result: { content: { text: string }[] };
+    };
+    const resultText = envelope.result.content[0].text;
+    expect(resultText).not.toContain("\n");
+    expect(JSON.parse(resultText)).toMatchObject({ sector: "finance.transaction", count: 1 });
+
+    const del = await fetch(`http://127.0.0.1:${edge.port}/mcp`, {
+      method: "DELETE",
+      headers: { "mcp-session-id": sid!, authorization: `Bearer ${GOOD}` },
+    });
+    await del.body?.cancel().catch(() => {});
+  });
+
+  it("the edge's own JSON-RPC error envelopes are uncompressed too", async () => {
+    resolveBearerMock.mockRejectedValue(new AccessDenied("unknown agent"));
+    const denied = await fetch(`http://127.0.0.1:${edge.port}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer nope",
+        ...ACCEPT_GZIP,
+      },
+      body: INIT_BODY,
+    });
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get("content-encoding")).toBeNull();
+    expect(denied.headers.get("vary")).toBeNull();
+    expect(await denied.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32001 } });
+  });
+});

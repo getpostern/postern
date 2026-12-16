@@ -107,7 +107,7 @@ async function asOperator(_ctx: RouteContext): Promise<AuthContext> {
 const queryBody = z
   .object({
     sector: z.string().min(1),
-    where: z.record(z.unknown()).optional(),
+    where: z.record(z.string(), z.unknown()).optional(),
     select: z.array(z.string()).optional(),
     limit: z.number().int().positive().optional(),
     offset: z.number().int().min(0).optional(),

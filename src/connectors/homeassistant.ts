@@ -27,6 +27,9 @@ import type {
 } from "./types.js";
 import { HaWsClient } from "./homeassistant-ws.js";
 import { markError, markStreamState } from "../sync/index.js";
+// The shared batched writer, imported from the runner itself the way every other connector imports
+// reconcileObjectSnapshot — the sync barrel is the stable cross-unit surface and stays untouched.
+import { IngestBatcher, DEFAULT_INGEST_BATCH_ROWS } from "../sync/runner.js";
 import { pool } from "../db.js";
 import { resolveSelector, type Selector, type ResolvedTarget } from "../core/selector.js";
 
@@ -135,6 +138,17 @@ const RAW_TARGET_KEYS = new Set(["target", "area_id", "device_id", "label_id"]);
  * (The issue's `freshnessToleranceSec` = 5s; no config knob in V0.)
  */
 const MARK_SYNCED_THROTTLE_MS = 5_000;
+
+/**
+ * Trailing window that collapses a burst of registry/service events into ONE capability rebuild
+ * (findings sync-5 / act-3). Home Assistant fires `service_registered` once per service as
+ * integrations load, so an integration reload used to launch dozens of concurrent four-command
+ * refetches — one of them the whole service registry — queued on the same socket that carries
+ * `call_service`. The window is a coalescing device, not a correctness one: the cache is a
+ * naming/area lookup for stateToRow and the action catalog, so a sub-second staleness is invisible,
+ * while the socket contention it removes is not. Overridable per instance (a test seam).
+ */
+const CAPABILITY_REFRESH_DEBOUNCE_MS = 1_000;
 
 /** Split invoke params into the selector and the residual service_data. */
 export function splitParams(params: Record<string, unknown>): {
@@ -315,6 +329,20 @@ interface Connection {
   ws: HaWsClient;
   cache: CapabilityCache;
   userId: string;
+  /**
+   * The sequence number of the fetch whose result is CURRENTLY installed in `cache`. Every install
+   * is versioned against it, so a slow (staler) fetch that resolves late can never overwrite a
+   * fresher one — the stale-overwrite race the old `conn.cache = await fetch()` had once bursts
+   * stacked concurrent rebuilds (finding act-3, verifier's correction).
+   */
+  capSeq: number;
+  /** A registry/service event arrived and the cache has not been rebuilt for it yet. */
+  capDirty: boolean;
+  /** The armed debounce window: the timer to clear AND the waiter to release, so stop() can end it
+   *  without leaving a promise that never settles. */
+  capWindow: { timer: ReturnType<typeof setTimeout>; release: () => void } | null;
+  /** The in-flight coalesced rebuild — the single-flight. Null when none is armed or running. */
+  capPending: Promise<void> | null;
 }
 
 /** Home Assistant connector (Phase 1). Long-lived token + WebSocket, local-reaching. Action-rich. */
@@ -340,6 +368,16 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
   /** #5: per-connection last `markSynced` wall-clock (Date.now() ms) — the live-event throttle. */
   private readonly lastMarkMs = new Map<string, number>();
 
+  /** Monotonic across every connection: the version stamped on each capability fetch. */
+  private capSeqCounter = 0;
+
+  /** The coalescing window for capability rebuilds. Constructor-injectable as a test seam. */
+  private readonly capabilityDebounceMs: number;
+
+  constructor(opts?: { capabilityRefreshDebounceMs?: number }) {
+    this.capabilityDebounceMs = Math.max(0, opts?.capabilityRefreshDebounceMs ?? CAPABILITY_REFRESH_DEBOUNCE_MS);
+  }
+
   /**
    * Start the self-managed connection: open the WS, fetch the registries + services → capability
    * cache, get_states → upsert home_entities, then subscribe to state_changed + registry events.
@@ -355,8 +393,17 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     const ws = new HaWsClient({ haUrl, token });
     await ws.connect();
 
+    const capSeq = ++this.capSeqCounter;
     const cache = await this.fetchCapabilityCache(ws);
-    const conn: Connection = { ws, cache, userId: ctx.userId };
+    const conn: Connection = {
+      ws,
+      cache,
+      userId: ctx.userId,
+      capSeq,
+      capDirty: false,
+      capWindow: null,
+      capPending: null,
+    };
     this.connections.set(ctx.connectionId, conn);
 
     // After a drop + re-auth: re-fetch the capability cache, re-snapshot, reconcile. Failures are
@@ -399,6 +446,73 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
   }
 
   /**
+   * Fetch the capability cache and install it under a VERSIONED assignment: the version is taken
+   * before the fetch starts, and the result is dropped if a fresher fetch already landed. That is
+   * what makes an overlapping rebuild safe — `conn.cache = await this.fetchCapabilityCache(...)`
+   * installs whichever fetch finishes LAST, which is whichever was slowest, i.e. the stalest.
+   * A connection that was stopped or re-registered meanwhile is never written to.
+   */
+  private async installCapabilityCache(connectionId: string): Promise<void> {
+    const conn = this.connections.get(connectionId);
+    if (!conn) return;
+    const seq = ++this.capSeqCounter;
+    const cache = await this.fetchCapabilityCache(conn.ws);
+    if (this.connections.get(connectionId) !== conn) return; // stopped / replaced while we were away
+    if (seq <= conn.capSeq) return; // a FRESHER fetch already installed — never overwrite it
+    conn.cache = cache;
+    conn.capSeq = seq;
+  }
+
+  /**
+   * Coalesced capability rebuild — SINGLE-FLIGHT first, debounce second (findings sync-5 / act-3).
+   * At most one rebuild is armed or in flight per connection: concurrent events ride the same
+   * promise, and events that arrive DURING a rebuild are covered by exactly one follow-up round
+   * rather than one round each. The returned promise settles when the rebuild covering THIS call
+   * has completed, so a caller that wants the fresh cache can simply await it.
+   */
+  private scheduleCapabilityRefresh(connectionId: string): Promise<void> {
+    const conn = this.connections.get(connectionId);
+    if (!conn) return Promise.resolve();
+    conn.capDirty = true;
+    if (!conn.capPending) conn.capPending = this.drainCapabilityRefresh(connectionId, conn);
+    return conn.capPending;
+  }
+
+  /** The single-flight loop: window → rebuild → repeat only if more events arrived meanwhile. */
+  private async drainCapabilityRefresh(connectionId: string, conn: Connection): Promise<void> {
+    try {
+      // The liveness test is part of the loop condition, not just of the install: stop() can land
+      // while the rebuild is mid-FETCH, where there is no window to release — without this the loop
+      // would arm one more window on a connection that no longer exists.
+      while (conn.capDirty && this.connections.get(connectionId) === conn) {
+        // The window comes FIRST and the flag is cleared after it: every event that arrives while
+        // the window is open is COVERED by the fetch that follows, so a burst is one rebuild. Only
+        // events that arrive during the fetch itself dirty it again — and they get exactly one
+        // follow-up round, however many of them there were.
+        await this.capabilityDebounceWindow(conn);
+        conn.capDirty = false;
+        await this.installCapabilityCache(connectionId);
+      }
+    } finally {
+      conn.capPending = null; // a failed rebuild must not wedge the connection: the next event re-arms
+    }
+  }
+
+  /** The trailing window. `unref` matters: a pending timer must never hold the process open. */
+  private capabilityDebounceWindow(conn: Connection): Promise<void> {
+    if (this.capabilityDebounceMs <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const release = (): void => {
+        conn.capWindow = null;
+        resolve();
+      };
+      const timer = setTimeout(release, this.capabilityDebounceMs);
+      if (typeof timer.unref === "function") timer.unref();
+      conn.capWindow = { timer, release };
+    });
+  }
+
+  /**
    * Fenced snapshot: capture snapshotStartedAt → get_states → upsert every state → reconcile
    * tombstones against get_states ∪ the entity registry (the registry — loaded from storage early
    * in HA boot — protects slow-loading integrations whose states miss an early snapshot). Runs on
@@ -408,9 +522,7 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
   private async snapshotAndReconcile(connectionId: string, conn: Connection): Promise<void> {
     const snapshotStartedAt = new Date(); // captured immediately BEFORE issuing get_states
     const states = (await conn.ws.command("get_states")) as HaState[];
-    for (const s of states) {
-      await this.upsertEntity(connectionId, conn.userId, stateToRow(s, conn.cache), s);
-    }
+    await this.upsertSnapshot(connectionId, conn, states);
     if (states.length === 0) return; // zero states = a fault — never mass-tombstone
     const liveIds = new Set<string>(states.map((s) => s.entity_id));
     for (const id of conn.cache.entities.keys()) liveIds.add(id);
@@ -444,7 +556,9 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
   private async onWsReconnect(connectionId: string): Promise<void> {
     const conn = this.connections.get(connectionId);
     if (!conn) return;
-    conn.cache = await this.fetchCapabilityCache(conn.ws);
+    // Immediate (a reconnect must not wait on a coalescing window) but still versioned, so a slow
+    // event-driven rebuild that resolves afterwards cannot put the stale cache back.
+    await this.installCapabilityCache(connectionId);
     await this.snapshotAndReconcile(connectionId, conn);
   }
 
@@ -480,12 +594,73 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     if (ev.event_type === "entity_registry_updated") {
       const data = ev.data as { action?: string; entity_id?: string };
       if (data?.action === "remove" && data.entity_id) {
-        // Tombstone IN ADDITION to the capability-cache rebuild below.
+        // Tombstone IN ADDITION to the capability-cache rebuild below — and IMMEDIATELY: a removal
+        // is a data fact (ADR 0004), never something to coalesce behind a window.
         await this.tombstoneEntity(connectionId, data.entity_id);
       }
     }
-    // Any registry/service change → rebuild the in-memory capability cache.
-    conn.cache = await this.fetchCapabilityCache(conn.ws);
+    // Any registry/service change → rebuild the in-memory capability cache, COALESCED. HA fires
+    // service_registered once per service as integrations load, and handlers are dispatched
+    // fire-and-forget, so the old unconditional `await fetchCapabilityCache()` here meant a reload
+    // burst launched dozens of concurrent four-command refetches (one of them the entire service
+    // registry) onto the same socket that carries call_service — and let the slowest one install
+    // last (findings sync-5 / act-3).
+    await this.scheduleCapabilityRefresh(connectionId);
+  }
+
+  /**
+   * The SNAPSHOT writer (finding sync-4): the whole get_states result in batched multi-row upserts
+   * instead of one awaited round trip — and one implicit transaction — per entity. A typical install
+   * reports several hundred to a couple of thousand entities and re-snapshots on every WS reconnect,
+   * so this is the difference between hundreds of serialized statements and a handful.
+   *
+   * Snapshot-only on purpose: the live `state_changed` path stays single-row (upsertEntity) because
+   * it is one event at a time and latency-sensitive — batching there would only add delay.
+   *
+   * Everything else is preserved: the reserved 'union:' namespace is filtered PER ROW with the same
+   * skip-with-warn (never a throw — one poisoned entity must not abort a whole snapshot), the column
+   * set and their values are identical, and every row still clears deleted_at (ADR 0004 #3
+   * resurrection). The one intentional difference is `ingested_at`: a bound app-clock timestamp
+   * rather than SQL now(), which is what the runner's upserts already write and puts the reconcile
+   * fence (`ingested_at < snapshotStartedAt`, also an app-clock Date) on ONE clock.
+   */
+  private async upsertSnapshot(
+    connectionId: string,
+    conn: Connection,
+    states: HaState[],
+  ): Promise<void> {
+    // The runner's batched writer, not a twin of it (spec: reuse rather than grow a second one).
+    // No cursor: HA is self-managed and holds none, so nothing is ever written to `connectors` here.
+    const batcher = new IngestBatcher(connectionId, DEFAULT_INGEST_BATCH_ROWS);
+    const ingestedAt = new Date();
+    for (const s of states) {
+      const row = stateToRow(s, conn.cache);
+      if (row.source_object_id.startsWith("union:")) {
+        console.warn(`homeassistant: skipping upsert of reserved 'union:'-prefixed entity '${row.source_object_id}'`);
+        continue;
+      }
+      await batcher.addUpsert(
+        "home_entities",
+        {
+          connection_id: connectionId,
+          user_id: conn.userId,
+          source_object_id: row.source_object_id,
+          entity_id: row.entity_id,
+          domain: row.domain,
+          area: row.area,
+          state: row.state,
+          unit: row.unit,
+          availability: row.availability,
+          state_timestamp: row.state_timestamp,
+          attributes: row.attributes ? JSON.stringify(row.attributes) : null,
+          raw: JSON.stringify(s),
+          ingested_at: ingestedAt,
+          deleted_at: null,
+        },
+        null,
+      );
+    }
+    await batcher.flush();
   }
 
   /**
@@ -731,6 +906,12 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     const haTarget = this.toHaTarget(conn.cache, target);
 
     // ONE dispatch. No auto-retry: any throw → "unknown — not retried".
+    //
+    // The signal fires on the line before the send, and only here — everything above this point is
+    // pre-dispatch (nothing has left for HA). It is what lets the bounded wait in core say "sent and
+    // still running" instead of the weaker "could not confirm it was sent" when a service that only
+    // answers on COMPLETION (a script) outlives the bound. Never throws (core owns the callback).
+    ctx.signalDispatched?.();
     let result: unknown;
     try {
       result = await conn.ws.command("call_service", {
@@ -785,14 +966,29 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
 
   /** Inject a live connection (tests / a bootstrap that already opened a WS). */
   registerConnection(connectionId: string, ws: HaWsClient, cache: CapabilityCache, userId: string): void {
-    this.connections.set(connectionId, { ws, cache, userId });
+    this.connections.set(connectionId, {
+      ws,
+      cache,
+      userId,
+      capSeq: ++this.capSeqCounter,
+      capDirty: false,
+      capWindow: null,
+      capPending: null,
+    });
   }
 
-  /** Close + drop a connection (and stop its WS). */
+  /** Close + drop a connection (and stop its WS), disarming any pending capability rebuild. */
   stop(connectionId: string): void {
     const conn = this.connections.get(connectionId);
-    conn?.ws.close();
     this.connections.delete(connectionId);
+    // Disarm the window AND release its waiter: clearing the timer alone would leave the coalesced
+    // rebuild (and every event handler awaiting it) pending forever. Released, the drain resumes,
+    // finds the connection gone, and installs nothing.
+    if (conn?.capWindow) {
+      clearTimeout(conn.capWindow.timer);
+      conn.capWindow.release();
+    }
+    conn?.ws.close();
   }
 }
 

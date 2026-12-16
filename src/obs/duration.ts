@@ -12,9 +12,34 @@
 import { performance } from "node:perf_hooks";
 
 /**
+ * Emit ONE instrumentation line — the single place the stderr shape is decided, so every caller
+ * (timed, timedSync, and the action path's late-arrival line) is greppable with the same rule.
+ * Never throws: best-effort telemetry must never become a caller-visible failure.
+ */
+export function emitDuration(
+  label: string,
+  meta: Record<string, unknown>,
+  duration_ms: number,
+): void {
+  try {
+    // console.error → stderr. `meta` is spread by the CALLER's reference, so any mutation the work
+    // made before we got here lands in the line.
+    console.error(JSON.stringify({ label, ...meta, duration_ms }));
+  } catch {
+    // Best-effort telemetry: a logging failure must never become a read/action failure.
+  }
+}
+
+/**
  * Run `fn`, then log `{ label, ...meta, duration_ms }` to stderr. Fire-and-forget: the read's value
  * and latency are unchanged, and a thrown logger is swallowed (never propagates into the read). On an
  * `fn` rejection the error propagates as-is and NO line is emitted (we log only after a result resolves).
+ *
+ * That last rule shapes the ACTION path: to be measurable, `invokeAction` converts a DISPATCH that
+ * throws — every read-only connector's `execute` throws by design — into a `failed` tri-state result,
+ * so all three conclusions resolve and all three emit a line. It does NOT catch everything: a failure
+ * before the dispatch (the vault, the pool) still throws, emits nothing here, and stays attributable
+ * through the audit trail's `outcome: 'error'`.
  */
 export async function timed<T>(
   label: string,
@@ -23,12 +48,18 @@ export async function timed<T>(
 ): Promise<T> {
   const start = performance.now();
   const result = await fn();
-  const duration_ms = performance.now() - start;
-  try {
-    // console.error → stderr. `meta` is spread here (post-resolution) so any mutation `fn` made lands.
-    console.error(JSON.stringify({ label, ...meta, duration_ms }));
-  } catch {
-    // Best-effort telemetry: a logging failure must never become a read failure.
-  }
+  emitDuration(label, meta, performance.now() - start);
+  return result;
+}
+
+/**
+ * The synchronous twin of `timed`, for a core primitive that is not async and must not become async
+ * to be measurable (`get_schema` is a pure REGISTRY read served from memory). Same line, same rules:
+ * the value is returned unchanged, and a throwing `fn` emits nothing and propagates as-is.
+ */
+export function timedSync<T>(label: string, meta: Record<string, unknown>, fn: () => T): T {
+  const start = performance.now();
+  const result = fn();
+  emitDuration(label, meta, performance.now() - start);
   return result;
 }

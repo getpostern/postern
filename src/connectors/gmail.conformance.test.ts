@@ -8,6 +8,7 @@
 import { describeConformance, type ConformanceIntegrationCtx } from "../sdk/index.js";
 import type { SyncContext } from "./types.js";
 import { GmailConnector } from "./gmail.js";
+import { WarmImapPool } from "./imap-warm.js";
 import { GMAIL_CONFORMANCE } from "./gmail.conformance.js";
 import {
   INBOX_MSG_1,
@@ -97,7 +98,15 @@ describeConformance(new GmailConnector(), GMAIL_CONFORMANCE, {
           secret: APP_PASSWORD,
           username: GMAIL_ADDR,
         };
-        return new GmailConnector(fake.factory).fetchRecordLive(ctx, `inbox:${INBOX_MSG_1.uid}`);
+        // A test-owned warm pool with NO consent probe. With the default the drill would park a
+        // session on the SHIPPED process-wide singleton, leaving a held socket, a 5s DB-polling
+        // watchdog and a process exit listener behind in the test process.
+        const warm = new WarmImapPool({ liveness: null });
+        try {
+          return await new GmailConnector(fake.factory, warm).fetchRecordLive(ctx, `inbox:${INBOX_MSG_1.uid}`);
+        } finally {
+          await warm.closeAll();
+        }
       },
       runLeakySync: async () => {
         const { registerConnector, syncConnection } = await import("../sync/index.js");

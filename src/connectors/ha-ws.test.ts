@@ -153,6 +153,43 @@ describe("id-correlated commands", () => {
     sock.server({ type: "result", id, success: false, error: { code: "x", message: "no such service" } });
     await expect(p).rejects.toThrow(/no such service/);
   });
+
+  // ADR 0038 leans on this: core answers "unconfirmed" at the bound and walks away, so HA's real
+  // answer arrives with nothing waiting for it. That frame must be inert — and it must never be
+  // handed to whatever command is in flight by then.
+  it("a result frame whose id is no longer pending is a NO-OP, and never lands on a later command", async () => {
+    const { client, sock } = makeClient();
+    const connected = client.connect();
+    sock.open();
+    sock.server({ type: "auth_required" });
+    await connected;
+
+    // A long call_service, answered normally (the entry leaves the pending map).
+    const first = client.command("call_service", { domain: "script", service: "long_routine" });
+    const oldId = sock.lastSent().id as number;
+    sock.server({ type: "result", id: oldId, success: true, result: { context: { id: "c1" } } });
+    await first;
+
+    // A second command is now in flight…
+    const second = client.command("get_states");
+    const newId = sock.lastSent().id as number;
+    expect(newId).not.toBe(oldId); // ids are monotonic and never reused
+
+    // …and a duplicate/late frame for the OLD id arrives. It must not throw and must not resolve it.
+    expect(() => sock.server({ type: "result", id: oldId, success: true, result: "LATE" })).not.toThrow();
+    // An error frame for an id nobody holds is equally inert (no rejection is created to go unhandled).
+    expect(() =>
+      sock.server({ type: "result", id: 9999, success: false, error: { message: "stale" } }),
+    ).not.toThrow();
+
+    let settled: unknown = "pending";
+    void second.then((v) => (settled = v));
+    await Promise.resolve();
+    expect(settled).toBe("pending"); // the late frames went nowhere near it
+
+    sock.server({ type: "result", id: newId, success: true, result: "STATES" });
+    await expect(second).resolves.toBe("STATES");
+  });
 });
 
 describe("events", () => {

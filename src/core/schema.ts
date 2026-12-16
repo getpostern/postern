@@ -1,3 +1,5 @@
+import { timedSync } from "../obs/duration.js";
+
 export type FieldType = "text" | "numeric" | "bool" | "timestamptz" | "uuid";
 
 /**
@@ -416,6 +418,19 @@ export const REGISTRY: Record<string, SectorSchema> = {
  * sector prefix ("finance") returns every object in the sector; no argument returns all.
  */
 export function getSchema(sector?: string): Record<string, SectorSchema> {
+  // Instrumented with the synchronous twin of the reads' `timed()` (ADR 0038): get_schema is a
+  // memory read, so the value of the line is the ZERO — it is the evidence that answers "the agent
+  // says the gateway was slow" for the one tool that never touches the database. Kept sync on
+  // purpose: making a pure REGISTRY read async to measure it would be the tail wagging the dog.
+  const meta: Record<string, unknown> = { sector: sector ?? null, objects: 0 };
+  return timedSync("getSchema", meta, () => {
+    const out = resolveSchema(sector);
+    meta.objects = Object.keys(out).length;
+    return out;
+  });
+}
+
+function resolveSchema(sector?: string): Record<string, SectorSchema> {
   if (!sector) return REGISTRY;
   if (REGISTRY[sector]) return { [sector]: REGISTRY[sector] };
 

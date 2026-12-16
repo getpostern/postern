@@ -14,8 +14,8 @@ Three artefacts leave this repository, and they carry different third-party payl
 | artefact | third-party content |
 |---|---|
 | the git repository | the six `.woff2` font binaries (committed); no vendored npm code — only `package-lock.json` references |
-| the Docker image | the fonts, the **135**-package production npm tree, and the built Console bundle |
-| `apps/web/dist` (the Console bundle) | the fonts, plus **10** MIT packages compiled into the JS |
+| the Docker image | the fonts, the **134**-package production npm tree, and the built Console bundle |
+| `apps/web/dist` (the Console bundle) | the fonts, plus **6** MIT packages compiled into the JS |
 
 Build-time tooling (TypeScript, Vite, ESLint, Vitest and their trees) is **not** redistributed: the
 runner stage installs with `npm ci --omit=dev`, so none of it exists in the image. It is surveyed
@@ -51,15 +51,15 @@ licence field — which is precisely why the standalone texts are required.
 
 ## npm packages
 
-Every dependency was surveyed from the installed trees on 2026-07-28. Reproduce with:
+Every dependency was surveyed from the installed trees on 2026-12-15. Reproduce with:
 
 ```
-npm ls --omit=dev --all --parseable      # the 135 packages that ship in the image
+npm ls --omit=dev --all --parseable      # the 134 packages that ship in the image
 ```
 
 then read the `license` field of each resolved `package.json`.
 
-### Production tree — ships in the Docker image (135 packages)
+### Production tree — ships in the Docker image (134 packages)
 
 | licence | count |
 |---|---|
@@ -68,21 +68,24 @@ then read the `license` field of each resolved `package.json`.
 | BSD-3-Clause | 2 (`fast-uri`, `qs`) |
 | BSD-2-Clause | 1 (`json-schema-typed`) |
 | MPL-2.0 | 1 (`ical.js`) |
-| MIT-0 | 1 (`nodemailer`) |
 | BlueOak-1.0.0 | 1 (`sax`) |
 | MIT OR EUPL-1.1+ | 1 (`@zone-eu/mailsplit`, taken under MIT) |
 
-### Console bundle — compiled into `apps/web/dist` (10 packages, all MIT)
+### Console bundle — compiled into `apps/web/dist` (6 packages, all MIT)
 
-`react`, `react-dom`, `scheduler`, `react-router`, `react-router-dom`, `@remix-run/router`,
-`@tanstack/react-query`, `@tanstack/query-core`, `loose-envify`, `js-tokens`.
+`react`, `react-dom`, `scheduler`, `react-router`, `@tanstack/react-query`, `@tanstack/query-core`.
+
+Read from the source maps of a production build (`npx vite build --sourcemap`). The other packages the
+Console installs leave no code in the bundle: `react-router-dom` only re-exports `react-router`.
 
 ### Development tree — resolved from the lockfile, not redistributed
 
-Across all 405 distinct packages in both lockfiles the additional licences seen are Apache-2.0 (18),
-BSD-2-Clause (9), BSD-3-Clause (5), BlueOak-1.0.0 (3), MIT-0 (3), Python-2.0 (1, `argparse`),
-CC0-1.0 (1, `mdn-data`) and CC-BY-4.0 (1, `caniuse-lite`). Every one is a permissive licence
-compatible with distributing this Apache-2.0 work; none is copyleft over Postern's own source.
+The two lockfiles hold 501 distinct packages, counted as name and version, including the builds of the
+tooling for other operating systems. Besides MIT and ISC, the licences seen are Apache-2.0 (19),
+MPL-2.0 (13), BSD-2-Clause (9), BSD-3-Clause (5), BlueOak-1.0.0 (4), MIT-0 (2), Python-2.0 (1,
+`argparse`), CC0-1.0 (1, `mdn-data`), CC-BY-4.0 (1, `caniuse-lite`) and MIT OR EUPL-1.1+ (1). None is
+copyleft over Postern's own source. Twelve of the MPL-2.0 entries are `lightningcss` and its builds,
+which the test runner brings in. They never ship. The thirteenth is `ical.js`, described next.
 
 ### The two with obligations worth naming
 

@@ -6,6 +6,7 @@
 // -> 404, wrong method -> 405, anything unexpected -> 500 with NO internal detail leaked.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { gzipSync } from "node:zlib";
 import { ZodError } from "zod";
 import { AccessDenied } from "../auth/index.js";
 import { QueryValidationError } from "../core/query.js";
@@ -161,9 +162,133 @@ export function readJson(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES
   });
 }
 
-/** Write a JSON response with the given status. */
+/**
+ * Below this many bytes a response is never compressed.
+ *
+ * A sub-kilobyte body fits in the first congestion window whether or not it is deflated, so gzip
+ * cannot save it a round trip — it only spends CPU on both ends. What is worth compressing on this
+ * edge is the other end of the distribution: the bearer-gated read mirror's row pages and the
+ * Console's list endpoints, which run to tens or hundreds of KB and deflate ~20x.
+ *
+ * This is a CPU/benefit threshold and nothing else. It is NOT a security boundary, and the
+ * compression-oracle argument in `sendJson` deliberately does not rest on it: `POST /api/agents`
+ * returns the minted key alongside the caller's own `agentId` and `sectors`, neither of which is
+ * length-capped (admin.ts — `z.string().min(1)`, no `.max()`; the body cap is 1 MB), so a caller can
+ * push a secret-bearing response over this line whenever it likes. Verified by driving the real
+ * handler: ~1000 characters of `agentId` is enough.
+ */
+export const COMPRESS_MIN_BYTES = 1024;
+
+/**
+ * Does this request ADVERTISE gzip?
+ *
+ * RFC 9110 §12.5.3: a comma-separated list of content codings, each with an optional q-value, where
+ * `gzip;q=0` means explicitly unacceptable. Only an explicit `gzip` (or the legacy `x-gzip`) token
+ * with a non-zero q counts.
+ *
+ * A bare `*` is NOT honoured, and that is a STANDING rule for the API edge — not a launch-week
+ * fence to be relaxed once the release calms down. Real clients name gzip: every browser, curl,
+ * undici and every HTTP library in wide use send the token explicitly, so honouring `*` buys no
+ * client anything and only widens the set of callers who get encoded bytes they never asked for.
+ * `*` is a wildcard, not an ask, and refuse-don't-guess is this file's rule (it is the same rule
+ * that makes `gzip;q=0` a refusal below).
+ *
+ * The request is read off `res.req`, which Node sets on every ServerResponse its HTTP server
+ * creates. A hand-built response double (the unit tests have several) has no `req`, and then this
+ * answers false — identity, i.e. it fails toward today's behaviour rather than away from it.
+ *
+ * HEAD is excluded: Node suppresses the body of a HEAD response, so a Content-Length computed from
+ * compressed bytes would describe bytes that never leave. No HEAD route is registered today (a HEAD
+ * lands on the 404/405 path), so this is a fence, not a fix.
+ *
+ * THE TWIN, and why it is not drift: `src/rest/static.ts` carries a second Accept-Encoding parser
+ * for the Console's static assets, and it deliberately takes the OPPOSITE line on that one case — it
+ * HONOURS a bare `*`, because its client is a browser fetching a bundle and a browser's `*` is a
+ * genuine offer it will honour. This one serves API callers and holds the stricter line above. Two
+ * postures, one per audience, on purpose. Change either without the other only knowingly.
+ */
+function acceptsGzip(res: ServerResponse): boolean {
+  const req = (res as { req?: IncomingMessage }).req;
+  if (!req) return false;
+  if ((req.method ?? "").toUpperCase() === "HEAD") return false;
+  const raw = req.headers["accept-encoding"];
+  const header = Array.isArray(raw) ? raw.join(",") : raw;
+  if (!header) return false;
+  for (const part of header.split(",")) {
+    const [codingRaw, ...params] = part.split(";");
+    const coding = codingRaw.trim().toLowerCase();
+    if (coding !== "gzip" && coding !== "x-gzip") continue;
+    // Optional whitespace is legal around the `=` of a parameter (`gzip ; q = 0`), so squeeze it out
+    // before matching. Matching on the raw text instead would miss that spelling of a REFUSAL and
+    // fail OPEN — the one direction this function is not allowed to fail in.
+    const q = params.map((p) => p.replace(/\s+/g, "").toLowerCase()).find((p) => p.startsWith("q="));
+    if (q === undefined) return true;
+    const qv = Number(q.slice(2));
+    // q=0 (or an unparseable q) means the client does not want gzip. Refuse rather than guess.
+    return Number.isFinite(qv) && qv > 0;
+  }
+  return false;
+}
+
+/**
+ * Write a JSON response with the given status, gzipped when — and only when — the client asked for
+ * it and the body is big enough to be worth it.
+ *
+ * This is the single choke point for the REST edge: the loopback Console, the admin/OAuth routes and
+ * the bearer-gated read mirror all reach the wire through here, and the mirror is the one that pays
+ * a WAN hop. A client that does not advertise gzip gets byte-identical output to before this
+ * existed — same status, same single `content-type` header, same payload, no `Vary`. `Vary` rides
+ * only on the response that actually varies; a cache holding an identity copy may hand it to
+ * anybody, so the unsafe direction (a compressed body reaching a client that cannot read it) is the
+ * one that needs the header, and it has it.
+ *
+ * Compression is SYNCHRONOUS on purpose. sendJson's contract is that the response is fully written
+ * by the time it returns — `handle()` in index.ts leans on exactly that when it decides between
+ * `sendJson(error)` and a bare `res.end()` after a throw — and deferring the write into a zlib
+ * callback would open a window in which a late throw double-writes the response. Deflating a 230 KB
+ * page measures ~0.8 ms of CPU here, against a WAN transfer of roughly 20x the bytes it removes.
+ *
+ * No compression-size oracle (BREACH/CRIME) is reachable here — but NOT for the reason one would
+ * reach for first. `POST /api/agents` really does return a freshly minted key in the same body as
+ * the caller's own unbounded `agentId`/`sectors`, so "no response mixes a secret with attacker-chosen
+ * content" is FALSE on this edge, and the size threshold is not a fence (see COMPRESS_MIN_BYTES).
+ * Three independent properties close it instead, each verified against the code:
+ *  (a) Every secret-bearing response mints a FRESH secret for that request (admin.ts calls
+ *      mintAgentKey() on each POST, for both the agent key and the ingest secret). BREACH works by
+ *      iterating guesses against ONE stable secret and watching the length move; against a value
+ *      that is re-randomised every response there is nothing to converge on.
+ *  (b) There is no CORS anywhere in src/ — no route emits an Access-Control-Allow-* header. A
+ *      cross-origin page can therefore neither read one of these bodies nor size an opaque one.
+ *  (c) These routes sit behind the loopback Host allowlist, which is the ONLY authz they have. Any
+ *      caller able to issue the probes can equally well issue one plain request and read the key out
+ *      of the response. There is no authentication for a size oracle to bypass.
+ *
+ * MAINTENANCE: (b) and (c) are properties of today's topology, not of this function. If CORS is ever
+ * added, or the REST edge is ever exposed beyond loopback, this argument must be re-derived BEFORE
+ * compression is allowed to survive the change — length-capping the echoed fields or excluding
+ * secret-bearing responses from the compressed path would then become load-bearing.
+ */
 export function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
+  // Order matters: the header check is O(header) and the length check is a full UTF-8 scan of the
+  // payload. Asking "did this client even opt in?" FIRST means a client that never advertised gzip —
+  // the one the no-behaviour-change rule exists to protect — pays nothing at all for this branch.
+  if (
+    acceptsGzip(res) &&
+    typeof payload === "string" &&
+    Buffer.byteLength(payload) >= COMPRESS_MIN_BYTES
+  ) {
+    const deflated = gzipSync(payload);
+    res.writeHead(status, {
+      "content-type": "application/json",
+      "content-encoding": "gzip",
+      // Explicit, and measured from the bytes actually written — never the uncompressed length.
+      "content-length": String(deflated.length),
+      vary: "Accept-Encoding",
+    });
+    res.end(deflated);
+    return;
+  }
   res.writeHead(status, { "content-type": "application/json" });
   res.end(payload);
 }

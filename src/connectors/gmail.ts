@@ -5,6 +5,13 @@
 // QRESYNC `VANISHED` UIDs become ADR-0004 tombstones; a later live sighting resurrects. Read-only:
 // actions:[] and execute() throws.
 //
+// WARM BODY DRILL (perf `live-2`): sync() still opens ONE short-lived connection per run and logs
+// out in `finally` — unchanged. fetchRecordLive rides the shared warm pool (imap-warm.ts), which
+// holds ONE authenticated session per connection for a bounded idle window and memoizes the
+// discovered Sent path, so a burst of body reads pays the TCP+TLS+LOGIN once instead of every time.
+// The pool owns the session's lifetime rules (one per credential, idle close, teardown the moment
+// the credential stops being consented); the drill's observable contract is untouched.
+//
 // RECENCY WINDOW (ADR 0017, day-15 fast-follow): when ctx.windowDays is set (runner: mail-sector
 // default 180), the full-resync branch bounds the backfill with a server-side `UID SEARCH SINCE
 // (windowStart − 1d)` and fetches EXACTLY the returned UID set (range-compacted, ≤1000 UIDs per
@@ -45,6 +52,12 @@ import type {
   SearchObject,
 } from "imapflow";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import {
+  credentialFingerprint,
+  warmImap,
+  type PathMemo,
+  type WarmImapPool,
+} from "./imap-warm.js";
 import type {
   Connector,
   RawRecord,
@@ -63,6 +76,12 @@ const IMAP_PORT = 993;
 // (Gmail localizes "[Gmail]/Sent Mail" — never hardcode it).
 const SPECIAL_USE_INBOX = "\\Inbox";
 const SPECIAL_USE_SENT = "\\Sent";
+
+// The warm session's memo key for the DISCOVERED Sent path. The value is a folder name, never a
+// credential; it is per connection (a mailbox's Sent path means nothing for another mailbox) and a
+// miss always falls back to rediscovery, so a renamed/re-localized folder self-heals on the next
+// drill instead of breaking Sent reads permanently.
+const SENT_PATH_MEMO = "sent-path";
 
 // Neutral REGISTRY `folder` enum — the connector tags each record with its enum; normalize() maps it
 // through this whitelist (Object.hasOwn lookup) so a stray key resolves to null, never a SQL surprise.
@@ -148,6 +167,16 @@ export interface MailboxOpenQresyncOptions {
 export interface ImapClient {
   connect(): Promise<void>;
   logout(): Promise<void>;
+  /**
+   * Hard socket destroy (ImapFlow has it). The warm pool's process-exit path uses it: `logout()` is
+   * a round trip that cannot complete inside an 'exit' handler. Optional — nothing else needs it.
+   */
+  close?(): void;
+  /**
+   * ImapFlow's own liveness flag: false once the socket is gone. The warm pool reads it so a client
+   * the library has already given up on is evicted rather than handed to the next drill. Optional.
+   */
+  usable?: boolean;
   list(): Promise<ListResponse[]>;
   mailboxOpen(path: string, options?: MailboxOpenQresyncOptions): Promise<MailboxObject>;
   /**
@@ -367,6 +396,82 @@ async function safeLogout(client: ImapClient): Promise<void> {
   }
 }
 
+/** What `openDrillMailbox` resolved: whether a mailbox is open, which path, and via the memo or not. */
+interface OpenedMailbox {
+  ok: boolean;
+  path: string | null;
+  /** True when the path came from the memo rather than a fresh SPECIAL-USE discovery. */
+  fromMemo: boolean;
+}
+
+/**
+ * Open the drill's mailbox (per drill — SELECT is how UIDVALIDITY is re-checked, and skipping it is
+ * how a stale UID would be served against a new generation). INBOX is the well-known root. Sent is
+ * DISCOVERED via the RFC-6154 SPECIAL-USE flag — Gmail localizes "[Gmail]/Sent Mail", so it is never
+ * hardcoded — but the discovered path is memoized per connection, so only the FIRST Sent drill pays
+ * the LIST round trip. A memoized path that no longer OPENS (renamed away, or a dead session) is
+ * forgotten and rediscovered; when it was the session that died, the LIST throws too and the warm
+ * pool degrades the whole drill to a fresh dial.
+ *
+ * `ok: false` means no Sent folder could be resolved at all — the drill then reports the record gone
+ * (ADR 0004), exactly as before.
+ */
+async function openDrillMailbox(
+  client: ImapClient,
+  folderEnum: string,
+  memo: PathMemo,
+): Promise<OpenedMailbox> {
+  if (folderEnum === "inbox") {
+    await client.mailboxOpen("INBOX", { readOnly: true });
+    return { ok: true, path: "INBOX", fromMemo: false };
+  }
+  const memoized = memo.get(SENT_PATH_MEMO);
+  if (memoized != null) {
+    try {
+      await client.mailboxOpen(memoized, { readOnly: true });
+      return { ok: true, path: memoized, fromMemo: true };
+    } catch {
+      memo.clear(SENT_PATH_MEMO); // stale memo — fall through to rediscovery
+    }
+  }
+  const boxes = await client.list();
+  const sent = boxes.find((b) => b.specialUse === SPECIAL_USE_SENT);
+  if (!sent) return { ok: false, path: null, fromMemo: false }; // unresolvable → truthfully "gone"
+  memo.set(SENT_PATH_MEMO, sent.path);
+  await client.mailboxOpen(sent.path, { readOnly: true });
+  return { ok: true, path: sent.path, fromMemo: false };
+}
+
+/**
+ * Fetch the body, and do not believe a miss that the MEMO could have caused.
+ *
+ * A remembered Sent path that no longer opens is self-healing (the open throws, the memo is
+ * dropped). The dangerous case is the one that does NOT throw: a folder renamed OVER the remembered
+ * path. The open succeeds, the wrong mailbox is selected, the UID is absent, and the drill reports a
+ * live message as gone — permanently, because nothing ever invalidates a memo that still opens. So
+ * when a miss comes from a memoized path, drop the memo, rediscover, and ask once more; only a miss
+ * in the genuinely rediscovered folder is a truthful "gone". The extra LIST is paid only on a Sent
+ * miss, never on the hit path.
+ */
+async function fetchBodyByUid(
+  client: ImapClient,
+  folderEnum: string,
+  uid: number,
+  memo: PathMemo,
+): Promise<FetchMessageObject | null> {
+  const opened = await openDrillMailbox(client, folderEnum, memo);
+  if (!opened.ok) return null;
+  const msg = await client.fetchOne(String(uid), BODY_QUERY, { uid: true });
+  if (msg) return msg;
+  if (!opened.fromMemo) return null; // a fresh discovery already saw the real folder — truly gone
+
+  memo.clear(SENT_PATH_MEMO);
+  const rediscovered = await openDrillMailbox(client, folderEnum, memo);
+  if (!rediscovered.ok || rediscovered.path === opened.path) return null; // same folder, same answer
+  const retried = await client.fetchOne(String(uid), BODY_QUERY, { uid: true });
+  return retried ? retried : null;
+}
+
 // ── Connector ────────────────────────────────────────────────────────────────────────
 
 /**
@@ -413,10 +518,17 @@ export class GmailConnector implements Connector<MailMessageRow> {
   readonly actions: ActionSpec[] = [];
 
   private readonly makeClient: ImapClientFactory;
+  private readonly warm: WarmImapPool;
 
-  /** `makeClient` is injectable for tests; production uses the real imapflow client. */
-  constructor(makeClient: ImapClientFactory = defaultClientFactory) {
+  /**
+   * `makeClient` is injectable for tests; production uses the real imapflow client. `warm` is the
+   * held-session pool the BODY DRILL rides (sync() never reuses a session — it is a long, bounded
+   * run of its own); production shares the one process-wide pool, tests pass their own so no suite
+   * inherits another's held session and no unit test reaches the DB-backed consent probe.
+   */
+  constructor(makeClient: ImapClientFactory = defaultClientFactory, warm: WarmImapPool = warmImap) {
     this.makeClient = makeClient;
+    this.warm = warm;
   }
 
   /**
@@ -630,10 +742,13 @@ export class GmailConnector implements Connector<MailMessageRow> {
         // search bound, so a date-skewed boundary row can never be falsely tombstoned (~2-day blind
         // band at the window edge — accepted; it slides past any given message). This also cleans
         // stale-generation rows after a UIDVALIDITY reset (old-generation soids fail the census).
-        // Runs before the final `pending` yield: every earlier record is already upserted with
-        // ingested_at ≥ runStartedAt (inside the fence), and a live `pending` — always the product
-        // of a censused fetch when the sweep runs — is in censusSoids, so it can never be swept
-        // (a pending VANISHED tombstone is a deletion either way).
+        // Runs before the final `pending` yield, and reconcileObjectSnapshot FLUSHES the runner's
+        // open write buffer for this connection before it sweeps (perf-ingest-batching), so every
+        // earlier record of this run is on disk with ingested_at ≥ runStartedAt — inside the fence.
+        // (Until that flush existed, buffering made this paragraph false: a yielded record could
+        // still be in memory, leaving the previous run's row exposed to the sweep.) A live `pending`
+        // — always the product of a censused fetch when the sweep runs — is in censusSoids too, so
+        // it can never be swept (a pending VANISHED tombstone is a deletion either way).
         // resurrectPresent (BLOCK fold #2): a census sighting is a LIVE sighting — a tombstoned
         // in-window row the census still contains gets deleted_at cleared BEFORE the tombstone
         // pass (ADR 0004; self-healing for UNCHANGED messages a past false sweep tombstoned).
@@ -712,11 +827,20 @@ export class GmailConnector implements Connector<MailMessageRow> {
   }
 
   /**
-   * The fetch_live {id} drill: parse "<folder>:<uid>", open a fresh short-lived client (ctx.username
-   * + ctx.secret — hence the context.ts username enabler), FETCH the full RFC822 source by UID, and
-   * return it as the raw payload. Stores NOTHING (footprint-limited; ADR 0001). A UID miss — including
-   * a changed UIDVALIDITY since the cache write — returns null (truthful "gone"; ADR 0004).
-   * logout() in finally.
+   * The fetch_live {id} drill: parse "<folder>:<uid>", get a client (ctx.username + ctx.secret —
+   * hence the context.ts username enabler), open the folder, FETCH the full RFC822 source by UID,
+   * and return it as the raw payload. Stores NOTHING (footprint-limited; ADR 0001). A UID miss —
+   * including a changed UIDVALIDITY since the cache write — returns null (truthful "gone"; ADR 0004).
+   *
+   * WARM SESSION (perf `live-2`): mail bodies are never cached, so every "read this email" lands
+   * here and used to pay a fresh TCP+TLS+LOGIN — several hundred ms against imap.gmail.com, dwarfing
+   * the FETCH. The client now comes from a pool that holds ONE authenticated session per connection
+   * for a bounded idle window, so the second and third drill of a burst skip the dial. The observable
+   * contract is unchanged: same bodies, same null on a UID/UIDVALIDITY miss, same secret-free errors,
+   * and the FIRST drill runs exactly the sequence it always did. A held session that has gone stale
+   * degrades to a fresh dial inside the pool — it can never surface as an error the old code would
+   * not have produced. Its lifetime rules (one per credential, bounded idle, closed the moment the
+   * credential stops being consented) live in imap-warm.ts.
    */
   async fetchRecordLive(ctx: SyncContext, sourceObjectId: string): Promise<unknown> {
     const username = ctx.username;
@@ -730,37 +854,44 @@ export class GmailConnector implements Connector<MailMessageRow> {
     if (!Number.isInteger(uid) || uid <= 0) throw new Error("gmail: malformed record id");
     if (!Object.hasOwn(FOLDER_ENUM, folderEnum)) throw new Error("gmail: unknown folder");
 
-    const client = this.makeClient(buildClientOptions(username, pass));
     try {
-      await client.connect();
-      let path: string | null;
-      if (folderEnum === "inbox") {
-        path = "INBOX";
-      } else {
-        // Re-discover the localized Sent path (never hardcoded).
-        const boxes = await client.list();
-        const sent = boxes.find((b) => b.specialUse === SPECIAL_USE_SENT);
-        path = sent ? sent.path : null;
-      }
-      if (!path) return null; // can't resolve the folder → truthfully "gone"
-
-      await client.mailboxOpen(path, { readOnly: true });
-      const msg = await client.fetchOne(String(uid), BODY_QUERY, { uid: true });
-      if (!msg) return null; // UID miss (incl. UIDVALIDITY changed) → source says gone (ADR 0004)
-      return {
-        uid: msg.uid,
-        source: msg.source ? msg.source.toString("utf8") : null,
-        envelope: msg.envelope ?? null,
-        bodyStructure: msg.bodyStructure ?? null,
-      };
+      return await this.warm.use<ImapClient, unknown>({
+        key: `gmail:${ctx.connectionId}`,
+        userId: ctx.userId,
+        connectionId: ctx.connectionId,
+        secretRef: ctx.secretRef,
+        // The pool compares credential material without ever holding it: a re-pasted app password
+        // changes the digest, so the session it authenticated is closed rather than reused.
+        fingerprint: credentialFingerprint(username, pass),
+        dial: async () => {
+          const client = this.makeClient(buildClientOptions(username, pass));
+          try {
+            await client.connect();
+          } catch (err) {
+            // The pre-warm code logged out in `finally`, so a half-open client from a failed
+            // connect was always torn down here. Keep that exactly — then rethrow untouched.
+            await safeLogout(client);
+            throw err;
+          }
+          return client;
+        },
+        run: async (client, memo) => {
+          const msg = await fetchBodyByUid(client, folderEnum, uid, memo);
+          if (!msg) return null; // UID miss (incl. UIDVALIDITY changed) → source says gone (ADR 0004)
+          return {
+            uid: msg.uid,
+            source: msg.source ? msg.source.toString("utf8") : null,
+            envelope: msg.envelope ?? null,
+            bodyStructure: msg.bodyStructure ?? null,
+          };
+        },
+      });
     } catch (err) {
       // Same auth-refusal naming as sync(): a dead app password on the live body drill should say
       // so, not hide behind the generic fetch failure.
       if (isImapAuthRefusal(err)) throw new Error(AUTH_REFUSED_MESSAGE);
       if (err instanceof Error && err.message.startsWith("gmail:")) throw err;
       throw new Error("gmail: live record fetch failed");
-    } finally {
-      await safeLogout(client);
     }
   }
 

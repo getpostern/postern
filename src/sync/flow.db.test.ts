@@ -3,6 +3,11 @@
 // 3 rows, advances connectors.cursor to the last record's cursor, stamps last_synced_at, and is
 // idempotent (a second run with the same source_object_ids keeps exactly 3 rows). A second suite
 // proves the tombstone path (ADR 0004): stamp, no-op re-delivery, no ghost rows, resurrection.
+//
+// The last suite is the perf-ingest-batching witness: it COUNTS the statements a 500-record page
+// costs (the audit's own witness for finding sync-1), and injects a failure mid-page to prove where
+// durability now ends — everything up to the last flush is on disk, nothing past it is, the cursor
+// never leads the rows, and a re-run converges with no loss and no duplicate.
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { Connector, RawRecord, SyncContext, SyncPolicy } from "../connectors/types.js";
@@ -530,5 +535,431 @@ describe.skipIf(!HAS_DB)("sync error classification against real rows (#99)", ()
     expect(row.status).toBe("syncing");
     expect(row.last_error).toContain("//***@"); // userinfo masked, exactly like the error path
     expect(row.last_error).not.toContain("sup3rsecret");
+  });
+});
+
+// ── perf-ingest-batching (finding sync-1) — the statement-count witness and the durability
+// falsifier. Real rows, real statements: the counter wraps the shared pool, so what it counts is
+// what Postgres was actually asked to do. Health sector on purpose — finance would add
+// reconcileFinance's own statements to every count and blur the witness.
+describe.skipIf(!HAS_DB)("ingest batching: statement count + durability boundary", () => {
+  const seededCreds: string[] = [];
+
+  /**
+   * A committed-through health connector shaped like the real one (Microsoft): it streams pages and
+   * puts the resumable checkpoint on the LAST record of each page. `plan` decides what one sync
+   * yields, re-read per call so a test can change it between runs.
+   */
+  interface Plan {
+    /** Total records in the source stream (ids/cursors are 1-based, zero-padded, so they sort). */
+    total: number;
+    /** Records per source page; the cursor rides the page's last record. 0 = no cursor at all. */
+    pageSize?: number;
+    /** Throw a plain (terminal) Error after yielding this many records. 0 = never. */
+    throwAfter?: number;
+    /** Honor ctx.cursor: resume AFTER the record that cursor names (delta semantics). */
+    resume?: boolean;
+    committedThrough?: boolean;
+  }
+
+  const pad = (i: number) => String(i).padStart(4, "0");
+
+  function healthConnector(provider: string, plan: () => Plan): Connector {
+    return {
+      provider,
+      sector: "health",
+      objectType: "health_sample",
+      policy: plan().committedThrough === false ? POLL : { ...POLL, cursorCommittedThrough: true },
+      actions: [],
+      async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
+        const p = plan();
+        const pageSize = p.pageSize ?? 100;
+        // Resume exactly where the persisted checkpoint says the source was committed through.
+        const from = p.resume && ctx.cursor ? Number(String(ctx.cursor).replace("cur-", "")) : 0;
+        let emitted = 0;
+        for (let i = from + 1; i <= p.total; i++) {
+          if (p.throwAfter && emitted >= p.throwAfter) {
+            throw new Error("fake_health: the source died mid-page");
+          }
+          const endOfPage = pageSize > 0 && (i % pageSize === 0 || i === p.total);
+          yield {
+            externalId: `hs-${pad(i)}`,
+            raw: { bpm: i },
+            ...(endOfPage ? { cursor: `cur-${pad(i)}` } : {}),
+          };
+          emitted++;
+        }
+      },
+      normalize(raw: RawRecord): Record<string, unknown> {
+        const r = raw.raw as { bpm: number };
+        return {
+          source_object_id: raw.externalId,
+          metric_type: "heart_rate",
+          value: r.bpm,
+          unit: "count/min",
+          window_start: new Date("2026-08-14T00:00:00Z"),
+        };
+      },
+      strongKeys: () => ({}),
+      execute: async () => ({ ok: true }),
+    };
+  }
+
+  async function seedConn(provider: string): Promise<string> {
+    const { pool } = await import("../db.js");
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody)
+       values ($1, $2, 'static_token') returning id`,
+      [SEED_USER, provider],
+    );
+    seededCreds.push(cred.rows[0].id as string);
+    const conn = await pool.query(
+      `insert into connectors (user_id, credential_id, sector, provider, status)
+       values ($1, $2, 'health', $3, 'active') returning id`,
+      [SEED_USER, cred.rows[0].id, provider],
+    );
+    return conn.rows[0].id as string;
+  }
+
+  afterAll(async () => {
+    const { pool } = await import("../db.js");
+    await pool.query(`delete from provider_credentials where id = any($1)`, [seededCreds]);
+  });
+
+  /** Run `fn` with the shared pool counting every statement it is asked to execute. */
+  async function countingStatements<T>(fn: () => Promise<T>): Promise<{ out: T; sql: string[] }> {
+    const { pool } = await import("../db.js");
+    const sql: string[] = [];
+    const target = pool as unknown as { query: (...a: unknown[]) => unknown };
+    const original = target.query.bind(pool);
+    target.query = (...args: unknown[]) => {
+      sql.push(typeof args[0] === "string" ? args[0] : String((args[0] as { text?: string })?.text ?? ""));
+      return original(...args);
+    };
+    try {
+      return { out: await fn(), sql };
+    } finally {
+      target.query = original;
+    }
+  }
+
+  const liveRows = async (connectionId: string) => {
+    const { pool } = await import("../db.js");
+    const r = await pool.query(
+      `select source_object_id from health_samples
+        where connection_id = $1 and deleted_at is null order by source_object_id`,
+      [connectionId],
+    );
+    return (r.rows as { source_object_id: string }[]).map((x) => x.source_object_id);
+  };
+
+  const cursorOf = async (connectionId: string) => {
+    const { pool } = await import("../db.js");
+    const r = await pool.query(`select cursor from connectors where id = $1`, [connectionId]);
+    return r.rows[0].cursor as string | null;
+  };
+
+  it("a 500-record page costs statements-per-BATCH, not statements-per-RECORD", async () => {
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const { DEFAULT_INGEST_BATCH_ROWS } = await import("./runner.js"); // not on the barrel by design
+    const provider = "fake_health_batch_count";
+    // ONE 500-record page: the checkpoint rides its last record, exactly as a Graph page does.
+    registerConnector(healthConnector(provider, () => ({ total: 500, pageSize: 500 })));
+    const connectionId = await seedConn(provider);
+
+    const { out: res, sql } = await countingStatements(() => syncConnection(connectionId));
+    expect(res.ok).toBe(true);
+    expect(res.upserted).toBe(500);
+
+    const inserts = sql.filter((s) => s.includes('insert into "health_samples"'));
+    const checkpoints = sql.filter((s) => s.includes("update connectors set cursor = $2 where id = $1"));
+
+    // BEFORE this unit: 500 inserts (500 round trips, 500 implicit transactions, 500 WAL flushes)
+    // plus the page's checkpoint. Now: one statement per batch, plus the same one checkpoint.
+    expect(inserts).toHaveLength(Math.ceil(500 / DEFAULT_INGEST_BATCH_ROWS));
+    expect(checkpoints).toHaveLength(1);
+    expect(inserts.length + checkpoints.length).toBeLessThan(500); // the claim, not an estimate
+
+    // Every insert really is multi-row — a batch of ONE repeated 500 times would pass a naive count.
+    const tuples = inserts.reduce((n, s) => n + (s.match(/\(\$\d+(?:, \$\d+)*\)/g) ?? []).length, 0);
+    expect(tuples).toBe(500);
+
+    // …and the data is exactly what the per-record loop produced.
+    expect(await liveRows(connectionId)).toHaveLength(500);
+    expect(await cursorOf(connectionId)).toBe("cur-0500");
+    // eslint-disable-next-line no-console
+    console.log(
+      `[perf-ingest-batching] one 500-record page: ${inserts.length} insert + ${checkpoints.length} cursor statements (was 500 + 1)`,
+    );
+  });
+
+  it("the REAL delta shape — 500 records in pages of 50 — costs one insert + one checkpoint per page", async () => {
+    // Microsoft is the only cursorCommittedThrough connector and pages at odata.maxpagesize=50, so
+    // this is the shape the win is actually measured on. The checkpoint is NOT deferred to a batch
+    // boundary: it stays exactly where the connector put it, so ADR 0016's resume granularity is
+    // byte-identical to before — only the round trips are gone.
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const provider = "fake_health_batch_pages";
+    registerConnector(healthConnector(provider, () => ({ total: 500, pageSize: 50 })));
+    const connectionId = await seedConn(provider);
+
+    const { out: res, sql } = await countingStatements(() => syncConnection(connectionId));
+    expect(res.ok).toBe(true);
+
+    const inserts = sql.filter((s) => s.includes('insert into "health_samples"'));
+    const checkpoints = sql.filter((s) => s.includes("update connectors set cursor = $2 where id = $1"));
+    expect(inserts).toHaveLength(10); // one per page, 50 rows each — was 500
+    expect(checkpoints).toHaveLength(10); // unchanged: one per page, as the connector asked
+    for (const s of inserts) expect((s.match(/\(\$\d+(?:, \$\d+)*\)/g) ?? []).length).toBe(50);
+    expect(await liveRows(connectionId)).toHaveLength(500);
+    // eslint-disable-next-line no-console
+    console.log(
+      `[perf-ingest-batching] 500 records in 50-record pages: ${inserts.length} insert + ${checkpoints.length} cursor statements (was 500 + 10)`,
+    );
+  });
+
+  it("a failure mid-page: everything up to the LAST FLUSH is durable, nothing past it is, the cursor never leads the rows — and a re-run converges", async () => {
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const provider = "fake_health_batch_fail";
+    let plan: Plan = { total: 500, pageSize: 100, throwAfter: 250, resume: true };
+    registerConnector(healthConnector(provider, () => plan));
+    const connectionId = await seedConn(provider);
+
+    // Pages of 100 with batchRows 300: the ONLY thing that can flush here is a checkpoint, so a
+    // checkpoint persisted for rows that were never written shows up as the loss it is (verified by
+    // mutation: writing the cursor at buffer time leaves the cursor at cur-0200 with ZERO rows).
+    // It does NOT falsify the ORDERING inside one flush — the rows-before-cursor statement order is
+    // pinned by the unit test "checkpoint still lands per cursor-bearing record" in runner.test.ts,
+    // which asserts the insert precedes the cursor UPDATE in the issued-statement list.
+    // Records 201-250 are buffered (no page boundary reached) when the source dies mid-page.
+    const failed = await syncConnection(connectionId, { attempts: 1, batchRows: 300 });
+    expect(failed.ok).toBe(false);
+
+    const afterFailure = await liveRows(connectionId);
+    expect(afterFailure).toHaveLength(200); // the two checkpointed pages, and only those
+    expect(afterFailure[0]).toBe("hs-0001");
+    expect(afterFailure[199]).toBe("hs-0200");
+    // Nothing from the buffered-but-unflushed batch reached the table…
+    expect(afterFailure.some((id) => id > "hs-0200")).toBe(false);
+    // …and the checkpoint names a row that IS durable, with nothing past it. (A cursor ahead of the
+    // rows is silent data loss: the next run resumes past records that were never written.)
+    const cursor = await cursorOf(connectionId);
+    expect(cursor).toBe("cur-0200");
+    expect(afterFailure).toContain(`hs-${String(cursor).replace("cur-", "")}`);
+    expect(afterFailure).toHaveLength(Number(String(cursor).replace("cur-", "")));
+
+    // The re-run resumes from that checkpoint and finishes the page.
+    plan = { total: 500, pageSize: 100, resume: true };
+    const ok = await syncConnection(connectionId, { attempts: 1, batchRows: 300 });
+    expect(ok.ok).toBe(true);
+    expect(ok.upserted).toBe(300); // 201..500 — no re-work, and nothing skipped
+
+    const converged = await liveRows(connectionId);
+    expect(converged).toHaveLength(500); // no loss …
+    expect(new Set(converged).size).toBe(500); // … and no duplicate
+    expect(converged[200]).toBe("hs-0201"); // the records the failed run buffered are all present
+    expect(await cursorOf(connectionId)).toBe("cur-0500");
+  });
+
+  it("re-running a page that already landed is a no-op on the rows (the idempotence batching relies on)", async () => {
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const provider = "fake_health_batch_idem";
+    registerConnector(healthConnector(provider, () => ({ total: 250 })));
+    const connectionId = await seedConn(provider);
+
+    await syncConnection(connectionId, { attempts: 1, batchRows: 100 });
+    const first = await liveRows(connectionId);
+    expect(first).toHaveLength(250);
+
+    const { pool } = await import("../db.js");
+    const before = await pool.query(
+      `select value from health_samples where connection_id = $1 and source_object_id = 'hs-0007'`,
+      [connectionId],
+    );
+    const again = await syncConnection(connectionId, { attempts: 1, batchRows: 100 });
+    expect(again.ok).toBe(true);
+    expect(await liveRows(connectionId)).toHaveLength(250); // replay of a flushed batch changes nothing
+    const after = await pool.query(
+      `select value from health_samples where connection_id = $1 and source_object_id = 'hs-0007'`,
+      [connectionId],
+    );
+    expect(after.rows[0].value).toEqual(before.rows[0].value);
+  });
+
+  it("a repeated source_object_id inside ONE batch lands once, last value wins (never 'cannot affect row a second time')", async () => {
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const provider = "fake_health_batch_dupe";
+    const dupes: RawRecord[] = [
+      { externalId: "hs-dup", raw: { bpm: 61 } },
+      { externalId: "hs-other", raw: { bpm: 70 } },
+      { externalId: "hs-dup", raw: { bpm: 62 } },
+    ];
+    registerConnector({
+      ...healthConnector(provider, () => ({ total: 0 })),
+      async *sync(): AsyncIterable<RawRecord> {
+        for (const r of dupes) yield r;
+      },
+    });
+    const connectionId = await seedConn(provider);
+
+    const res = await syncConnection(connectionId, { attempts: 1 });
+    expect(res.ok).toBe(true); // the multi-row statement did not blow up on the repeated conflict key
+    expect(res.upserted).toBe(3); // records applied, as the per-record loop always counted
+
+    const { pool } = await import("../db.js");
+    const rows = await pool.query(
+      `select source_object_id, value from health_samples where connection_id = $1 order by source_object_id`,
+      [connectionId],
+    );
+    expect(rows.rows).toHaveLength(2);
+    expect(rows.rows[0].source_object_id).toBe("hs-dup");
+    expect(Number(rows.rows[0].value)).toBe(62); // the LAST writer won
+  });
+
+  it("a 'union:' record poisons its own batch and nothing else: no forged row, and the clean records converge on the next run", async () => {
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const provider = "fake_health_batch_union";
+    let poisoned = true;
+    registerConnector({
+      ...healthConnector(provider, () => ({ total: 0 })),
+      async *sync(): AsyncIterable<RawRecord> {
+        yield { externalId: "hs-clean-1", raw: { bpm: 55 } };
+        if (poisoned) yield { externalId: "hs-forged", raw: { bpm: 56 } };
+        yield { externalId: "hs-clean-2", raw: { bpm: 57 } };
+      },
+      normalize(raw: RawRecord): Record<string, unknown> {
+        return {
+          source_object_id: raw.externalId === "hs-forged" ? "union:forged" : raw.externalId,
+          metric_type: "heart_rate",
+          value: (raw.raw as { bpm: number }).bpm,
+          unit: "count/min",
+          window_start: new Date("2026-08-14T00:00:00Z"),
+        };
+      },
+    });
+    const connectionId = await seedConn(provider);
+
+    const res = await syncConnection(connectionId, { attempts: 1 });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("reserved 'union:' namespace");
+
+    const { pool } = await import("../db.js");
+    const forged = await pool.query(
+      `select 1 from health_samples where connection_id = $1 and source_object_id like 'union:%'`,
+      [connectionId],
+    );
+    expect(forged.rows).toHaveLength(0); // the fail-closed rejection is unchanged: nothing forged lands
+    // The boundary DID move: the clean record buffered alongside the forgery is not durable either
+    // (before batching it had already autocommitted). Nothing is lost — the next clean run lands it.
+    expect(await liveRows(connectionId)).toHaveLength(0);
+
+    poisoned = false;
+    const clean = await syncConnection(connectionId, { attempts: 1 });
+    expect(clean.ok).toBe(true);
+    expect(await liveRows(connectionId)).toEqual(["hs-clean-1", "hs-clean-2"]);
+  });
+});
+
+// ── B1 (adversarial review of b889fdc): the in-generator sweep vs the write buffer. ───────────────
+//
+// Six connectors call reconcileObjectSnapshot from INSIDE their own sync() generator, and five of
+// them write the same safety argument: "every earlier record is already upserted with ingested_at ≥
+// runStartedAt (inside the fence)". Buffering falsified that premise — the generator resumes long
+// before applyRecords' tail flush, so at the moment the sweep runs, up to a batch of already-yielded
+// records are still in memory. Their rows in the table are the PREVIOUS run's, carrying an
+// ingested_at from BEFORE this run started, so the fence does not protect them and the sweep
+// tombstones a record the source reported LIVE in this very run.
+//
+// The shape below is the reviewer's repro, kept permanently: yield a live record → sweep → a later
+// record whose normalize throws (so the tail flush never runs and the tombstone is what survives).
+describe.skipIf(!HAS_DB)("in-generator sweep sees the current run's records (B1 regression)", () => {
+  const seededCreds: string[] = [];
+
+  afterAll(async () => {
+    const { pool } = await import("../db.js");
+    await pool.query(`delete from provider_credentials where id = any($1)`, [seededCreds]);
+  });
+
+  async function seedConn(provider: string): Promise<string> {
+    const { pool } = await import("../db.js");
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody)
+       values ($1, $2, 'static_token') returning id`,
+      [SEED_USER, provider],
+    );
+    seededCreds.push(cred.rows[0].id as string);
+    const conn = await pool.query(
+      `insert into connectors (user_id, credential_id, sector, provider, status)
+       values ($1, $2, 'health', $3, 'active') returning id`,
+      [SEED_USER, cred.rows[0].id, provider],
+    );
+    return conn.rows[0].id as string;
+  }
+
+  it("a record yielded BEFORE the connector's own sweep is inside the fence — it is never tombstoned", async () => {
+    const { pool } = await import("../db.js");
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const provider = "fake_health_sweep_fence";
+    let phase: "seed" | "sweep" = "seed";
+
+    registerConnector({
+      provider,
+      sector: "health",
+      objectType: "health_sample",
+      policy: POLL,
+      actions: [],
+      async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
+        const { reconcileObjectSnapshot } = await import("./runner.js");
+        const runStartedAt = new Date();
+        if (phase === "seed") {
+          yield { externalId: "hs-live", raw: { bpm: 1 } };
+          yield { externalId: "hs-gone", raw: { bpm: 2 } };
+          return;
+        }
+        // The gmail/icloud-mail shape: the source still reports hs-live, so it is yielded; then the
+        // connector runs its own complete-enumeration sweep; then a later record blows up.
+        yield { externalId: "hs-live", raw: { bpm: 3 } };
+        await new Promise((r) => setTimeout(r, 5));
+        // An EMPTY live set is the harshest possible sweep: only the fence can save hs-live.
+        await reconcileObjectSnapshot(ctx.connectionId, "health", "health_sample", new Set<string>(), runStartedAt);
+        yield { externalId: "hs-boom", raw: { bpm: 4 } };
+      },
+      normalize(raw: RawRecord): Record<string, unknown> {
+        if (raw.externalId === "hs-boom") throw new Error("fake_health: the last record is malformed");
+        return {
+          source_object_id: raw.externalId,
+          metric_type: "heart_rate",
+          value: (raw.raw as { bpm: number }).bpm,
+          unit: "count/min",
+          window_start: new Date("2026-08-14T00:00:00Z"),
+        };
+      },
+      strongKeys: () => ({}),
+      execute: async () => ({ ok: true }),
+    });
+
+    const connectionId = await seedConn(provider);
+    const seeded = await syncConnection(connectionId, { attempts: 1 });
+    expect(seeded.ok).toBe(true);
+
+    phase = "sweep";
+    const swept = await syncConnection(connectionId, { attempts: 1 });
+    expect(swept.ok).toBe(false); // the malformed record aborts the run, as it always did
+
+    const after = await pool.query(
+      `select source_object_id, deleted_at, value from health_samples
+        where connection_id = $1 order by source_object_id`,
+      [connectionId],
+    );
+    const rows = after.rows as { source_object_id: string; deleted_at: Date | null; value: string }[];
+    const live = rows.find((r) => r.source_object_id === "hs-live");
+    const gone = rows.find((r) => r.source_object_id === "hs-gone");
+
+    // THE PROPERTY: at the moment the sweep ran, hs-live was durable with ingested_at ≥ runStartedAt.
+    expect(live).toBeTruthy();
+    expect(live?.deleted_at).toBeNull();
+    expect(Number(live?.value)).toBe(3); // …and it is THIS run's version, not the seed round's
+    // …and the sweep still did its job — this is what stops the test passing on a disabled sweep.
+    expect(gone?.deleted_at).not.toBeNull();
   });
 });

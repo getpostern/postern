@@ -138,6 +138,17 @@ async function institutionLabels(userId: string, connectionIds: string[]): Promi
 export async function describeContext(
   ctx: AuthContext,
 ): Promise<{ sectors: string[]; connections: DescribeContextConnection[] }> {
+  // Instrumented like the other primitives (ADR 0018/0038): this is the session's FIRST call and it
+  // derives freshness per connection, so an operator answering "why was the first turn slow?" needs
+  // the line. `connections` is stamped post-build — the count is what the work scales with.
+  const meta: Record<string, unknown> = { connections: 0 };
+  return timed("describeContext", meta, () => describeContextInner(ctx, meta));
+}
+
+async function describeContextInner(
+  ctx: AuthContext,
+  meta: Record<string, unknown>,
+): Promise<{ sectors: string[]; connections: DescribeContextConnection[] }> {
   const sectors = ALL_SECTORS.filter((s) => ctx.grantedSectors.has(s));
   const connections: DescribeContextConnection[] = [];
   if (sectors.length > 0) {
@@ -223,6 +234,7 @@ export async function describeContext(
       }
     }
   }
+  meta.connections = connections.length;
   return { sectors, connections };
 }
 

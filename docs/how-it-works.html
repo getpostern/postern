@@ -216,11 +216,11 @@
   <section id="model">
     <h2 class="sec">The mental model</h2>
     <h3 class="head">A uniform query-and-command layer over everything you&rsquo;ve connected — with a cache for speed and a live path for truth.</h3>
-    <p>A Volvo, a bank, Hue bulbs, a Whoop strap, your inbox — wildly different real-world APIs. Through the gateway an agent never learns those four (or forty) API shapes. It learns <strong>one</strong>: pick a sector, describe the fields, optionally act. Every source collapses to the same small surface.</p>
+    <p>A car, a bank, Hue bulbs, a Whoop strap, your inbox — wildly different real-world APIs. Through the gateway an agent never learns those four (or forty) API shapes. It learns <strong>one</strong>: pick a sector, describe the fields, optionally act. Every source collapses to the same small surface.</p>
     <p>The hard, slow part of working with a raw vendor API is <strong>discovery</strong> — enumerate the entities, filter them, check their state, check what&rsquo;s supported. The gateway <strong>pre-pays that discovery tax once</strong>, during sync, and folds it into an indexed local store. The agent re-pays it on every cold question against a raw API; through the gateway, it&rsquo;s already paid. That single shift — moving cost off <em>access</em> and onto <em>judgment</em> — is the whole design.</p>
     <div class="call key">
       <p class="lab">The throughline</p>
-      <p>The agent supplies <strong>intent it discovered from us</strong>; the gateway owns <strong>all source I/O</strong> — auth, transport, pagination, rate limits, selector resolution, dispatch, the re-sync. Swap a Volvo for a Tesla, or Hue for LIFX, and nothing the agent knows changes: the discovery surface re-describes the new capabilities in the same shape.</p>
+      <p>The agent supplies <strong>intent it discovered from us</strong>; the gateway owns <strong>all source I/O</strong> — auth, transport, pagination, rate limits, selector resolution, dispatch, the re-sync. Swap one car for another, or Hue for LIFX, and nothing the agent knows changes: the discovery surface re-describes the new capabilities in the same shape.</p>
     </div>
   </section>
 

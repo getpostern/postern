@@ -40,6 +40,8 @@ import { registerConnector, syncConnection } from "../sync/index.js";
 const HAS_DB = !!process.env.DATABASE_URL;
 const TEST_USER = "00000000-0000-0000-0000-00000000a10a";
 const OTHER_USER = "00000000-0000-0000-0000-00000000a10b";
+/** A dedicated operator for the count fan-out cell — six connections nobody else's test mutates. */
+const COUNT_USER = "00000000-0000-0000-0000-00000000a10c";
 
 const ctx: AuthContext = {
   userId: TEST_USER,
@@ -49,6 +51,11 @@ const ctx: AuthContext = {
 const otherCtx: AuthContext = {
   userId: OTHER_USER,
   agentId: "lifecycle-test-other",
+  grantedSectors: new Set(ALL_SECTORS),
+};
+const countCtx: AuthContext = {
+  userId: COUNT_USER,
+  agentId: "lifecycle-test-count",
   grantedSectors: new Set(ALL_SECTORS),
 };
 
@@ -132,6 +139,16 @@ describe.skipIf(!HAS_DB)("lifecycle DB round-trips", () => {
   let credCadFloor: string;
   let connCadFloor: string; // finance · poll whose floor EXCEEDS its default — the served-default clamp
 
+  // The count fan-out cell (perf-read-path-physical): SIX connections over THREE sectors under a
+  // dedicated operator, so the statement count can be read against a known REGISTRY table set.
+  let cntFin1: string; // finance · 3 live txns + 1 tombstone + 2 accounts   → 5
+  let cntFin2: string; // finance · NO rows at all                           → 0
+  let cntFin3: string; // finance · 2 live txns, one of them SHADOWED        → 2
+  let cntMail1: string; // mail   · 4 live + 2 tombstoned                    → 4
+  let cntMail2: string; // mail   · 3 tombstoned only                        → 0
+  let cntHome: string; // home    · 1 live entity                            → 1
+  let cntOther: string; // OTHER_USER's finance connection with 5 live txns — must never leak in
+
   beforeAll(async () => {
     pool = (await import("../db.js")).pool;
     const { seal } = await import("../secrets/index.js");
@@ -139,6 +156,7 @@ describe.skipIf(!HAS_DB)("lifecycle DB round-trips", () => {
     for (const [uid, label] of [
       [TEST_USER, "lifecycle-db-test"],
       [OTHER_USER, "lifecycle-db-test-other"],
+      [COUNT_USER, "lifecycle-db-test-count"],
     ]) {
       await pool.query(`insert into users (id, label) values ($1, $2) on conflict (id) do nothing`, [
         uid,
@@ -269,6 +287,87 @@ describe.skipIf(!HAS_DB)("lifecycle DB round-trips", () => {
       [connDiscCon, TEST_USER],
     );
 
+    // ── Count fan-out fixture (perf-read-path-physical) ────────────────────────────────────────
+    // One credential per connection (connectors is unique on (credential_id, sector), and an
+    // item-less credential is unique on (user_id, provider)) — the shape six real connections have.
+    const soloConn = async (userId: string, provider: string, sector: string): Promise<string> => {
+      const c = await cred(userId, provider);
+      return connector(userId, c, sector, provider);
+    };
+    cntFin1 = await soloConn(COUNT_USER, "cnt-fin-1", "finance");
+    cntFin2 = await soloConn(COUNT_USER, "cnt-fin-2", "finance");
+    cntFin3 = await soloConn(COUNT_USER, "cnt-fin-3", "finance");
+    cntMail1 = await soloConn(COUNT_USER, "cnt-mail-1", "mail");
+    cntMail2 = await soloConn(COUNT_USER, "cnt-mail-2", "mail");
+    cntHome = await soloConn(COUNT_USER, "cnt-home", "home");
+    cntOther = await soloConn(OTHER_USER, "cnt-other", "finance");
+
+    const seedTxns = async (
+      connectionId: string,
+      userId: string,
+      prefix: string,
+      n: number,
+      tombstoned = false,
+    ): Promise<void> => {
+      await pool.query(
+        `insert into finance_transactions
+           (connection_id, user_id, source_object_id, posted_at, amount, currency, description, deleted_at)
+         select $1, $2, $3 || g, timestamptz '2026-06-01T12:00:00Z' + (g || ' minutes')::interval,
+                '-1.00', 'USD', 'count seed', case when $5 then now() else null end
+         from generate_series(1, $4) g`,
+        [connectionId, userId, prefix, n, tombstoned],
+      );
+    };
+    const seedMails = async (
+      connectionId: string,
+      prefix: string,
+      n: number,
+      tombstoned = false,
+    ): Promise<void> => {
+      await pool.query(
+        `insert into mail_messages
+           (connection_id, user_id, source_object_id, subject, received_at, folder, deleted_at)
+         select $1, $2, $3 || g, 'count seed ' || g,
+                timestamptz '2026-06-01T12:00:00Z' + (g || ' minutes')::interval, 'inbox',
+                case when $5 then now() else null end
+         from generate_series(1, $4) g`,
+        [connectionId, COUNT_USER, prefix, n, tombstoned],
+      );
+    };
+
+    await seedTxns(cntFin1, COUNT_USER, "cnt-f1-", 3);
+    await seedTxns(cntFin1, COUNT_USER, "cnt-f1-gone-", 1, true);
+    await pool.query(
+      `insert into finance_accounts (connection_id, user_id, source_object_id, name, balance_at)
+       select $1, $2, 'cnt-f1-acct-' || g, 'Acct ' || g, now() from generate_series(1, 2) g`,
+      [cntFin1, COUNT_USER],
+    );
+    // cntFin2 gets NOTHING — the zero-row falsifier (an absent group must read as 0, not undefined).
+    await seedTxns(cntFin3, COUNT_USER, "cnt-f3-", 2);
+    // …and one of cntFin3's LIVE rows is shadowed by the other (#34b). query() hides it; the
+    // cached-row count must still count it — this is the number the Console shows for "rows cached".
+    // Scoped to THIS user + connection on both sides: a bare source_object_id match would hit
+    // leftovers from a crashed earlier run, and the subselect would then return >1 row and abort
+    // the whole file in beforeAll.
+    await pool.query(
+      `update finance_transactions
+          set shadowed_by_id = (select id from finance_transactions
+                                 where user_id = $1 and connection_id = $2 and source_object_id = 'cnt-f3-1'),
+              dedup_status = 'shadow'
+        where user_id = $1 and connection_id = $2 and source_object_id = 'cnt-f3-2'`,
+      [COUNT_USER, cntFin3],
+    );
+    await seedMails(cntMail1, "cnt-m1-", 4);
+    await seedMails(cntMail1, "cnt-m1-gone-", 2, true);
+    await seedMails(cntMail2, "cnt-m2-gone-", 3, true); // tombstones ONLY — the other falsifier
+    await pool.query(
+      `insert into home_entities (connection_id, user_id, source_object_id, entity_id, domain, state, state_timestamp)
+       values ($1, $2, 'light.kitchen', 'light.kitchen', 'light', 'on', now())`,
+      [cntHome, COUNT_USER],
+    );
+    // Cross-user rows in the SAME tables — a grouped `where user_id = $1` must never pick these up.
+    await seedTxns(cntOther, OTHER_USER, "cnt-other-", 5);
+
     // Register the fakes (real registry; sync-now + markError run the REAL runner).
     registerConnector(
       makeConnector({
@@ -306,11 +405,11 @@ describe.skipIf(!HAS_DB)("lifecycle DB round-trips", () => {
   afterAll(async () => {
     // audit_log FK-references users, so drop the flushed audit rows (the #39 sync-now audit test
     // drains the queue into the table) BEFORE deleting the users.
-    await pool.query(`delete from audit_log where user_id = any($1)`, [[TEST_USER, OTHER_USER]]);
+    await pool.query(`delete from audit_log where user_id = any($1)`, [[TEST_USER, OTHER_USER, COUNT_USER]]);
     // FK cascade: credentials → connectors → domain rows. (Revoke nulls its own refs already.)
-    await pool.query(`delete from provider_credentials where user_id = any($1)`, [[TEST_USER, OTHER_USER]]);
-    await pool.query(`delete from secrets where user_id = any($1)`, [[TEST_USER, OTHER_USER]]);
-    await pool.query(`delete from users where id = any($1)`, [[TEST_USER, OTHER_USER]]);
+    await pool.query(`delete from provider_credentials where user_id = any($1)`, [[TEST_USER, OTHER_USER, COUNT_USER]]);
+    await pool.query(`delete from secrets where user_id = any($1)`, [[TEST_USER, OTHER_USER, COUNT_USER]]);
+    await pool.query(`delete from users where id = any($1)`, [[TEST_USER, OTHER_USER, COUNT_USER]]);
     await pool.end();
   });
 
@@ -479,6 +578,111 @@ describe.skipIf(!HAS_DB)("lifecycle DB round-trips", () => {
     it("detail for an unknown/foreign id → NotFoundError", async () => {
       await expect(getConnectionDetail(ctx, RANDOM_UUID)).rejects.toBeInstanceOf(NotFoundError);
       await expect(getConnectionDetail(ctx, connOther)).rejects.toBeInstanceOf(NotFoundError);
+    });
+  });
+
+  // ── The cached-count fan-out (perf-read-path-physical; audit sql-1 / sync-3) ─────────────────
+  // The Console polls this list every 15s. It used to cost 1 + Σ(tables per connector) SERIAL
+  // statements, so the price grew with every connection the operator added. It must now cost
+  // 1 + (DISTINCT domain tables) — bounded by the REGISTRY — while returning the very same numbers.
+  describe("connectors-list count fan-out", () => {
+    /** What each connection's cached_count MUST be, independent of how it is computed. */
+    const EXPECTED = (): Record<string, number> => ({
+      [cntFin1]: 5, // 3 live txns (1 tombstone excluded) + 2 accounts
+      [cntFin2]: 0, // no rows at all
+      [cntFin3]: 2, // both live — one is SHADOWED, and shadowed rows are still cached rows
+      [cntMail1]: 4, // 4 live, 2 tombstoned
+      [cntMail2]: 0, // tombstones only
+      [cntHome]: 1,
+    });
+
+    /** The OLD per-connection, per-table shape — the thing the new path must agree with exactly. */
+    const oldPathCount = async (userId: string, connectionId: string, sector: string): Promise<number> => {
+      const { tablesForSector } = await import("./schema.js");
+      let total = 0;
+      for (const t of tablesForSector(sector)) {
+        const r = await pool.query(
+          `select count(*)::int as n from "${t.table}" where connection_id = $1 and user_id = $2 and deleted_at is null`,
+          [connectionId, userId],
+        );
+        total += r.rows[0].n as number;
+      }
+      return total;
+    };
+
+    it("issues 1 + (distinct domain tables) statements, not 1 + Σ(tables per connector)", async () => {
+      const { tablesForSector } = await import("./schema.js");
+      const spy = vi.spyOn(pool, "query");
+      let list: Awaited<ReturnType<typeof listConnectorsEnriched>>;
+      let sqls: string[];
+      try {
+        list = await listConnectorsEnriched(countCtx);
+      } finally {
+        // Read the recorded calls BEFORE restoring — mockRestore also RESETS the call log, so a
+        // counter read afterwards is always 0 and the assertion below could never fail.
+        sqls = spy.mock.calls.map((c) => String(c[0]));
+        spy.mockRestore();
+      }
+      // Filter by statement SHAPE rather than counting every call: the audit queue's background
+      // flusher shares this pool, and a test that counts its writes measures the wrong thing.
+      const statusReads = sqls.filter((s) => s.includes("from connectors c"));
+      const countReads = sqls.filter((s) => s.includes("count(*)::int as n"));
+
+      const sectors = list.map((c) => c.sector);
+      const distinctTables = new Set(sectors.flatMap((s) => tablesForSector(s).map((t) => t.table)));
+      const perConnectorTotal = sectors.reduce((n, s) => n + tablesForSector(s).length, 0);
+
+      expect(list).toHaveLength(6);
+      expect(distinctTables.size).toBe(5); // finance ×3 tables + mail + home
+      expect(perConnectorTotal).toBe(12); // what the OLD shape would have issued
+      expect(statusReads).toHaveLength(1);
+      expect(countReads).toHaveLength(distinctTables.size);
+      // The whole point: the count cost is bounded by the REGISTRY, not by the connection count.
+      expect(countReads.length).toBeLessThan(perConnectorTotal);
+      // …and every one of them is the GROUPED form (one statement covering all of a table's
+      // connections), never the per-connection form it replaced.
+      for (const s of countReads) expect(s).toContain("group by connection_id");
+    });
+
+    it("returns byte-identical counts to the old per-connection path", async () => {
+      const list = await listConnectorsEnriched(countCtx);
+      const expected = EXPECTED();
+      for (const c of list) {
+        expect(c.cached_count, `cached_count for ${c.sector} connection ${c.connectionId}`).toBe(
+          expected[c.connectionId],
+        );
+        // …and it still agrees with the shape it replaced, computed here from scratch.
+        expect(c.cached_count).toBe(await oldPathCount(COUNT_USER, c.connectionId, c.sector));
+      }
+    });
+
+    it("is user-scoped — another operator's rows in the same tables never leak in", async () => {
+      const otherList = await listConnectorsEnriched(otherCtx);
+      const other = otherList.find((c) => c.connectionId === cntOther);
+      expect(other!.cached_count).toBe(5);
+      // …and none of COUNT_USER's connections picked those 5 up.
+      const list = await listConnectorsEnriched(countCtx);
+      expect(list.reduce((n, c) => n + c.cached_count, 0)).toBe(12);
+    });
+
+    it("the detail drill still reports per-table counts, and its total matches the list", async () => {
+      const detail = await getConnectionDetail(countCtx, cntFin1);
+      expect(detail.counts).toEqual({
+        "finance.account": 2,
+        "finance.transaction": 3,
+        "finance.holding": 0,
+      });
+      expect(detail.cached_count).toBe(5);
+
+      const empty = await getConnectionDetail(countCtx, cntMail2);
+      expect(empty.counts).toEqual({ mail: 0 });
+      expect(empty.cached_count).toBe(0);
+
+      const list = await listConnectorsEnriched(countCtx);
+      for (const c of list) {
+        const d = await getConnectionDetail(countCtx, c.connectionId);
+        expect(d.cached_count).toBe(c.cached_count);
+      }
     });
   });
 

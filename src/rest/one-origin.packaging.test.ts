@@ -203,7 +203,7 @@ describe("one-origin packaging: the Console image bakes no origin (ADR 0035 §D4
 // file, which their next `git pull` reverts. Everything that has to agree with that port — the host
 // publish, the in-container healthcheck, and the OAuth redirect default — must move with it. The
 // healthcheck is the one that gets missed: pinned, it probes a dead port while the app serves
-// perfectly, and `scripts/deploy-to-mini.sh` blocks on that health status, so the symptom is a failed
+// perfectly, and a deploy script that waits for that health status then reports a failed
 // deploy with a cause that looks nothing like ports.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -319,7 +319,7 @@ describe("first-run ports: the listening ports are knobs, not literals (#117)", 
     const rest = envValueToken("REST_PORT");
     const probe = healthcheckPortToken();
     // Stock install and a moved port BOTH agree. The second case is the whole point: pinned to 8787,
-    // the container never goes healthy and scripts/deploy-to-mini.sh fails on an unrelated-looking
+    // the container never goes healthy and a deploy script fails on an unrelated-looking
     // cause. Asserting the resolved values (not the raw strings) also catches a `:-9000` typo.
     expect(resolve(probe)).toBe(resolve(rest));
     expect(resolve(probe, { REST_PORT: "9000" })).toBe(resolve(rest, { REST_PORT: "9000" }));

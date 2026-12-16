@@ -8,7 +8,7 @@
 // time you learn about them is when a stranger runs `docker run` or reads a licence file that is not
 // there.
 
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, vi, type MockInstance } from "vitest";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
@@ -288,7 +288,7 @@ describe("the Console directory is found relative to the MODULE, never the cwd",
 // several do (rest/healthz, rest/app, rest/ingest, rest/exposure-routes, plus src/bootstrap.ts at
 // boot). Order still matters WITHIN this block: the no-repeat case has to follow the case that fires.
 describe("a missing Console announces itself exactly once, on a real miss", () => {
-  const lines = (spy: ReturnType<typeof vi.spyOn>): string[] =>
+  const lines = (spy: MockInstance): string[] =>
     spy.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("Console assets not found"));
 
   /** Mount the app on a real socket, make one request, tear it down. Returns the status. */

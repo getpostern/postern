@@ -127,7 +127,7 @@ create table if not exists audit_log (
   deny_reason  text,
   args         jsonb,                                 -- validated args, sensitive values redacted
   result_count int,                                   -- rows returned (reads)
-  outcome      text,                                  -- actions record ok | error (connector-reported); reads record ok
+  outcome      text,                                  -- actions record ok | error | unconfirmed (bounded wait fired, still running — ADR 0038); reads record ok
   request_id   text,
   created_at   timestamptz not null default now()
 );
@@ -173,6 +173,13 @@ create index if not exists finance_accounts_scope on finance_accounts (user_id, 
 -- (wave 11e + #34b shadow predicate; serves only the synthetic winner / single-provider rows).
 create index if not exists finance_accounts_user_primarytime on finance_accounts (user_id, balance_at desc, id) where deleted_at is null and shadowed_by_id is null;
 create index if not exists finance_accounts_shadow on finance_accounts (shadowed_by_id) where shadowed_by_id is not null;
+-- Cached-row COUNT for the connectors surface (migration 0017): (user_id, connection_id) partial on
+-- LIVE rows is exactly the count's key set AND its predicate, so the count goes Index-Only with zero
+-- heap fetches. `_scope` lacks deleted_at; `_user_primarytime` lacks connection_id — neither can.
+-- On finance the predicate is `deleted_at is null` ALONE, NOT the `_user_primarytime` shadow
+-- predicate: the count counts SHADOWED rows on purpose (rows this connection cached, not rows
+-- query() serves). Every domain table carries one — see the identical line under each table below.
+create index if not exists finance_accounts_user_conn_live on finance_accounts (user_id, connection_id) where deleted_at is null;
 
 create table if not exists finance_transactions (
   id                uuid primary key default gen_random_uuid(),
@@ -201,6 +208,13 @@ create table if not exists finance_transactions (
 create index if not exists finance_transactions_scope on finance_transactions (user_id, connection_id, posted_at);
 create index if not exists finance_transactions_user_primarytime on finance_transactions (user_id, posted_at desc, id) where deleted_at is null and shadowed_by_id is null;
 create index if not exists finance_transactions_shadow on finance_transactions (shadowed_by_id) where shadowed_by_id is not null;
+create index if not exists finance_transactions_user_conn_live on finance_transactions (user_id, connection_id) where deleted_at is null;
+-- The documented intra-sector link (schema.ts fieldDocs: key transactions by account_source_id),
+-- shaped to the exact statement query() emits — leading equalities then the ORDER BY
+-- (posted_at desc, id asc), partial on the served predicate — so the scan stops at the limit with no
+-- Sort and no filter walk (migration 0017).
+create index if not exists finance_transactions_user_account on finance_transactions (user_id, account_source_id, posted_at desc, id)
+  where deleted_at is null and shadowed_by_id is null;
 
 -- Investment holdings (#36, migration 0010) — a SNAPSHOT store (every sync upserts current positions
 -- and tombstones absentees per connection). Prices are deliberately NOT floor columns (no honest shared
@@ -230,6 +244,7 @@ create table if not exists finance_holdings (
 create index if not exists finance_holdings_scope on finance_holdings (user_id, connection_id, as_of);
 create index if not exists finance_holdings_user_primarytime on finance_holdings (user_id, as_of desc, id) where deleted_at is null and shadowed_by_id is null;
 create index if not exists finance_holdings_shadow on finance_holdings (shadowed_by_id) where shadowed_by_id is not null;
+create index if not exists finance_holdings_user_conn_live on finance_holdings (user_id, connection_id) where deleted_at is null;
 
 -- Operator-CONFIRMED merge pairs (migration 0013, finance-dedup-trust-batch) — deterministic ground
 -- truth for account pairs the mask gate can't prove (≥1 side maskless); NEVER fuzzy (ADR 0021).
@@ -276,6 +291,7 @@ create table if not exists health_samples (
 create index if not exists health_samples_scope on health_samples (user_id, connection_id, window_start);
 create index if not exists health_samples_metric on health_samples (user_id, metric_type, window_start);
 create index if not exists health_samples_user_primarytime on health_samples (user_id, window_start desc, id) where deleted_at is null;
+create index if not exists health_samples_user_conn_live on health_samples (user_id, connection_id) where deleted_at is null;
 
 create table if not exists health_workouts (
   id                uuid primary key default gen_random_uuid(),
@@ -298,6 +314,7 @@ create table if not exists health_workouts (
 );
 create index if not exists health_workouts_scope on health_workouts (user_id, connection_id, started_at);
 create index if not exists health_workouts_user_primarytime on health_workouts (user_id, started_at desc, id) where deleted_at is null;
+create index if not exists health_workouts_user_conn_live on health_workouts (user_id, connection_id) where deleted_at is null;
 
 create table if not exists health_sleep_sessions (
   id                   uuid primary key default gen_random_uuid(),
@@ -318,6 +335,7 @@ create table if not exists health_sleep_sessions (
 );
 create index if not exists health_sleep_scope on health_sleep_sessions (user_id, connection_id, started_at);
 create index if not exists health_sleep_sessions_user_primarytime on health_sleep_sessions (user_id, started_at desc, id) where deleted_at is null;
+create index if not exists health_sleep_sessions_user_conn_live on health_sleep_sessions (user_id, connection_id) where deleted_at is null;
 
 -- ── MAIL (Gmail + Microsoft Graph) — RFC 5322 envelope model ─────────────────
 -- folder is a NEUTRAL enum resolved by both connectors (never an opaque GUID).
@@ -351,6 +369,16 @@ create table if not exists mail_messages (
 );
 create index if not exists mail_messages_scope on mail_messages (user_id, connection_id, received_at);
 create index if not exists mail_messages_user_primarytime on mail_messages (user_id, received_at desc, id) where deleted_at is null;
+create index if not exists mail_messages_user_conn_live on mail_messages (user_id, connection_id) where deleted_at is null;
+-- The two SELECTIVE filters the 2026-08-14 perf audit named (finding sql-3, as narrowed by its
+-- verifier): high-cardinality REGISTRY columns on the table that grows fastest. NOT a fieldDocs
+-- claim — mail's fieldDocs document snippet/folder/importance only. Each is shaped to the exact
+-- statement query() emits — leading equalities then the ORDER BY (received_at desc, id asc),
+-- partial on deleted_at is null (migration 0017).
+create index if not exists mail_messages_user_thread on mail_messages (user_id, thread_id, received_at desc, id)
+  where deleted_at is null;
+create index if not exists mail_messages_user_from on mail_messages (user_id, from_address, received_at desc, id)
+  where deleted_at is null;
 
 -- ── CONTACTS (Google People + Microsoft Graph) — vCard model ─────────────────
 -- Multi-valued emails/phones beyond the primary live in raw.
@@ -375,6 +403,7 @@ create table if not exists contacts (
 );
 create index if not exists contacts_scope on contacts (user_id, connection_id, updated_at);
 create index if not exists contacts_user_primarytime on contacts (user_id, updated_at desc, id) where deleted_at is null;
+create index if not exists contacts_user_conn_live on contacts (user_id, connection_id) where deleted_at is null;
 
 -- ── CALENDAR (Google Calendar + Microsoft Graph) — iCalendar/RFC 5545 VEVENT ─
 -- The one sector needing a tz column: starts_at/ends_at are UTC, start_tz keeps local wall-clock.
@@ -408,6 +437,7 @@ create table if not exists calendar_events (
 );
 create index if not exists calendar_events_scope on calendar_events (user_id, connection_id, starts_at);
 create index if not exists calendar_events_user_primarytime on calendar_events (user_id, starts_at desc, id) where deleted_at is null;
+create index if not exists calendar_events_user_conn_live on calendar_events (user_id, connection_id) where deleted_at is null;
 
 -- ── HOME (Home Assistant; SmartThings/Matter reserved) — entity/state model ──
 -- V0 ships HA-shaped (one row per entity). device_id/capability/location are deferred
@@ -433,6 +463,7 @@ create table if not exists home_entities (
 );
 create index if not exists home_entities_scope on home_entities (user_id, connection_id, state_timestamp);
 create index if not exists home_entities_user_primarytime on home_entities (user_id, state_timestamp desc, id) where deleted_at is null;
+create index if not exists home_entities_user_conn_live on home_entities (user_id, connection_id) where deleted_at is null;
 
 -- ── Tombstone column backfill (ADR 0004) ─────────────────────────────────────
 -- `create table if not exists` is a no-op on existing databases, so the column is also added

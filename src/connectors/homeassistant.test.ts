@@ -347,6 +347,72 @@ describe("execute — single dispatch, no retry, async re-sync", () => {
   });
 });
 
+// ── bounded-action-dispatch (ADR 0038): the dispatch signal. HA answers `call_service` only when the
+//    service COMPLETES, so a script can outlive core's bounded wait. The signal is the ONLY evidence
+//    core has that the action really left for HA — it must fire exactly once, immediately before the
+//    send, and never on a path that dispatches nothing.
+describe("execute — signalDispatched marks the moment the dispatch leaves", () => {
+  it("fires exactly once, AFTER the selector resolved and BEFORE call_service", async () => {
+    const conn = new HomeAssistantConnector();
+    const order: string[] = [];
+    const ws = fakeWs({
+      onCall: () => {
+        order.push("call_service");
+        return { ok: true };
+      },
+    });
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+    resolveSelector.mockImplementation(async () => {
+      order.push("selector");
+      return { entity_id: ["light.kitchen"] };
+    });
+
+    const res = await conn.execute(
+      "home.light.turn_on",
+      { entityId: "light.kitchen" },
+      { ...CTX, signalDispatched: () => order.push("signal") },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(order).toEqual(["selector", "signal", "call_service"]);
+    resolveSelector.mockReset();
+  });
+
+  it("NEVER fires on a path that dispatches nothing (no connection / admin denied / bad selector)", async () => {
+    const signals: string[] = [];
+    const signalCtx = { ...CTX, signalDispatched: () => signals.push("x") };
+
+    // 1. no live WS for this connection
+    await new HomeAssistantConnector().execute("home.light.turn_on", {}, signalCtx);
+
+    // 2. an admin/system service, with a perfectly resolvable selector
+    const admin = new HomeAssistantConnector();
+    admin.registerConnection("c1", fakeWs({}) as never, cacheWith(), "u1");
+    resolveSelector.mockResolvedValue({ entity_id: ["scene.movie_night"] });
+    await admin.execute("home.homeassistant.restart", { entityId: "scene.movie_night" }, signalCtx);
+
+    // 3. a selector that does not resolve
+    const bad = new HomeAssistantConnector();
+    bad.registerConnection("c1", fakeWs({}) as never, cacheWith(), "u1");
+    resolveSelector.mockRejectedValue(new Error("selector: no entity matches"));
+    await bad.execute("home.light.turn_on", { area: "garage" }, signalCtx);
+
+    // Claiming "it was sent" for any of these would be the lie the tri-state exists to avoid.
+    expect(signals).toEqual([]);
+  });
+
+  it("a connector context without the callback still dispatches (the signal is optional)", async () => {
+    const conn = new HomeAssistantConnector();
+    const ws = fakeWs({ onCall: () => ({ ok: true }) });
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+    resolveSelector.mockResolvedValue({ entity_id: ["light.kitchen"] });
+
+    const res = await conn.execute("home.light.turn_on", { entityId: "light.kitchen" }, CTX);
+    expect(res.ok).toBe(true);
+    expect(ws.calls.filter((c) => c.type === "call_service").length).toBe(1);
+  });
+});
+
 // ── FIX 1 (HIGH): admin/system services must be excluded from DISPATCH, not just the catalog. ──
 describe("execute — admin/system denylist enforced on dispatch", () => {
   it.each([
@@ -411,6 +477,8 @@ describe("execute — raw targeting keys are stripped from service_data", () => 
 interface HaPrivate {
   onEvent(connectionId: string, ev: { event_type: string; data: unknown }): Promise<void>;
   onWsReconnect(connectionId: string): Promise<void>;
+  installCapabilityCache(connectionId: string): Promise<void>;
+  connections: Map<string, { cache: CapabilityCache }>;
 }
 
 /** A fake WS rich enough for the reconnect path (capability-cache commands + get_states). */
@@ -443,7 +511,11 @@ const isTombstone = (c: { sql: string }) =>
   /update home_entities set deleted_at = now\(\)/.test(c.sql) && c.sql.includes("source_object_id = $2");
 const isReconcile = (c: { sql: string }) =>
   /update home_entities set deleted_at = now\(\)/.test(c.sql) && c.sql.includes("any($3)");
-const isUpsert = (c: { sql: string }) => /insert into home_entities/.test(c.sql);
+// The live path writes `insert into home_entities`; the batched snapshot path goes through the
+// runner's shared builder, which quotes identifiers (`insert into "home_entities"`). Both are upserts.
+const isUpsert = (c: { sql: string }) => /insert into "?home_entities"?/.test(c.sql);
+/** How many VALUES tuples one insert statement carries (1 = the single-row live path). */
+const tupleCount = (sql: string) => (sql.match(/\(\$\d+(?:, \$\d+)*\)/g) ?? []).length;
 
 describe("onEvent — removal signals tombstone (ADR 0004)", () => {
   it("state_changed with new_state:null issues the dedicated tombstone UPDATE, never the upsert", async () => {
@@ -480,7 +552,9 @@ describe("onEvent — removal signals tombstone (ADR 0004)", () => {
   });
 
   it("entity_registry_updated action:'remove' tombstones AND still rebuilds the capability cache", async () => {
-    const conn = new HomeAssistantConnector();
+    // Debounce 0: this asserts the rebuild still HAPPENS, not how it is coalesced (that is the
+    // 'capability refresh coalescing' suite below). onEvent awaits the coalesced rebuild either way.
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
     const ws = fakeWsSnapshot({});
     conn.registerConnection("c1", ws as never, cacheWith(), "u1");
 
@@ -498,7 +572,7 @@ describe("onEvent — removal signals tombstone (ADR 0004)", () => {
   });
 
   it("entity_registry_updated with a non-remove action rebuilds the cache WITHOUT tombstoning", async () => {
-    const conn = new HomeAssistantConnector();
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
     const ws = fakeWsSnapshot({});
     conn.registerConnection("c1", ws as never, cacheWith(), "u1");
 
@@ -747,5 +821,219 @@ describe("listActions — cache-only", () => {
     expect(ids).toContain("home.lock.lock");
     // it served from cache: no call_service / get_states hit the WS during listActions.
     expect(ws.calls.length).toBe(0);
+  });
+});
+
+// ── perf-ingest-batching: the snapshot writer and the coalesced capability rebuild ───────────────
+describe("snapshot writes are batched (finding sync-4)", () => {
+  it("M entities cost M/batch statements, not M — and the rows are the same rows", async () => {
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    const states = Array.from({ length: 450 }, (_, i) => ({
+      entity_id: `light.n${String(i).padStart(3, "0")}`,
+      state: "on",
+      attributes: { friendly_name: `N${i}` },
+    }));
+    const ws = fakeWsSnapshot({ states });
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+
+    await (conn as unknown as HaPrivate).onWsReconnect("c1");
+
+    const upserts = sqlCalls().filter(isUpsert);
+    // 450 entities in 3 statements (the shared writer's 200-row batches), not 450 statements.
+    expect(upserts).toHaveLength(3);
+    expect(upserts.reduce((n, c) => n + tupleCount(c.sql), 0)).toBe(450);
+    // Still the resurrecting upsert on the same conflict key, still fully parameterized.
+    expect(upserts[0].sql).toContain('on conflict ("connection_id", "source_object_id") do update set');
+    expect(upserts[0].sql).toContain('"deleted_at" = excluded."deleted_at"');
+    expect(upserts[0].sql).not.toContain("light.n000"); // ids are bound, never interpolated
+    expect(upserts[0].params).toContain("light.n000");
+  });
+
+  it("a reserved 'union:' entity is skipped per row (warn, no throw) and the rest of the snapshot still lands", async () => {
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    const ws = fakeWsSnapshot({
+      states: [
+        { entity_id: "light.ok1", state: "on", attributes: {} },
+        { entity_id: "union:forged", state: "on", attributes: {} },
+        { entity_id: "light.ok2", state: "on", attributes: {} },
+      ],
+    });
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await (conn as unknown as HaPrivate).onWsReconnect("c1");
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+
+    const upserts = sqlCalls().filter(isUpsert);
+    expect(upserts).toHaveLength(1);
+    expect(tupleCount(upserts[0].sql)).toBe(2); // the two real entities, never the forged one
+    expect(upserts[0].params).not.toContain("union:forged");
+  });
+
+  it("the LIVE state_changed path stays single-row (latency, not throughput)", async () => {
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    conn.registerConnection("c1", fakeWsSnapshot({}) as never, cacheWith(), "u1");
+
+    await (conn as unknown as HaPrivate).onEvent("c1", {
+      event_type: "state_changed",
+      data: { entity_id: "light.k", new_state: { entity_id: "light.k", state: "on", attributes: {} } },
+    });
+
+    const upserts = sqlCalls().filter(isUpsert);
+    expect(upserts).toHaveLength(1);
+    // The untouched hand-written single-row writer: unquoted table, SQL now(), one VALUES tuple.
+    expect(upserts[0].sql).toMatch(/insert into home_entities/);
+    expect(upserts[0].sql).toMatch(/now\(\), null/);
+    expect(upserts[0].sql).not.toMatch(/\),\s*\(\$/); // never a second tuple
+  });
+});
+
+describe("capability refresh coalescing (findings sync-5 / act-3)", () => {
+  /** A WS whose get_services can be made slow, and whose registry answers are identifiable. */
+  function fakeWsCapability(opts: { delaysMs?: number[]; marks?: string[] } = {}) {
+    let n = 0;
+    const calls: string[] = [];
+    return {
+      calls,
+      command: vi.fn(async (type: string) => {
+        calls.push(type);
+        if (type === "get_services") {
+          const i = n++;
+          const delay = opts.delaysMs?.[i] ?? 0;
+          if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+          const mark = opts.marks?.[i] ?? `svc-${i}`;
+          return { [mark]: { turn_on: { description: mark, fields: {} } } };
+        }
+        if (type === "get_states") return [];
+        return [];
+      }),
+      close: vi.fn(),
+    };
+  }
+
+  const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  const servicesOf = (conn: InstanceType<typeof HomeAssistantConnector>) =>
+    Object.keys(((conn as unknown as HaPrivate).connections.get("c1") as { cache: CapabilityCache }).cache.services);
+
+  it("a BURST of registry/service events collapses into ONE rebuild, not one per event", async () => {
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 5 });
+    const ws = fakeWsCapability();
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+
+    // 40 events, dispatched exactly as the WS client does it: fire-and-forget, all at once.
+    const burst = Array.from({ length: 40 }, (_, i) =>
+      (conn as unknown as HaPrivate).onEvent("c1", {
+        event_type: i % 2 === 0 ? "service_registered" : "area_registry_updated",
+        data: {},
+      }),
+    );
+    await Promise.all(burst);
+
+    // Before: 40 events → 40 concurrent rebuilds → 160 in-flight WS commands on one socket.
+    const rebuilds = ws.calls.filter((t) => t === "get_services").length;
+    expect(rebuilds).toBe(1);
+    expect(ws.calls).toHaveLength(4); // exactly one four-command refetch
+  });
+
+  it("events arriving DURING a rebuild get exactly one more rebuild, not one each", async () => {
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    const ws = fakeWsCapability({ delaysMs: [20] }); // the first rebuild is slow
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+
+    const first = (conn as unknown as HaPrivate).onEvent("c1", { event_type: "service_registered", data: {} });
+    await new Promise((r) => setTimeout(r, 5)); // land inside the first rebuild
+    const during = Array.from({ length: 5 }, () =>
+      (conn as unknown as HaPrivate).onEvent("c1", { event_type: "service_removed", data: {} }),
+    );
+    await Promise.all([first, ...during]);
+
+    expect(ws.calls.filter((t) => t === "get_services")).toHaveLength(2); // the first + one catch-up
+  });
+
+  it("a SLOW rebuild that resolves late can never overwrite a FRESHER cache (the stale-overwrite race)", async () => {
+    // The falsifier for the race the old `conn.cache = await this.fetchCapabilityCache(ws)` had:
+    // two overlapping rebuilds, the OLDER one slower, so it resolves LAST. Version wins, not clock.
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    const ws = fakeWsCapability({ delaysMs: [30, 0], marks: ["stale", "fresh"] });
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+
+    const slow = (conn as unknown as HaPrivate).installCapabilityCache("c1"); // seq 1, 30ms
+    const fast = (conn as unknown as HaPrivate).installCapabilityCache("c1"); // seq 2, immediate
+    await Promise.all([slow, fast]);
+
+    expect(servicesOf(conn)).toEqual(["fresh"]); // NOT 'stale', even though it resolved last
+  });
+
+  it("a reconnect rebuild is immediate and still wins over an older in-flight event rebuild", async () => {
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    const ws = fakeWsCapability({ delaysMs: [30, 0], marks: ["stale", "fresh"] });
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+
+    const evented = (conn as unknown as HaPrivate).onEvent("c1", { event_type: "service_registered", data: {} });
+    await (conn as unknown as HaPrivate).onWsReconnect("c1");
+    await evented;
+
+    expect(servicesOf(conn)).toEqual(["fresh"]);
+  });
+
+  it("stop() releases a rebuild that is still in its window — no hung promise, no late WS traffic", async () => {
+    // A cleared timer with nobody releasing the waiter would leave this promise pending forever,
+    // retaining the connection and every handler awaiting it.
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 60_000 });
+    const ws = fakeWsCapability();
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+
+    const pending = (conn as unknown as HaPrivate).onEvent("c1", { event_type: "service_registered", data: {} });
+    await Promise.resolve();
+    conn.stop("c1");
+
+    await expect(pending).resolves.toBeUndefined(); // settles immediately, not in 60s
+    expect(ws.calls.filter((t) => t === "get_services")).toHaveLength(0); // nothing was fetched
+    expect(ws.close).toHaveBeenCalled();
+  });
+
+  it("stop() during the FETCH phase ends the loop — no fresh window armed on a dead connection", async () => {
+    // The other half of stop(): landing mid-window is released by stop() itself, but landing
+    // mid-FETCH has no window to release, and an event that arrived during that fetch would
+    // otherwise arm one more round against a connection that no longer exists.
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 10 });
+    const ws = fakeWsCapability({ delaysMs: [40] });
+    conn.registerConnection("c1", ws as never, cacheWith(), "u1");
+    // Counting ROUNDS, not fetches: a round on a dead connection returns early, so the WS traffic
+    // looks identical either way — the extra armed window is the only thing that differs.
+    const rounds = vi.spyOn(
+      conn as unknown as { installCapabilityCache: (id: string) => Promise<void> },
+      "installCapabilityCache",
+    );
+
+    const first = (conn as unknown as HaPrivate).onEvent("c1", { event_type: "service_registered", data: {} });
+    await tick(25); // past the window, inside the fetch
+    const during = (conn as unknown as HaPrivate).onEvent("c1", { event_type: "service_removed", data: {} });
+    conn.stop("c1");
+
+    await expect(Promise.all([first, during])).resolves.toBeTruthy(); // both settle, neither hangs
+    expect(rounds).toHaveBeenCalledTimes(1); // the dirty flag does NOT buy another round
+    expect(ws.calls.filter((t) => t === "get_services")).toHaveLength(1);
+  });
+
+  it("the entity-removal tombstone is NOT coalesced — it fires before the rebuild is even armed", async () => {
+    const conn = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 50 });
+    conn.registerConnection("c1", fakeWsCapability() as never, cacheWith(), "u1");
+
+    const pending = (conn as unknown as HaPrivate).onEvent("c1", {
+      event_type: "entity_registry_updated",
+      data: { action: "remove", entity_id: "lock.front" },
+    });
+    // Not awaited yet: the tombstone UPDATE has already been issued while the rebuild waits.
+    await Promise.resolve();
+    await Promise.resolve();
+    const tombstones = sqlCalls().filter(isTombstone);
+    expect(tombstones).toHaveLength(1);
+    expect(tombstones[0].params).toEqual(["c1", "lock.front"]);
+    await pending;
   });
 });

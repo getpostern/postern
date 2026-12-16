@@ -14,6 +14,7 @@ export type {
   ActionParam,
   ActionContext,
   ActionResult,
+  ActionStatus,
   ObligationTier,
   ContractObligation,
 } from "./contract.js";

@@ -4,8 +4,8 @@
 // docs map never becomes a second, wider allow-list (that half is pinned in query.test.ts).
 
 import { randomUUID } from "node:crypto";
-import { describe, it, expect } from "vitest";
-import { REGISTRY, UNION_SOID_PREFIX, UUID_RE, objectKeysFor } from "./schema.js";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { REGISTRY, UNION_SOID_PREFIX, UUID_RE, objectKeysFor, getSchema } from "./schema.js";
 
 describe("fieldDocs — authored, static, and anchored to real columns", () => {
   it("every fieldDocs key names a real column in fields", () => {
@@ -138,5 +138,37 @@ describe("objectKeysFor — the teaching-error vocabulary", () => {
     for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
       expect(objectKeysFor(key)).toEqual([]);
     }
+  });
+});
+
+// ── bounded-action-dispatch (ADR 0038) — get_schema was one of the three tools with no server-side
+//    timing evidence at all. It stays SYNCHRONOUS (a pure REGISTRY read); the line is what answers
+//    "the gateway was slow" for the one tool that never touches the database.
+describe("get_schema — the duration line", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("emits one {label:'getSchema', sector, objects, duration_ms} line to stderr", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const out = getSchema("finance");
+    expect(Object.keys(out)).toEqual(["finance.account", "finance.transaction", "finance.holding"]);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    const line = JSON.parse(spy.mock.calls[0][0] as string);
+    expect(line).toMatchObject({ label: "getSchema", sector: "finance", objects: 3 });
+    expect(typeof line.duration_ms).toBe("number");
+  });
+
+  it("no argument reports the whole REGISTRY; an unknown sector still throws, with no line", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(getSchema()).toBe(REGISTRY);
+    expect(JSON.parse(spy.mock.calls[0][0] as string)).toMatchObject({
+      label: "getSchema",
+      sector: null,
+      objects: Object.keys(REGISTRY).length,
+    });
+
+    spy.mockClear();
+    expect(() => getSchema("banana")).toThrow(/unknown sector/);
+    expect(spy).not.toHaveBeenCalled();
   });
 });

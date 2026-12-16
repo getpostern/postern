@@ -21,12 +21,18 @@
 // mail_messages table (census-present tombstoned in-window rows resurrect; out-of-window stay
 // tombstoned; `union:%` never resurrected; option-absent behavior unchanged).
 //
+// WARM SESSION (perf `live-2`) — suite (9): the SHIPPED consent probe, `dbConsentLiveness`, run
+// against real rows and the REAL revoke verb. The warm-session unit tests inject a fake probe, so
+// without this the code that actually decides whether a held authenticated IMAP session may keep
+// existing would never execute in a test.
+//
 // The credential is sealed with a dummy app-password + a username (the Gmail address) and is a
 // static_token custody (no refresh_ref / expires_at), so resolveAccessToken opens it as-is.
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { SyncContext } from "./types.js";
 import { GmailConnector } from "./gmail.js";
+import { WarmImapPool } from "./imap-warm.js";
 import {
   INBOX_MSG_1,
   SENT_MSG_1,
@@ -116,12 +122,118 @@ function sent(over: Partial<FakeRound["folders"][number]>): FakeRound["folders"]
   };
 }
 
+// The connector skips mail older than the sync window, and that window slides with the clock. A fixture
+// with a fixed INTERNALDATE therefore passes for 180 days and then fails with no code change, which is
+// what happened to round 3 in December 2026. Stamp these relative to now.
+function recent<M extends typeof INBOX_MSG_1>(msg: M): M {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return { ...msg, internalDate: d, envelope: { ...msg.envelope, date: d } };
+}
+
 // Three sync rounds against ONE registered connector: initial → VANISHED → re-sighting.
 const ROUNDS: FakeRound[] = [
-  { folders: [inbox({ highestModseq: 55n, messages: [INBOX_MSG_1] }), sent({ messages: [SENT_MSG_1] })] },
+  { folders: [inbox({ highestModseq: 55n, messages: [recent(INBOX_MSG_1)] }), sent({ messages: [recent(SENT_MSG_1)] })] },
   { folders: [inbox({ highestModseq: 60n, messages: [], vanished: [101] }), sent({ messages: [] })] },
-  { folders: [inbox({ highestModseq: 65n, messages: [INBOX_MSG_1] }), sent({ messages: [] })] },
+  { folders: [inbox({ highestModseq: 65n, messages: [recent(INBOX_MSG_1)] }), sent({ messages: [] })] },
 ];
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// The SHIPPED consent probe (perf `live-2`). The warm-session unit tests inject a fake
+// probe, so the default one — the code that actually decides whether a held, authenticated
+// IMAP session may keep existing — would otherwise never run. These drive it against the
+// REAL lifecycle verb and the REAL rows.
+// ─────────────────────────────────────────────────────────────────────────────────────
+describe.skipIf(!HAS_DB)("dbConsentLiveness — a held session may not outlive its consent", () => {
+  const USER = "00000000-0000-0000-0000-0000000007b9";
+  let connectionId: string;
+  let credentialId: string;
+  let secretRef: string;
+
+  beforeAll(async () => {
+    ({ connectionId, credentialId, secretRef } = await seedGmailConnection(USER, "warm-consent"));
+  });
+  afterAll(async () => {
+    await cleanupGmailConnection(USER, credentialId, secretRef);
+  });
+
+  it("says yes for an active connection on its own credential", async () => {
+    const { dbConsentLiveness } = await import("./imap-warm.js");
+    await expect(dbConsentLiveness({ userId: USER, connectionId, secretRef })).resolves.toBe(true);
+  });
+
+  it("says no for another user's connection, and no when the vault ref has moved", async () => {
+    const { dbConsentLiveness } = await import("./imap-warm.js");
+    // Cross-user reach: the probe is user-scoped, like every other read in the product.
+    await expect(
+      dbConsentLiveness({
+        userId: "00000000-0000-0000-0000-00000000dead",
+        connectionId,
+        secretRef,
+      }),
+    ).resolves.toBe(false);
+    // A Console re-paste mints a FRESH sec_<uuid> on the same credential row — the session that
+    // authenticated with the old one must not be kept alive by it.
+    await expect(
+      dbConsentLiveness({ userId: USER, connectionId, secretRef: "sec_00000000-0000-0000-0000-000000000000" }),
+    ).resolves.toBe(false);
+    await expect(
+      dbConsentLiveness({ userId: USER, connectionId, secretRef: null }),
+    ).resolves.toBe(false);
+  });
+
+  it("says YES for every status the scheduler treats as live — including 'syncing'", async () => {
+    const { pool } = await import("../db.js");
+    const { dbConsentLiveness } = await import("./imap-warm.js");
+    // These are the REAL production statuses, not a hand-picked pair. 'syncing' is the one that
+    // matters: ADR 0016's markSyncing writes it DURABLY after any retryable failure, and the row can
+    // sit there across many polls while it resumes from its cursor. Reading it as "not live" evicts
+    // the warm session of a perfectly consented connection on the first watchdog tick and makes
+    // every drill re-dial — the entire win of this unit, silently gone in production.
+    // MUTATION: drop 'syncing' from LIVE_CONNECTOR_STATUSES → this goes red on that row.
+    for (const status of ["active", "error", "syncing"]) {
+      await pool.query(`update connectors set status = $2 where id = $1`, [connectionId, status]);
+      await expect(dbConsentLiveness({ userId: USER, connectionId, secretRef })).resolves.toBe(true);
+    }
+    await pool.query(`update connectors set status = 'active' where id = $1`, [connectionId]);
+  });
+
+  it("says no once the connection is paused", async () => {
+    const { pool } = await import("../db.js");
+    const { dbConsentLiveness } = await import("./imap-warm.js");
+    // Pause is a withdrawal of "keep this connection working" — and it already closes push sockets
+    // today (lifecycle.bestEffortStop), so a held IMAP session must not survive it either.
+    await pool.query(`update connectors set status = 'paused' where id = $1`, [connectionId]);
+    await expect(dbConsentLiveness({ userId: USER, connectionId, secretRef })).resolves.toBe(false);
+    await pool.query(`update connectors set status = 'active' where id = $1`, [connectionId]);
+    await expect(dbConsentLiveness({ userId: USER, connectionId, secretRef })).resolves.toBe(true);
+  });
+
+  it("says no after the REAL revoke verb runs — the falsifier for the whole design", async () => {
+    const { pool } = await import("../db.js");
+    const { revokeCredential } = await import("../core/lifecycle.js");
+    const { dbConsentLiveness } = await import("./imap-warm.js");
+    await revokeCredential(
+      { userId: USER, agentId: "operator", grantedSectors: new Set(["mail"]) },
+      credentialId,
+    );
+    await expect(dbConsentLiveness({ userId: USER, connectionId, secretRef })).resolves.toBe(false);
+
+    // …and it stays no for the CREDENTIAL's own sake, not merely because revoke also flipped the
+    // connector row. Forcing the connector back to 'active' isolates the credential half of the
+    // predicate: the vault ref is gone, so no held session may survive on this credential.
+    // MUTATION: drop `pc.status <> 'revoked' and pc.secret_ref = $3` from the probe → this returns
+    // true, and a revoked credential keeps a live authenticated IMAP session.
+    await pool.query(`update connectors set status = 'active' where id = $1`, [connectionId]);
+    await expect(dbConsentLiveness({ userId: USER, connectionId, secretRef })).resolves.toBe(false);
+  });
+
+  it("says no once the connection row is gone (disconnect)", async () => {
+    const { pool } = await import("../db.js");
+    const { dbConsentLiveness } = await import("./imap-warm.js");
+    await pool.query(`delete from connectors where id = $1`, [connectionId]);
+    await expect(dbConsentLiveness({ userId: USER, connectionId, secretRef })).resolves.toBe(false);
+  });
+});
 
 describe.skipIf(!HAS_DB)("Gmail DB round-trip (imapflow mocked)", () => {
   let connectionId: string;
@@ -271,9 +383,19 @@ describe.skipIf(!HAS_DB)("Gmail DB round-trip (imapflow mocked)", () => {
       secret: APP_PASSWORD,
       username: GMAIL_ADDR,
     };
-    const out = (await new GmailConnector(fetchFake.factory).fetchRecordLive(ctx, "inbox:101")) as {
-      source: string;
-    };
+    // A test-owned warm pool with no consent probe: the drill's held session must not outlive this
+    // test, and a DB-backed watchdog has no business running against the test database.
+    const warm = new WarmImapPool({ liveness: null });
+    let out: { source: string };
+    try {
+      out = (await new GmailConnector(fetchFake.factory, warm).fetchRecordLive(ctx, "inbox:101")) as {
+        source: string;
+      };
+    } finally {
+      // In a FINALLY: a failing assertion below must not leave a held session (and its 30s idle
+      // timer) alive in the test process, the same rule the conformance suites follow.
+      await warm.closeAll();
+    }
     expect(out.source).toContain("agenda");
 
     // Nothing stored: the row count is unchanged, and no cached row carries a body/source.

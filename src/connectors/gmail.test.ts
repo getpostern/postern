@@ -23,10 +23,18 @@ import { reconcileObjectSnapshot } from "../sync/runner.js";
 import type { RawRecord, SyncContext } from "./types.js";
 import { GmailConnector, type MailMessageRow } from "./gmail.js";
 import {
+  WarmImapPool,
+  credentialFingerprint,
+  type WarmImapPoolOptions,
+  type WarmLiveness,
+} from "./imap-warm.js";
+import {
   INBOX_MSG_1,
   INBOX_MSG_2,
   SENT_MSG_1,
   MESSAGE_BODY_RESULT,
+  SECOND_BODY_RESULT,
+  SENT_BODY_RESULT,
   INBOX_PATH,
   SENT_PATH,
   SPAM_PATH,
@@ -73,6 +81,17 @@ function ctx(over: Partial<SyncContext> = {}): SyncContext {
     sector: "mail",
     ...over,
   };
+}
+
+/**
+ * A warm-session pool for ONE test. Never the process-wide `warmImap`: a held session is process
+ * state, so a shared pool would let one test's session serve another test's drill (which is exactly
+ * how this helper was born — the first run of these tests returned the PREVIOUS test's body). The
+ * consent probe is null by default so a unit test never reaches the database; the revocation tests
+ * pass their own.
+ */
+function warmPool(over: WarmImapPoolOptions = {}): WarmImapPool {
+  return new WarmImapPool({ idleMs: 30_000, watchdogMs: 5_000, liveness: null, ...over });
 }
 
 /** A first-run (no cursor) two-folder fake: INBOX (2 msgs) + Sent (1 msg), plus a Spam decoy. */
@@ -474,26 +493,30 @@ describe("GmailConnector — an auth refusal names the app-password cause (#121)
       failConnectAuth: true,
     });
     await expect(
-      new GmailConnector(fake.factory).fetchRecordLive(ctx(), "inbox:101"),
+      new GmailConnector(fake.factory, warmPool()).fetchRecordLive(ctx(), "inbox:101"),
     ).rejects.toThrow(/^gmail: sign-in refused/);
   });
 });
 
 describe("GmailConnector.fetchRecordLive — body on demand", () => {
-  const c = new GmailConnector();
+  const c = new GmailConnector(undefined, warmPool());
 
   it("opens INBOX, FETCHes the UID source, and returns the RFC822 body (stores nothing)", async () => {
     const fake = makeFakeImap({
       rounds: [{ folders: [{ path: INBOX_PATH, uidValidity: UIDVALIDITY_INBOX, highestModseq: 1n }] }],
       bodyByUid: { 101: MESSAGE_BODY_RESULT },
     });
-    const out = (await new GmailConnector(fake.factory).fetchRecordLive(ctx(), "inbox:101")) as {
+    const warm = warmPool();
+    const out = (await new GmailConnector(fake.factory, warm).fetchRecordLive(ctx(), "inbox:101")) as {
       uid: number;
       source: string;
     };
     expect(out.uid).toBe(101);
     expect(out.source).toContain("agenda");
     expect(fake.opens.map((o) => o.path)).toEqual([INBOX_PATH]);
+    // The session is HELD, not logged out — that is the whole change. It logs out on teardown.
+    expect(fake.logouts).toBe(0);
+    await warm.closeAll();
     expect(fake.logouts).toBe(1);
   });
 
@@ -509,7 +532,7 @@ describe("GmailConnector.fetchRecordLive — body on demand", () => {
       ],
       bodyByUid: { 201: MESSAGE_BODY_RESULT },
     });
-    await new GmailConnector(fake.factory).fetchRecordLive(ctx(), "sent:201");
+    await new GmailConnector(fake.factory, warmPool()).fetchRecordLive(ctx(), "sent:201");
     expect(fake.listCalls).toBe(1); // discovered, not hardcoded
     expect(fake.opens.map((o) => o.path)).toEqual([SENT_PATH]);
   });
@@ -519,7 +542,9 @@ describe("GmailConnector.fetchRecordLive — body on demand", () => {
       rounds: [{ folders: [{ path: INBOX_PATH, uidValidity: UIDVALIDITY_INBOX, highestModseq: 1n }] }],
       bodyByUid: { 101: false }, // the UID no longer resolves
     });
-    expect(await new GmailConnector(fake.factory).fetchRecordLive(ctx(), "inbox:101")).toBeNull();
+    expect(
+      await new GmailConnector(fake.factory, warmPool()).fetchRecordLive(ctx(), "inbox:101"),
+    ).toBeNull();
   });
 
   it("throws a secret-free error when the app-password or username is missing", async () => {
@@ -533,9 +558,472 @@ describe("GmailConnector.fetchRecordLive — body on demand", () => {
 
   it("rejects a malformed record id", async () => {
     const fake = makeFakeImap({ rounds: [{ folders: [] }] });
-    await expect(new GmailConnector(fake.factory).fetchRecordLive(ctx(), "not-an-id")).rejects.toThrow(
-      /malformed record id/,
-    );
+    await expect(
+      new GmailConnector(fake.factory, warmPool()).fetchRecordLive(ctx(), "not-an-id"),
+    ).rejects.toThrow(/malformed record id/);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// Warm IMAP session (perf `live-2`). Mail bodies are never cached, so every body read is a
+// live drill; these pin that a burst of drills dials ONCE, that the localized Sent path is
+// discovered ONCE, and — the part that is auth surface, not perf — that a held authenticated
+// session never outlives the consent behind it.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+/** The two-folder mailbox the drill tests share: INBOX + a localized Sent, both with bodies. */
+function drillFake(): ReturnType<typeof makeFakeImap> {
+  return makeFakeImap({
+    rounds: [
+      {
+        folders: [
+          { path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 1n },
+          { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 1n },
+        ],
+      },
+    ],
+    bodyByUid: { 101: MESSAGE_BODY_RESULT, 102: SECOND_BODY_RESULT, 201: SENT_BODY_RESULT },
+  });
+}
+
+describe("GmailConnector.fetchRecordLive — the warm session (perf live-2)", () => {
+  it("two drills on different ids inside the idle window share ONE connection", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    const first = (await c.fetchRecordLive(ctx(), "inbox:101")) as { uid: number };
+    const second = (await c.fetchRecordLive(ctx(), "inbox:102")) as { uid: number };
+
+    expect(first.uid).toBe(101);
+    expect(second.uid).toBe(102); // the SECOND body, not a stale replay of the first
+    // MUTATION: make `use()` always take the cold path (skip the reuse branch) → connects becomes 2.
+    expect(fake.connects).toBe(1);
+    // The mailbox is still re-opened per drill — that is how UIDVALIDITY is re-checked.
+    expect(fake.opens.map((o) => o.path)).toEqual([INBOX_PATH, INBOX_PATH]);
+    expect(fake.logouts).toBe(0); // still held
+    await warm.closeAll();
+  });
+
+  it("a drill after the idle window closes the old session and dials fresh", async () => {
+    const fake = drillFake();
+    const warm = warmPool({ idleMs: 5 }); // an idle window this run will certainly outlive
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(warm.heldKeys()).toEqual([]); // the idle timer closed it
+    expect(fake.logouts).toBe(1);
+
+    const again = (await c.fetchRecordLive(ctx(), "inbox:102")) as { uid: number };
+    expect(again.uid).toBe(102);
+    expect(fake.connects).toBe(2); // a fresh dial, exactly like the pre-warm behaviour
+    await warm.closeAll();
+  });
+
+  it("the localized Sent path is discovered ONCE — the second Sent drill issues no LIST", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "sent:201");
+    expect(fake.listCalls).toBe(1);
+    await c.fetchRecordLive(ctx(), "sent:201");
+    // MUTATION: drop the memo lookup in openDrillMailbox → listCalls becomes 2.
+    expect(fake.listCalls).toBe(1);
+    expect(fake.opens.map((o) => o.path)).toEqual([SENT_PATH, SENT_PATH]);
+    await warm.closeAll();
+  });
+
+  it("a memoized Sent path that no longer opens falls back to rediscovery and still serves the body", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "sent:201");
+    expect(fake.listCalls).toBe(1);
+
+    // The user renames Sent (or the server re-localizes it) under the open session.
+    fake.renameFolder(SENT_PATH, "[Gmail]/Enviados");
+    const out = (await c.fetchRecordLive(ctx(), "sent:201")) as { uid: number };
+
+    expect(out.uid).toBe(201); // the drill SUCCEEDS — a stale memo is never a permanent break
+    expect(fake.listCalls).toBe(2); // rediscovered
+    // The memoized open FAILED (nothing to record), then the rediscovered path opened.
+    expect(fake.opens.map((o) => o.path)).toEqual([SENT_PATH, "[Gmail]/Enviados"]);
+    expect(fake.connects).toBe(1); // rediscovery, not a re-dial
+    await warm.closeAll();
+  });
+
+  it("a dead held session degrades to a fresh dial — the agent still gets the body", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    fake.killOpenConnections(); // the server dropped the idle connection
+
+    const out = (await c.fetchRecordLive(ctx(), "inbox:102")) as { uid: number };
+    // MUTATION: delete the reuse-failure retry in WarmImapPool.use → this rejects instead.
+    expect(out.uid).toBe(102);
+    expect(fake.connects).toBe(2);
+    await warm.closeAll();
+  });
+
+  it("a UID miss on a REUSED session still returns null, never an error", async () => {
+    const fake = makeFakeImap({
+      rounds: [{ folders: [{ path: INBOX_PATH, uidValidity: UIDVALIDITY_INBOX, highestModseq: 1n }] }],
+      bodyByUid: { 101: MESSAGE_BODY_RESULT, 102: false },
+    });
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    expect(await c.fetchRecordLive(ctx(), "inbox:102")).toBeNull();
+    expect(fake.connects).toBe(1); // a truthful "gone" is not a session failure — no re-dial
+    await warm.closeAll();
+  });
+
+  it("holds at most ONE session per connection, and never one authenticated with a stale password", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    expect(warm.heldKeys()).toHaveLength(1);
+
+    // The operator re-pastes a fresh app password: the session authenticated with the OLD one is
+    // closed, never reused. MUTATION: drop the fingerprint comparison in use() → connects stays 1.
+    await c.fetchRecordLive(ctx({ secret: "app-pw-ROTATED-1111-2222-3333" }), "inbox:102");
+    expect(fake.connects).toBe(2);
+    expect(fake.logouts).toBe(1); // the stale-credential session was closed, not leaked
+    expect(warm.heldKeys()).toHaveLength(1);
+    await warm.closeAll();
+  });
+
+  it("two connections each hold their own session (the pool keys by connection, not by provider)", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    await c.fetchRecordLive(ctx({ connectionId: "33333333-3333-3333-3333-333333333333" }), "inbox:102");
+    expect(warm.heldKeys()).toHaveLength(2);
+    expect(fake.connects).toBe(2);
+    await warm.closeAll();
+    expect(fake.logouts).toBe(2);
+  });
+
+  it("REVOCATION: a session whose credential is no longer consented is closed by the watchdog", async () => {
+    const fake = drillFake();
+    let consented = true;
+    const liveness: WarmLiveness = async () => consented;
+    const warm = warmPool({ liveness });
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    expect(warm.heldKeys()).toHaveLength(1);
+
+    // The operator revokes the credential. The next consent sweep must close the socket — a revoked
+    // credential holding a live authenticated IMAP session is a security defect, not a perf trade.
+    // MUTATION: make sweep() skip eviction (or return true unconditionally) → heldKeys stays 1.
+    consented = false;
+    await warm.checkLivenessNow();
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("REVOCATION IS FAIL-CLOSED: a consent probe that throws closes the session too", async () => {
+    const fake = drillFake();
+    let broken = false;
+    const liveness: WarmLiveness = async () => {
+      if (broken) throw new Error("db unreachable");
+      return true;
+    };
+    const warm = warmPool({ liveness });
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    await warm.checkLivenessNow();
+    expect(warm.heldKeys()).toHaveLength(1); // consented — still held
+
+    broken = true;
+    await warm.checkLivenessNow();
+    // MUTATION: catch the probe error and treat it as `true` → heldKeys stays 1.
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("closeForConnection closes that connection's session and nothing else", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+    const other = "44444444-4444-4444-4444-444444444444";
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    await c.fetchRecordLive(ctx({ connectionId: other }), "inbox:102");
+    expect(warm.heldKeys()).toHaveLength(2);
+
+    await warm.closeForConnection("22222222-2222-2222-2222-222222222222");
+    expect(warm.heldKeys()).toEqual([`gmail:${other}`]);
+    expect(fake.logouts).toBe(1);
+    await warm.closeAll();
+  });
+
+  it("a teardown whose LOGOUT rejects (dead socket) still drops the session", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    fake.killOpenConnections(); // logout() will now reject, as a real dead socket does
+    await expect(warm.closeAll()).resolves.toBeUndefined();
+    expect(warm.heldKeys()).toEqual([]);
+  });
+
+  it("the fingerprint separator is a character no username or password can contain", () => {
+    // Two properties, and the second is the one with teeth. (a) The inputs are separated at all:
+    // with an EMPTY joiner ("ab","c") and ("a","bc") digest alike. (b) The separator is not any
+    // ORDINARY character either — for every printable joiner below there is a username/password
+    // pair that reproduces the same collision, so only an unrepresentable byte (NUL) passes.
+    expect(credentialFingerprint("ab", "c")).not.toBe(credentialFingerprint("a", "bc"));
+    for (const joiner of [" ", ":", "|", "-", "/", "\t", "\n", "@", ".", ","]) {
+      expect(credentialFingerprint(`a${joiner}b`, "c")).not.toBe(
+        credentialFingerprint("a", `b${joiner}c`),
+      );
+    }
+    expect(credentialFingerprint("u", "p")).toBe(credentialFingerprint("u", "p")); // and stable
+  });
+
+  it("a client ImapFlow has marked UNUSABLE is evicted on discovery, not quietly bypassed", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    // ImapFlow gives up on a socket before the next command necessarily fails, so the flag is the
+    // only signal. The fake keeps answering commands — a pool that ignored `usable` would happily
+    // reuse this client and nothing would look wrong.
+    fake.markUnusable();
+    expect(warm.heldKeys()).toHaveLength(1); // still parked — nothing has looked at it yet
+
+    const out = (await c.fetchRecordLive(ctx(), "inbox:102")) as { uid: number };
+    expect(out.uid).toBe(102);
+    // MUTATION: drop `held.client?.usable === false` from the pre-reuse guard → the dead client is
+    // reused, connects stays 1 and logouts stays 0.
+    expect(fake.connects).toBe(2); // the flag was honoured — a fresh dial
+    expect(fake.logouts).toBe(1); // …and the dead client was CLOSED, not left holding auth.pass
+    expect(warm.heldKeys()).toHaveLength(1);
+    await warm.closeAll();
+  });
+
+  it("CRASH GUARD: a socket 'error' on a parked session evicts it instead of killing the process", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    expect(warm.heldKeys()).toHaveLength(1);
+
+    // ImapFlow emits 'error' for every socket-level failure once connect() has resolved, and an
+    // EventEmitter 'error' with NO listener is an uncaught exception that takes the gateway down.
+    // The fake throws exactly that if nothing subscribed.
+    // MUTATION: delete attachErrorGuard's `emitter.on("error", handler)` → this call throws.
+    expect(() => fake.emitSocketError()).not.toThrow();
+    await Promise.resolve(); // the guard's eviction is scheduled, not awaited by the emitter
+
+    expect(warm.heldKeys()).toEqual([]); // dropped, so the next read dials fresh
+    expect(errSpy).toHaveBeenCalledTimes(1);
+    // The log line names the event and NOTHING else — an IMAP error can carry protocol text.
+    const line = String(errSpy.mock.calls[0][0]);
+    expect(line).toMatch(/warm IMAP session dropped/);
+    expect(line).not.toContain(PASS);
+    errSpy.mockRestore();
+
+    const again = (await c.fetchRecordLive(ctx(), "inbox:102")) as { uid: number };
+    expect(again.uid).toBe(102);
+    expect(fake.connects).toBe(2);
+    await warm.closeAll();
+  });
+
+  it("TEARDOWN MID-DRILL, drill SUCCEEDS: visible, not closed under the drill, never retained", async () => {
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    // Hold the drill open inside fetchOne so a revoke can land while the socket is authenticated.
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    fake.blockNextFetchOne(held);
+
+    const drill = c.fetchRecordLive(ctx(), "inbox:101");
+    await Promise.resolve(); // let the drill reach the blocked fetch
+
+    // (1) VISIBLE. Before this round the entry was only registered after run() resolved, so a
+    // teardown here saw an empty pool and truthfully reported success while a live authenticated
+    // socket existed. MUTATION: register in install() after run() instead → heldKeys is [].
+    expect(warm.heldKeys()).toHaveLength(1);
+
+    await warm.closeForConnection("22222222-2222-2222-2222-222222222222");
+
+    // (2) NOT CLOSED UNDER THE DRILL. MUTATION: drop evict()'s `if (entry.busy)` guard → the socket
+    // is logged out mid-FETCH and this becomes 1.
+    expect(fake.logouts).toBe(0);
+    // (3) MARKED. MUTATION: make the busy branch a bare `return` without setting doomed → empty.
+    expect(warm.doomedKeys()).toHaveLength(1);
+
+    release();
+    const out = (await drill) as { uid: number };
+    expect(out.uid).toBe(101); // the drill still completes on the credential it was authorized with
+
+    // (4) NEVER RETAINED. MUTATION: skip finish()'s doomed check and arm the idle window → a fresh
+    // 30s window for a credential the operator just withdrew.
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("TEARDOWN MID-DRILL, reused socket then FAILS: refuses rather than re-dialling the withdrawn credential", async () => {
+    // The one branch that lost the doom signal. A teardown dooms the busy session; the reused socket
+    // then dies; the reuse-failure catch used to overwrite `doomed` before anything read it and fall
+    // through to the COLD path — which re-dialled with the credential the operator had just
+    // withdrawn and armed a full idle window for it. The failure is silent: the agent gets its body.
+    const fake = drillFake();
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101"); // park a session to be REUSED
+    expect(fake.connects).toBe(1);
+
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    fake.blockNextFetchOne(gate);
+    const drill = c.fetchRecordLive(ctx(), "inbox:102"); // takes the REUSE branch, then blocks
+    await Promise.resolve();
+
+    await warm.closeForConnection("22222222-2222-2222-2222-222222222222");
+    expect(warm.doomedKeys()).toHaveLength(1);
+
+    fake.killOpenConnections(); // the reused socket dies while the FETCH is in flight
+    release();
+
+    // MUTATION: drop the captured-doom check (delete `const withdrawn = reusable.doomed` and the
+    // throw) → the drill resolves with the body, connects becomes 2 and heldKeys is non-empty.
+    await expect(drill).rejects.toThrow(/^gmail: live record fetch failed$/);
+    expect(fake.connects).toBe(1); // NO fresh dial with a withdrawn credential
+    expect(warm.heldKeys()).toEqual([]); // and no session survives the call
+    expect(fake.logouts).toBe(1); // the doomed socket was closed
+  });
+
+  it("REVOCATION MID-DRILL: a consent sweep during a drill dooms the session (no window after)", async () => {
+    const fake = drillFake();
+    let consented = true;
+    const warm = warmPool({ liveness: async () => consented });
+    const c = new GmailConnector(fake.factory, warm);
+
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    fake.blockNextFetchOne(held);
+    const drill = c.fetchRecordLive(ctx(), "inbox:101");
+    await Promise.resolve();
+
+    consented = false;
+    // MUTATION: restore sweep()'s `if (entry.busy) continue` → the in-flight session is skipped,
+    // survives the revoke, and gets a fresh idle window below.
+    await warm.checkLivenessNow();
+    expect(warm.doomedKeys()).toHaveLength(1);
+
+    release();
+    await drill;
+    expect(warm.heldKeys()).toEqual([]);
+    expect(fake.logouts).toBe(1);
+  });
+
+  it("PROCESS EXIT: the registered exit destroyer hard-closes every held socket", async () => {
+    const fake = drillFake();
+    const warm = warmPool({ installExitHook: true });
+    const before = process.listeners("exit").length;
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "inbox:101");
+    const listeners = process.listeners("exit");
+    // MUTATION: make installExit() a no-op → no listener is registered and this fails.
+    expect(listeners.length).toBe(before + 1);
+
+    const destroyer = listeners[listeners.length - 1] as () => void;
+    destroyer();
+    // logout() is a round trip that cannot finish inside an 'exit' handler, so the socket is
+    // DESTROYED. MUTATION: drop `client.close?.()` from the destroyer → closes stays 0.
+    expect(fake.closes).toBe(1);
+    expect(warm.heldKeys()).toEqual([]);
+
+    process.off("exit", destroyer); // never leave a listener behind in the test process
+    await warm.closeAll();
+  });
+
+  it("SENT RENAME-OVER: a memoized path that opens the WRONG mailbox never reports a live message gone", async () => {
+    // The self-healing case is a memo that no longer OPENS. The dangerous one is a memo that still
+    // opens because a DIFFERENT folder was renamed onto the remembered path: the open succeeds, the
+    // uid is absent, and the drill says "gone" forever. The fake's folders declare their uids, so
+    // opening the wrong mailbox is observable rather than assumed.
+    const fake = makeFakeImap({
+      rounds: [
+        {
+          folders: [
+            { path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 1n, uids: [101] },
+            { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 1n, uids: [201] },
+            { path: SPAM_PATH, specialUse: "\\Junk", uidValidity: 1n, highestModseq: 1n, uids: [] },
+          ],
+        },
+      ],
+      bodyByUid: { 101: MESSAGE_BODY_RESULT, 201: SENT_BODY_RESULT },
+    });
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    const first = (await c.fetchRecordLive(ctx(), "sent:201")) as { uid: number };
+    expect(first.uid).toBe(201);
+    expect(fake.listCalls).toBe(1);
+
+    // Sent moves aside and Spam is renamed ONTO the remembered path.
+    fake.renameFolder(SENT_PATH, "[Gmail]/Sent Mail (old)");
+    fake.renameFolder(SPAM_PATH, SENT_PATH);
+
+    // MUTATION: return null on the memoized miss instead of re-discovering → this is null, and the
+    // message stays permanently unreadable.
+    const second = (await c.fetchRecordLive(ctx(), "sent:201")) as { uid: number };
+    expect(second.uid).toBe(201);
+    expect(fake.listCalls).toBe(2); // the memo was dropped and Sent rediscovered
+    expect(fake.connects).toBe(1); // still one session — this is a memo repair, not a re-dial
+    await warm.closeAll();
+  });
+
+  it("a genuine Sent miss still returns null and costs exactly ONE extra LIST", async () => {
+    const fake = makeFakeImap({
+      rounds: [
+        {
+          folders: [
+            { path: INBOX_PATH, specialUse: "\\Inbox", uidValidity: UIDVALIDITY_INBOX, highestModseq: 1n },
+            { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 1n, uids: [201] },
+          ],
+        },
+      ],
+      bodyByUid: { 201: SENT_BODY_RESULT },
+    });
+    const warm = warmPool();
+    const c = new GmailConnector(fake.factory, warm);
+
+    await c.fetchRecordLive(ctx(), "sent:201"); // memoize
+    // uid 999 is in no folder: the rediscovery finds the SAME path, so the retry is skipped.
+    expect(await c.fetchRecordLive(ctx(), "sent:999")).toBeNull();
+    expect(fake.listCalls).toBe(2);
+    await warm.closeAll();
   });
 });
 

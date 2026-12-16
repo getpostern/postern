@@ -113,10 +113,37 @@ export interface ActionContext {
    * Mirrors SyncContext.secret so the dispatch path has the token it needs.
    */
   secret?: string | null;
+  /**
+   * Set by `invokeAction` ONLY (never on the listActions context). A connector calls it the instant
+   * its single dispatch has LEFT for the source, and never before. It is how the bounded wait tells
+   * "sent, still running" from "we never got as far as sending" when the bound fires (ADR 0038) —
+   * absence of the signal makes the answer WEAKER, never stronger, so a connector that ignores this
+   * is still correct, just less precise. Must never throw and must never be called twice.
+   */
+  signalDispatched?: () => void;
 }
 
+/**
+ * How ONE action call concluded — the honest tri-state (ADR 0038). `completed` and `failed` are the
+ * connector's own verdict; `unconfirmed` is minted by core alone, when the bounded wait fires while
+ * the source is still working. Unconfirmed is NOT a failure: the action was not cancelled and not
+ * retried, and it may well succeed after we answer.
+ */
+export type ActionStatus = "completed" | "unconfirmed" | "failed";
+
 export interface ActionResult {
+  /**
+   * The SOURCE confirmed success. False for BOTH `failed` and `unconfirmed`, because an unconfirmed
+   * dispatch carries no confirmation — read `status` to tell them apart, and never treat `ok:false`
+   * alone as "it did not happen".
+   */
   ok: boolean;
+  /**
+   * The tri-state. A connector may omit it (core derives completed/failed from `ok`), or set it
+   * itself when it knows more than `ok` can carry. Core stamps it on every result it returns, so
+   * every adapter over `invokeAction` sees it.
+   */
+  status?: ActionStatus;
   /** Provider response or error summary — recorded in the (async) audit trail. */
   detail?: unknown;
 }

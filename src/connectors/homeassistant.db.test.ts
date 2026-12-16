@@ -191,7 +191,8 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
 
   it("entity_registry_updated action:'remove' tombstones the entity", async () => {
     const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
-    const ha = new HomeAssistantConnector();
+    // Debounce 0 — this test is about the tombstone, and onEvent awaits the coalesced rebuild.
+    const ha = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
     ha.registerConnection(connectionId, fakeWs() as never, buildCapabilityCache({}, [], [], []), SEED_USER);
     const priv = ha as unknown as HaPrivate;
 
@@ -293,6 +294,77 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
       warn.mockRestore();
     }
     expect(await deletedAtOf("union:winner")).toBeNull();
+  });
+
+  // ── perf-ingest-batching (finding sync-4): the snapshot writer is now multi-row. A mocked pool
+  // cannot prove a multi-row statement EXECUTES against the real column types, so this does. ──────
+  it("a batched snapshot lands every entity with real column types, across a batch boundary", async () => {
+    const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
+    const { pool } = await import("../db.js");
+    const ha = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    // 250 entities → more than one 200-row batch; attributes/raw are jsonb, state_timestamp is
+    // timestamptz fed from HA's ISO string, ingested_at is a bound Date.
+    const states = Array.from({ length: 250 }, (_, i) => ({
+      entity_id: `sensor.batch_${String(i).padStart(3, "0")}`,
+      state: String(i),
+      attributes: { friendly_name: `Batch ${i}`, unit_of_measurement: "W", supported_features: 3 },
+      last_changed: "2026-08-14T10:00:00+00:00",
+    }));
+    ha.registerConnection(connectionId, fakeWs(states) as never, buildCapabilityCache({}, [], [], []), SEED_USER);
+
+    await (ha as unknown as HaPrivate).onWsReconnect(connectionId);
+
+    const res = await pool.query(
+      `select count(*)::int as n from home_entities
+        where connection_id = $1 and source_object_id like 'sensor.batch_%' and deleted_at is null`,
+      [connectionId],
+    );
+    expect(res.rows[0].n).toBe(250);
+
+    const one = await pool.query(
+      `select entity_id, domain, state, unit, availability, state_timestamp, attributes, raw, ingested_at
+         from home_entities where connection_id = $1 and source_object_id = 'sensor.batch_207'`,
+      [connectionId],
+    );
+    const r = one.rows[0];
+    expect(r.domain).toBe("sensor");
+    expect(r.state).toBe("207");
+    expect(r.unit).toBe("W"); // read out of attributes by stateToRow, exactly as before
+    expect(r.availability).toBe("online");
+    expect((r.state_timestamp as Date).toISOString()).toBe("2026-08-14T10:00:00.000Z");
+    expect((r.attributes as { friendly_name: string }).friendly_name).toBe("Batch 207");
+    expect((r.raw as { entity_id: string }).entity_id).toBe("sensor.batch_207");
+    expect(r.ingested_at).toBeInstanceOf(Date);
+  });
+
+  it("a batched snapshot resurrects a tombstoned entity and skips a reserved 'union:' one", async () => {
+    const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
+    const { pool } = await import("../db.js");
+    const ha = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+
+    await seed("light.batch_rez", past(60), past(30)); // tombstoned before the snapshot
+    const states = [
+      { entity_id: "light.batch_rez", state: "on", attributes: {} },
+      { entity_id: "union:batch_forged", state: "on", attributes: {} },
+      { entity_id: "light.batch_new", state: "off", attributes: {} },
+    ];
+    ha.registerConnection(connectionId, fakeWs(states) as never, buildCapabilityCache({}, [], [], []), SEED_USER);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await (ha as unknown as HaPrivate).onWsReconnect(connectionId);
+      expect(warn).toHaveBeenCalledTimes(1); // the forged id was skipped, not thrown on
+    } finally {
+      warn.mockRestore();
+    }
+
+    expect(await deletedAtOf("light.batch_rez")).toBeNull(); // ADR 0004 #3: the live write resurrects
+    expect(await deletedAtOf("light.batch_new")).toBeNull(); // the row after the skip still landed
+    const forged = await pool.query(
+      `select 1 from home_entities where connection_id = $1 and source_object_id = 'union:batch_forged'`,
+      [connectionId],
+    );
+    expect(forged.rows).toHaveLength(0);
   });
 
   it("a tombstoned entity is absent from the listActions catalog and does not resolve as a target", async () => {

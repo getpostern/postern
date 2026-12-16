@@ -50,7 +50,13 @@ export interface AuditEntry {
   denyReason?: string | null;
   args?: unknown; // redacted + size-capped on enqueue
   resultCount?: number | null; // reads
-  outcome?: "ok" | "error" | null; // actions
+  /**
+   * Actions: how the dispatch concluded. 'unconfirmed' (ADR 0038) is the bounded wait firing while
+   * the source was still executing — the action was neither cancelled nor retried, so it is neither
+   * 'ok' nor 'error'. Reads record 'ok'. The column is free text; this union keeps the recorded
+   * vocabulary honest, and `db/schema.sql` documents the same three values.
+   */
+  outcome?: "ok" | "error" | "unconfirmed" | null;
   requestId?: string | null;
 }
 
