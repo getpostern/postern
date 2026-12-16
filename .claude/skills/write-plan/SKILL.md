@@ -5,9 +5,9 @@ description: Write the plan for a feature or a larger fix before it is built. Lo
 
 # Writing a plan
 
-A plan goes in `docs/specs/<name>.md`, or in the issue when it is short. A small fix needs neither: if you already know the exact edit, make it.
+A plan goes in `docs/specs/<name>.md`, or in the issue when it is short. An ADR wins where the two differ. A small fix needs neither: if you already know the exact edit, make it.
 
-**State the problem, not the code.** The person or agent who builds it chooses the design. In this project the worst defects from a plan were in the part where the plan dictated the answer, because nobody questioned it.
+**State the problem, not the code.** The person or agent who builds it chooses the design. When a plan dictates the answer, nobody questions it, and its mistakes go into the code.
 
 | Put in | Leave out |
 |---|---|
@@ -18,7 +18,7 @@ A plan goes in `docs/specs/<name>.md`, or in the issue when it is short. A small
 | What the change will not do | |
 | Traps that already cost somebody time | |
 
-**Check that a hard promise is possible before you write it.** For security, speed or availability, run one small probe on a normal install and put the result in the plan. One feature here was built three times because its promise could not be kept behind a tunnel that hides who is calling.
+**Check that a hard promise is possible before you write it.** For security, speed or availability, run one small probe on a normal install and put the result in the plan. A rate limit per caller, for example, cannot work behind a tunnel that hides who is calling ([ADR 0035](../../../docs/specs/decisions/0035-public-exposure-is-a-supported-path.md)).
 
 **Decide what you can.** Where there is a sensible default, choose it and give the reason. Ask only about a real choice with no default.
 

@@ -12,8 +12,8 @@ A push publishes, and so does an issue, a pull request, a branch name or a comme
 
 - **Nothing from a real person's data goes in**: no names, addresses, machine or network names, account details, amounts, device names, message text or log lines. Use invented values in tests and examples.
 - **Describe evidence in general words.** Write "a slow action on a cloud-connected device took 19 s", not which device or whose.
-- **Read your own diff and commit message for this before you push.** Public CI finds home folders, tailnet names and row ids, but only after the push, and it cannot know a name.
-- If a push is refused by a local check, fix the commit. Do not use `--no-verify`.
+- **Read your own diff and commit message for this before you push**, and run `.github/scripts/scrub-shapes.sh`. It finds home folders, tailnet names and row ids. CI runs it too, but only after the push, and neither can know a name.
+- Some checkouts also have a pre-push hook with the owner's own word list. If it refuses a push, fix the commit. Do not use `--no-verify`.
 
 ## Gotchas
 
@@ -73,7 +73,7 @@ Load these when the work calls for them, not before.
 
 ## Working in here
 
-- **The order is: plan, branch, build, review, merge.** A larger change starts with a short plan. Every change goes through a pull request. Somebody other than the author reviews it; a second agent with a fresh context counts. Merge only when CI is green and no blocker is open.
+- **The order is: plan, branch, build, review, merge.** A larger change starts with a short plan. Every change goes through a pull request. Somebody other than the author reviews it; a second agent with a fresh context counts. A maintainer merges, and only when CI is green and no blocker is open.
 - **Decisions are written down before they are built.** Anything that binds the build — a shape, a constraint, a rejected alternative — belongs in an ADR under `docs/specs/decisions/`, numbered next after the highest. An ADR states the *why* and what may not change without a new decision; it is not a tutorial.
 - **A claim in a doc that the code has made false is a defect,** not a chore. Fix it in the same change that made it false.
 - **Verify before you report done:** `npm run typecheck`, `npm test`, `npm run lint`, and `npm run test:db` for anything database-backed. Run the mutation on any test you added.

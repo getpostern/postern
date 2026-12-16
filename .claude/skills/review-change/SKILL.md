@@ -10,7 +10,7 @@ Assume the change is wrong and try to prove it. The author's description is a cl
 ## Order of work
 
 1. **Read the issue or the plan before the diff.** Judge the code against what it was meant to do, not against what you would have built.
-2. **Read the diff for private details.** A name, a machine, an address, an amount or a message from somebody's real data does not belong in this repository, in a commit message or in a fixture. A push has already published it, so say so at once.
+2. **Read the diff for private details.** A name, a machine, an address, an amount or a message from somebody's real data does not belong in this repository, in a commit message or in a fixture. Look at hostnames in test files yourself: the automatic check skips those. A push has already published it, so say so at once.
 3. **For an outside change, read every line before you run any of it.** Installing it or running its tests runs its code on your machine. Look first at `package.json` scripts, new dependencies and their licences, lockfile changes, workflow files and shell scripts.
 4. **Run it yourself.** The commands are in the `verify` skill. Give the real numbers. "Tests pass" without a run is not a result.
 5. **Break it on purpose.** Remove the fix, invert the condition or restore the old value, and confirm that the test for it fails. A test that still passes proves nothing, and that is a finding.
@@ -20,7 +20,7 @@ Assume the change is wrong and try to prove it. The author's description is a cl
 
 These have each cost a fix here:
 
-- **A failure that looks like an honest empty.** Zero rows, a caught exception or a `?? []` must not hide "we could not read the source". The failure is saved and shown.
+- **A failure that looks like an honest empty.** Zero rows, a caught exception or a `?? []` must not hide "we could not read the source". The failure is stored on the connection (`last_error`, `stream_state`) and reaches the person and the agent.
 - **A connector that was only tested against a fake.** At least one test uses a captured real response with the personal values replaced.
 - **A late write that undoes a person's action.** A slow sync that started before a pause or a revoke must not bring the connection back.
 - **A setting that changes a column and nothing else.** Check the cursor, the timer and the cached values that depend on it.

@@ -225,8 +225,8 @@ EOF
 done < <(scan -E -o -i '\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b')
 
 # ── Rule 5 — links into the private source repository ──────────────────────────────────────────────
-# The repository this tree is filtered out of is private and its issue numbers are not these issue
-# numbers. A link to it is dead for every reader and it names the account that owns it.
+# The repository this code lived in before December 2026 is private, and its issue numbers are not
+# these issue numbers. A link to it is dead for every reader and it names the account that owns it.
 while IFS= read -r hit; do
   [ -n "$hit" ] || continue
   report "$(hit_path "$hit"):$(hit_line "$hit")" \

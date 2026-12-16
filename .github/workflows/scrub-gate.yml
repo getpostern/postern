@@ -6,7 +6,7 @@ name: scrub-gate
 #
 #   scrub-shapes  no line in this repository identifies one particular person's machine, network or
 #                 account. It matches SHAPES — home-directory paths, tailnet names and ids, bare
-#                 UUIDs outside fixtures, links into the private upstream — and carries no real
+#                 UUIDs outside fixtures, links into the old private repository — and carries no real
 #                 value of any kind, which is exactly why it can live in a public repository.
 #   link-check    every relative link in the documentation resolves to a file that actually ships.
 #                 A moved or deleted file breaks every link to it, and no build step sees that.
