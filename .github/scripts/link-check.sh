@@ -2,12 +2,8 @@
 #
 # link-check.sh — every relative link in the shipped documentation resolves to a file that ships.
 #
-# WHY THIS EXISTS AT ALL, AND WHY IT IS NOT COSMETIC. This tree is a FILTERED snapshot: a private
-# working repository minus everything that was never meant to be public. A document that survives the
-# filter keeps every link it had, including the ones that pointed at a document that did not survive.
-# The result is a public README linking to a file nobody outside can see, or worse, a security page
-# citing an operating procedure that was deliberately withheld. Nothing else in the pipeline notices
-# — the file is gone, the link is text, the build is green. This check is the thing that notices.
+# WHY THIS EXISTS. A document keeps its links when the file it points at is moved or removed. The file
+# is gone, the link is only text, and the build is green. This check is the thing that notices.
 #
 # WHAT IT CHECKS
 #   · markdown  `[text](target)`  and reference definitions  `[label]: target`

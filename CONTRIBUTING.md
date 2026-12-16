@@ -72,6 +72,10 @@ Some of these will look like obvious improvements. They were considered; the rea
 
 ## Sending a patch
 
+Pull requests are reviewed and merged here; this repository is where the code lives ([ADR 0039](docs/specs/decisions/0039-open-source-only-and-developed-in-public.md)).
+
+**Keep personal data out of it.** Logs, screenshots, fixtures and issue text from your own gateway contain your life. Replace names, addresses, amounts and ids with invented ones before you post.
+
 1. Open an issue first for anything larger than a fix — it is cheaper to disagree about a design in an issue than in a diff.
 2. Branch, and keep the change to one concern.
 3. Green means `npm run typecheck`, `npm test`, `npm run lint`, and `npm run test:db` if you touched anything database-backed. Say in the PR which of those you ran.
