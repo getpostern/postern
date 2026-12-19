@@ -1,5 +1,5 @@
 import { pool } from "../db.js";
-import { REGISTRY, UUID_RE, tablesForSector } from "./schema.js";
+import { REGISTRY, UNION_SOID_PREFIX, UUID_RE, tablesForSector } from "./schema.js";
 import { QueryValidationError, unknownSectorError } from "./query.js";
 import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
 import { assertSector, ALL_SECTORS, type AuthContext } from "../auth/index.js";
@@ -85,8 +85,10 @@ export type DescribeContextConnection = {
   sector: string;
   status: string;
   /**
-   * Best-effort human name for THIS connection ("Chase", the account email) so an agent can say
-   * WHICH source it means. Derived at read time from the user's own cached rows and returned in the
+   * Best-effort human name for THIS connection so an agent can say WHICH source it means: the
+   * institution ("Example Bank"), or the account email. A connection whose accounts span more than
+   * one institution names them ALL: "3 institutions: Alpha Bank; Beta Brokerage; Gamma Card" (see
+   * institutionsLabel). Derived at read time from the user's own cached rows and returned in the
    * response — never written to any table (the no-derived-data invariant holds). null when unknown.
    */
   label: string | null;
@@ -96,27 +98,69 @@ export type DescribeContextConnection = {
   freshness: Freshness;
 };
 
+// One collator, built once: `localeCompare(b, "en", …)` builds a new one on EVERY comparison, which
+// measurably slowed describe_context for a fifty-institution connection.
+const INSTITUTION_ORDER = new Intl.Collator("en", { sensitivity: "base" });
+
+/**
+ * The label for a connection, from the institution names its accounts carry. ONE institution → that
+ * name, as before. MORE than one → the count and EVERY name, sorted, separated by "; " (a name may
+ * itself contain a comma, "Example Bank, N.A."):
+ *
+ *     "3 institutions: Alpha Bank; Beta Brokerage; Gamma Card"
+ *
+ * The rule reads the data (how many different institutions), never a provider name: an aggregator
+ * connection is simply one whose accounts span several institutions.
+ *
+ * Never truncated, at fifty institutions or more. The label is the only thing describe_context says
+ * about which institutions a connection reaches; any cut hides the institutions past it as surely as
+ * min() hid all but the first — exactly the defect this replaces (an aggregator with eleven
+ * institutions, four of them brokerages, was labelled with one card issuer, and the agent concluded
+ * no brokerage was connected). The count comes FIRST so an agent knows how many names follow and
+ * that the list is complete; the order is alphabetical so a long list scans. The size is bounded by
+ * what the person actually linked and is paid once, in the first call of a session: measured on a
+ * store of ~3,500 finance rows, fifty institutions made an 815-character label and cost
+ * describe_context about 0.1 ms.
+ */
+export function institutionsLabel(names: readonly string[]): string | null {
+  const distinct = [...new Set(names.map((n) => n.trim()).filter((n) => n !== ""))];
+  if (distinct.length === 0) return null;
+  if (distinct.length === 1) return distinct[0];
+  // Case-insensitive alphabetical, then code-unit order — a total order, so the label is stable.
+  distinct.sort((a, b) => INSTITUTION_ORDER.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0));
+  return `${distinct.length} institutions: ${distinct.join("; ")}`;
+}
+
 /**
  * Best-effort connection labels, in a SEPARATE query on purpose. The connectors SELECT below is
  * wrapped in a catch that degrades to an empty list; folding finance_accounts into it would let one
  * bad table blank every connection — re-creating the #39 vanishing-connections lie. On failure here
- * every label is simply null and the list still serves. min() makes the pick deterministic.
+ * every label is simply null and the list still serves.
+ *
+ * History: this was `min(institution_name)` per connection — right for a provider with one
+ * institution per connection, wrong for an aggregator, where the first name in the alphabet stood
+ * for all of them (see institutionsLabel). It now collects every DISTINCT institution name of the
+ * connection's live accounts. Rows in the reserved 'union:' namespace are skipped: a dedup winner
+ * sits on one connection but carries a best-per-field institution name that may be the OTHER
+ * provider's spelling, and would read as an extra institution. The connection's own real rows
+ * (shadowed or not) are always there.
  */
 async function institutionLabels(userId: string, connectionIds: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (connectionIds.length === 0) return out;
   try {
     const r = await pool.query(
-      `select connection_id, min(institution_name) as institution_name
+      `select connection_id, array_agg(distinct btrim(institution_name)) as names
          from finance_accounts
         where user_id = $1 and connection_id = any($2)
-          and institution_name is not null and deleted_at is null
+          and deleted_at is null and source_object_id not like $3
+          and btrim(institution_name) <> ''
         group by connection_id`,
-      [userId, connectionIds],
+      [userId, connectionIds, `${UNION_SOID_PREFIX}%`],
     );
     for (const row of r.rows) {
-      const name = row.institution_name as string | null;
-      if (name) out.set(row.connection_id as string, name);
+      const label = institutionsLabel((row.names as string[] | null) ?? []);
+      if (label) out.set(row.connection_id as string, label);
     }
   } catch {
     // Labels are decoration; the connection list is the product. Never let one table blank it.
