@@ -171,7 +171,7 @@ async function insHolding(connId: string, h: HoldingInput): Promise<string> {
       h.market_value ?? null,
       h.cost_basis ?? null,
       h.currency ?? null,
-      h.as_of ?? "2026-06-20T00:00:00Z",
+      h.as_of === undefined ? "2026-06-20T00:00:00Z" : h.as_of, // an explicit null stays null
       JSON.stringify({ sid: h.sid }),
     ],
   );
@@ -560,10 +560,12 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     await insAccount(plaid, { sid: "p-brok", name: "Brokerage", account_type: "investment", current_balance: "3000", institution_name: "Fidelity", mask: "4444", raw: { mask: "4444" } });
     await insAccount(sfin, { sid: "s-brok", name: "Brokerage (4444)", current_balance: "3000", institution_name: "Fidelity", mask: "4444", org_domain: "fidelity.com" });
 
-    // SimpleFIN is the FRESHER snapshot (as_of 06-26): the winner tuple must come from IT, not provider
-    // rank. Its raw symbol is 'ctso ' (lowercase + space) to prove uppercase-trim key normalization.
+    // SimpleFIN is the FRESHER snapshot: its observation (07-01) falls after the 4-day window in which
+    // Plaid's 06-25 price can still be the latest close (PRICE_DATE_CURRENT_DAYS), so the winner tuple
+    // must come from IT, not provider rank. Its raw symbol is 'ctso ' (lowercase + space) to prove
+    // uppercase-trim key normalization.
     const pHold = await insHolding(plaid, { sid: "p-brok:sec-ctso", account_source_id: "p-brok", symbol: "CTSO", name: "Contoso Semiconductor Inc", security_type: "equity", quantity: "10", market_value: "2000", cost_basis: "1500", currency: "USD", as_of: "2026-06-25T00:00:00Z" });
-    const sHold = await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "ctso ", name: "CONTOSO SEMICONDUCTOR INC", quantity: "10", market_value: "1990", currency: "USD", as_of: "2026-06-26T00:00:00Z" });
+    const sHold = await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "ctso ", name: "CONTOSO SEMICONDUCTOR INC", quantity: "10", market_value: "1990", currency: "USD", as_of: "2026-07-01T00:00:00Z" });
 
     const res = await reconcileFinance(TEST_USER);
     expect(res.accountGroups).toBe(1);
@@ -583,7 +585,7 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     // mixed in (best-per-field across members would fabricate a snapshot that never existed).
     expect(Number(winner.market_value)).toBeCloseTo(1990, 2);
     expect(winner.cost_basis).toBeNull();
-    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-06-26T00:00:00.000Z");
+    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-07-01T00:00:00.000Z");
     // name/security_type/currency stay best-per-field: security_type from Plaid (the only non-null side).
     expect(winner.security_type).toBe("equity");
     // The winner-tuple provider anchors the synthetic (connection + parent-account link stay coherent).
@@ -657,7 +659,7 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     await insAccount(plaid, { sid: "p-brok", name: "Brokerage", account_type: "investment", current_balance: "2000", institution_name: "Fidelity", mask: "4444", raw: { mask: "4444" } });
     await insAccount(sfin, { sid: "s-brok", name: "Brokerage (4444)", current_balance: "2000", institution_name: "Fidelity", mask: "4444", org_domain: "fidelity.com" });
     await insHolding(plaid, { sid: "p-ctso", account_source_id: "p-brok", symbol: "CTSO", market_value: "2000", as_of: "2026-06-25T00:00:00Z" });
-    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-06-26T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-07-01T00:00:00Z" });
     // … plus a single-provider Schwab account holding the SAME ticker — outside every group.
     await insAccount(sfin, { sid: "s-solo", name: "Solo Brokerage (9876)", current_balance: "700", institution_name: "Schwab", mask: "9876", org_domain: "schwab.com" });
     const soloHold = await insHolding(sfin, { sid: "HOL-solo-ctso", account_source_id: "s-solo", symbol: "CTSO", market_value: "700" });
@@ -680,7 +682,7 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     await insAccount(plaid, { sid: "p-brok", name: "Brokerage", account_type: "investment", current_balance: "2000", institution_name: "Fidelity", mask: "4444", raw: { mask: "4444" } });
     await insAccount(sfin, { sid: "s-brok", name: "Brokerage (4444)", current_balance: "2000", institution_name: "Fidelity", mask: "4444", org_domain: "fidelity.com" });
     await insHolding(plaid, { sid: "p-ctso", account_source_id: "p-brok", symbol: "CTSO", market_value: "2000", as_of: "2026-06-25T00:00:00Z" });
-    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-06-26T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-07-01T00:00:00Z" });
     await reconcileFinance(TEST_USER);
     expect((await allHoldings()).filter((h) => h.dedup_status === "winner")).toHaveLength(1);
 
@@ -699,6 +701,64 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     expect(Number((served.rows as Array<Record<string, unknown>>)[0].market_value)).toBeCloseTo(1990, 2);
   });
 
+  // ── The same brokerage via Plaid AND SimpleFIN, now that SimpleFIN as_of is the account's
+  //    balance-date (a timestamp of the bridge's refresh) and Plaid's is a price DATE ───────────────
+
+  /** Seed one brokerage account through both providers (an account dedup group) and one WDGT position
+   *  on each side. Plaid's tuple carries the real cost basis; SimpleFIN's the junk "0.00" it often sends. */
+  async function seedWdgtPair(sfinAsOf: string | null, plaidAsOf = "2026-06-30T00:00:00Z") {
+    const plaid = await makeConn("plaid");
+    const sfin = await makeConn("simplefin");
+    await insAccount(plaid, { sid: "p-brok", name: "Individual", account_type: "investment", current_balance: "4200", institution_name: "Example Brokerage", mask: "5521", org_domain: "brokerage.example", raw: { mask: "5521" } });
+    await insAccount(sfin, { sid: "ACT-brokerage-101", name: "Individual (5521)", current_balance: "4200", institution_name: "Example Brokerage", mask: "5521", org_domain: "brokerage.example" });
+    await insHolding(plaid, { sid: "p-brok:sec-wdgt", account_source_id: "p-brok", symbol: "WDGT", security_type: "equity", quantity: "20", market_value: "4200.00", cost_basis: "3000.00", currency: "USD", as_of: plaidAsOf });
+    await insHolding(sfin, { sid: "HOL-wdgt-101", account_source_id: "ACT-brokerage-101", symbol: "WDGT", quantity: "20", market_value: "4200.00", cost_basis: "0.00", currency: "USD", as_of: sfinAsOf });
+    const res = await reconcileFinance(TEST_USER);
+    expect(res.syntheticHoldings).toBe(1); // the pair really merged — otherwise nothing below is tested
+    const winner = (await allHoldings()).find((h) => h.dedup_status === "winner")!;
+    return { plaid, sfin, winner };
+  }
+
+  it("holdings: a SimpleFIN refresh LATER THE SAME DAY does not outrank that day's Plaid price — provider order decides", async () => {
+    // Plaid: price date Tue 06-30 (00:00 UTC). SimpleFIN: the bridge refreshed at 13:00 the same day —
+    // "later" only because it carries a time of day the price date does not.
+    const { plaid, winner } = await seedWdgtPair("2026-06-30T13:00:00Z");
+    expect(winner.connection_id).toBe(plaid);
+    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-06-30T00:00:00.000Z");
+    expect(winner.cost_basis).toBe("3000.00"); // Plaid's real basis — not SimpleFIN's junk 0.00
+  });
+
+  it("holdings: the bridge's NEXT-MORNING refresh carries the same close — it does not outrank the Plaid price it postdates", async () => {
+    // The everyday rhythm: Plaid holds Tuesday's close (06-30); the bridge refreshes Wednesday morning
+    // and stamps 07-01 — a later date only because the bridge ran after the price was set.
+    const { plaid, winner } = await seedWdgtPair("2026-07-01T13:00:00Z");
+    expect(winner.connection_id).toBe(plaid);
+    expect(winner.cost_basis).toBe("3000.00");
+  });
+
+  it("holdings: across a holiday weekend (Friday price, Tuesday-morning refresh) the Plaid price still serves", async () => {
+    // Fri 07-10 close; Sat, Sun and a Monday holiday trade nothing; the Tuesday 07-14 refresh still
+    // carries Friday's close — four days later, inside PRICE_DATE_CURRENT_DAYS.
+    const { plaid, winner } = await seedWdgtPair("2026-07-14T09:00:00Z", "2026-07-10T00:00:00Z");
+    expect(winner.connection_id).toBe(plaid);
+    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-07-10T00:00:00.000Z");
+  });
+
+  it("holdings: a SimpleFIN position with NO balance-date (as_of null) never outranks a dated Plaid row, however old", async () => {
+    const { plaid, winner } = await seedWdgtPair(null, "2026-01-05T00:00:00Z");
+    expect(winner.connection_id).toBe(plaid);
+    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-01-05T00:00:00.000Z");
+  });
+
+  it("holdings: once the bridge's date falls AFTER the Plaid price's window, Plaid has stalled — SimpleFIN's tuple serves", async () => {
+    // Plaid stopped at its Tue 06-30 price; five days later (Sun 07-05) the bridge still reports. No
+    // closure is that long, so the bridge's values are the newer ones — served as one coherent tuple.
+    const { sfin, winner } = await seedWdgtPair("2026-07-05T13:00:00Z");
+    expect(winner.connection_id).toBe(sfin);
+    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-07-05T13:00:00.000Z");
+    expect(winner.cost_basis).toBe("0.00"); // the tuple is never mixed with Plaid's basis
+  });
+
   // ── Review-fold regressions (spec finance-holding, BLOCK ×3) ────────────────
 
   /** Seed the two-provider Fidelity brokerage + CTSO on both sides and converge the dedup.
@@ -710,7 +770,7 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     await insAccount(plaid, { sid: "p-brok", name: "Brokerage", account_type: "investment", current_balance: "2000", institution_name: "Fidelity", mask: "4444", raw: { mask: "4444" } });
     await insAccount(sfin, { sid: "s-brok", name: "Brokerage (4444)", current_balance: "2000", institution_name: "Fidelity", mask: "4444", org_domain: "fidelity.com" });
     await insHolding(plaid, { sid: "p-ctso", account_source_id: "p-brok", symbol: "CTSO", market_value: "2000", as_of: "2026-06-25T00:00:00Z" });
-    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-06-26T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-07-01T00:00:00Z" });
     await reconcileFinance(TEST_USER);
     const winner = (await allHoldings()).find((h) => h.dedup_status === "winner")!;
     expect(winner.source_object_id).toBe("union:holding:fidelity:4444:CTSO");
@@ -733,7 +793,7 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
       account_source_id: "s-brok",
       symbol: "CTSO",
       market_value: "1990",
-      as_of: "2026-06-26T00:00:00Z",
+      as_of: "2026-07-01T00:00:00Z",
       raw: JSON.stringify({ sid: "HOL-ctso" }),
       ingested_at: new Date(),
       deleted_at: null,
@@ -1106,8 +1166,8 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
 
     // A matched holdings pair + an empty-symbol cash row that must never merge.
     await insHolding(plaid, { sid: "p-brok:ctso", account_source_id: "p-brok", symbol: "CTSO", name: "Contoso Semiconductor Inc", security_type: "equity", quantity: "10", market_value: "2000", cost_basis: "1500", currency: "USD", as_of: "2026-06-25T00:00:00Z" });
-    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "ctso ", name: "CONTOSO SEMICONDUCTOR INC", quantity: "10", market_value: "1990", currency: "USD", as_of: "2026-06-26T00:00:00Z" });
-    await insHolding(sfin, { sid: "HOL-cash", account_source_id: "s-brok", symbol: "", name: "Cash", market_value: "12.34", currency: "USD", as_of: "2026-06-26T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "ctso ", name: "CONTOSO SEMICONDUCTOR INC", quantity: "10", market_value: "1990", currency: "USD", as_of: "2026-07-01T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-cash", account_source_id: "s-brok", symbol: "", name: "Cash", market_value: "12.34", currency: "USD", as_of: "2026-07-01T00:00:00Z" });
 
     // PRIMARY — run the reconcile with every statement its client issues captured, and read the
     // projections straight off the results.
@@ -1351,7 +1411,7 @@ describe.skipIf(!HAS_DB)("finance dedup trust batch — confirmed merges + pair-
     await insAccount(plaid, { sid: "p-brok", name: "Brokerage", account_type: "investment", current_balance: "2000", institution_name: "Fidelity", mask: null, raw: {} });
     await insAccount(sfin, { sid: "s-brok", name: "Brokerage", current_balance: "2000", institution_name: "Fidelity", mask: null, org_domain: "fidelity.com" });
     await insHolding(plaid, { sid: "p-ctso", account_source_id: "p-brok", symbol: "CTSO", market_value: "2000", as_of: "2026-06-25T00:00:00Z" });
-    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-06-26T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-07-01T00:00:00Z" });
     await reconcileFinance(TEST_USER);
     expect((await query(ctx, { sector: "finance.holding", limit: 50 })).count).toBe(2); // honest dupes
 
@@ -1666,7 +1726,7 @@ describe.skipIf(!HAS_DB)("finance dedup trust batch — confirmed merges + pair-
     await insAccount(plaid, { sid: "p-brok", name: "Brokerage", account_type: "investment", current_balance: "2000", institution_name: "Fidelity", mask: "4444", raw: { mask: "4444" } });
     await insAccount(sfin, { sid: "s-brok", name: "Brokerage (4444)", current_balance: "2000", institution_name: "Fidelity", mask: "4444", org_domain: "fidelity.com" });
     await insHolding(plaid, { sid: "p-ctso", account_source_id: "p-brok", symbol: "CTSO", market_value: "2000", as_of: "2026-06-25T00:00:00Z" });
-    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-06-26T00:00:00Z" });
+    await insHolding(sfin, { sid: "HOL-ctso", account_source_id: "s-brok", symbol: "CTSO", market_value: "1990", as_of: "2026-07-01T00:00:00Z" });
     await reconcileFinance(TEST_USER);
     const winner = (await allHoldings()).find((h) => h.dedup_status === "winner")!;
     expect(winner.connection_id).toBe(sfin); // the fresher tuple anchors
@@ -1687,10 +1747,11 @@ describe.skipIf(!HAS_DB)("finance dedup trust batch — confirmed merges + pair-
     expect((await allHoldings()).find((h) => h.id === zombieId)).toBeUndefined();
     expect((await allHoldings()).find((h) => h.dedup_status === "winner")!.id).toBe(winner.id); // survives
 
-    // NOW the anchor flips: Plaid becomes the freshest tuple → the RECOMPUTE moves the winner onto
-    // the exact (connection, soid) pair the zombie held. With the zombie reaped this is clean.
+    // NOW the anchor flips: Plaid re-prices (06-30, still the latest close at SimpleFIN's 07-01
+    // observation) and becomes the freshest tuple → the RECOMPUTE moves the winner onto the exact
+    // (connection, soid) pair the zombie held. With the zombie reaped this is clean.
     await pool.query(
-      `update finance_holdings set as_of = '2026-06-27T00:00:00Z' where connection_id = $1 and source_object_id = 'p-ctso'`,
+      `update finance_holdings set as_of = '2026-06-30T00:00:00Z' where connection_id = $1 and source_object_id = 'p-ctso'`,
       [plaid],
     );
     const flip = await reconcileFinance(TEST_USER); // the old failure mode: unique-key throw HERE

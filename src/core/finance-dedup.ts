@@ -49,6 +49,23 @@ export const PROVIDER_RANK: Record<string, number> = { plaid: 0, simplefin: 1 };
 export const BALANCE_TIME_NATIVELY_SYNTHETIC: Record<string, boolean> = { plaid: true, simplefin: false };
 
 /**
+ * What a provider's holding `as_of` dates (the holdings tuple pick). true = the date of the PRICE behind
+ * the values (Plaid: institution_price_datetime / institution_price_as_of). false = when the provider
+ * OBSERVED the values (SimpleFIN: the account's balance-date, stamped when the bridge refreshes). An
+ * unlisted provider counts as observed (its date is taken at face value, never stretched).
+ */
+export const HOLDING_AS_OF_IS_PRICE_DATE: Record<string, boolean> = { plaid: true, simplefin: false };
+
+/**
+ * How many calendar days after its date a price can still be the latest close. Three consecutive days
+ * is the longest regular closure of the exchanges these providers cover (a weekend plus a Monday or
+ * Friday holiday), so a Friday price is still the latest at a Tuesday-morning refresh: four days. An
+ * observation that falls within this window carries no proof of a newer price than the price date it
+ * is compared with; one that falls after it means the price-dated provider has stopped refreshing.
+ */
+export const PRICE_DATE_CURRENT_DAYS = 4;
+
+/**
  * The materialized normalized columns per object — the SINGLE source the synthetic-INSERT column list AND
  * the RECOMPUTE diff are BOTH derived from (the lockstep invariant; a test asserts the computed winner's
  * key set is exactly this). Identity/marker columns (id, source_object_id, dedup_status, shadowed_by_id,
@@ -899,24 +916,41 @@ async function reconcileTransactions(
 // ── Holdings pass (#36, spec finance-holding) ─────────────────────────────────────────────────────
 
 /**
- * The tuple member: freshest non-null `as_of` first (provider sync lag means mixing fields across
+ * The UTC day through which a holding member's values can be presumed current: an observed date counts
+ * as itself; a PRICE date counts through PRICE_DATE_CURRENT_DAYS more days (the price stays the latest
+ * close that long). null when as_of is absent or unparseable.
+ */
+function currentThroughDay(m: Member): number | null {
+  const day = dayNumber(m.as_of);
+  if (day == null) return null;
+  return HOLDING_AS_OF_IS_PRICE_DATE[m.provider] === true ? day + PRICE_DATE_CURRENT_DAYS : day;
+}
+
+/**
+ * The tuple member: the freshest non-null `as_of` first (provider sync lag means mixing fields across
  * members fabricates a snapshot that never existed — the balance-tuple rule applied to positions),
- * then the deterministic total order. quantity + market_value + cost_basis + as_of are co-selected
- * from THIS member as one tuple; its connection anchors the synthetic.
+ * then the deterministic total order (provider rank). quantity + market_value + cost_basis + as_of are
+ * co-selected from THIS member as one tuple; its connection anchors the synthetic.
+ *
+ * "Freshest" compares like with like. The providers date a position from different events: Plaid by
+ * the date of the price (usually date-only, read as 00:00 UTC), SimpleFIN by the account's
+ * balance-date, a timestamp of the bridge's refresh. A refresh the morning after a close — or over a
+ * weekend — carries that same close, so comparing the raw instants would let SimpleFIN win almost
+ * every day purely because the bridge refreshed after the price was set (and serve its often-junk
+ * cost_basis "0.00" instead of Plaid's real one). So each member is compared by the day through which
+ * its values can be presumed current (currentThroughDay), by calendar day: an observation outranks a
+ * price only once it falls after the price's window — which is also how the provider still refreshing
+ * takes over from one that stalled. Within a day neither is provably newer, so the provider order
+ * decides. A null as_of (a SimpleFIN account with no balance-date) never beats a dated member.
  */
 function freshestMember(members: Member[]): Member {
-  const t = (m: Member): number | null => {
-    if (m.as_of == null) return null;
-    const ms = m.as_of instanceof Date ? m.as_of.getTime() : Date.parse(String(m.as_of));
-    return Number.isNaN(ms) ? null : ms;
-  };
   return [...members].sort((x, y) => {
-    const xt = t(x);
-    const yt = t(y);
-    const xn = xt == null ? 1 : 0;
-    const yn = yt == null ? 1 : 0;
+    const xd = currentThroughDay(x);
+    const yd = currentThroughDay(y);
+    const xn = xd == null ? 1 : 0;
+    const yn = yd == null ? 1 : 0;
     if (xn !== yn) return xn - yn; // non-null as_of first
-    if (xt != null && yt != null && xt !== yt) return yt - xt; // fresher first
+    if (xd != null && yd != null && xd !== yd) return yd - xd; // later current-through day first
     return cmpMembers(x, y);
   })[0];
 }
