@@ -43,8 +43,12 @@ Everybody who connects an iCloud calendar. The same expansion code is the planne
 - An existing install repairs itself. After the upgrade, with no action by the person, the wrong rows are marked deleted and the correct rows are present. A row that was already correct keeps its `source_object_id`.
 - As time passes, an unchanged repeating event keeps having rows for the whole forward window.
 - No row is marked deleted only because it got old. A deleted mark means the source no longer has that occurrence.
-- A calendar that has not changed still costs about one cheap request on a normal poll. Whatever re-reads unchanged events must be rare and bounded.
-- An event body is untrusted input, because an invitation from a stranger lands in the calendar. A rule that would take unbounded work (every second since 1990, for example) must cost bounded time and memory, must not stop the rest of the calendar from syncing, and must not produce wrong rows. If rows for an event are left out for that reason, the outcome must not look like an event with no occurrences.
+- An occurrence that has left the back of the window is history. Its row stays as it was when it left. It is not tracked, not rewritten and not deleted afterwards, so the sync state does not grow with the age of the install.
+- An event that cannot be opened in full, for any reason, never costs the rows it already has. "We could not read it" is not "the source has none": nothing it held is marked deleted and nothing replaces it.
+- One bad value in a property that does not decide the dates (a broken `LAST-MODIFIED`, for example), or one occurrence that cannot be read, costs that property or that occurrence, not the series.
+- A calendar that has not changed still costs about one cheap request on a normal poll. Whatever re-reads unchanged events must be rare and bounded, must write only rows that are new or gone, and must not repeat on every poll when it fails or when the run fails for another reason.
+- A re-read that fails, or that gets fewer events back than it asked for, is not recorded as done for the events it did not get.
+- The work per event is bounded by counts (steps and rows), on every path, so that the same event gives the same result on a fast machine and a slow one. The bound must be far above any ordinary event: a daily event that has run for a hundred years is ordinary.
 
 An example that must still fail: put the shortcut back and at least one test goes red. Run that mutation and say so in the pull request.
 
@@ -56,7 +60,19 @@ An example that must still fail: put the shortcut back and at least one test goe
 - Tests must not depend on the time zone or the clock of the machine. CI runs in UTC and a laptop does not.
 - This repository is public. Fixtures use invented people and places.
 
+## Changed after review
+
+The first build added a time limit per event (a `node:vm` timeout) and stored one "marker" row for an event that hit a limit. Two reviews, one for correctness and one for security, rejected both, with reproductions:
+
+- A time limit is not a property of the event. An ordinary daily series that has run for decades passed on an idle machine and failed on a busy one. Each failure deleted the rows the event had.
+- Stopping the calendar library in the middle of a call leaves its process-wide caches half-built, and they grow on every hostile read until the process runs out of memory. The limit traded a hang for a crash.
+- A marker row is one row for a whole series, dated at its first date. It contradicts what the schema tells agents about this table ("occurrences, not rules"), a date-range query never finds it, and its id can collide with a real event.
+
+So the requirement in the first version of this plan, bounded time and memory for any rule inside the gateway process, was wrong for this change: it cannot be met by a limit placed around a library call. It needs the parsing to run outside the gateway process, with real limits. That is its own change (see below). This plan now asks only for bounds by count, and for the rule that an unreadable event never costs rows.
+
 ## What this change will not do
+
+- It does not protect the gateway from a hostile invitation. On the code before this change, a rule that the library cannot finish (daily, only on 30 February) or a time-zone block with a runaway rule stalls or crashes the process, and a very large body is slow to parse. This change must not make any of that worse, and it does not fix it. The fix is to parse and open calendar bodies in a separate worker with a time and a memory limit; that change comes next and has its own plan. With it come: a way to tell the person and the agent that an event could not be read, a cap on what one invitation can store, and one bad record no longer failing the whole connection.
 
 - It does not add Google calendar by app password. That is the next change.
 - It does not change how an all-day event or an event without a time zone is turned into an instant. Today both use the time zone of the process, which is UTC in the published image. Write down what you find if it is wrong, and leave it.
@@ -68,3 +84,7 @@ An example that must still fail: put the shortcut back and at least one test goe
 - The fallback id at `:346` uses the loop counter. An id must not depend on where the reading started.
 - A full re-read that starts from an empty cursor cannot delete the old wrong rows, because the map from event to its rows (`hrefSoids`) is the only record of them.
 - The live path against a real iCloud account is not in CI. Say in the pull request what was and was not run against a real account.
+- A run that yields no records does not save its cursor (the runner's contract). Anything the connector records only in the cursor, such as "the re-read is done", is lost on such a run, and on any run that fails. Review showed a re-read that then repeated on every poll.
+- Every row stores the whole event text in `raw`. Rewriting rows that did not change rewrites that text: for a calendar of 800 events the first build wrote about 5,000 rows every week with nothing changed.
+- The re-read compares the address of each event it gets back with the address it asked for. No captured real response proves that a server returns the address in the same form. If the forms differ, the re-read skips every event and looks done.
+- Known limits of the calendar library, found in review and not part of this change: a yearly event on 29 February also appears on 1 March in other years; a repeated excluded date cancels the next real exclusion; times inside a daylight-saving gap or overlap can be an hour off. Record them; do not work around them here.
