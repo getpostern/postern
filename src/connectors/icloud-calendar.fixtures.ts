@@ -1,7 +1,9 @@
 // Fixtures for the iCloud CalDAV calendar connector: real iCalendar bodies + a fake DavTransport
 // (no real iCloud in tests). The fake serves scripted per-run "rounds" so a test drives discovery →
-// ctag gate → sync-collection deterministically.
+// ctag gate → sync-collection → re-read multiget deterministically, and it logs every call so a test
+// can count what a poll cost. Every UID, address and place here is invented.
 
+import ICAL from "ical.js";
 import type {
   DavCollection,
   DavObject,
@@ -124,6 +126,87 @@ export function recurringIcs(uid: string, firstStart: Date, count = 5): string {
   ]);
 }
 
+/**
+ * One resource holding a master VEVENT (the given property lines after UID/SUMMARY) and any number of
+ * RECURRENCE-ID overrides (each its own property lines after UID). Embeds the New York VTIMEZONE when
+ * `withNy` is set. For the fixed-date cases that prove a series is read from its TRUE first date.
+ */
+export function seriesIcs(
+  uid: string,
+  master: string[],
+  opts: { summary?: string; overrides?: string[][]; withNy?: boolean } = {},
+): string {
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Apple Inc.//iCloud//EN"];
+  if (opts.withNy) lines.push(...VTIMEZONE_NY);
+  lines.push(
+    "BEGIN:VEVENT",
+    `UID:${uid}`,
+    `SUMMARY:${opts.summary ?? "Series"}`,
+    ...master,
+    "DTSTAMP:20260101T000000Z",
+    "END:VEVENT",
+  );
+  for (const ov of opts.overrides ?? []) {
+    lines.push("BEGIN:VEVENT", `UID:${uid}`, ...ov, "DTSTAMP:20260102T000000Z", "END:VEVENT");
+  }
+  lines.push("END:VCALENDAR");
+  return ics(lines);
+}
+
+/**
+ * What a build BEFORE the repeating-event fix stored for one resource at time `now`: it handed the
+ * window start to `ICAL.Event.iterator()`, which REPLACES the series' first date, so an old series got
+ * rows on the wrong days. Reproduced here ONLY so a test can stand up an install that ran that build
+ * (its rows + its cursor) and prove the upgrade repairs it. A series whose first date was inside that
+ * window was read correctly then, and these are its right ids.
+ */
+export function legacyRows(
+  body: string,
+  now: number,
+): Array<{ soid: string; uid: string; summary: string | null; startsAt: string; endsAt: string | null }> {
+  const day = 24 * 60 * 60 * 1000;
+  const winStart = now - 90 * day;
+  const winEnd = now + 400 * day;
+  const comp = new ICAL.Component(ICAL.parse(body));
+  const out: Array<{
+    soid: string;
+    uid: string;
+    summary: string | null;
+    startsAt: string;
+    endsAt: string | null;
+  }> = [];
+  const vevents = comp.getAllSubcomponents("vevent");
+  for (const master of vevents.filter((v) => !v.hasProperty("recurrence-id"))) {
+    const ev = new ICAL.Event(master);
+    for (const ov of vevents.filter((v) => v.hasProperty("recurrence-id")))
+      ev.relateException(new ICAL.Event(ov));
+    const uid = ev.uid;
+    if (!ev.isRecurring()) continue;
+    const seed =
+      ev.startDate.toJSDate().getTime() < winStart
+        ? ICAL.Time.fromJSDate(new Date(winStart), false)
+        : undefined;
+    const it = ev.iterator(seed);
+    let next: ICAL.Time | null;
+    let n = 0;
+    while ((next = it.next()) && n < 2000) {
+      n++;
+      const d = ev.getOccurrenceDetails(next);
+      const ms = d.startDate.toJSDate().getTime();
+      if (ms > winEnd) break;
+      if (ms < winStart) continue;
+      out.push({
+        soid: `${uid}::${d.recurrenceId.toICALString()}`,
+        uid,
+        summary: d.item.summary ?? null,
+        startsAt: d.startDate.toJSDate().toISOString(),
+        endsAt: d.endDate ? d.endDate.toJSDate().toISOString() : null,
+      });
+    }
+  }
+  return out;
+}
+
 // ── The fake transport ────────────────────────────────────────────────────────────────
 
 export const CAL_COLLECTION: DavCollection = {
@@ -134,15 +217,35 @@ export const CAL_COLLECTION: DavCollection = {
 };
 
 export interface CalRound {
+  /** Objects the change report lists as changed this round (they also land in the server's state). */
   changed?: DavObject[];
+  /** hrefs the change report lists as removed (404-in-report); they leave the server's state. */
   deletions?: string[];
+  /** Objects on the server this round that the change report does NOT list (unchanged since before). */
+  present?: DavObject[];
   nextToken: string;
   ctag: string;
+  /** Make this round's multiget throw (a failed re-read). */
+  multigetFails?: boolean;
 }
 
-/** A per-collection scripted transport. discover() advances one round; each round drives one sync(). */
+/** One logged transport call. `hrefs` is set for multiget, `token` for syncCollection. */
+export interface CalCall {
+  op: "discover" | "fetchCtag" | "syncCollection" | "multiget" | "listEtags" | "healthProbe";
+  url?: string;
+  hrefs?: string[];
+  token?: string | null;
+}
+
+/**
+ * A per-collection scripted transport. discover() advances one round; each round drives one sync().
+ * It keeps the server's state (what a multiget can return) across rounds: `changed` and `present`
+ * put objects in it, `deletions` take them out.
+ */
 export class FakeCalTransport implements DavTransport {
   private round = -1;
+  readonly calls: CalCall[] = [];
+  private readonly state = new Map<string, Map<string, DavObject>>();
   constructor(
     private readonly collections: DavCollection[],
     private readonly rounds: Array<Record<string, CalRound>>,
@@ -150,27 +253,48 @@ export class FakeCalTransport implements DavTransport {
 
   async discover(): Promise<DavCollection[]> {
     this.round++;
+    this.calls.push({ op: "discover" });
+    for (const [url, r] of Object.entries(this.rounds[this.round] ?? {})) {
+      const objs = this.state.get(url) ?? new Map<string, DavObject>();
+      for (const o of [...(r.present ?? []), ...(r.changed ?? [])]) objs.set(o.href, o);
+      for (const href of r.deletions ?? []) objs.delete(href);
+      this.state.set(url, objs);
+    }
     return this.collections;
   }
   private cur(url: string): CalRound | undefined {
     return this.rounds[this.round]?.[url];
   }
   async fetchCtag(url: string): Promise<string | null> {
+    this.calls.push({ op: "fetchCtag", url });
     return this.cur(url)?.ctag ?? null;
   }
-  async syncCollection(url: string): Promise<SyncCollectionResult> {
+  async syncCollection(url: string, syncToken: string | null): Promise<SyncCollectionResult> {
+    this.calls.push({ op: "syncCollection", url, token: syncToken });
     const r = this.cur(url);
     if (!r) return { changed: [], deletions: [], nextToken: "" };
     return { changed: r.changed ?? [], deletions: r.deletions ?? [], nextToken: r.nextToken };
   }
   async listEtags(): Promise<never[]> {
+    this.calls.push({ op: "listEtags" });
     return [];
   }
-  async multiget(): Promise<DavObject[]> {
-    return [];
+  async multiget(_kind: string, url: string, hrefs: string[]): Promise<DavObject[]> {
+    this.calls.push({ op: "multiget", url, hrefs: [...hrefs] });
+    if (this.cur(url)?.multigetFails) throw new Error("apple: multiget failed");
+    const objs = this.state.get(url);
+    return hrefs.flatMap((h) => {
+      const o = objs?.get(h);
+      return o ? [o] : [];
+    });
   }
   async healthProbe(): Promise<{ ok: boolean; status: number }> {
+    this.calls.push({ op: "healthProbe" });
     return { ok: true, status: 207 };
+  }
+  /** The calls made since the last time this was read (one sync's worth, when read after each). */
+  takeCalls(): CalCall[] {
+    return this.calls.splice(0, this.calls.length);
   }
 }
 
