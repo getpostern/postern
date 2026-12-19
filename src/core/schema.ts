@@ -189,6 +189,8 @@ export const REGISTRY: Record<string, SectorSchema> = {
         "Current value of the position as the provider reports it. Unit price is not stored: derive market_value / quantity.",
       cost_basis: "As reported, faithfully — SimpleFIN often sends 0.00 meaning 'unknown', not 'free'.",
       security_type: "Plaid's security classification; null for SimpleFIN rows (infer from symbol/name).",
+      as_of:
+        "When the position's values were current, as the provider dates them. It is NOT when the gateway last synced — that is describe_context's freshness.last_heard_at. Plaid: the institution's price date (institution_price_datetime, else institution_price_as_of read as 00:00 UTC; the sync time only when the institution sends neither). SimpleFIN: the parent account's balance-date — the bridge's time the account's balance, the sum of these positions, became what it is; the same instant as that account's balance_at, and it moves forward when the bridge refreshes. null when the bridge sent no balance-date (date unknown, not 'old'). When two providers serve the same position, the served row takes all its values from one of them: a SimpleFIN date counts as newer than a Plaid price date only when it falls more than 4 days after it (a closing price stays the latest one across a holiday weekend); otherwise the provider order decides.",
       dedup_status:
         "Cross-provider dedup marker (see finance.account). 'shadow' rows are hidden unless you pass includeShadowed.",
     },
@@ -203,7 +205,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
       market_value: "numeric", // SimpleFIN market_value / Plaid institution_value
       cost_basis: "numeric", // both, as reported (SimpleFIN junk "0.00" stored faithfully)
       currency: "text", // nullable (SimpleFIN CASH rows are empty → null)
-      as_of: "timestamptz", // SimpleFIN created (epoch) / Plaid institution_price_as_of|datetime, else sync time
+      as_of: "timestamptz", // SimpleFIN parent account balance-date (null if absent) / Plaid institution_price_datetime|as_of, else sync time
       dedup_status: "text", // 'winner' | 'unique' | 'ambiguous' ('shadow' hidden by serveDeduped, drill-only)
     },
     jsonb: ["raw"],

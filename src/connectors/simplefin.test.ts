@@ -13,7 +13,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { RawRecord, SyncContext } from "./types.js";
 import { SimpleFinConnector, claimSetupToken, type AccountRow, type TransactionRow, type HoldingRow } from "./simplefin.js";
-import { ACCOUNTS_FIXTURE } from "./simplefin.fixtures.js";
+import {
+  ACCOUNTS_FIXTURE,
+  BROKERAGE_FIXTURE,
+  BROKERAGE_BALANCE_DATE_EPOCH,
+  LINK_CREATED_EPOCH,
+  POSITION_OPENED_EPOCH,
+} from "./simplefin.fixtures.js";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
 
 // DB-free: replace the runner module (simplefin.ts imports only reconcileObjectSnapshot from it).
@@ -268,10 +274,11 @@ describe("SimpleFinConnector.sync — holdings snapshot fan-out (#36)", () => {
     const acct = recs.find((r) => r.object === "account")!;
     expect((acct.raw as { holdings?: unknown }).holdings).toEqual(HOLDINGS_FIXTURE.accounts[0].holdings);
 
-    // Each holding raw = the holding object verbatim + the synthetic __pci_parent threading.
+    // Each holding raw = the holding object verbatim + the synthetic __pci_parent threading (the parent
+    // account's id and its balance-date, exactly as the bridge sent it).
     for (const h of holdings) {
       const raw = h.raw as Record<string, unknown> & { __pci_parent: { account_id: string } };
-      expect(raw.__pci_parent).toEqual({ account_id: "ACT-brokerage-003" });
+      expect(raw.__pci_parent).toEqual({ account_id: "ACT-brokerage-003", balance_date: 1735689600 });
       const original = HOLDINGS_FIXTURE.accounts[0].holdings.find((x) => x.id === h.externalId)!;
       const { __pci_parent: _p, ...rest } = raw;
       expect(rest).toEqual(original); // original fields untouched
@@ -279,7 +286,7 @@ describe("SimpleFinConnector.sync — holdings snapshot fan-out (#36)", () => {
     }
   });
 
-  it("normalize maps a holding: exact decimals, trimmed symbol, description->name, created->as_of, SimpleFIN enrichment nulls", async () => {
+  it("normalize maps a holding: exact decimals, trimmed symbol, description->name, parent balance-date->as_of, SimpleFIN enrichment nulls", async () => {
     globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(HOLDINGS_FIXTURE), { status: 200 })) as unknown as typeof globalThis.fetch;
     const recs = await collect(c.sync(ctx({ cursor: String(1735000000) })));
 
@@ -294,7 +301,7 @@ describe("SimpleFinConnector.sync — holdings snapshot fan-out (#36)", () => {
       market_value: "2470.00",
       cost_basis: "1000.00",
       currency: "USD",
-      as_of: new Date(1735603200 * 1000).toISOString(),
+      as_of: new Date(1735689600 * 1000).toISOString(), // the ACCOUNT's balance-date, not the holding's created
     });
 
     const voo = c.normalize(recs.find((r) => r.externalId === "HOL-voo-002")!) as HoldingRow;
@@ -408,6 +415,79 @@ describe("SimpleFinConnector.sync — holdings snapshot fan-out (#36)", () => {
 
     await expect(collect(c.sync(ctx({ cursor: undefined })))).rejects.toThrow(/fetch failed/);
     expect(reconcileMock).not.toHaveBeenCalled();
+  });
+});
+
+// A holding's as_of is the date its VALUES carry — the parent account's balance-date — never the
+// bridge's `created` (when it first saw the position, months earlier, and never moving) and never our
+// own sync time (the transport clock; describe_context serves it separately — ADR 0023).
+describe("SimpleFinConnector — holding as_of is the date of the values", () => {
+  const c = new SimpleFinConnector();
+  const iso = (epoch: number) => new Date(epoch * 1000).toISOString();
+
+  async function holdingRows(body: unknown): Promise<Map<string, HoldingRow>> {
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof globalThis.fetch;
+    const recs = await collect(c.sync(ctx({ cursor: String(1735000000) })));
+    const out = new Map<string, HoldingRow>();
+    for (const r of recs.filter((x) => x.object === "holding")) out.set(r.externalId, c.normalize(r) as HoldingRow);
+    return out;
+  }
+
+  it("a holding whose created is months older than the account's balance-date is dated by the balance-date", async () => {
+    // The fixture's premise, checked rather than assumed: created really is months before balance-date.
+    expect(BROKERAGE_BALANCE_DATE_EPOCH - LINK_CREATED_EPOCH).toBeGreaterThan(90 * 86_400);
+    expect(BROKERAGE_BALANCE_DATE_EPOCH - POSITION_OPENED_EPOCH).toBeGreaterThan(90 * 86_400);
+
+    const rows = await holdingRows(BROKERAGE_FIXTURE);
+    // Both `created` shapes — the link-creation minute and the position-opened day — and the CASH row
+    // with empty strings all take the ONE date the account's balance (their sum) carries.
+    for (const id of ["HOL-wdgt-101", "HOL-gizm-102", "HOL-cash-103"]) {
+      expect(rows.get(id)!.as_of, id).toBe(iso(BROKERAGE_BALANCE_DATE_EPOCH));
+    }
+    // …and that is the same instant the account row reports as balance_at.
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(BROKERAGE_FIXTURE), { status: 200 })) as unknown as typeof globalThis.fetch;
+    const acct = (await collect(c.sync(ctx({ cursor: String(1735000000) })))).find((r) => r.externalId === "ACT-brokerage-101")!;
+    expect((c.normalize(acct) as AccountRow).balance_at).toBe(iso(BROKERAGE_BALANCE_DATE_EPOCH));
+  });
+
+  it("as_of moves forward when the bridge's balance-date moves; created stays put", async () => {
+    const first = await holdingRows(BROKERAGE_FIXTURE);
+    const later = BROKERAGE_BALANCE_DATE_EPOCH + 86_400; // the bridge refreshed a day later
+    const next = structuredClone(BROKERAGE_FIXTURE);
+    next.accounts[0]["balance-date"] = later;
+    next.accounts[0].holdings[0].market_value = "4310.00"; // new value, SAME created
+    const second = await holdingRows(next);
+
+    expect(first.get("HOL-wdgt-101")!.as_of).toBe(iso(BROKERAGE_BALANCE_DATE_EPOCH));
+    expect(second.get("HOL-wdgt-101")!.as_of).toBe(iso(later));
+    expect(second.get("HOL-wdgt-101")!.market_value).toBe("4310.00");
+  });
+
+  it("an account with no balance-date dates its holdings null — never created, never the sync time", async () => {
+    // null, not either tempting fallback: `created` (months stale) or the sync time (a "now" that would
+    // claim freshness the bridge never asserted, and win the holdings dedup on our clock alone).
+    const rows = await holdingRows(BROKERAGE_FIXTURE);
+    const fund = rows.get("HOL-fund-201")!;
+    expect(fund.as_of).toBeNull();
+    expect(fund.market_value).toBe("1000.00"); // the position itself still serves
+  });
+
+  it("raw keeps created exactly as the bridge sent it, and carries the parent's balance-date as sent", async () => {
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(BROKERAGE_FIXTURE), { status: 200 })) as unknown as typeof globalThis.fetch;
+    const recs = (await collect(c.sync(ctx({ cursor: String(1735000000) })))).filter((r) => r.object === "holding");
+    const byId = new Map(recs.map((r) => [r.externalId, r.raw as Record<string, unknown> & { __pci_parent: Record<string, unknown> }]));
+
+    expect(byId.get("HOL-wdgt-101")!.created).toBe(LINK_CREATED_EPOCH);
+    expect(byId.get("HOL-gizm-102")!.created).toBe(POSITION_OPENED_EPOCH);
+    expect(byId.get("HOL-fund-201")!.created).toBe(LINK_CREATED_EPOCH);
+    // Every original holding field is byte-for-byte the bridge's; only __pci_parent is added.
+    for (const acct of BROKERAGE_FIXTURE.accounts) {
+      for (const h of acct.holdings) {
+        const { __pci_parent: parent, ...rest } = byId.get(h.id)!;
+        expect(rest).toEqual(h);
+        expect(parent).toEqual({ account_id: acct.id, balance_date: (acct as { "balance-date"?: number })["balance-date"] ?? null });
+      }
+    }
   });
 });
 

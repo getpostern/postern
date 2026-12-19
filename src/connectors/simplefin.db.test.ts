@@ -9,7 +9,12 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import type { SyncContext } from "./types.js";
 import { SimpleFinConnector, type AccountRow, type TransactionRow } from "./simplefin.js";
-import { ACCOUNTS_FIXTURE } from "./simplefin.fixtures.js";
+import {
+  ACCOUNTS_FIXTURE,
+  BROKERAGE_FIXTURE,
+  BROKERAGE_BALANCE_DATE_EPOCH,
+  LINK_CREATED_EPOCH,
+} from "./simplefin.fixtures.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 const HAS_LIVE = !!process.env.SIMPLEFIN_LIVE;
@@ -18,11 +23,142 @@ const SEED_USER = "00000000-0000-0000-0000-000000000001";
 // (test files run in parallel; both would otherwise contend the unique(user_id, provider) row).
 const TEST_USER = "00000000-0000-0000-0000-0000000005f1";
 const DEMO_ACCESS_URL = "https://demo:demo@beta-bridge.simplefin.org/simplefin";
+// A second dedicated user for the holdings-date round-trips (its own simplefin credential).
+const HOLDINGS_USER = "00000000-0000-0000-0000-0000000005f2";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = realFetch;
   vi.restoreAllMocks();
+});
+
+// Holding dates through the REAL runner: an install that stored the old created-based as_of corrects
+// itself on its next sync (no migration, no action by the person), the date moves forward with the
+// bridge's balance-date, and a position a sync did NOT carry keeps the date it had.
+// Placed BEFORE the round-trip block below, whose afterAll ends the shared pool.
+describe.skipIf(!HAS_DB)("SimpleFIN holding as_of through the runner (HTTP mocked)", () => {
+  let connectionId: string;
+  let credentialId: string;
+  let secretRef: string;
+  const iso = (epoch: number) => new Date(epoch * 1000).toISOString();
+  const RETIRE_DATE = BROKERAGE_BALANCE_DATE_EPOCH - 3 * 86_400;
+
+  beforeAll(async () => {
+    const { pool } = await import("../db.js");
+    const { seal } = await import("../secrets/index.js");
+    await pool.query(`insert into users (id, label) values ($1, 'simplefin-holdings-db-test') on conflict (id) do nothing`, [HOLDINGS_USER]);
+    secretRef = await seal({ userId: HOLDINGS_USER, provider: "simplefin", purpose: "access" }, DEMO_ACCESS_URL);
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody, secret_ref, status)
+       values ($1, 'simplefin', 'static_token', $2, 'active') returning id`,
+      [HOLDINGS_USER, secretRef],
+    );
+    credentialId = cred.rows[0].id as string;
+    const conn = await pool.query(
+      `insert into connectors (user_id, credential_id, sector, provider, status)
+       values ($1, $2, 'finance', 'simplefin', 'active') returning id`,
+      [HOLDINGS_USER, credentialId],
+    );
+    connectionId = conn.rows[0].id as string;
+    // Incremental (one window, one fetch) for determinism.
+    await pool.query(`update connectors set cursor = $2 where id = $1`, [
+      connectionId,
+      String(Math.floor(Date.now() / 1000) - 3600),
+    ]);
+  });
+
+  afterAll(async () => {
+    const { pool } = await import("../db.js");
+    await pool.query(`delete from provider_credentials where id = $1`, [credentialId]);
+    await pool.query(`delete from secrets where ref = $1`, [secretRef]);
+    await pool.query(`delete from users where id = $1`, [HOLDINGS_USER]);
+  });
+
+  async function syncWith(body: unknown) {
+    const { registerConnector, syncConnection } = await import("../sync/index.js");
+    globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(body), { status: 200 })) as unknown as typeof globalThis.fetch;
+    registerConnector(new SimpleFinConnector());
+    const res = await syncConnection(connectionId);
+    expect(res.ok, res.error).toBe(true);
+  }
+
+  async function holdings(): Promise<Map<string, { as_of: Date | null; deleted_at: Date | null; created: unknown }>> {
+    const { pool } = await import("../db.js");
+    const r = await pool.query(
+      `select source_object_id, as_of, deleted_at, raw->'created' as created
+         from finance_holdings where connection_id = $1`,
+      [connectionId],
+    );
+    return new Map(r.rows.map((x) => [x.source_object_id as string, x]));
+  }
+  const isoOf = (d: Date | null) => (d == null ? null : new Date(d).toISOString());
+
+  it("an install holding the OLD created-based dates corrects itself on its next sync", async () => {
+    const { pool } = await import("../db.js");
+    // What the previous mapping wrote: as_of = created (the link-creation minute, months stale),
+    // with the old raw shape (no balance-date threaded in).
+    for (const acct of BROKERAGE_FIXTURE.accounts) {
+      for (const h of acct.holdings) {
+        await pool.query(
+          `insert into finance_holdings (connection_id, user_id, source_object_id, account_source_id, symbol, market_value, as_of, raw, ingested_at)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, now() - interval '1 day')`,
+          [connectionId, HOLDINGS_USER, h.id, acct.id, h.symbol || null, h.market_value, iso(h.created), JSON.stringify({ ...h, __pci_parent: { account_id: acct.id } })],
+        );
+      }
+    }
+    expect(isoOf((await holdings()).get("HOL-wdgt-101")!.as_of)).toBe(iso(LINK_CREATED_EPOCH)); // the stale state
+
+    await syncWith(BROKERAGE_FIXTURE); // the next ordinary sync — nothing else
+
+    const after = await holdings();
+    expect(after.size).toBe(4); // corrected in place, no duplicate rows
+    for (const id of ["HOL-wdgt-101", "HOL-gizm-102", "HOL-cash-103"]) {
+      expect(isoOf(after.get(id)!.as_of), id).toBe(iso(BROKERAGE_BALANCE_DATE_EPOCH));
+      expect(after.get(id)!.deleted_at).toBeNull();
+    }
+    // The account without a balance-date: the stale created date is REPLACED by an honest null.
+    expect(after.get("HOL-fund-201")!.as_of).toBeNull();
+    // raw keeps `created` exactly as the bridge sent it.
+    expect(after.get("HOL-wdgt-101")!.created).toBe(LINK_CREATED_EPOCH);
+  });
+
+  it("the date moves forward with the bridge; a position the sync did NOT carry keeps its date", async () => {
+    // Sync A: everything carried, the retirement account now dated too.
+    const a = structuredClone(BROKERAGE_FIXTURE);
+    (a.accounts[1] as Record<string, unknown>)["balance-date"] = RETIRE_DATE;
+    await syncWith(a);
+    let h = await holdings();
+    expect(isoOf(h.get("HOL-fund-201")!.as_of)).toBe(iso(RETIRE_DATE));
+    expect(isoOf(h.get("HOL-cash-103")!.as_of)).toBe(iso(BROKERAGE_BALANCE_DATE_EPOCH));
+
+    // Sync B: the bridge refreshed the brokerage a day later and dropped its cash row; the retirement
+    // account is missing and the payload reports an error for it (incomplete — no sweep).
+    const later = BROKERAGE_BALANCE_DATE_EPOCH + 86_400;
+    const b = structuredClone(BROKERAGE_FIXTURE);
+    b.accounts = [b.accounts[0]];
+    b.accounts[0]["balance-date"] = later;
+    b.accounts[0].holdings = b.accounts[0].holdings.filter((x) => x.id !== "HOL-cash-103");
+    b.errors = ["Example Retirement Co may need attention"];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await syncWith(b);
+    h = await holdings();
+    expect(isoOf(h.get("HOL-wdgt-101")!.as_of)).toBe(iso(later)); // carried → moved forward
+    expect(isoOf(h.get("HOL-gizm-102")!.as_of)).toBe(iso(later));
+    expect(isoOf(h.get("HOL-cash-103")!.as_of)).toBe(iso(BROKERAGE_BALANCE_DATE_EPOCH)); // not carried → unchanged
+    expect(isoOf(h.get("HOL-fund-201")!.as_of)).toBe(iso(RETIRE_DATE)); // not carried → unchanged
+    expect(h.get("HOL-fund-201")!.deleted_at).toBeNull(); // errors[] → no sweep, still live
+
+    // Sync C: the same clean payload — the sweep now tombstones the two absent positions, and
+    // tombstoning does not re-date them either.
+    b.errors = [];
+    await syncWith(b);
+    h = await holdings();
+    expect(h.get("HOL-cash-103")!.deleted_at).not.toBeNull();
+    expect(h.get("HOL-fund-201")!.deleted_at).not.toBeNull();
+    expect(isoOf(h.get("HOL-cash-103")!.as_of)).toBe(iso(BROKERAGE_BALANCE_DATE_EPOCH));
+    expect(isoOf(h.get("HOL-fund-201")!.as_of)).toBe(iso(RETIRE_DATE));
+    expect(isoOf(h.get("HOL-wdgt-101")!.as_of)).toBe(iso(later));
+  });
 });
 
 describe.skipIf(!HAS_DB)("SimpleFIN DB round-trip (HTTP mocked)", () => {
