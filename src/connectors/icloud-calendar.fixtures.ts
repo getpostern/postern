@@ -227,6 +227,12 @@ export interface CalRound {
   ctag: string;
   /** Make this round's multiget throw (a failed re-read). */
   multigetFails?: boolean;
+  /** Make only these multigets of the round throw (1-based, in call order). */
+  multigetFailCalls?: number[];
+  /** hrefs whose body this round's multiget leaves out of its answer (a short answer). */
+  multigetDrop?: string[];
+  /** The form in which this round's multiget answer names each href (another host, escaping...). */
+  multigetHrefForm?: (href: string) => string;
 }
 
 /** One logged transport call. `hrefs` is set for multiget, `token` for syncCollection. */
@@ -244,6 +250,7 @@ export interface CalCall {
  */
 export class FakeCalTransport implements DavTransport {
   private round = -1;
+  private multigetsThisRound = 0;
   readonly calls: CalCall[] = [];
   private readonly state = new Map<string, Map<string, DavObject>>();
   constructor(
@@ -253,6 +260,7 @@ export class FakeCalTransport implements DavTransport {
 
   async discover(): Promise<DavCollection[]> {
     this.round++;
+    this.multigetsThisRound = 0;
     this.calls.push({ op: "discover" });
     for (const [url, r] of Object.entries(this.rounds[this.round] ?? {})) {
       const objs = this.state.get(url) ?? new Map<string, DavObject>();
@@ -281,11 +289,17 @@ export class FakeCalTransport implements DavTransport {
   }
   async multiget(_kind: string, url: string, hrefs: string[]): Promise<DavObject[]> {
     this.calls.push({ op: "multiget", url, hrefs: [...hrefs] });
-    if (this.cur(url)?.multigetFails) throw new Error("apple: multiget failed");
+    const r = this.cur(url);
+    this.multigetsThisRound++;
+    if (r?.multigetFails || r?.multigetFailCalls?.includes(this.multigetsThisRound)) {
+      throw new Error("apple: multiget failed");
+    }
     const objs = this.state.get(url);
+    const drop = new Set(r?.multigetDrop ?? []);
+    const form = r?.multigetHrefForm ?? ((h: string) => h);
     return hrefs.flatMap((h) => {
       const o = objs?.get(h);
-      return o ? [o] : [];
+      return o && !drop.has(h) ? [{ ...o, href: form(o.href) }] : [];
     });
   }
   async healthProbe(): Promise<{ ok: boolean; status: number }> {
