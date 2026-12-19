@@ -719,9 +719,9 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     return { plaid, sfin, winner };
   }
 
-  it("holdings: a SimpleFIN refresh LATER THE SAME DAY does not outrank that day's Plaid price — provider order decides", async () => {
+  it("holdings: a SimpleFIN refresh LATER THE SAME DAY does not outrank that day's Plaid price", async () => {
     // Plaid: price date Tue 06-30 (00:00 UTC). SimpleFIN: the bridge refreshed at 13:00 the same day —
-    // "later" only because it carries a time of day the price date does not.
+    // "later" only because it carries a time of day the price date does not. The price's window decides.
     const { plaid, winner } = await seedWdgtPair("2026-06-30T13:00:00Z");
     expect(winner.connection_id).toBe(plaid);
     expect(new Date(winner.as_of as string).toISOString()).toBe("2026-06-30T00:00:00.000Z");
@@ -738,7 +738,8 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
 
   it("holdings: across a holiday weekend (Friday price, Tuesday-morning refresh) the Plaid price still serves", async () => {
     // Fri 07-10 close; Sat, Sun and a Monday holiday trade nothing; the Tuesday 07-14 refresh still
-    // carries Friday's close — four days later, inside PRICE_DATE_CURRENT_DAYS.
+    // carries Friday's close — four days later, the last day of PRICE_DATE_CURRENT_DAYS. Both dates now
+    // reach the same day, and they are of different kinds: the provider order decides, never the instant.
     const { plaid, winner } = await seedWdgtPair("2026-07-14T09:00:00Z", "2026-07-10T00:00:00Z");
     expect(winner.connection_id).toBe(plaid);
     expect(new Date(winner.as_of as string).toISOString()).toBe("2026-07-10T00:00:00.000Z");
@@ -757,6 +758,54 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
     expect(winner.connection_id).toBe(sfin);
     expect(new Date(winner.as_of as string).toISOString()).toBe("2026-07-05T13:00:00.000Z");
     expect(winner.cost_basis).toBe("0.00"); // the tuple is never mixed with Plaid's basis
+  });
+
+  /** One brokerage account (Example Brokerage, mask 0000) holding WDGT on each given connection. */
+  async function seedWdgtOn(rows: Array<{ conn: string; sid: string; value: string; asOf: string | null }>) {
+    for (const r of rows) {
+      await insAccount(r.conn, { sid: `${r.sid}-acct`, name: "Individual", account_type: "investment", current_balance: r.value, institution_name: "Example Brokerage", mask: "0000", org_domain: "brokerage.example", raw: { mask: "0000" } });
+      await insHolding(r.conn, { sid: r.sid, account_source_id: `${r.sid}-acct`, symbol: "WDGT", quantity: "20", market_value: r.value, cost_basis: "3000.00", currency: "USD", as_of: r.asOf });
+    }
+    const res = await reconcileFinance(TEST_USER);
+    expect(res.syntheticHoldings).toBe(1); // the rows really merged — otherwise nothing below is tested
+    return (await allHoldings()).find((h) => h.dedup_status === "winner")!;
+  }
+
+  it("holdings: two PRICE dates on the same day — the later price wins, not the lower row id", async () => {
+    // Two Plaid Items for one brokerage, priced the same day at 14:00 and 20:00. The 14:00 row sorts
+    // first by source id, so only the exact-time tie-break can pick the 20:00 price.
+    const a = await makeConn("plaid", "item-A");
+    const b = await makeConn("plaid", "item-B");
+    const winner = await seedWdgtOn([
+      { conn: a, sid: "p-a:sec-wdgt", value: "4000.00", asOf: "2026-06-30T14:00:00Z" },
+      { conn: b, sid: "p-b:sec-wdgt", value: "4200.00", asOf: "2026-06-30T20:00:00Z" },
+    ]);
+    expect(winner.market_value).toBe("4200.00");
+    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-06-30T20:00:00.000Z");
+  });
+
+  it("holdings: two REFRESH times on the same day — the later refresh wins, not the lower row id", async () => {
+    const a = await makeConn("simplefin", "bridge-A");
+    const b = await makeConn("simplefin", "bridge-B");
+    const winner = await seedWdgtOn([
+      { conn: a, sid: "HOL-a", value: "4000.00", asOf: "2026-06-30T09:00:00Z" },
+      { conn: b, sid: "HOL-b", value: "4200.00", asOf: "2026-06-30T21:00:00Z" },
+    ]);
+    expect(winner.market_value).toBe("4200.00");
+    expect(new Date(winner.as_of as string).toISOString()).toBe("2026-06-30T21:00:00.000Z");
+  });
+
+  it("holdings: a provider missing from HOLDING_AS_OF_IS_PRICE_DATE is refresh-dated — its date is never stretched", async () => {
+    // "examplefin" is in no policy map. Its 07-02 date, taken at face value, falls inside the window of
+    // Plaid's 06-30 price, so Plaid serves. Stretched like a price date (07-06) it would win instead.
+    const plaid = await makeConn("plaid");
+    const other = await makeConn("examplefin");
+    const winner = await seedWdgtOn([
+      { conn: plaid, sid: "p-brok:sec-wdgt", value: "4200.00", asOf: "2026-06-30T00:00:00Z" },
+      { conn: other, sid: "EX-wdgt", value: "4100.00", asOf: "2026-07-02T13:00:00Z" },
+    ]);
+    expect(winner.connection_id).toBe(plaid);
+    expect(winner.market_value).toBe("4200.00");
   });
 
   // ── Review-fold regressions (spec finance-holding, BLOCK ×3) ────────────────

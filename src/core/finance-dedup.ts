@@ -52,7 +52,8 @@ export const BALANCE_TIME_NATIVELY_SYNTHETIC: Record<string, boolean> = { plaid:
  * What a provider's holding `as_of` dates (the holdings tuple pick). true = the date of the PRICE behind
  * the values (Plaid: institution_price_datetime / institution_price_as_of). false = when the provider
  * OBSERVED the values (SimpleFIN: the account's balance-date, stamped when the bridge refreshes). An
- * unlisted provider counts as observed (its date is taken at face value, never stretched).
+ * unlisted provider counts as observed (its date is taken at face value, never stretched). A new
+ * finance provider is placed here on purpose (ADR 0040; the new-connector skill).
  */
 export const HOLDING_AS_OF_IS_PRICE_DATE: Record<string, boolean> = { plaid: true, simplefin: false };
 
@@ -62,6 +63,7 @@ export const HOLDING_AS_OF_IS_PRICE_DATE: Record<string, boolean> = { plaid: tru
  * Friday holiday), so a Friday price is still the latest at a Tuesday-morning refresh: four days. An
  * observation that falls within this window carries no proof of a newer price than the price date it
  * is compared with; one that falls after it means the price-dated provider has stopped refreshing.
+ * ADR 0040 records why four.
  */
 export const PRICE_DATE_CURRENT_DAYS = 4;
 
@@ -923,7 +925,19 @@ async function reconcileTransactions(
 function currentThroughDay(m: Member): number | null {
   const day = dayNumber(m.as_of);
   if (day == null) return null;
-  return HOLDING_AS_OF_IS_PRICE_DATE[m.provider] === true ? day + PRICE_DATE_CURRENT_DAYS : day;
+  return isPriceDated(m) ? day + PRICE_DATE_CURRENT_DAYS : day;
+}
+
+/** true when the member's provider dates holdings by the price (HOLDING_AS_OF_IS_PRICE_DATE); unlisted → false. */
+function isPriceDated(m: Member): boolean {
+  return HOLDING_AS_OF_IS_PRICE_DATE[m.provider] === true;
+}
+
+/** The exact as_of instant in ms; null when absent or unparseable. */
+function asOfMs(m: Member): number | null {
+  if (m.as_of == null) return null;
+  const t = m.as_of instanceof Date ? m.as_of.getTime() : Date.parse(String(m.as_of));
+  return Number.isNaN(t) ? null : t;
 }
 
 /**
@@ -940,8 +954,10 @@ function currentThroughDay(m: Member): number | null {
  * cost_basis "0.00" instead of Plaid's real one). So each member is compared by the day through which
  * its values can be presumed current (currentThroughDay), by calendar day: an observation outranks a
  * price only once it falls after the price's window — which is also how the provider still refreshing
- * takes over from one that stalled. Within a day neither is provably newer, so the provider order
- * decides. A null as_of (a SimpleFIN account with no balance-date) never beats a dated member.
+ * takes over from one that stalled. On the same day, two dates of the SAME kind (two price dates, or
+ * two refresh times) measure the same thing, so the later instant is newer and wins; dates of
+ * DIFFERENT kinds on the same day are not comparable, so the provider order decides. A null as_of (a
+ * SimpleFIN account with no balance-date) never beats a dated member. ADR 0040 records the rule.
  */
 function freshestMember(members: Member[]): Member {
   return [...members].sort((x, y) => {
@@ -951,6 +967,12 @@ function freshestMember(members: Member[]): Member {
     const yn = yd == null ? 1 : 0;
     if (xn !== yn) return xn - yn; // non-null as_of first
     if (xd != null && yd != null && xd !== yd) return yd - xd; // later current-through day first
+    if (xd != null && isPriceDated(x) === isPriceDated(y)) {
+      // Same day, same kind of date: the later instant is the newer value.
+      const xt = asOfMs(x);
+      const yt = asOfMs(y);
+      if (xt != null && yt != null && xt !== yt) return yt - xt;
+    }
     return cmpMembers(x, y);
   })[0];
 }
