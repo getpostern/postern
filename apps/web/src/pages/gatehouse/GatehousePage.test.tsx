@@ -9,13 +9,14 @@
 
 import "../../api/test-dom"; // jsdom global before React / testing-library load
 import { readFileSync } from "node:fs";
-import { render, screen, waitFor, cleanup, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { render, screen, waitFor, cleanup, within, fireEvent } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { EXPOSURE_UNANSWERED } from "../../api/exposure";
 import { Gatehouse } from "./GatehousePage";
+import { AddASource } from "../connect/AddASource";
 import { sourceGroupHref } from "../sources/model";
 import type {
   Agent,
@@ -1020,5 +1021,100 @@ describe("a sector card opens its sector (#107 §1)", () => {
     // a component that re-declares the global ring is drift (base.css says so in as many words)
     expect(css).not.toContain(":focus-visible");
     expect(css).not.toContain("outline");
+  });
+});
+
+// ── A first user could not get from Home to "Add a source" (docs/specs/console-first-user-dead-ends.md §1)
+//
+// The first-run card offers the connect flow, and it is gone the moment one source exists. A person
+// came back to Home from a provider's site holding a password shown only once and could not find
+// where to paste it. The empty-sector "add one →" links did not help: they sit on OTHER sectors'
+// cards, read as a status rather than an action, and a gate with every sector filled has none at all.
+// So these cells FOLLOW the path, from Home to the add-a-source screen, instead of looking for a
+// string, and the second one uses a gate where the empty-card fallback does not exist.
+
+/** Home and the add-a-source screen, both routed, so a click can be followed to where it lands. */
+function renderHomeAndConnect() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/"]}>
+        <Routes>
+          <Route path="/" element={<Gatehouse />} />
+          <Route path="/connect" element={<AddASource />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+/** Every sector filled — the gate on which no sector card carries an "add one →" link. */
+const EVERY_SECTOR = () => [
+  conn({ connectionId: "a-mail", provider: "apple", sector: "mail", credentialId: "apple-1" }),
+  conn({ connectionId: "a-cal", provider: "apple", sector: "calendar", credentialId: "apple-1" }),
+  conn({ connectionId: "a-con", provider: "apple", sector: "contacts", credentialId: "apple-1" }),
+  conn({ connectionId: "f", provider: "simplefin", sector: "finance" }),
+  conn({ connectionId: "h", provider: "whoop", sector: "health" }),
+  conn({ connectionId: "ha", provider: "home_assistant", sector: "home" }),
+];
+
+describe("Home keeps a path to Add a source after the first source (first-user dead end §1)", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "healthz").mockResolvedValue({ ok: true });
+  });
+
+  // MUTATION: take the masthead link out of GatehousePage.tsx → RED (no such link in the masthead).
+  it("with one source connected, one click in the masthead lands on the add-a-source screen", async () => {
+    mockApi({ connectors: [conn({})] });
+    renderHomeAndConnect();
+    await screen.findByText(/everything is flowing/i);
+
+    // In the page's own header, named exactly as the Sources page and the setup guide name it.
+    const link = within(screen.getByRole("banner")).getByRole("link", { name: "Add a source" });
+    fireEvent.click(link);
+
+    // Landed: the add-a-source screen's own heading and its provider grid, and Home is gone.
+    expect(await screen.findByRole("heading", { level: 1, name: "Add a source" })).toBeTruthy();
+    expect(screen.getByText("Paste a token")).toBeTruthy();
+    expect(screen.getByText("Home Assistant")).toBeTruthy();
+    expect(screen.queryByText(/everything is flowing/i)).toBeNull();
+  });
+
+  // MUTATION: as above → RED. On this gate the code before the fix had NO link to /connect at all.
+  it("is still there when every sector already has a source, where no empty card offers one", async () => {
+    mockApi({ connectors: EVERY_SECTOR() });
+    const { container } = renderHomeAndConnect();
+    await screen.findByText(/everything is flowing/i);
+
+    // The old fallback really is absent on this gate…
+    expect(screen.queryByRole("link", { name: /No source connected/i })).toBeNull();
+    // …so the masthead link is the only way to the connect flow, and there is exactly one.
+    const toConnect = [...container.querySelectorAll("a")].filter(
+      (a) => a.getAttribute("href") === "/connect",
+    );
+    expect(toConnect).toHaveLength(1);
+    expect(toConnect[0].textContent).toBe("Add a source");
+
+    fireEvent.click(toConnect[0]);
+    expect(await screen.findByRole("heading", { level: 1, name: "Add a source" })).toBeTruthy();
+  });
+
+  // MUTATION: change any declaration of `.addSource` or `.mastheadRight` in
+  // GatehousePage.module.css → RED. The control is the Sources masthead's, not a second look.
+  it("looks exactly like the Sources masthead's Add a source — no new colour, size or shape", () => {
+    /** The declarations of one rule (no pseudo-class), order-free. */
+    const decls = (path: string, selector: string): string[] => {
+      const m = new RegExp(`\\${selector}\\s*\\{([^}]*)\\}`).exec(cssRules(path));
+      return (m?.[1] ?? "")
+        .split(";")
+        .map((d) => d.trim())
+        .filter((d) => d !== "")
+        .sort();
+    };
+    for (const selector of [".addSource", ".mastheadRight"]) {
+      const home = decls("./GatehousePage.module.css", selector);
+      expect(home).not.toHaveLength(0);
+      expect(home).toEqual(decls("../sources/SourcesPage.module.css", selector));
+    }
   });
 });

@@ -183,7 +183,19 @@ export function Gatehouse(): JSX.Element {
             lastHeard={lastHeard}
           />
         }
-        right={<GateAddress />}
+        right={
+          // The path to adding a source that stays here once the first-run card is gone. Without
+          // it, a person back from a provider's site with a password shown only once found no place
+          // to paste it (watched on a first-user setup), and the empty-sector "add one →" links are
+          // no answer: they live on other sectors' cards, and a gate with every sector filled has
+          // none. Same label, place and look as the Sources masthead: one control on two pages.
+          <div className={styles.mastheadRight}>
+            <Link to="/connect" className={styles.addSource}>
+              Add a source
+            </Link>
+            <GateAddress />
+          </div>
+        }
       />
 
       <AttentionBand connectors={attention} />

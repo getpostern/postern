@@ -151,7 +151,7 @@ Everything you do below is visible in the Console.
 
 **HUMAN** — ask what they want to connect, then go source by source. The division of labour, learned from the first real setup: **the person does every sign-in and pastes every secret into the Console's own forms; you verify each connection from the API.** Secrets that go person → Console never touch the chat at all. Drive the HTTP yourself only where a value is not a secret (an OAuth client ID), or where the person explicitly asks you to — the exact calls are given per source below. Their half is documented screen by screen in the docs — link them the page and quote only what the moment needs.
 
-The Console path to every source form starts the same way, and after the first source it is no longer offered on the home page — name it every time: left rail → **Sources** → **Add a source** (top right) → the provider's card.
+The Console path to every source form starts the same way — name it every time: **Add a source** (top right of the home page, or left rail → **Sources** → **Add a source**, top right) → the provider's card. Before the first source, the home page's button reads **Add your first source**.
 
 **After each source, ask: connect another, or done?** Stopping after one — mail alone — is a complete, valid setup, not a half-finished one.
 
