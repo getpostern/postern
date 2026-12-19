@@ -17,6 +17,7 @@ import { api } from "../../api/client";
 import { EXPOSURE_UNANSWERED } from "../../api/exposure";
 import { Gatehouse } from "./GatehousePage";
 import { AddASource } from "../connect/AddASource";
+import homeStyles from "./GatehousePage.module.css";
 import { sourceGroupHref } from "../sources/model";
 import type {
   Agent,
@@ -1101,7 +1102,45 @@ describe("Home keeps a path to Add a source after the first source (first-user d
 
   // MUTATION: change any declaration of `.addSource` or `.mastheadRight` in
   // GatehousePage.module.css → RED. The control is the Sources masthead's, not a second look.
-  it("looks exactly like the Sources masthead's Add a source — no new colour, size or shape", () => {
+  // MUTATION: hide the link while something needs attention → RED. The attention state is when a
+  // person is most likely to be adding a replacement source, so it must not lose the path.
+  it("is still there when the one connection needs attention", async () => {
+    mockApi({
+      connectors: [
+        conn({
+          connectionId: "down",
+          provider: "whoop",
+          sector: "health",
+          status: "error",
+          freshness: fresh("error", {
+            error: { message: "Authentication expired", since: "2026-07-21T08:00:00Z" },
+          }),
+        }),
+      ],
+    });
+    renderHomeAndConnect();
+    // The attention verdict, so this really is the other state of the masthead.
+    await screen.findByText(/but one needs your attention/i);
+
+    const link = within(screen.getByRole("banner")).getByRole("link", { name: "Add a source" });
+    fireEvent.click(link);
+    expect(await screen.findByRole("heading", { level: 1, name: "Add a source" })).toBeTruthy();
+  });
+
+  // MUTATION (each → RED): give the Home link another class, or none; change any declaration of
+  // `.addSource` or `.mastheadRight` in GatehousePage.module.css.
+  it("looks exactly like the Sources masthead's Add a source — no new colour, size or shape", async () => {
+    mockApi({ connectors: [conn({})] });
+    renderHomeAndConnect();
+    await screen.findByText(/everything is flowing/i);
+
+    // The link on Home actually WEARS the rules compared below. A stylesheet match on its own says
+    // nothing about a link that wears another class, or none.
+    const link = within(screen.getByRole("banner")).getByRole("link", { name: "Add a source" });
+    expect(homeStyles.addSource).toBeTruthy();
+    expect(link.className.split(" ")).toContain(homeStyles.addSource);
+    expect(link.parentElement!.className.split(" ")).toContain(homeStyles.mastheadRight);
+
     /** The declarations of one rule (no pseudo-class), order-free. */
     const decls = (path: string, selector: string): string[] => {
       const m = new RegExp(`\\${selector}\\s*\\{([^}]*)\\}`).exec(cssRules(path));

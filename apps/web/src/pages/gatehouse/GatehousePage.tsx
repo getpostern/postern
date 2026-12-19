@@ -2,11 +2,13 @@
 // attention variants (`3WB-0`, `48W-0`) and first-run (`36T-0`).
 //
 // It is a VERDICT, never a launchpad or a dashboard (#63): it does not analyse the user's content,
-// and nothing on it is a second interactive copy of a rail page. The test every element passed to
-// earn its place: can it FALSIFY the verdict sentence? The masthead sentence, the sector cards, and
-// the passage feed can (freshness, a refusal). A grants TABLE cannot — it restates config, identical
-// every visit — so grants are ONE masthead clause counting agents, linked to Agents & keys (#63,
-// decision 10.2). There is no grants table here.
+// and nothing on it is a second interactive copy of a rail page — with ONE exception, on purpose:
+// the masthead's "Add a source", because a first user back with a password shown only once found
+// nowhere on Home to paste it (docs/specs/console-first-user-dead-ends.md §1). The test every
+// other element passed to earn its place: can it FALSIFY the verdict sentence? The masthead
+// sentence, the sector cards, and the passage feed can (freshness, a refusal). A grants TABLE cannot
+// — it restates config, identical every visit — so grants are ONE masthead clause counting agents,
+// linked to Agents & keys (#63, decision 10.2). There is no grants table here.
 //
 // Freshness advances on screen because the hooks poll (useConnectors, #62) and relative labels tick
 // via useTick — nothing here re-derives a state word.
