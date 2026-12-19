@@ -31,6 +31,21 @@ describe("fieldDocs — authored, static, and anchored to real columns", () => {
     expect(REGISTRY["finance.account"].fieldDocs!.current_balance).toMatch(/negative/i);
   });
 
+  it("finance.holding as_of is documented per provider, as get_schema serves it", () => {
+    // The field an agent reads to judge how current a position is. Its meaning differs by provider,
+    // and the wrong reading ("months old" from a first-seen stamp) made an agent refuse a portfolio.
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const asOf = getSchema("finance")["finance.holding"].fieldDocs?.as_of ?? "";
+    spy.mockRestore();
+    expect(asOf).toMatch(/Plaid: the institution's price date/);
+    expect(asOf).toMatch(/SimpleFIN: the parent account's balance-date/);
+    expect(asOf).toMatch(/null when the bridge sent no balance-date/);
+    // The two clocks stay apart (ADR 0023): as_of is not the sync time; that has its own field.
+    expect(asOf).toContain("freshness.last_heard_at");
+    // And it must never describe SimpleFIN's first-seen stamp as the date.
+    expect(asOf).not.toMatch(/created/);
+  });
+
   it("pending and dedup_status are documented as unrelated", () => {
     const docs = REGISTRY["finance.transaction"].fieldDocs!;
     expect(docs.pending).toContain("dedup_status");

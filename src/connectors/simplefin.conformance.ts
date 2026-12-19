@@ -11,8 +11,8 @@ const acct = ACCOUNTS_FIXTURE.accounts[0];
 const { transactions, ...accountRest } = acct; // sync stores the account MINUS its embedded txns
 const txn = acct.transactions[0];
 
-// A holding as sync() emits it (the prod-captured live shape + the parent threading). The shared
-// ACCOUNTS_FIXTURE carries no holdings, so the representative record is composed here.
+// A holding as sync() emits it (the captured live shape + the parent threading: the account's id and
+// its balance-date). ACCOUNTS_FIXTURE carries no holdings, so the representative record is composed here.
 const holding = {
   id: "HOL-conformance-001",
   created: 1735603200,
@@ -23,7 +23,7 @@ const holding = {
   purchase_price: "100.00",
   shares: "10.000000",
   symbol: "CTSO",
-  __pci_parent: { account_id: acct.id },
+  __pci_parent: { account_id: acct.id, balance_date: acct["balance-date"] },
 };
 
 export const SIMPLEFIN_CONFORMANCE: ConformanceFixtures = {
