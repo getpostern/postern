@@ -394,7 +394,7 @@ function normalizeAccount(rec: RawRecord): AccountRow {
  * When the bridge sends no balance-date, `as_of` is null — deliberately NOT the sync time: that is
  * the transport clock, already served as describe_context's freshness (ADR 0023 never puts one clock
  * in the other's slot); a date that is "now" on every row tells an agent nothing about the values;
- * and in the holdings dedup (ADR 0022) it would claim the bridge saw these values just now, which
+ * and in the holdings dedup (ADR 0040) it would claim the bridge saw these values just now, which
  * the bridge never said. A null never outranks a dated member there.
  */
 function normalizeHolding(rec: RawRecord): HoldingRow {
