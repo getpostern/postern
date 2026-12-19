@@ -409,6 +409,29 @@ describe.skipIf(!HAS_DB)("describeContext — per-connection sync mode", () => {
     }
   });
 
+  it("the label reads only the caller's own rows: another user's row on the same connection id never names it", async () => {
+    // describe_context passes the label query only the caller's own connection ids, so `user_id = $1`
+    // is what keeps a second user's account row out even if its connection_id lines up with ours.
+    const { pool } = await import("../db.js");
+    const OTHER_USER = "00000000-0000-0000-0000-0000000099a2";
+    await pool.query(`insert into users (id, label) values ($1, 'describe-context-db-test-other') on conflict (id) do nothing`, [OTHER_USER]);
+    const mine = await seedConn("dc-lbl-scope", "finance", null);
+    await seedInstitution(mine.connectionId, "scope-1", "Example Savings Bank");
+    await pool.query(
+      `insert into finance_accounts (connection_id, user_id, source_object_id, institution_name, balance_at)
+       values ($1, $2, 'scope-other', 'Other Person Bank', now())`,
+      [mine.connectionId, OTHER_USER],
+    );
+    try {
+      const byProvider = byProviderOf((await describeContext(ctx)).connections);
+      expect(byProvider["dc-lbl-scope"].label).toBe("Example Savings Bank");
+    } finally {
+      // Targeted: this credential (cascades its connector and both account rows), then this one user.
+      await pool.query(`delete from provider_credentials where id = $1`, [mine.credentialId]);
+      await pool.query(`delete from users where id = $1`, [OTHER_USER]);
+    }
+  });
+
   it("a connection with no institution name falls back to the credential username, then to null", async () => {
     const { pool } = await import("../db.js");
     const withInst = await seedConn("dc-lbl-inst", "finance", null);
