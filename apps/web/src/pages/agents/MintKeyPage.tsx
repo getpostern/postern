@@ -193,8 +193,8 @@ export function MintKeyPage(): JSX.Element {
             clicks: the same seal-ruled card, label and Copy button. It used to sit on the plain
             endpoint card with the warning only in the toast AFTER the copy, and a first user pasted
             it, key and all, into the chat with their agent. So the card says where it goes, where it
-            never goes, and that it is one config shape (some agents read other field names, and a
-            block in the wrong shape fails without a word). */}
+            never goes, and that it is one config shape (some agents read other field names or
+            another format, and there the block may not work, sometimes without a clear error). */}
         {connectConfig != null ? (
           <div className={styles.secretCard}>
             <div className={styles.secretHead}>
@@ -214,16 +214,22 @@ export function MintKeyPage(): JSX.Element {
             <pre className={styles.configBlock}>
               <code>{connectConfig}</code>
             </pre>
+            {/* No project file is named as the destination. Claude Code's `.mcp.json` reads this
+                exact shape, but it is project-scoped and made to be committed, so sending a person
+                there with a live key is how the key gets published. Claude Code's own command keeps
+                it on this machine, and the setup guide says the same. */}
             <p className={styles.secretNote}>
-              Paste the whole object into your agent's MCP config — Claude Code's{" "}
-              <code>.mcp.json</code>, Cursor's <code>mcp.json</code> — then restart it. That file is
-              the only place it goes. Never paste it into a chat, even a chat with your agent, or into
-              an issue, a support request or a feedback report: anyone who reads it holds this key.
+              Paste the whole object into your agent's MCP config file, then restart the agent. That
+              file must stay on this machine: never one you commit or push. For Claude Code, use{" "}
+              <code>claude mcp add</code>, not a project's <code>.mcp.json</code>. Never paste it into
+              a chat, even a chat with your agent, or into a committed file, a repository, an issue, a
+              support request or a feedback report: anyone who reads it holds this key.
             </p>
             <p className={styles.secretNote}>
-              This is one config shape, the one Claude Code and Cursor read. Some agents name these
-              fields differently, and pasted into one of those it fails without an error. For any
-              other agent, check its MCP docs and enter the endpoint and the key above by hand.
+              This is one config shape, the <code>mcpServers</code> block that Cursor reads. Some
+              agents name these fields differently or use another format. Pasted into one of those,
+              it may not work, and it may fail without a clear error. For any other agent, check its
+              MCP docs and enter the endpoint and the key above by hand.
             </p>
           </div>
         ) : null}

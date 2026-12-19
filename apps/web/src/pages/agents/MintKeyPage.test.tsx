@@ -374,45 +374,136 @@ describe("the connect config is marked as carrying the key before anyone copies 
     );
   });
 
-  // MUTATION: drop the "Never paste it…" sentence, or any one of the four places → RED.
+  // MUTATION (each → RED): drop the "Never paste it…" sentence or any one place in it; drop the
+  // stay-on-this-machine sentence; name a project's `.mcp.json` as where the block goes.
   it("says, beside the control, where the block goes and the places it must never go", async () => {
     await mintAndReveal();
     expect(writeText).not.toHaveBeenCalled();
 
     const card = secretCardOf(screen.getByRole("button", { name: /Copy config/i }))!;
     const text = (card.textContent ?? "").replace(/\s+/g, " ");
-    // Where it goes — the agent's own config, and nowhere else.
-    expect(text).toMatch(/Paste the whole object into your agent's MCP config/);
-    expect(text).toMatch(/That file is the only place it goes\./);
+    // Where it goes — the agent's own config file, and that file stays on this machine.
+    expect(text).toMatch(/Paste the whole object into your agent's MCP config file/);
+    expect(text).toMatch(/That file must stay on this machine: never one you commit or push\./);
+    // No project-scoped file is offered as the destination: Claude Code's `.mcp.json` is made to be
+    // committed, so every mention of it must be the "not" one, beside the command that keeps the key
+    // on this machine.
+    const mentions = text.split(".mcp.json").length - 1;
+    expect(mentions).toBe(text.split("not a project's .mcp.json").length - 1);
+    expect(text).toMatch(/For Claude Code, use claude mcp add, not a project's \.mcp\.json\./);
     // Where it never goes — named one by one, including the chat with the agent itself, which is
-    // exactly where the first user pasted it.
+    // exactly where the first user pasted it, and a committed file or a repository, which is how a
+    // config file publishes a key.
     const never = /Never paste it into ([^:]*):/.exec(text)?.[1] ?? "";
-    for (const place of ["a chat", "a chat with your agent", "an issue", "a support request", "a feedback report"]) {
+    for (const place of [
+      "a chat",
+      "a chat with your agent",
+      "a committed file",
+      "a repository",
+      "an issue",
+      "a support request",
+      "a feedback report",
+    ]) {
       expect(never).toContain(place);
     }
     expect(text).toMatch(/anyone who reads it holds this key/);
   });
 
-  // MUTATION: drop the one-shape sentence → RED.
-  it("is honest, beside the control, that the block is one config shape and fails silently elsewhere", async () => {
+  // MUTATION: drop the one-shape sentence, or harden it back to a promise → RED.
+  it("is honest, beside the control, that the block is one config shape that may not work elsewhere", async () => {
     await mintAndReveal();
 
     const card = secretCardOf(screen.getByRole("button", { name: /Copy config/i }))!;
     const text = (card.textContent ?? "").replace(/\s+/g, " ");
-    expect(text).toMatch(/This is one config shape, the one Claude Code and Cursor read\./);
-    expect(text).toMatch(
-      /Some agents name these fields differently, and pasted into one of those it fails without an error\./,
-    );
+    expect(text).toMatch(/This is one config shape, the mcpServers block that Cursor reads\./);
+    expect(text).toMatch(/Some agents name these fields differently or use another format\./);
+    expect(text).toMatch(/Pasted into one of those, it may not work, and it may fail without a clear error\./);
+    // Hedged on purpose: nobody has checked how every agent fails (one with a TOML config gives a
+    // parse error), so the card claims no single way it always fails.
+    expect(text).not.toMatch(/fails without an error|fails silently/);
     // …and what to do instead, using what is already on this screen.
     expect(text).toMatch(/enter the endpoint and the key above by hand/);
   });
 
-  // The screen must still write the key nowhere but the screen and the clipboard. The notes are
-  // prose; none of them may carry the key, and the key is on screen exactly where it was: once in its
-  // own card, once inside the block.
-  it("adds no third place the key appears", async () => {
-    await mintAndReveal();
-    const body = document.body.textContent ?? "";
-    expect(body.split(MINTED_KEY).length - 1).toBe(2);
+  /**
+   * The screen writes the key to two places only: the screen and the clipboard. Visible text alone
+   * is not enough to show that — a `title`, a `data-` or `aria-` attribute, a console line, or a web
+   * storage would all carry it without changing a single visible character. So this reads every
+   * attribute in the document, every console method, both storages, the URL and the history entry,
+   * after the mint and again after both Copy buttons that carry the key have been pressed.
+   *
+   * MUTATION (each → RED): put the key in a `title`, a `data-` or an `aria-` attribute; log it with a
+   * console method; write it to sessionStorage or to localStorage.
+   */
+  it("writes the key nowhere but the screen and the clipboard, after the mint and after both Copies", async () => {
+    // Node has no web storage globals, so a bare `sessionStorage` in the component would throw before
+    // it could leak. Install jsdom's under those names for this cell, emptied, so a write lands where
+    // this cell reads it.
+    const storages = { sessionStorage: window.sessionStorage, localStorage: window.localStorage };
+    for (const [name, store] of Object.entries(storages)) {
+      store.clear();
+      Object.defineProperty(globalThis, name, { value: store, configurable: true, writable: true });
+    }
+    const methods = ["log", "info", "warn", "error", "debug", "trace"] as const;
+    const spies = methods.map((m) => vi.spyOn(console, m));
+
+    const show = (v: unknown): string => {
+      if (typeof v === "string") return v;
+      if (v instanceof Error) return `${v.message} ${v.stack ?? ""}`;
+      try {
+        return JSON.stringify(v) ?? String(v);
+      } catch {
+        return String(v);
+      }
+    };
+
+    const leaks = (): string[] => {
+      const found: string[] = [];
+      // Visible text: the key's own card and the block, and no third place.
+      const shown = (document.body.textContent ?? "").split(MINTED_KEY).length - 1;
+      if (shown !== 2) found.push(`visible text ×${shown}`);
+      // Every attribute of every element, head included.
+      for (const el of Array.from(document.querySelectorAll("*"))) {
+        for (const a of Array.from(el.attributes)) {
+          if (a.name.includes(MINTED_KEY) || a.value.includes(MINTED_KEY)) {
+            found.push(`<${el.tagName.toLowerCase()} ${a.name}>`);
+          }
+        }
+      }
+      // Every console method.
+      spies.forEach((spy, i) => {
+        if (spy.mock.calls.some((args) => args.some((arg) => show(arg).includes(MINTED_KEY)))) {
+          found.push(`console.${methods[i]}`);
+        }
+      });
+      // Both storages, keys and values.
+      for (const [name, store] of Object.entries(storages)) {
+        for (let i = 0; i < store.length; i++) {
+          const k = store.key(i) ?? "";
+          if (k.includes(MINTED_KEY) || (store.getItem(k) ?? "").includes(MINTED_KEY)) {
+            found.push(`${name}[${k}]`);
+          }
+        }
+      }
+      // The address bar and the history entry.
+      if (window.location.href.includes(MINTED_KEY)) found.push("location");
+      if (show(window.history.state).includes(MINTED_KEY)) found.push("history.state");
+      return found;
+    };
+
+    try {
+      await mintAndReveal();
+      expect(leaks()).toEqual([]);
+
+      await clickCopy(within(keyCard()).getByRole("button", { name: "Copy" }));
+      await clickCopy(screen.getByRole("button", { name: /Copy config/i }));
+      // Both presses reached the clipboard — the one sanctioned place off the screen — so the
+      // second read below is after real copies, not after two no-ops.
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(writeText.mock.calls.every(([t]) => t.includes(MINTED_KEY))).toBe(true);
+      expect(leaks()).toEqual([]);
+    } finally {
+      for (const name of Object.keys(storages)) delete (globalThis as Record<string, unknown>)[name];
+    }
   });
 });
