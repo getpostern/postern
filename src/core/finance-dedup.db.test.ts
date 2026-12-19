@@ -709,8 +709,8 @@ describe.skipIf(!HAS_DB)("finance dedup engine (#34b)", () => {
   async function seedWdgtPair(sfinAsOf: string | null, plaidAsOf = "2026-06-30T00:00:00Z") {
     const plaid = await makeConn("plaid");
     const sfin = await makeConn("simplefin");
-    await insAccount(plaid, { sid: "p-brok", name: "Individual", account_type: "investment", current_balance: "4200", institution_name: "Example Brokerage", mask: "5521", org_domain: "brokerage.example", raw: { mask: "5521" } });
-    await insAccount(sfin, { sid: "ACT-brokerage-101", name: "Individual (5521)", current_balance: "4200", institution_name: "Example Brokerage", mask: "5521", org_domain: "brokerage.example" });
+    await insAccount(plaid, { sid: "p-brok", name: "Individual", account_type: "investment", current_balance: "4200", institution_name: "Example Brokerage", mask: "0000", org_domain: "brokerage.example", raw: { mask: "0000" } });
+    await insAccount(sfin, { sid: "ACT-brokerage-101", name: "Individual (0000)", current_balance: "4200", institution_name: "Example Brokerage", mask: "0000", org_domain: "brokerage.example" });
     await insHolding(plaid, { sid: "p-brok:sec-wdgt", account_source_id: "p-brok", symbol: "WDGT", security_type: "equity", quantity: "20", market_value: "4200.00", cost_basis: "3000.00", currency: "USD", as_of: plaidAsOf });
     await insHolding(sfin, { sid: "HOL-wdgt-101", account_source_id: "ACT-brokerage-101", symbol: "WDGT", quantity: "20", market_value: "4200.00", cost_basis: "0.00", currency: "USD", as_of: sfinAsOf });
     const res = await reconcileFinance(TEST_USER);

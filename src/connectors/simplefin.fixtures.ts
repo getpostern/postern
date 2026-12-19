@@ -91,7 +91,7 @@ export const BROKERAGE_FIXTURE = {
     {
       org: { domain: "brokerage.example", name: "Example Brokerage", "sfin-url": "https://bridge.example/simplefin" },
       id: "ACT-brokerage-101",
-      name: "Individual (5521)",
+      name: "Individual (0000)",
       currency: "USD",
       balance: "12345.67", // = 4200.00 + 8000.50 + 145.17, the three positions below
       "available-balance": "145.17",
