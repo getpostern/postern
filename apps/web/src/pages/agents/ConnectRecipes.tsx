@@ -163,9 +163,14 @@ export function ConnectRecipes({ endpoint }: { endpoint?: string } = {}): JSX.El
               >
                 Copy recipe · keyless
               </button>
+              {/* No project file is named as the destination, for the same reason as on the key
+                  page: Claude Code's `.mcp.json` is made to be committed, and the person types
+                  their real key into whatever file this sentence names. */}
               <p className={styles.pathBody}>
-                Paste the whole object into your agent's MCP config — Claude Code's{" "}
-                <code>.mcp.json</code>, Cursor's <code>mcp.json</code> — then restart it.
+                Paste the whole object into your agent's MCP config file, put your key where
+                marked, then restart the agent. With the key in it, that file must stay on this
+                machine: never one you commit or push. For Claude Code, use{" "}
+                <code>claude mcp add</code>, not a project's <code>.mcp.json</code>.
               </p>
             </>
           ) : (
