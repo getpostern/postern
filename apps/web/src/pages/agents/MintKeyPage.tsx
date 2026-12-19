@@ -122,13 +122,14 @@ export function MintKeyPage(): JSX.Element {
           sub="Copy the key now and keep it somewhere safe — it is shown once, and claude.ai or ChatGPT will ask for it later, in the middle of signing in. Postern keeps only a hash of it; lose it and you simply mint another."
         />
 
-        {/* The plaintext key — shown ONCE, poppy card. */}
-        <div className={styles.keyCard}>
-          <div className={styles.keyCardHead}>
-            <span className={styles.keyCardLabel}>Agent key — shown once</span>
+        {/* The plaintext key — shown ONCE, poppy card. The seal-ruled `secretCard` is how this
+            screen marks a thing that carries the key; the connect config below wears it too. */}
+        <div className={styles.secretCard}>
+          <div className={styles.secretHead}>
+            <span className={styles.secretLabel}>Agent key — shown once</span>
             <button
               type="button"
-              className={styles.keyCopy}
+              className={styles.secretCopy}
               onClick={() => copy(minted.key, "Key copied — store it now; it isn't shown again")}
             >
               Copy
@@ -154,10 +155,11 @@ export function MintKeyPage(): JSX.Element {
           </div>
         </div>
 
-        {/* The address and the config that carries it. Both served by the gateway, never a
-            build-time constant, and honestly absent when this gateway runs no MCP edge — and the two
-            absences are told apart, because the sentence for one is an instruction to go change a
-            box the other never reached (§Decision 7). One card, so that sentence is said ONCE. */}
+        {/* The address. Served by the gateway, never a build-time constant, and honestly absent when
+            this gateway runs no MCP edge — and the two absences are told apart, because the sentence
+            for one is an instruction to go change a box the other never reached (§Decision 7). The
+            absence is said ONCE, here; the config card below simply does not render without an
+            address. */}
         <div className={styles.endpointCard}>
           <div className={styles.endpointHead}>
             <span className={styles.sectionLabel}>MCP endpoint</span>
@@ -174,39 +176,10 @@ export function MintKeyPage(): JSX.Element {
           {exposure.isPending ? (
             <Skeleton width="60%" />
           ) : localEndpoint != null ? (
-            // The served address decides this branch on its own. The config rides INSIDE it rather
-            // than gating it: a block that failed to compose must cost the reader the block, never
+            // The served address decides this branch on its own. The config card is a sibling,
+            // not a gate: a block that failed to compose must cost the reader the block, never
             // turn a serving gateway into the sentence "this gateway isn't serving MCP".
-            <>
-              <div className={styles.endpointValue}>{localEndpoint}</div>
-
-              {connectConfig != null ? (
-                <>
-                  <div className={styles.configHead}>
-                    <span className={styles.sectionLabel}>Connect config</span>
-                    <button
-                      type="button"
-                      className={styles.configCopy}
-                      onClick={() =>
-                        copy(connectConfig, "Config copied — it carries this key; store it like one")
-                      }
-                    >
-                      Copy config · key included
-                    </button>
-                  </div>
-                  {/* ONE call, rendered and copied — never a second stringify that can drift from
-                      what is on screen, which is the split that makes a Copy button a liar. */}
-                  <pre className={styles.configBlock}>
-                    <code>{connectConfig}</code>
-                  </pre>
-                  <div className={styles.endpointNote}>
-                    Paste the whole object into your agent's MCP config — Claude Code's{" "}
-                    <code>.mcp.json</code>, Cursor's <code>mcp.json</code> — then restart it. This
-                    key is already in it; there is nothing to fill in.
-                  </div>
-                </>
-              ) : null}
-            </>
+            <div className={styles.endpointValue}>{localEndpoint}</div>
           ) : exposureFailed ? (
             <div className={styles.endpointNote}>{EXPOSURE_UNANSWERED}</div>
           ) : (
@@ -215,6 +188,45 @@ export function MintKeyPage(): JSX.Element {
             </div>
           )}
         </div>
+
+        {/* The connect config CARRIES THE KEY, so it is marked the way the key is, before anyone
+            clicks: the same seal-ruled card, label and Copy button. It used to sit on the plain
+            endpoint card with the warning only in the toast AFTER the copy, and a first user pasted
+            it, key and all, into the chat with their agent. So the card says where it goes, where it
+            never goes, and that it is one config shape (some agents read other field names, and a
+            block in the wrong shape fails without a word). */}
+        {connectConfig != null ? (
+          <div className={styles.secretCard}>
+            <div className={styles.secretHead}>
+              <span className={styles.secretLabel}>Connect config — carries this key</span>
+              <button
+                type="button"
+                className={styles.secretCopy}
+                onClick={() =>
+                  copy(connectConfig, "Config copied — it carries this key; store it like one")
+                }
+              >
+                Copy config · key included
+              </button>
+            </div>
+            {/* ONE call, rendered and copied — never a second stringify that can drift from what is
+                on screen, which is the split that makes a Copy button a liar. */}
+            <pre className={styles.configBlock}>
+              <code>{connectConfig}</code>
+            </pre>
+            <p className={styles.secretNote}>
+              Paste the whole object into your agent's MCP config — Claude Code's{" "}
+              <code>.mcp.json</code>, Cursor's <code>mcp.json</code> — then restart it. That file is
+              the only place it goes. Never paste it into a chat, even a chat with your agent, or into
+              an issue, a support request or a feedback report: anyone who reads it holds this key.
+            </p>
+            <p className={styles.secretNote}>
+              This is one config shape, the one Claude Code and Cursor read. Some agents name these
+              fields differently, and pasted into one of those it fails without an error. For any
+              other agent, check its MCP docs and enter the endpoint and the key above by hand.
+            </p>
+          </div>
+        ) : null}
 
         <div className={styles.revealActions}>
           <button type="button" className={styles.primaryBtn} onClick={() => navigate("/agents")}>

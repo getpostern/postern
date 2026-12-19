@@ -119,7 +119,11 @@
 }
 
 /* ── The reveal-once state ── */
-.keyCard {
+
+/* The secret card: how this screen marks a thing that carries the key — the seal rule on the left,
+ * a small-caps label, a bordered Copy. The key card was the only one; the connect config wears it
+ * too, because it carries the same key (docs/specs/console-first-user-dead-ends.md §2). */
+.secretCard {
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -131,14 +135,14 @@
   border-radius: var(--radius-md);
 }
 
-.keyCardHead {
+.secretHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
 }
 
-.keyCardLabel,
+.secretLabel,
 .sectionLabel {
   color: var(--color-faded);
   font-family: var(--font-sc);
@@ -148,7 +152,17 @@
   text-transform: uppercase;
 }
 
-.keyCopy {
+/* What the config card says about where its block may go. The connect screen's `.secretNote`
+ * (connect.module.css), values mirrored: 13px and NOT italic, #106 §3's floor for a notice a person
+ * must actually read. */
+.secretNote {
+  color: var(--color-faded);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: 18px;
+}
+
+.secretCopy {
   flex-shrink: 0;
   padding: 6px 14px;
   background: var(--color-paper-raised);
@@ -239,35 +253,13 @@
   line-height: 18px;
 }
 
-/* The connect config — the register's `.recipe` / `.recipeCopy` treatment, reused verbatim so the
-   same block reads the same on both surfaces. It sits on `paper-raised` because this card's own
-   ground is `paper-inset`: a page laid on the inset, the inverse of the register's inset-on-raised.
-   No new token, no new size. */
-.configHead {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  margin-top: 4px;
-}
-
-.configCopy {
-  flex-shrink: 0;
-  padding: 0;
-  background: transparent;
-  border: 0;
-  color: var(--color-seal);
-  font-family: var(--font-sc);
-  font-size: 10px;
-  letter-spacing: 0.1em;
-  line-height: 12px;
-  text-transform: uppercase;
-}
-
+/* The connect config block — the register's `.recipe` treatment (ConnectRecipes.module.css), values
+   mirrored, so the same block reads the same on both surfaces: inset paper on a raised card. No new
+   token, no new size. */
 .configBlock {
   margin: 0;
   padding: 12px 14px;
-  background: var(--color-paper-raised);
+  background: var(--color-paper-inset);
   border: 1px solid var(--color-ink-a22);
   border-radius: var(--radius-md);
   overflow-x: auto;

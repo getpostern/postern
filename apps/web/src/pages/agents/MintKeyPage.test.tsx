@@ -19,10 +19,11 @@
 
 import "../../api/test-dom"; // installs a jsdom global BEFORE React/testing-library load
 
+import { readFileSync } from "node:fs";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExposureStatus } from "../../api/types";
 
@@ -312,5 +313,106 @@ describe("the shown-once key has to survive the trip to a hosted client", () => 
     expect(link.getAttribute("href")).toBe("/agents/connect/hosted");
     expect(link.textContent).toContain("claude.ai");
     expect(link.textContent).toContain("ChatGPT");
+  });
+});
+
+// ── The config that carries the key did not look like a secret (docs/specs/console-first-user-dead-ends.md §2)
+//
+// "Copy config · key included" sat on the plain endpoint card, in the same quiet small caps as the
+// keyless recipe on the register, and the only warning came AFTER the click, in a toast. A first user
+// copied the block and pasted it, key and all, into the chat with their agent; the key had to be
+// replaced. Every cell below reads the page BEFORE any click, because that is when the warning has to
+// be there.
+describe("the connect config is marked as carrying the key before anyone copies it", () => {
+  /** The card the key itself sits in — the treatment this screen uses to mark a secret. */
+  function keyCard(): HTMLElement {
+    return screen.getByText(MINTED_KEY).parentElement!;
+  }
+
+  /** The nearest ancestor of `el` that wears exactly the key card's treatment, or null. */
+  function secretCardOf(el: HTMLElement): HTMLElement | null {
+    const mark = keyCard().className;
+    for (let n: HTMLElement | null = el.parentElement; n; n = n.parentElement) {
+      if (n.className === mark) return n;
+    }
+    return null;
+  }
+
+  /** A module stylesheet with its comments stripped: prose ABOUT a rule is not the rule. */
+  const cssRules = (path: string): string =>
+    readFileSync(new URL(path, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+
+  // MUTATION: put the config back on the endpoint card (or give it a card of its own look) → RED:
+  // no ancestor of the control wears the key's treatment.
+  it("the Copy config control sits in the same seal-ruled card as the key, with a label that says so", async () => {
+    await mintAndReveal();
+    expect(writeText).not.toHaveBeenCalled(); // nothing clicked: this is the page before the copy
+
+    const control = screen.getByRole("button", { name: /Copy config/i });
+    const card = secretCardOf(control);
+    expect(card).not.toBeNull();
+    // A card of its own: the same treatment as the key's, not the key's card itself.
+    expect(card).not.toBe(keyCard());
+    expect(card!.contains(screen.getByText(MINTED_KEY))).toBe(false);
+    // The block it copies is in the card with it.
+    expect(card!.querySelector("pre code")?.textContent).toBe(renderedConfig());
+
+    // The label is set the way the key's label is, and it names the key.
+    const keyLabel = within(keyCard()).getByText("Agent key — shown once");
+    const cfgLabel = within(card!).getByText("Connect config — carries this key");
+    expect(cfgLabel.className).toBe(keyLabel.className);
+    // …and the control is the key's own Copy button, not the register's quiet small-caps link.
+    const keyCopy = within(keyCard()).getByRole("button", { name: "Copy" });
+    expect(control.className).toBe(keyCopy.className);
+    expect(control.textContent).toMatch(/key included/);
+
+    // What that treatment IS: the seal rule down the left edge. Checked where it is decided — jsdom
+    // applies no stylesheet.
+    expect(card!.className).toMatch(/secretCard/);
+    expect(cssRules("./MintKeyPage.module.css")).toMatch(
+      /\.secretCard\s*\{[^}]*border-left:\s*3px solid var\(--color-seal\)/,
+    );
+  });
+
+  // MUTATION: drop the "Never paste it…" sentence, or any one of the four places → RED.
+  it("says, beside the control, where the block goes and the places it must never go", async () => {
+    await mintAndReveal();
+    expect(writeText).not.toHaveBeenCalled();
+
+    const card = secretCardOf(screen.getByRole("button", { name: /Copy config/i }))!;
+    const text = (card.textContent ?? "").replace(/\s+/g, " ");
+    // Where it goes — the agent's own config, and nowhere else.
+    expect(text).toMatch(/Paste the whole object into your agent's MCP config/);
+    expect(text).toMatch(/That file is the only place it goes\./);
+    // Where it never goes — named one by one, including the chat with the agent itself, which is
+    // exactly where the first user pasted it.
+    const never = /Never paste it into ([^:]*):/.exec(text)?.[1] ?? "";
+    for (const place of ["a chat", "a chat with your agent", "an issue", "a support request", "a feedback report"]) {
+      expect(never).toContain(place);
+    }
+    expect(text).toMatch(/anyone who reads it holds this key/);
+  });
+
+  // MUTATION: drop the one-shape sentence → RED.
+  it("is honest, beside the control, that the block is one config shape and fails silently elsewhere", async () => {
+    await mintAndReveal();
+
+    const card = secretCardOf(screen.getByRole("button", { name: /Copy config/i }))!;
+    const text = (card.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toMatch(/This is one config shape, the one Claude Code and Cursor read\./);
+    expect(text).toMatch(
+      /Some agents name these fields differently, and pasted into one of those it fails without an error\./,
+    );
+    // …and what to do instead, using what is already on this screen.
+    expect(text).toMatch(/enter the endpoint and the key above by hand/);
+  });
+
+  // The screen must still write the key nowhere but the screen and the clipboard. The notes are
+  // prose; none of them may carry the key, and the key is on screen exactly where it was: once in its
+  // own card, once inside the block.
+  it("adds no third place the key appears", async () => {
+    await mintAndReveal();
+    const body = document.body.textContent ?? "";
+    expect(body.split(MINTED_KEY).length - 1).toBe(2);
   });
 });
