@@ -232,7 +232,7 @@ create table if not exists finance_holdings (
   market_value      numeric,                         -- SimpleFIN market_value | Plaid institution_value
   cost_basis        numeric,                         -- both, as reported (SimpleFIN junk "0.00" stored faithfully)
   currency          text,                            -- nullable (SimpleFIN CASH rows are empty → null)
-  as_of             timestamptz,                     -- primary sort; SimpleFIN created | Plaid institution_price_as_of, else sync time
+  as_of             timestamptz,                     -- primary sort; SimpleFIN parent account balance-date (null if absent) | Plaid institution_price_datetime|as_of, else sync time
   shadowed_by_id    uuid references finance_holdings(id) on delete set null,  -- dedup: → the synthetic winner (null = served); ON DELETE SET NULL auto-un-shadows
   dedup_status      text,                            -- dedup: winner | shadow | unique | ambiguous (core-applied)
   dedup_group_id    uuid,                            -- dedup: per-(account group × symbol) anchor (shared by the reals + the synthetic)
