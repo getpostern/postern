@@ -463,3 +463,23 @@ describe("the Apple Health payload template (#27, step 4)", () => {
     expect(screen.getAllByText("whsec_test_0001")).toHaveLength(1);
   });
 });
+
+// docs/specs/console-first-user-dead-ends.md §3 — the two fixes have to reach the screen, not just
+// the catalog: the Security-tab step in the steps column, and the where-to-look hint UNDER the
+// Instance URL input (the field a person is typing into when they need it).
+describe("the Home Assistant screen gets a first user to the token and a reachable address", () => {
+  // MUTATION: restore the old step and hint in catalog.ts → RED.
+  it("shows the Security-tab step, and the address hint inside the Instance URL field", () => {
+    renderAt("/connect/home-assistant", routes);
+
+    expect(
+      screen.getByText("Open the Security tab, then scroll to Long-lived access tokens → Create token."),
+    ).toBeTruthy();
+
+    const field = screen.getByLabelText("Instance URL").parentElement!;
+    expect(field.textContent).toMatch(/Settings → System → Network/);
+    expect(field.textContent).toMatch(/IPv4 address of the connected adapter/);
+    // Still the one field it belongs to — the token field does not carry it.
+    expect(screen.getByLabelText("Long-lived token").parentElement!.textContent).not.toMatch(/IPv4/);
+  });
+});
