@@ -104,13 +104,20 @@ const INSTITUTION_ORDER = new Intl.Collator("en", { sensitivity: "base" });
 
 /**
  * The label for a connection, from the institution names its accounts carry. ONE institution → that
- * name, as before. MORE than one → the count and EVERY name, sorted, separated by "; " (a name may
- * itself contain a comma, "Example Bank, N.A."):
+ * name, as before. MORE than one → the count and EVERY name, sorted, separated by "; ":
  *
  *     "3 institutions: Alpha Bank; Beta Brokerage; Gamma Card"
  *
  * The rule reads the data (how many different institutions), never a provider name: an aggregator
  * connection is simply one whose accounts span several institutions.
+ *
+ * The count is true BY CONSTRUCTION: it always equals the number of names an agent gets by splitting
+ * what follows the first ": " on "; ". Three things make that hold for any name a provider sends:
+ *  - A shown name never contains ";" (it becomes ","), and its whitespace runs become one space.
+ *  - Names that differ only in letter case or spacing are ONE institution, shown in one spelling
+ *    (preferredSpelling). Every other difference keeps both: no real institution is dropped.
+ *  - A single name that itself looks like a count ("3 institutions: …") is shown in the counted form,
+ *    "1 institution: 3 institutions: …", so it can never pass for a list.
  *
  * Never truncated, at fifty institutions or more. The label is the only thing describe_context says
  * about which institutions a connection reaches; any cut hides the institutions past it as surely as
@@ -123,12 +130,45 @@ const INSTITUTION_ORDER = new Intl.Collator("en", { sensitivity: "base" });
  * describe_context about 0.1 ms.
  */
 export function institutionsLabel(names: readonly string[]): string | null {
-  const distinct = [...new Set(names.map((n) => n.trim()).filter((n) => n !== ""))];
+  const byInstitution = new Map<string, string>();
+  for (const name of names) {
+    const shown = shownName(name);
+    if (shown === "") continue;
+    const key = institutionKey(shown);
+    const kept = byInstitution.get(key);
+    byInstitution.set(key, kept === undefined ? shown : preferredSpelling(kept, shown));
+  }
+  const distinct = [...byInstitution.values()];
   if (distinct.length === 0) return null;
-  if (distinct.length === 1) return distinct[0];
+  if (distinct.length === 1 && !COUNTED_PREFIX.test(distinct[0])) return distinct[0];
   // Case-insensitive alphabetical, then code-unit order — a total order, so the label is stable.
   distinct.sort((a, b) => INSTITUTION_ORDER.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0));
-  return `${distinct.length} institutions: ${distinct.join("; ")}`;
+  return `${distinct.length} ${distinct.length === 1 ? "institution" : "institutions"}: ${distinct.join("; ")}`;
+}
+
+/** How the counted form starts. A single name that starts like this is shown in the counted form. */
+const COUNTED_PREFIX = /^\d+\s*institutions?\s*:/i;
+
+/** A name as shown: whitespace runs → one space, trimmed; ";" → "," so it never holds the separator. */
+function shownName(name: string): string {
+  return name.replace(/\s+/g, " ").trim().replace(/;/g, ",");
+}
+
+/** Two shown names are one institution when they differ only in letter case or spacing. */
+function institutionKey(shown: string): string {
+  return shown.replace(/ /g, "").toLowerCase();
+}
+
+/**
+ * Of two spellings of one institution, the one to show — deterministic, whatever order the rows come
+ * in: a spelling that mixes capitals and small letters ("Example Bank", usually the institution's
+ * own) over an all-capitals or all-small one, then the first in code-unit order (which puts "Example
+ * Bank" before "ExampleBank", since a space sorts before any letter).
+ */
+function preferredSpelling(a: string, b: string): string {
+  const mixed = (s: string) => s !== s.toUpperCase() && s !== s.toLowerCase();
+  if (mixed(a) !== mixed(b)) return mixed(a) ? a : b;
+  return a <= b ? a : b;
 }
 
 /**

@@ -147,6 +147,75 @@ describe("institutionsLabel — what describe_context calls a connection", () =>
   });
 });
 
+describe("institutionsLabel — the count always equals the names that follow it", () => {
+  /** What an agent does with a label: the count, and the names after the first ": " split on "; ". */
+  function read(label: string): { count: number; names: string[] } {
+    const m = /^(\d+) institutions?: ([\s\S]*)$/.exec(label);
+    if (!m) return { count: 1, names: [label] };
+    return { count: Number(m[1]), names: m[2].split("; ") };
+  }
+
+  it("a name that contains the separator stays ONE name (its ';' becomes ',')", () => {
+    const label = institutionsLabel(["Alpha Bank", "Fake; Baz Credit"])!;
+    expect(label).toBe("2 institutions: Alpha Bank; Fake, Baz Credit");
+    expect(read(label)).toEqual({ count: 2, names: ["Alpha Bank", "Fake, Baz Credit"] });
+    // Alone, the same name must not read as two institutions either.
+    expect(institutionsLabel(["Fake; Baz Credit"])).toBe("Fake, Baz Credit");
+  });
+
+  it("a name that itself starts with '3 institutions:' can never pass for a list", () => {
+    const alone = institutionsLabel(["3 institutions: Fake; Baz Credit; Qux Card"])!;
+    expect(alone).toBe("1 institution: 3 institutions: Fake, Baz Credit, Qux Card");
+    expect(read(alone)).toEqual({ count: 1, names: ["3 institutions: Fake, Baz Credit, Qux Card"] });
+
+    const listed = institutionsLabel(["Alpha Bank", "3 institutions: Fake; Baz Credit"])!;
+    expect(listed).toBe("2 institutions: 3 institutions: Fake, Baz Credit; Alpha Bank");
+    expect(read(listed).count).toBe(read(listed).names.length);
+  });
+
+  it("two spellings that differ only in letter case or spacing are one institution, shown one way", () => {
+    const spellings = ["EXAMPLE  BANK", " example bank ", "ExampleBank", "Example   Bank", "Example Bank"];
+    expect(institutionsLabel(spellings)).toBe("Example Bank");
+    expect(institutionsLabel([...spellings].reverse())).toBe("Example Bank"); // order of rows does not matter
+    expect(institutionsLabel([...spellings, "Other Bank"])).toBe("2 institutions: Example Bank; Other Bank");
+    // Without a mixed-case spelling, the first in code-unit order is shown.
+    expect(institutionsLabel(["example bank", "EXAMPLE BANK"])).toBe("EXAMPLE BANK");
+  });
+
+  it("names that differ in anything else stay separate — no real institution is dropped", () => {
+    expect(institutionsLabel(["Example Bank", "Example Bank & Trust", "Example Bank, N.A."])).toBe(
+      "3 institutions: Example Bank; Example Bank & Trust; Example Bank, N.A.",
+    );
+  });
+
+  it("for any mix of odd names, the count equals the parts", () => {
+    const odd = [
+      "Alpha Bank",
+      "Fake; Baz Credit",
+      "3 institutions: Fake; Baz Credit; Qux",
+      "1 institution: Lone",
+      "Beta;Brokerage",
+      "; leading",
+      "trailing;",
+      "Gamma\nCard",
+      "Delta\t Union",
+      "DELTA UNION",
+      "Epsilon   Savings",
+      "epsilonsavings",
+      "Zeta: Card Co",
+    ];
+    for (let n = 1; n <= odd.length; n++) {
+      for (let start = 0; start < odd.length; start++) {
+        const names = Array.from({ length: n }, (_, i) => odd[(start + i) % odd.length]);
+        const label = institutionsLabel(names)!;
+        const { count, names: parts } = read(label);
+        expect(parts, label).toHaveLength(count);
+        expect(parts.every((p) => p !== "" && !p.includes(";")), label).toBe(true);
+      }
+    }
+  });
+});
+
 describe("describe_context — the label query degrades to 'no label', never to 'no connections'", () => {
   afterEach(() => {
     vi.restoreAllMocks();
