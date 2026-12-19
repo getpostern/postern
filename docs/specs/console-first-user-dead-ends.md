@@ -4,7 +4,7 @@ These come from watching one person, who had never seen Postern, set it up with 
 
 ## 1. After the first source, Home has no way to add another
 
-The first-run card on Home offers "Connect a source" (`apps/web/src/pages/gatehouse/FirstRun.tsx:22`). When one source exists, that card is gone, and Home has no path to adding a second. "Add a source" then lives only on the Sources page.
+The first-run screen on Home offers "Add your first source" (`apps/web/src/pages/gatehouse/FirstRun.tsx:49`). When one source exists, that screen is gone. What is left is a small "add one" link on the card of each sector that is still empty, and nothing at all when every sector has a source. "Add a source" as a named control lives only on the Sources page.
 
 What happened: the person went to a provider's site to create an app password, came back to Home with a password that is shown only once, and could not find where to paste it. They said so in those words. The agent had to search the served bundle to find the path.
 
@@ -19,8 +19,8 @@ What happened: the person copied the block and pasted it, key included, into the
 What must be true at the end:
 
 - Before the click, the control is marked as carrying a secret, in the same way the key itself is marked.
-- The page says where the block goes and where it must never go: only into the agent's own configuration, never into a chat, an issue, a support request or a feedback report.
-- The page is honest that the block has one config shape. Some agents use different field names, and a person who pastes it into one of those gets a silent failure. Say so near the control.
+- The page says where the block goes and where it must never go: only into a config file of the agent that stays on that machine, never into a file that is committed or pushed, a chat, an issue, a support request or a feedback report. Review found that the page named Claude Code's `.mcp.json`, a project file that is made to be committed, so the page and the setup guide now point at `claude mcp add` instead.
+- The page is honest that the block has one config shape. Some agents use different field names or another format, and there the block may not work and may fail without a clear error. Say so near the control.
 
 ## 3. The Home Assistant steps skip the Security tab
 
