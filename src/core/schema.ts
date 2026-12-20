@@ -75,6 +75,35 @@ export interface SectorSchema {
    * byte-for-byte-unchanged guarantee). Set only on the finance objects.
    */
   serveDeduped?: boolean;
+  /**
+   * How the record of changes treats this object (ADR 0042). Read by the trigger generator in
+   * src/changes/capture.ts, which is the ONLY consumer; no validator reads it, so it can never widen
+   * the ingest write allow-list. Every name listed here MUST be a key of `fields` (pinned by
+   * schema.test.ts). Omitted ⇒ every field is compared and no appearance is treated as history.
+   */
+  changes?: ChangeRules;
+}
+
+/** See `SectorSchema.changes`. */
+export interface ChangeRules {
+  /**
+   * Fields that only DATE something: a sighting clock (Plaid stamps `balance_at` with the sync time),
+   * a balance date that moves on every refresh, or the source's own edit stamp (it moves when the
+   * source edited something Postern does not store). They are compared, and they show in an entry
+   * when a real field changed with them, but a difference in them alone never makes an entry.
+   */
+  datesOnly?: readonly string[];
+  /**
+   * Markers Postern's own engine writes (the finance dedup's `dedup_status`). Never compared: what
+   * they mean for an agent (a row is now served or hidden) is published by the finance step instead.
+   */
+  engineMarkers?: readonly string[];
+  /**
+   * The source's own date for a record. A record that APPEARS dated more than
+   * CHANGE_BOUNDS.historyGraceDays before its connection was created is loaded history (a wider
+   * window, a provider's later back-fill), not news. Omitted ⇒ an appearance is never history.
+   */
+  historyTime?: string;
 }
 
 /**
@@ -138,6 +167,8 @@ export const REGISTRY: Record<string, SectorSchema> = {
     },
     jsonb: ["raw"],
     serveDeduped: true,
+    // balance_at is Plaid's sync clock (and SimpleFIN's refresh date): it moves on every sync.
+    changes: { datesOnly: ["balance_at"], engineMarkers: ["dedup_status"] },
   },
   "finance.transaction": {
     object: "transaction",
@@ -177,6 +208,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
     },
     jsonb: ["raw"],
     serveDeduped: true,
+    changes: { engineMarkers: ["dedup_status"], historyTime: "posted_at" },
   },
   "finance.holding": {
     object: "holding",
@@ -210,6 +242,8 @@ export const REGISTRY: Record<string, SectorSchema> = {
     },
     jsonb: ["raw"],
     serveDeduped: true,
+    // as_of falls back to the sync time (Plaid) and moves on every bridge refresh (SimpleFIN).
+    changes: { datesOnly: ["as_of"], engineMarkers: ["dedup_status"] },
   },
 
   // ── HEALTH (Whoop + Apple Health) ──
@@ -238,6 +272,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
       source: "text",
     },
     jsonb: ["raw"],
+    changes: { historyTime: "window_start" },
   },
   "health.workout": {
     object: "workout",
@@ -262,6 +297,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
       strain: "numeric",
     },
     jsonb: ["raw"],
+    changes: { historyTime: "started_at" },
   },
   "health.sleep_session": {
     object: "sleep_session",
@@ -284,6 +320,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
       respiratory_rate: "numeric",
     },
     jsonb: ["raw"],
+    changes: { historyTime: "started_at" },
   },
 
   // ── MAIL (Gmail + Microsoft Graph) ──
@@ -317,6 +354,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
       // labels: text[] in the store; queryable once query() supports array containment.
     },
     jsonb: ["raw"],
+    changes: { historyTime: "received_at" },
   },
 
   // ── CONTACTS (Google People + Microsoft Graph) ──
@@ -342,6 +380,8 @@ export const REGISTRY: Record<string, SectorSchema> = {
       updated_at: "timestamptz",
     },
     jsonb: ["raw"],
+    // updated_at is the source's edit stamp: alone, it means only something Postern does not store changed.
+    changes: { datesOnly: ["updated_at"] },
   },
 
   // ── CALENDAR (Google Calendar + Microsoft Graph) ──
@@ -382,6 +422,8 @@ export const REGISTRY: Record<string, SectorSchema> = {
       updated_at: "timestamptz",
     },
     jsonb: ["attendees", "raw"],
+    // updated_at is the source's edit stamp (see contacts).
+    changes: { datesOnly: ["updated_at"], historyTime: "starts_at" },
   },
 
   // ── HOME (Home Assistant; SmartThings/Matter reserved) ──
@@ -412,6 +454,9 @@ export const REGISTRY: Record<string, SectorSchema> = {
       state_timestamp: "timestamptz",
     },
     jsonb: ["attributes", "raw"],
+    // state_timestamp is HA's last_changed: a Home Assistant restart moves it for every entity whose
+    // state did not change. A real state change always changes `state` with it.
+    changes: { datesOnly: ["state_timestamp"] },
   },
 };
 

@@ -36,7 +36,7 @@ Violating these is how a *helpful* agent breaks the product. They change only by
 
 - **Lossless gateway.** Expose whatever the credential supports — reads AND actions. Never exceed the source grant. Actions go OUT to the source, then a targeted re-sync reflects the result; they never fabricate rows.
 - **Never write derived data into the store.** Annotations and derived facts are later chapters, not V0.
-- **No `source_events`, no cross-*domain* semantic entity resolution, no `derived_facts`.** Deterministic *within-sector* cross-provider dedup (finance) IS in V0 — that is normalization, not the deferred kind.
+- **No unbounded `source_events`, no cross-*domain* semantic entity resolution, no `derived_facts`.** A bounded record of observed changes IS in (ADR 0042), and so is deterministic *within-sector* finance dedup — normalization, not the deferred kind.
 - **No LLM on our side.** The agent composes queries and actions; we validate and execute deterministically.
 - **`AuthContext` is the mandatory first argument** of every data-returning core function and `invokeAction`; `assertSector` denies before any SQL runs. Every read is user-scoped.
 - **Only REGISTRY table and column names ever reach SQL; all values are parameterized.** Never build SQL from raw agent input. The REGISTRY is both the read contract and the ingest write allow-list.
