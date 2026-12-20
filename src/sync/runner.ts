@@ -696,7 +696,11 @@ async function attemptSync(
     //    the boot-loaded one is retired then); sector is the CONNECTION's (one google connector
     //    instance serves calendar AND contacts connections); username is the credential's static
     //    identity (e.g. the Gmail IMAP email).
+    let historyComplete = true;
     const ctx: SyncContext = {
+      historyStillLoading: () => {
+        historyComplete = false;
+      },
       userId,
       connectionId,
       secretRef: resolved.secretRef,
@@ -734,10 +738,12 @@ async function attemptSync(
     await reconcileFinanceBestEffort(sector, userId);
 
     // 8. The record of changes: a successful run is a finished full read, so it ends the first load (a
-    //    no-op once it is over, or when an erase overtook this run). Last, after the dedup, so whatever
-    //    this run staged for finance was written while the first load was still open. A push connector
-    //    says it itself (ingestRecords, its own stream), never through an empty pull.
-    if (connector.policy.mode !== "push") await finishFullRead(pool, read);
+    //    no-op once it is over, or when an erase overtook this run). Last, after the dedup, so the dedup's
+    //    own writes for this run are still judged as first load. Not when the source said that more of
+    //    its history is on the way (SyncContext.historyStillLoading: Plaid until its history is
+    //    complete). A push connector says it itself (ingestRecords, its own stream), never through an
+    //    empty pull.
+    if (connector.policy.mode !== "push" && historyComplete) await finishFullRead(pool, read);
 
     // 9. Done.
     return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor };

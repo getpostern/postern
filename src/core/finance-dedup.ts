@@ -36,6 +36,7 @@ import { audit, type AuditTool } from "../audit/index.js";
 import { QueryValidationError } from "./query.js";
 import { NotFoundError } from "./context.js";
 import { quietThisTransaction } from "../changes/quiet.js";
+import { publishStaged, snapshotForPublish } from "../changes/publish.js";
 
 // ── Single-source-of-truth policy constants (the comparator's only knobs) ─────────────────────────
 
@@ -409,7 +410,9 @@ interface ValidGroup {
 /**
  * `quiet`: record nothing about what this reconcile writes (ADR 0042). Only erase and disconnect pass it:
  * the merged rows that fall apart because the person removed data are a consequence of that act, not a
- * change at the source. Every other caller's writes are staged for the record (src/changes/capture.ts).
+ * change at the source. Every other caller's writes are staged for the record (src/changes/capture.ts),
+ * and its last step publishes the stage as the dedup has just decided it (src/changes/publish.ts). A quiet
+ * reconcile publishes nothing: what is staged waits for the next reconcile.
  */
 export async function reconcileFinance(userId: string, opts?: { quiet?: boolean }): Promise<ReconcileResult> {
   const result: ReconcileResult = {
@@ -434,11 +437,15 @@ export async function reconcileFinance(userId: string, opts?: { quiet?: boolean 
     // and converges). Never blocks other users or non-finance work.
     await client.query("select pg_advisory_xact_lock(hashtext($1)::bigint)", [userId]);
     if (opts?.quiet) await quietThisTransaction(client);
+    // The record of changes: what every pass below can see. Taken before the first pass reads a row, so
+    // the publish never takes a staged row that the passes could not have joined (src/changes/publish.ts).
+    const snapshot = opts?.quiet ? null : await snapshotForPublish(client);
 
     const validGroups = await reconcileAccounts(client, userId, result);
     await reconcileTransactions(client, userId, validGroups, result);
     await reconcileHoldings(client, userId, validGroups, result);
 
+    if (snapshot) await publishStaged(client, userId, snapshot);
     await client.query("commit");
   } catch (e) {
     await client.query("rollback").catch(() => {});

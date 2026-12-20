@@ -227,6 +227,17 @@ describe("PlaidConnector.normalize — transaction (negate-on-write)", () => {
     expect(row.pending).toBe(true);
     expect(row.amount).toBe("-42.1");
   });
+
+  // Mutation: normalize never sets pending_source_id (the record of changes then tells removed + appeared).
+  it("a posted txn names the pending one it replaced (pending_transaction_id → pending_source_id); else null", () => {
+    const link = (v: unknown) =>
+      (c.normalize(txnRec({ ...RAW_TXN_DEBIT, pending_transaction_id: v })) as TransactionRow).pending_source_id;
+    expect(link("plaid-txn-pending-invented")).toBe("plaid-txn-pending-invented");
+    expect(link(null)).toBeNull(); // a pending row, or a bank that does not link them
+    expect(link("")).toBeNull();
+    expect(link(17)).toBeNull(); // not Plaid's shape: never stored as a link
+    expect((c.normalize(txnRec(RAW_TXN_DEBIT)) as TransactionRow).pending_source_id).toBeNull(); // absent
+  });
 });
 
 describe("PlaidConnector.strongKeys", () => {
@@ -516,6 +527,48 @@ describe("PlaidConnector.sync — has_more drain + per-record routing", () => {
     expect(forId[0].deleted).toBeUndefined();
     expect(forId[0].raw).toEqual(FLIP_TXN);
     expect(recs.some((r) => r.deleted === true)).toBe(false);
+  });
+
+  // The record of changes (ADR 0042): Plaid loads an Item's history over several syncs. Mutations: never
+  // call historyStillLoading; call it for every status; read the FIRST page's status, not the last.
+  it("history still loading: said for NOT_READY and INITIAL_UPDATE_COMPLETE on the last page, never otherwise", async () => {
+    const said = async (pages: Array<string | undefined>): Promise<boolean> => {
+      let i = 0;
+      globalThis.fetch = vi.fn(async (url: string) => {
+        if (url.includes("/transactions/sync")) {
+          const status = pages[i];
+          const last = i === pages.length - 1;
+          i++;
+          const page = {
+            ...SYNC_PAGE_2,
+            has_more: !last,
+            next_cursor: `cursor-${i}`,
+            ...(status === undefined ? {} : { transactions_update_status: status }),
+          };
+          return new Response(JSON.stringify(page), { status: 200 });
+        }
+        if (url.includes("/item/get")) return new Response(JSON.stringify(ITEM_GET_RESPONSE), { status: 200 });
+        if (url.includes("/institutions/get_by_id"))
+          return new Response(JSON.stringify(INSTITUTIONS_GET_RESPONSE), { status: 200 });
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof globalThis.fetch;
+      let called = 0;
+      await collect(new PlaidConnector().sync(ctx({ historyStillLoading: () => void called++ })));
+      expect(i).toBe(pages.length);
+      return called > 0;
+    };
+    expect(await said(["NOT_READY"])).toBe(true);
+    expect(await said(["INITIAL_UPDATE_COMPLETE"])).toBe(true);
+    expect(await said(["HISTORICAL_UPDATE_COMPLETE"])).toBe(false);
+    expect(await said(["TRANSACTIONS_UPDATE_STATUS_UNKNOWN"])).toBe(false); // unknown: the record reports, never silences
+    expect(await said([undefined])).toBe(false); // absent (an old API version)
+    expect(await said(["INITIAL_UPDATE_COMPLETE", "HISTORICAL_UPDATE_COMPLETE"])).toBe(false); // the last page decides
+    expect(await said(["HISTORICAL_UPDATE_COMPLETE", "INITIAL_UPDATE_COMPLETE"])).toBe(true);
+    // No context call to make (a caller outside the runner): the sync still works.
+    globalThis.fetch = vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/transactions/sync") ? { ...SYNC_PAGE_2, transactions_update_status: "NOT_READY" } : {}), { status: 200 }),
+    ) as unknown as typeof globalThis.fetch;
+    await expect(collect(new PlaidConnector().sync(ctx()))).resolves.toBeDefined();
   });
 
   it("a cursor present → passed as the starting cursor on the first call", async () => {

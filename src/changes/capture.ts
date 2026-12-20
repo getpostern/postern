@@ -31,10 +31,12 @@
 //      push (`change_log_load.history_before`).
 //
 // FINANCE IS STAGED. For `serveDeduped` tables the agent must hear about the SERVED view, which only the
-// dedup decides, after the rows are written. Their triggers write `change_log_stage` instead, and no
-// rule 4/5 is applied there: the step that publishes (a later pull request) decides with the members in
-// hand. Engine markers are not compared; the served-ness inputs (`deleted_at`, `shadowed_by_id`) and the
-// identity moves of a merged row (`connection_id`, `source_object_id`) are.
+// dedup decides, after the rows are written. Their triggers write `change_log_stage` instead, and the
+// dedup publishes it at the end of its own transaction (src/changes/publish.ts). Rules 4 and 5 apply to a
+// provider row at write time, exactly as above; a merged (`union:`) row is always staged and judged by
+// its members at publish. Engine markers are not compared; the served-ness inputs (`deleted_at`,
+// `shadowed_by_id`) and the identity moves of a merged row (`connection_id`, `source_object_id`) are, and
+// each staged row carries the merged row that hid it before and after.
 
 import { randomUUID } from "node:crypto";
 import type { ClientBase } from "pg";
@@ -96,11 +98,15 @@ export function compareColumns(key: string, s: SectorSchema): {
   const fieldNames = Object.keys(s.fields);
   const declared = [...(rules.datesOnly ?? []), ...(rules.engineMarkers ?? [])];
   if (rules.historyTime) declared.push(rules.historyTime);
+  if (rules.replaces) declared.push(rules.replaces);
   for (const f of declared) {
     if (!fieldNames.includes(f)) throw new Error(`change capture: ${key}.changes names ${f}, which is not a field`);
   }
   if (rules.historyTime && s.fields[rules.historyTime] !== "timestamptz") {
     throw new Error(`change capture: ${key}.changes.historyTime must be a timestamptz field`);
+  }
+  if (rules.replaces && s.fields[rules.replaces] !== "text") {
+    throw new Error(`change capture: ${key}.changes.replaces must be a text field`);
   }
   const skip = new Set(["id", "source_object_id", ...(rules.datesOnly ?? []), ...(rules.engineMarkers ?? [])]);
   return {
@@ -172,27 +178,8 @@ function logBody(key: string, s: SectorSchema): string {
   if (cols.dates.length > 0) {
     lines.push("    IF d <> '{}'::jsonb THEN", ...cols.dates.map((f) => "  " + diffLine(f, "scalar")), "    END IF;");
   }
-  // The first-load fact (src/changes/first-load.ts). No row: not loaded. Only an object with a history
-  // date needs the connection itself (its creation time); every other one reads the one small row.
   lines.push("  END IF;");
-  if (cols.historyTime) {
-    lines.push(
-      "  SELECT k.created_at, l.loaded, l.history_before INTO c",
-      "    FROM connectors k LEFT JOIN change_log_load l ON l.connection_id = k.id",
-      "   WHERE k.id = NEW.connection_id;",
-    );
-  } else {
-    lines.push("  SELECT l.loaded INTO c FROM change_log_load l WHERE l.connection_id = NEW.connection_id;");
-  }
-  lines.push("  IF c.loaded IS NOT TRUE THEN", "    RETURN NULL;", "  END IF;");
-  if (cols.historyTime) {
-    const t = `NEW.${qi(cols.historyTime)}`;
-    lines.push(
-      `  IF kind = 'appeared' AND (${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' OR ${t} < c.history_before) THEN`,
-      "    RETURN NULL;",
-      "  END IF;",
-    );
-  }
+  lines.push(...newsRules(cols, "kind = 'appeared'", "  "));
   lines.push(
     "  INSERT INTO change_log (user_id, connection_id, sector, object, row_id, source_object_id, kind, fields)",
     `  VALUES (NEW.user_id, NEW.connection_id, ${sector}, ${object}, NEW.id, NEW.source_object_id, kind, NULLIF(d, '{}'::jsonb));`,
@@ -202,20 +189,60 @@ function logBody(key: string, s: SectorSchema): string {
   return lines.join("\n");
 }
 
-/** The body for a serveDeduped (finance) table: every real difference is STAGED for the dedup to publish. */
+/**
+ * The first-load and history rules (4 and 5) for one row, as generated SQL. The log trigger applies
+ * them to every row; the stage trigger to provider rows only (a merged row is judged by its members
+ * when the dedup publishes). `insertTest` is the SQL condition that the write is an appearance.
+ */
+function newsRules(cols: ReturnType<typeof compareColumns>, insertTest: string, indent: string): string[] {
+  const lines: string[] = [];
+  // The first-load fact (src/changes/first-load.ts). No row: not loaded. Only an object with a history
+  // date needs the connection itself (its creation time); every other one reads the one small row.
+  if (cols.historyTime) {
+    lines.push(
+      "SELECT k.created_at, l.loaded, l.history_before INTO c",
+      "  FROM connectors k LEFT JOIN change_log_load l ON l.connection_id = k.id",
+      " WHERE k.id = NEW.connection_id;",
+    );
+  } else {
+    lines.push("SELECT l.loaded INTO c FROM change_log_load l WHERE l.connection_id = NEW.connection_id;");
+  }
+  lines.push("IF c.loaded IS NOT TRUE THEN", "  RETURN NULL;", "END IF;");
+  if (cols.historyTime) {
+    const t = `NEW.${qi(cols.historyTime)}`;
+    lines.push(
+      `IF ${insertTest} AND (${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' OR ${t} < c.history_before) THEN`,
+      "  RETURN NULL;",
+      "END IF;",
+    );
+  }
+  return lines.map((l) => indent + l);
+}
+
+/**
+ * The body for a serveDeduped (finance) table: every real difference is STAGED for the dedup to publish
+ * (src/changes/publish.ts). A PROVIDER row is staged only when it is news by the same rules 4 and 5 as
+ * the log trigger, judged at write time: a staged provider row is always news, so a reconcile that fails
+ * and publishes later can never turn a first load into news. A MERGED row (the reserved `union:`
+ * namespace, which ingest refuses to providers) is always staged: whether it is news depends on its
+ * members, and only the publish has them in hand. Each staged row carries the merged row that hid it
+ * before and after the write, which is how the publish tells a join from a new record.
+ */
 function stageBody(key: string, s: SectorSchema): string {
   const cols = compareColumns(key, s);
   const object = ql(s.object);
-  const insert = (rec: "OLD" | "NEW", op: string, before: string, after: string, fields: string): string[] => [
-    "  INSERT INTO change_log_stage (user_id, connection_id, object, row_id, source_object_id, op, served_before, served_after, fields)",
-    `  VALUES (${rec}.user_id, ${rec}.connection_id, ${object}, ${rec}.id, ${rec}.source_object_id, ${op}, ${before}, ${after}, ${fields});`,
+  const insert = (rec: "OLD" | "NEW", op: string, before: string, after: string, fields: string, shb: string, sha: string): string[] => [
+    "  INSERT INTO change_log_stage (user_id, connection_id, object, row_id, source_object_id, op, served_before, served_after, fields, shadowed_before, shadowed_after)",
+    `  VALUES (${rec}.user_id, ${rec}.connection_id, ${object}, ${rec}.id, ${rec}.source_object_id, ${op}, ${before}, ${after}, ${fields}, ${shb}, ${sha});`,
   ];
   const lines: string[] = [
     "DECLARE",
     "  quiet text := current_setting('postern.changes_quiet', true);",
     "  op text;",
     "  sb boolean;",
+    "  shb uuid;",
     "  d jsonb := '{}'::jsonb;",
+    "  c record;",
     "BEGIN",
     `  ${STAMP}`,
     ...QUIET_CHECK,
@@ -225,14 +252,19 @@ function stageBody(key: string, s: SectorSchema): string {
     "    IF OLD.source_object_id NOT LIKE 'union:%' THEN",
     "      RETURN NULL;",
     "    END IF;",
-    "  " + insert("OLD", "'delete'", "OLD.deleted_at IS NULL AND OLD.shadowed_by_id IS NULL", "false", "NULL").join("\n  "),
+    "  " + insert("OLD", "'delete'", "OLD.deleted_at IS NULL AND OLD.shadowed_by_id IS NULL", "false", "NULL", "OLD.shadowed_by_id", "NULL").join("\n  "),
     "    RETURN NULL;",
     "  END IF;",
     "  IF TG_OP = 'INSERT' THEN",
+    // A tombstone for a record Postern never held is nothing (the log trigger's rule too).
+    "    IF NEW.deleted_at IS NOT NULL THEN",
+    "      RETURN NULL;",
+    "    END IF;",
     "    op := 'insert';",
     "  ELSE",
     "    op := 'update';",
     "    sb := OLD.deleted_at IS NULL AND OLD.shadowed_by_id IS NULL;",
+    "    shb := OLD.shadowed_by_id;",
     ...cols.real.map((f) => diffLine(f, "scalar")),
     ...cols.jsonb.map((f) => diffLine(f, "jsonb")),
     // Served-ness and identity: not REGISTRY fields, but exactly what the publish step decides on.
@@ -242,7 +274,10 @@ function stageBody(key: string, s: SectorSchema): string {
     "    END IF;",
     ...cols.dates.map((f) => diffLine(f, "scalar")),
     "  END IF;",
-    ...insert("NEW", "op", "sb", "NEW.deleted_at IS NULL AND NEW.shadowed_by_id IS NULL", "NULLIF(d, '{}'::jsonb)"),
+    "  IF NEW.source_object_id NOT LIKE 'union:%' THEN",
+    ...newsRules(cols, "op = 'insert'", "    "),
+    "  END IF;",
+    ...insert("NEW", "op", "sb", "NEW.deleted_at IS NULL AND NEW.shadowed_by_id IS NULL", "NULLIF(d, '{}'::jsonb)", "shb", "NEW.shadowed_by_id"),
     "  RETURN NULL;",
     "END",
   ];

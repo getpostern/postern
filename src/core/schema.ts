@@ -77,9 +77,10 @@ export interface SectorSchema {
   serveDeduped?: boolean;
   /**
    * How the record of changes treats this object (ADR 0042). Read by the trigger generator in
-   * src/changes/capture.ts, which is the ONLY consumer; no validator reads it, so it can never widen
-   * the ingest write allow-list. Every name listed here MUST be a key of `fields` (pinned by
-   * schema.test.ts). Omitted ⇒ every field is compared and no appearance is treated as history.
+   * src/changes/capture.ts and, for serveDeduped objects, by the finance publish (src/changes/publish.ts);
+   * no validator reads it, so it can never widen the ingest write allow-list. Every name listed here MUST
+   * be a key of `fields` (pinned by capture.test.ts). Omitted ⇒ every field is compared and no appearance
+   * is treated as history.
    */
   changes?: ChangeRules;
 }
@@ -104,6 +105,14 @@ export interface ChangeRules {
    * window, a provider's later back-fill), not news. Omitted ⇒ an appearance is never history.
    */
   historyTime?: string;
+  /**
+   * A text field in which a record names, by `source_object_id` within its own connection, the record
+   * it replaced at the source (Plaid: a posted transaction names its pending one). When the named
+   * record is removed and the naming one is live, the agent gets ONE `replaced` entry instead of a
+   * removal and an appearance. Only the finance publish reads it (serveDeduped objects). Omitted ⇒ a
+   * removal is a removal.
+   */
+  replaces?: string;
 }
 
 /**
@@ -187,6 +196,8 @@ export const REGISTRY: Record<string, SectorSchema> = {
         "The parent account's source_object_id WITHIN THE SAME connection — join to finance.account.source_object_id, not to its id, and never across connections.",
       category:
         "Plaid's taxonomy when the provider supplies one; null for SimpleFIN rows. Absence means 'not categorised', never 'uncategorised spending'.",
+      pending_source_id:
+        "On a posted transaction: the source_object_id of the pending transaction it replaced, WITHIN THE SAME connection, when the provider links the two (Plaid). null otherwise, and on merged rows. When the pending one is removed, the record of changes reports one `replaced` from it to this one.",
     },
     fields: {
       id: "uuid",
@@ -203,12 +214,13 @@ export const REGISTRY: Record<string, SectorSchema> = {
       authorized_at: "timestamptz",
       location_city: "text",
       location_region: "text",
+      pending_source_id: "text", // Plaid pending_transaction_id; SimpleFIN null (posted only)
       // #34b: queryable dedup marker ('winner'/'pending'/'ambiguous'; 'shadow' is drill-only).
       dedup_status: "text",
     },
     jsonb: ["raw"],
     serveDeduped: true,
-    changes: { engineMarkers: ["dedup_status"], historyTime: "posted_at" },
+    changes: { engineMarkers: ["dedup_status"], historyTime: "posted_at", replaces: "pending_source_id" },
   },
   "finance.holding": {
     object: "holding",

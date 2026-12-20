@@ -78,6 +78,7 @@ export interface TransactionRow {
   authorized_at: string | null; // enrichment
   location_city: string | null;
   location_region: string | null;
+  pending_source_id: string | null; // pending_transaction_id: on a posted txn, the pending one it replaced
 }
 
 /** Normalized finance holding row (matches finance_holdings; #36). */
@@ -139,6 +140,8 @@ interface PlaidTransaction {
   payment_channel?: string | null;
   personal_finance_category?: PlaidPfc | null;
   location?: PlaidLocation | null;
+  /** On a posted transaction: the transaction_id of the pending one it replaced (when the bank links them). */
+  pending_transaction_id?: string | null;
   [k: string]: unknown;
 }
 
@@ -172,7 +175,19 @@ export interface PlaidSyncPage {
   removed: Array<{ transaction_id: string }>;
   next_cursor: string;
   has_more: boolean;
+  /**
+   * How far the Item's transaction pull has got: NOT_READY → INITIAL_UPDATE_COMPLETE (about 30 days) →
+   * HISTORICAL_UPDATE_COMPLETE (the whole requested window), or TRANSACTIONS_UPDATE_STATUS_UNKNOWN.
+   * The record of changes reads it (see PlaidConnector.sync). Absent in old fixtures.
+   */
+  transactions_update_status?: string;
 }
+
+/**
+ * The statuses in which Plaid says more of the Item's past is still coming. Anything else (complete,
+ * unknown, absent) ends the first load: the record then reports too much, never too little.
+ */
+export const PLAID_HISTORY_STILL_LOADING: ReadonlySet<string> = new Set(["NOT_READY", "INITIAL_UPDATE_COMPLETE"]);
 
 /**
  * The account raw we store + hand to normalize(): the Plaid account enriched with the (best-effort)
@@ -720,7 +735,11 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
     }
 
     const startCursor = ctx.cursor != null && ctx.cursor !== "" ? ctx.cursor : undefined;
-    const { accountsById, txnsById, removedSet, finalCursor } = await this.drain(accessToken, startCursor);
+    const { accountsById, txnsById, removedSet, finalCursor, updateStatus } = await this.drain(accessToken, startCursor);
+    // The record of changes (ADR 0042): Plaid loads an Item's history over several syncs after the first
+    // one (often the first returns nothing at all). Until it says the history is complete, what arrives is
+    // the Item's past, not news, so this run must not end the connection's first load.
+    if (updateStatus != null && PLAID_HISTORY_STILL_LOADING.has(updateStatus)) ctx.historyStillLoading?.();
 
     // ── Holdings (#36) — the per-Item billing gate (option a): call /investments/holdings/get ONLY
     // when this Item's fresh account snapshot (from the drain above) includes ≥1 investment-type
@@ -809,6 +828,8 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
     txnsById: Map<string, PlaidTransaction>;
     removedSet: Set<string>;
     finalCursor: string;
+    /** The LAST page's transactions_update_status (null when Plaid sent none). */
+    updateStatus: string | null;
   }> {
     const MAX_MUTATION_RETRIES = 3;
     for (let attempt = 0; ; attempt++) {
@@ -817,6 +838,7 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
       const txnsById = new Map<string, PlaidTransaction>();
       const removedSet = new Set<string>();
       let finalCursor = cursor ?? "";
+      let updateStatus: string | null = null;
       try {
         for (;;) {
           const page = await transactionsSync(accessToken, cursor);
@@ -835,9 +857,10 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
           }
           finalCursor = page.next_cursor;
           cursor = page.next_cursor;
+          updateStatus = typeof page.transactions_update_status === "string" ? page.transactions_update_status : null;
           if (!page.has_more) break;
         }
-        return { accountsById, txnsById, removedSet, finalCursor };
+        return { accountsById, txnsById, removedSet, finalCursor, updateStatus };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION") && attempt < MAX_MUTATION_RETRIES) {
@@ -948,5 +971,9 @@ function normalizeTransaction(rec: RawRecord): TransactionRow {
     authorized_at: plaidDateToIso(t.authorized_date, t.authorized_datetime), // enrichment
     location_city: t.location?.city ?? null,
     location_region: t.location?.region ?? null,
+    // The link from a posted transaction to its pending one (the record of changes reports the pair as
+    // one `replaced`). Plaid sends null on a pending row and on a bank that does not link them.
+    pending_source_id:
+      typeof t.pending_transaction_id === "string" && t.pending_transaction_id !== "" ? t.pending_transaction_id : null,
   };
 }
