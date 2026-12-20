@@ -1,7 +1,7 @@
 // The two ways to connect one Google account (ADR 0043): one app password (provider "gmail") and
 // Google sign-in (provider "google"). Both can read calendar and contacts, and Postern cannot tell
 // whether two such connections are the same account, so the gateway asks before one path starts a
-// sector the other already reads (`sectorsReadBy` in src/rest/google-accounts.ts).
+// sector the other already reads (`sectorsReadBy` in src/core/google-accounts.ts).
 //
 // This is the same question asked of the SERVED connection list, so a screen can put it to the person
 // BEFORE anything is sent, and can say why a sign-in sector is paused afterwards. It never replaces the
