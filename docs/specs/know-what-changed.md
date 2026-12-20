@@ -101,6 +101,16 @@ The over-report in Home Assistant is not a window. It is a race between writers,
 - The one-time repair of wrong dates (ADR 0041) is not news. It corrects Postern's own mistake, and no agent holds a position from before this record existed. If the same event also changed at the source in that run, the agent sees removals and appearances. Say so; do not guess.
 - With claims in place, the 7-day history rule is no longer needed for a connector that claims. Remove it there, because what it hides is real (an event made today for a past date).
 
+#### After the review of the first claims build
+
+A review blocked the first build on two points. Both were gaps in this plan and in the design note.
+
+- **What "not news" means, exactly.** An appearance is not news only when the source itself says that the record has not changed since before Postern began to watch that connection. That is loaded history, the same thing that a first load is. Everything that was made or changed at the source while Postern watched is news, also when Postern sees it late because its window of dates only now reached it. The first build compared with the time of the last sync. A review showed a meeting made 3 days ago for a date 250 days ahead that was stored with no entry, ever: the last sync read another range of dates, so it proves nothing about this one. No agent was told, and "nothing important slips past" was broken by the very rule that was meant to stop noise.
+- **When in doubt, record.** The evidence comes from the source (its own "last changed" time), never from Postern's bookkeeping about another range. If the source gives no such time, or the time is within the clock margin of the start of watching, the appearance is recorded. A claim may report too little noise reduction; it may never hide a change.
+- **The contract gives the connector the time that watching began.** A connector cannot derive it from `since`.
+- **A claim covers one write of one record, on every path.** There is no way to claim for a whole transaction, and no exported way to claim without the declaration check. A review showed a repair helper that silenced another user's new event in another table. A path with no user yet is removed, not left for the next author to find.
+- **Repeating events from Microsoft are not verified.** Whether an occurrence carries the series' "last changed" time is not known. Either answer only reports more; neither hides a change. It stays a stated limit until someone checks it on a real account.
+
 ### Mail (pull request 3c)
 
 - A folder whose ids were reset is not a folder of new mail. Use the id that survives the reset where the source gives one. Where a mail has none, say what the agent sees.
