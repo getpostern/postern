@@ -30,15 +30,15 @@ A new key is rejected. The vault binds the provider into each secret (`src/secre
 
 Both live in `dav-core.ts`, which the repeating branch does not touch.
 
-**Parts.** Today one REPORT is read, its 507 entry is dropped as the collection's own (`:400`), and the token comes from a new PROPFIND (`:421`). Instead, `syncCollection` asks again from each answer's token (`raw.multistatus.syncToken`, where tsdav reads it, `tsdav.js:2929`) while the answer has a 507 for the collection. It multigets each part and returns once, with every part and the last token, or throws. The connector yields only at the end, with the cursor on the last record, and the runner writes it after the stream (`src/sync/runner.ts:709-725`). So a stop between parts stores nothing. A bound on parts and a "token did not move" check stop a looping server loudly.
+**Parts.** Today one REPORT is read, its 507 entry is dropped as the collection's own (`:400`), and the token comes from a new PROPFIND (`:421`). Instead, `syncCollection` asks again from each answer's token (`raw.multistatus.syncToken`, where tsdav reads it, `tsdav.js:2929`) while the answer has a 507 for the collection. It multigets each part and returns once, with every part and the last token, or throws. The connector yields only at the end, with the cursor on the last record, and the runner writes it after the stream (`src/sync/runner.ts:709-725`). So a stop between parts stores nothing. A bound on parts and a "token did not move" check stop a looping server loudly. Built (`60beec7`): the bound is 200 parts, any 507 entry is the cut whatever form it names, and a token the server refuses (`DAV:valid-sync-token`) is read again from the start once. Without that, a refusal that is now an error would fail the connection on every poll.
 
 When an answer has no entries, tsdav gives no token (`tsdav.js:2636`). Then the PROPFIND is read as today, so iCloud is unchanged there and `dav-core.test.ts:289` and `:329` stand. The cost is today's race, now only for empty answers.
 
 **No account named.** The transport takes a profile per provider: hosts, how collections are found, message prefix. The iCloud profile is today's path, unchanged. Google calendar lists the account address (`https://www.google.com/calendar/dav/<encoded address>/`) at Depth 1 with tsdav's standalone functions, never `createDAVClient`, which forces discovery. tsdav keeps only `calendar` types (`tsdav.js:3307`), so `/user`, `/inbox/` and `/outbox/` drop out. Each call is told its kind: `kindOfUrl` (`dav-core.ts:544`) guesses it from the URL, so an address with "contact" in it would read calendars as address books.
 
-**Proof for iCloud.** A first, test-only change records today's iCloud requests and output through a fake HTTP server under tsdav. Both fixes must leave that record and the iCloud suites unchanged.
+**Proof for iCloud.** A first, test-only change records today's iCloud requests and output through a fake HTTP server under tsdav (`2f650ea`). The build proved "the record stays unchanged" wrong: besides the failed answers, two good-path lines changed, each named in its commit. Discovery reads the home listing itself, to check it, so tsdav's unread supported-report-set PROPFINDs are gone. A report with entries gives the position, so the token PROPFIND after it is gone. The iCloud suites are unchanged.
 
-**Hrefs.** One form-independent key (the repeating branch's `hrefKey`, moved here) finds the collection's own entry and matches multiget answers to report hrefs, so a later 404 finds its rows. A body asked for and not returned is reported, and the calendar keeps it due for a re-read.
+**Hrefs.** PR 1 copies `hrefKey` into dav-core for the merge across parts; the calendar keeps its own copy until PR 2. In PR 2 the one key finds the collection's own entry and matches multiget answers to report hrefs, so a later 404 finds its rows. A body asked for and not returned is reported, and the calendar keeps it due for a re-read.
 
 ## 4. The host guard for Google
 
@@ -46,7 +46,7 @@ When an answer has no entries, tsdav gives no token (`tsdav.js:2636`). Then the 
 
 ## 5. Loud failures
 
-The guarded fetch notes each 401/403 without changing what tsdav sees. Each dav-core call checks that note and that it got a multistatus. An HTML 200 is a failure.
+Each dav-core call checks that it got a multistatus. tsdav's entry for a failed answer carries the HTTP status, so a 401/403 is read there. A note in the guarded fetch would be wrong: one instance serves every connection at once. An HTML 200 is a failure.
 
 | Case | Expected from Google (not recorded) | At connect | Later |
 |---|---|---|---|
@@ -61,12 +61,7 @@ Pinning the codes: decisions use only "refused" (DAV 401/403, or an IMAP refusal
 
 ## 6. The same account by both paths
 
-Postern cannot know from what it stores: the OAuth credential has no address (`src/rest/oauth-routes.ts:390-401`) and no email scope (`src/oauth/providers.ts:71-74`). With the calendar grant it can read the main calendar's id, which is the address (documented by Google; a merge check). With contacts alone it cannot.
-
-Rule: the path that arrives second does not start its overlapping sectors until the person chooses. Each path has one credential at most (§1.6), so there is one pair. Compare lowercase; for `gmail.com`, ignore dots and `+` tags.
-
-- App password second: same account, `409` with "pause Google sign-in's calendar and contacts" or "mail only". Unknown, `409` with "pause" or "a different account". Different, go on.
-- Google sign-in second: the callback creates overlapping connectors paused when the account is the same or unknown, and the success page says why.
+Superseded by the plan (`e6cb5db`): Postern does not try to detect the same account. Before the second path starts a sector that the first already reads, it asks the person. The facts stand: the OAuth credential stores no address (`src/rest/oauth-routes.ts:390-401`) and has no email scope (`src/oauth/providers.ts:71-74`).
 
 ## 7. The connect request and the Console screen
 
@@ -82,7 +77,7 @@ Fields: "Google address" and "App password (not your Google password)". Hint: "N
 
 ## 8. Fixtures and tests
 
-The fake server is a `fetch` under tsdav (the guarded fetch's base), over invented accounts and the repeating branch's event store, in the recorded shapes: `D:`, `cs:`, `caldav:`, `%40`, URL-shaped tokens, no CDATA, a 507 on every part but the last, the seven-entry listing, the CardDAV 301. It logs requests and `Authorization` per host.
+The fake server is the global `fetch`, which the guarded fetch reads at call time; tsdav's own bound `fetch` is a trap. It runs over invented accounts and the repeating branch's event store, in the recorded shapes: `D:`, `cs:`, `caldav:`, `%40`, URL-shaped tokens, no CDATA, a 507 on every part but the last, the seven-entry listing, the CardDAV 301. It logs requests and `Authorization` per host.
 
 | Property | Test | Mutation that turns it red |
 |---|---|---|
@@ -95,7 +90,7 @@ The fake server is a `fetch` under tsdav (the guarded fetch's base), over invent
 | Loud | 401, 403, HTML 200, 5xx listing | drop the answer check |
 | Mail survives | IMAP ok, DAV 401 | error the whole credential |
 | Upgrade | Gmail rows, then a scan | add calendar on upgrade |
-| Same account | dotted address; unknown | exact compare |
+| Same account | second path, overlapping sector | start it without asking |
 | Revoke | three revoked, no DAV request after | revoke mail only |
 | No leak | sentinel password and address | a URL in a message |
 | Read-only | methods seen | add a PUT |
@@ -116,6 +111,8 @@ Not provable here: work accounts, thousands of events, changes after the first s
 
 ## 10. Size
 
-Three gateway pull requests, then the Console and texts: (1) tests only: the fake server and the iCloud record; (2) the dav-core fixes, record unchanged; (3) Google: profile, guard, composite, connect request, same-account rule, the `/api/connectors` refusal, retryability.
+As the plan orders them: (1) the record, then the dav-core fixes (built: `2f650ea`, `729be9d`, `60beec7`); (2) Google: profile, guard, composite, connect request, same-account question, the `/api/connectors` refusal, retryability; (3) the Console and texts.
+
+Facts the PR 1 record showed, for PR 2. tsdav resolves a collection's href against the service root, not the home set, so iCloud collections are addressed on `caldav.icloud.com`; dav-core keeps that, because the cursor is keyed by that URL. tsdav turns a value of digits into a number, which `propStr` reads as none: a numeric ctag or token is lost. A calendar with no component set is dropped (an old comment said kept). Each call runs discovery twice. A refused iCloud password is sent three times a poll. The apple note in `retryability.ts` cites old `dav-core.ts` lines.
 
 Shared lines with the repeating branch, in `icloud-calendar.ts`, edited in (3) after it merges: the missing-password message (near line 1120), the warning label (near 1357), the constructor options (near 1080), the `res.changed` loop (near 1295), and `hrefKey` moving out.
