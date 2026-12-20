@@ -882,8 +882,9 @@ describe.skipIf(!HAS_DB)("change record: pruning", () => {
     await pool.query(`delete from change_log_horizon where user_id = $1`, [USER]);
     const conn = await makeConn("contacts", "chg_contacts_prune", { loaded: true });
     await plant(conn, "contacts", 7, 40);
+    // Ordered by the table's typed columns: a bare `order by txid` would bind to the text alias.
     const firstOld = await pool.query(
-      `select txid::text as txid, seq::text as seq from change_log where connection_id = $1 order by txid, seq limit 1`,
+      `select l.txid::text as txid, l.seq::text as seq from change_log l where l.connection_id = $1 order by l.txid, l.seq limit 1`,
       [conn],
     );
     await plant(conn, "contacts", 3, 1);
@@ -900,22 +901,7 @@ describe.skipIf(!HAS_DB)("change record: pruning", () => {
     expect(await checkPosition(pool, USER, ["mail"], behind)).toEqual({ ok: true }); // per sector
   });
 
-  // Mutation: skip the size pass.
-  it("size: a sector keeps at most maxEntriesPerSector entries; another sector is untouched", async () => {
-    const { pruneChangeLog } = await import("./prune.js");
-    const { CHANGE_BOUNDS } = await import("./bounds.js");
-    const conn = await makeConn("calendar", "chg_calendar_flood", { loaded: true });
-    const other = await makeConn("contacts", "chg_contacts_flood", { loaded: true });
-    await plant(other, "contacts", 5, 1);
-    await plant(conn, "calendar", CHANGE_BOUNDS.maxEntriesPerSector + 25, 1);
-    const pr = await pruneChangeLog();
-    expect(pr.ran).toBe(true);
-    const n = async (c: string) =>
-      (await pool.query(`select count(*)::int as n from change_log where connection_id = $1`, [c])).rows[0].n;
-    expect(await n(conn)).toBe(CHANGE_BOUNDS.maxEntriesPerSector);
-    expect(await n(other)).toBe(5);
-    await pool.query(`delete from change_log where connection_id = $1`, [conn]);
-  }, 120_000);
+  // The size pass, and the age pass across powers of ten, are in ./prune.db.test.ts.
 
   // Mutation: prune past the read gate (drop the `txid < pg_snapshot_xmin(...)` line from the batch delete).
   it("an entry held back by an open write is never pruned before a reader could see it", async () => {
@@ -1015,7 +1001,8 @@ describe.skipIf(!HAS_DB)("change record: restore", () => {
     );
     for (let i = 0; i < 5; i++) await pool.query(`update contacts set display_name = $2 where id = $1`, [r.rows[0].id, `P${i}`]);
     const last = await pool.query<{ txid: string; seq: string }>(
-      `select txid::text as txid, seq::text as seq from change_log where connection_id = $1 order by txid desc, seq desc limit 1`,
+      `select l.txid::text as txid, l.seq::text as seq from change_log l
+        where l.connection_id = $1 order by l.txid desc, l.seq desc limit 1`,
       [conn],
     );
     const generation = (await currentGeneration(pool))!;
