@@ -9,9 +9,10 @@
 //
 // The admin + OAuth + operator surfaces carry NO per-request auth — the server binds 127.0.0.1 by
 // default, so reaching them implies operator trust. The agent mirror enforces a bearer on every call.
-// Every route is registered behind the cross-site guard (cross-site.ts, ADR 0044) — a browser that
-// states another site made the request is refused before the body is read — except the few that
-// name, at registration, what binds them instead (Router.add, CrossSiteAllowance).
+// Every request passes one gate before anything answers it (gate, below; cross-site.ts, ADR 0044): a
+// browser that states another site made the request is refused before the body is read, except on
+// the few routes that name, at registration, what binds them instead (Router.add, CrossSiteAllowance),
+// and every response refuses to be framed.
 // Audit is INJECTED (never imported) and fired off the response path; secrets/tokens are never
 // returned/logged.
 
@@ -24,12 +25,13 @@ import {
   readJson,
   sendJson,
   errorToStatus,
+  ValidationError,
   type ReadJsonOptions,
   type RouteContext,
   type RouteEntry,
 } from "./router.js";
 import { localOnly } from "./host-allowlist.js";
-import { assertNotCrossSite } from "./cross-site.js";
+import { assertNotCrossSite, CrossSiteRequestError, isFramedByAnotherSite, refuseFraming } from "./cross-site.js";
 import { serveStatic } from "./static.js";
 import { pool } from "../db.js";
 import {
@@ -228,7 +230,7 @@ function buildRouter(deps: RestDeps): Router {
   // ── Admin (local-trusted; no bearer) ── wrapped in localOnly: the no-bearer group enforces a
   //    loopback Host-header allowlist (DNS-rebinding guard), so a rebound evil.com page can't reach
   //    the key-minting/onboarding routes. Not auth — a same-origin guard; rejects non-loopback -> 403.
-  //    The Router adds the cross-site guard in front of every route below with no action here.
+  //    The listener's gate guards every route below from another site, with no action here.
   router.post("/api/credentials", localOnly((ctx) => withBody(ctx, postCredential)));
   router.post("/api/connectors", localOnly((ctx) => withBody(ctx, postConnector)));
   // Apple / iCloud one-step fan-out (#26): one ASP credential → mail + calendar + contacts connectors.
@@ -386,28 +388,79 @@ export function createRestApp(deps: RestDeps = {}): RestApp {
   const staticDir = deps.staticDir ?? defaultStaticDir();
 
   const app = (req: IncomingMessage, res: ServerResponse): void => {
-    void handle(router, req, res, staticDir);
+    // THE GATE is the listener's first act, so nothing in this file can answer a request it has not
+    // admitted: dispatch() takes only what gate() returns. Never answer a request above this line —
+    // a route written here by hand would escape the cross-site guard and the route-table test.
+    let admitted: Admitted;
+    try {
+      admitted = gate(router, req, res);
+    } catch (err) {
+      sendError(res, err);
+      return;
+    }
+    void dispatch(admitted, req, res, staticDir);
   };
   return Object.assign(app, { routes: router.table });
 }
 
-async function handle(
-  router: Router,
+/** A request the gate let through, with the route it resolved to. Only gate() makes one. */
+interface Admitted {
+  readonly url: URL;
+  readonly isApi: boolean;
+  readonly matched: Exclude<ReturnType<Router["match"]>, { kind: "bad_path" }>;
+}
+
+/**
+ * Decide, before any handler, static file or 404 can answer, whether another site may send this
+ * request (ADR 0044). Every response is marked unframeable first, so even a refusal carries it.
+ *   - A route that names its own gate at registration (bearer, webhook secret, OAuth state, health
+ *     probe) is left to that gate.
+ *   - A GET for a Console page or asset (no /api, no route) may come from a link anywhere — the
+ *     provider's redirect after consent lands on one — but never into another site's frame.
+ *   - Everything else is refused when the browser states another site made it: every guarded route,
+ *     an /api path with no route or the wrong method (the same refusal, so it maps nothing), and any
+ *     other method on any path.
+ * A path that is not valid percent-encoding gets the same refusal first, then a 400 — never a 500.
+ */
+function gate(router: Router, req: IncomingMessage, res: ServerResponse): Admitted {
+  refuseFraming(res);
+  const method = (req.method ?? "GET").toUpperCase();
+  let url: URL;
+  try {
+    url = new URL(req.url ?? "/", "http://localhost");
+  } catch {
+    assertNotCrossSite(req);
+    throw new ValidationError("malformed request path");
+  }
+  const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
+  const matched = router.match(method, url.pathname);
+
+  if (matched.kind === "match" && matched.crossSiteAllowed !== null) return { url, isApi, matched };
+  if (method === "GET" && !isApi && matched.kind === "not_found") {
+    if (isFramedByAnotherSite(req)) throw new CrossSiteRequestError();
+    return { url, isApi, matched };
+  }
+  assertNotCrossSite(req);
+  if (matched.kind === "bad_path") throw new ValidationError("malformed request path");
+  return { url, isApi, matched };
+}
+
+function sendError(res: ServerResponse, err: unknown): void {
+  const { status, body } = errorToStatus(err);
+  if (!res.headersSent) {
+    sendJson(res, status, body);
+  } else {
+    res.end();
+  }
+}
+
+async function dispatch(
+  { url, isApi, matched }: Admitted,
   req: IncomingMessage,
   res: ServerResponse,
   staticDir: string,
 ): Promise<void> {
   try {
-    const url = new URL(req.url ?? "/", "http://localhost");
-    const matched = router.match(req.method ?? "GET", url.pathname);
-    const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
-
-    // A cross-site request to an /api path that matches no route gets the SAME refusal a guarded
-    // route gives, not a 404/405 — so the answer tells a page nothing about which routes exist. The
-    // Console's own pages are not /api and stay reachable from a link elsewhere (the OAuth success
-    // redirect lands on one).
-    if (matched.kind !== "match" && isApi) assertNotCrossSite(req);
-
     if (matched.kind === "not_found") {
       // Same-origin Console: a non-/api GET miss serves the built SPA (asset or index.html
       // fallback). /api/* misses stay JSON 404; serveStatic is path-traversal-safe and returns
@@ -436,12 +489,7 @@ async function handle(
     };
     await matched.handler(ctx);
   } catch (err) {
-    const { status, body } = errorToStatus(err);
-    if (!res.headersSent) {
-      sendJson(res, status, body);
-    } else {
-      res.end();
-    }
+    sendError(res, err);
   }
 }
 

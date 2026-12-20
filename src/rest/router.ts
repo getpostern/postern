@@ -1,8 +1,9 @@
 // Minimal method+path router for the REST edge — Node built-in http only, no framework.
 //
 // Routes are registered as (METHOD, pattern) where a pattern segment ":name" captures a path param.
-// Every route is registered behind the cross-site guard (cross-site.ts, ADR 0044) unless it names why
-// another site may reach it — see Router.add. readJson caps the request body at 1 MB and parses only a
+// Every route is behind the cross-site guard (cross-site.ts, ADR 0044) unless its registration names
+// why another site may reach it — see Router.add; the REST listener applies the guard from that table
+// before it dispatches anything. readJson caps the request body at 1 MB and parses only a
 // body declared as JSON. The error->HTTP-status map keeps the edge honest: validation -> 400,
 // missing/invalid bearer -> 401, AccessDenied / forbidden host / cross-site -> 403, unknown route
 // -> 404, wrong method -> 405, a body not declared as JSON -> 415, anything unexpected -> 500 with NO
@@ -16,7 +17,7 @@ import { QueryValidationError } from "../core/query.js";
 import { NotFoundError, FetchLiveUnavailableError } from "../core/context.js";
 import { ConfigError } from "../oauth/providers.js";
 import { ForbiddenHostError } from "./host-allowlist.js";
-import { CrossSiteRequestError, CROSS_SITE_REFUSAL, refuseCrossSite } from "./cross-site.js";
+import { CrossSiteRequestError, CROSS_SITE_REFUSAL } from "./cross-site.js";
 
 export const MAX_BODY_BYTES = 1024 * 1024; // 1 MB cap on request bodies (query/admin/read DSL)
 export const MAX_INGEST_BODY_BYTES = 25 * 1024 * 1024; // 25 MB cap for the push-ingest route ONLY — device exports (e.g. Apple Health) are legitimately multi-MB; the route is per-connection-secret-gated so the surface is bounded (#28)
@@ -83,9 +84,9 @@ export class Router {
   private routes: Route[] = [];
 
   /**
-   * Register a route. The handler is stored behind the cross-site guard unless `crossSiteAllowed`
-   * says why it may be reached from another site — so a route added later is guarded with no action
-   * by its author, and the only way out is to write the reason down here.
+   * Register a route. It is behind the cross-site guard unless `crossSiteAllowed` says why it may be
+   * reached from another site — so a route added later is guarded with no action by its author, and
+   * the only way out is to write the reason down here. The REST listener reads it from `match`.
    */
   add(method: string, pattern: string, handler: Handler, opts: RouteOptions = {}): this {
     const crossSiteAllowed = opts.crossSiteAllowed ?? null;
@@ -93,7 +94,7 @@ export class Router {
       method: method.toUpperCase(),
       pattern,
       segments: splitPath(pattern),
-      handler: crossSiteAllowed === null ? refuseCrossSite(handler) : handler,
+      handler,
       crossSiteAllowed,
     });
     return this;
@@ -120,11 +121,15 @@ export class Router {
   /**
    * Match method+path. Returns the handler + extracted params, or a discriminated miss:
    * - 'not_found' (no path matches) vs 'method_not_allowed' (path matches, method doesn't),
-   *   so the dispatcher can answer 404 vs 405 correctly.
+   *   so the dispatcher can answer 404 vs 405 correctly;
+   * - 'bad_path' (a route's fixed segments match but a captured one is not valid percent-encoding).
+   * Never throws: the listener's gate calls this before anything else, so a throw here would answer
+   * a request before the guard had decided.
    */
   match(method: string, pathname: string):
-    | { kind: "match"; handler: Handler; params: Record<string, string> }
+    | { kind: "match"; handler: Handler; params: Record<string, string>; crossSiteAllowed: CrossSiteAllowance | null }
     | { kind: "method_not_allowed"; allow: string[] }
+    | { kind: "bad_path" }
     | { kind: "not_found" } {
     const parts = splitPath(pathname);
     let pathMatched = false;
@@ -133,10 +138,11 @@ export class Router {
     for (const route of this.routes) {
       const params = matchSegments(route.segments, parts);
       if (params === null) continue;
+      if (params === MALFORMED) return { kind: "bad_path" };
       pathMatched = true;
       allow.add(route.method);
       if (route.method === method.toUpperCase()) {
-        return { kind: "match", handler: route.handler, params };
+        return { kind: "match", handler: route.handler, params, crossSiteAllowed: route.crossSiteAllowed };
       }
     }
     if (pathMatched) return { kind: "method_not_allowed", allow: [...allow] };
@@ -149,16 +155,25 @@ export function splitPath(p: string): string[] {
   return p.split("/").filter((s) => s.length > 0);
 }
 
-/** Match pattern segments against request segments, capturing ":name" params. null = no match. */
-function matchSegments(pattern: string[], actual: string[]): Record<string, string> | null {
+const MALFORMED = Symbol("malformed path segment");
+
+/**
+ * Match pattern segments against request segments, capturing ":name" params. null = no match;
+ * MALFORMED = the fixed segments match but a captured one is not valid percent-encoding. Every fixed
+ * segment is compared before any capture is decoded, so a bad escape never masks a plain miss.
+ */
+function matchSegments(pattern: string[], actual: string[]): Record<string, string> | typeof MALFORMED | null {
   if (pattern.length !== actual.length) return null;
+  for (let i = 0; i < pattern.length; i++) {
+    if (!pattern[i].startsWith(":") && pattern[i] !== actual[i]) return null;
+  }
   const params: Record<string, string> = {};
   for (let i = 0; i < pattern.length; i++) {
-    const pat = pattern[i];
-    if (pat.startsWith(":")) {
-      params[pat.slice(1)] = decodeURIComponent(actual[i]);
-    } else if (pat !== actual[i]) {
-      return null;
+    if (!pattern[i].startsWith(":")) continue;
+    try {
+      params[pattern[i].slice(1)] = decodeURIComponent(actual[i]);
+    } catch {
+      return MALFORMED;
     }
   }
   return params;

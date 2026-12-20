@@ -3,7 +3,8 @@
 // page that rebinds its OWN name to this machine. A page on another site can still send a "simple"
 // request straight to http://127.0.0.1:<port>/api/… — the browser sets a loopback Host, so that check
 // passes. It cannot read the answer and does not need to. This guard refuses such a request before
-// the body is read and before the handler runs.
+// the body is read and before the handler runs. A page can also FRAME the Console and borrow one
+// click: the framed Console's own requests are same-origin, so every response refuses framing too.
 //
 // It decides only from facts the BROWSER sets and a page cannot: `Sec-Fetch-Site` and `Origin` are
 // forbidden request headers (Fetch standard), so no `fetch`, XHR or form can write them, and `Host`
@@ -18,10 +19,10 @@
 //   3. Neither present → passes. A program (curl, an agent, a script) sends neither, and the trust
 //      model does not change for it: reaching the port is still the authorization.
 //
+// The gate that applies all of this is the first act of the REST listener (gate in index.ts).
 // No CORS header is ever added here or anywhere (see sendJson in router.ts for why that matters).
 
-import type { IncomingMessage } from "node:http";
-import type { Handler } from "./router.js";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { LOOPBACK_HOSTS } from "./host-allowlist.js";
 
 /**
@@ -31,8 +32,9 @@ import { LOOPBACK_HOSTS } from "./host-allowlist.js";
  */
 export const CROSS_SITE_REFUSAL =
   "refused: this request came from a web page that is not this gateway's own Console, and a page on " +
-  "another site may not use the admin API. If you opened the Console through a proxy, make the proxy " +
-  "pass on the original Host header, and list that name in REST_ALLOWED_HOSTS if it is not localhost.";
+  "another site may not use the admin API. If you opened the Console through a proxy, the proxy must " +
+  "pass on the original Host header, port included. The person who runs this gateway may then list " +
+  "that name in REST_ALLOWED_HOSTS; an agent asks them first.";
 
 /** A browser stated that another site made this request. REST: 403 with CROSS_SITE_REFUSAL. */
 export class CrossSiteRequestError extends Error {
@@ -142,13 +144,32 @@ export function assertNotCrossSite(req: IncomingMessage): void {
 }
 
 /**
- * Wrap a handler so the guard runs first — synchronously, before the handler can read the body,
- * write a row, seal a secret or call a provider. The Router applies this to every route it
- * registers unless the route names why it may be reached from another site (see Router.add).
+ * The two ways browsers honour to refuse framing, as the OAuth bridge sends them. Set on EVERY
+ * response this edge sends (gate in index.ts), so the Console document on any path, its assets, a 304
+ * and an error all carry them. Nothing frames the Console on purpose; `DENY` refuses even this origin.
  */
-export function refuseCrossSite(handler: Handler): Handler {
-  return (ctx) => {
-    assertNotCrossSite(ctx.req);
-    return handler(ctx);
-  };
+export const FRAME_REFUSAL_HEADERS: Readonly<Record<string, string>> = {
+  "x-frame-options": "DENY",
+  "content-security-policy": "frame-ancestors 'none'",
+};
+
+export function refuseFraming(res: ServerResponse): void {
+  for (const [name, value] of Object.entries(FRAME_REFUSAL_HEADERS)) res.setHeader(name, value);
+}
+
+/** What a browser fetches into a frame or an embedding element (Fetch standard destinations). */
+const FRAMED_DESTINATIONS: ReadonlySet<string> = new Set(["iframe", "frame", "embed", "object", "fencedframe"]);
+
+/**
+ * True when the browser states that another site is loading this document into a frame or an embed.
+ * A request for a Console page is refused then, so the page is never sent at all; the frame-refusal
+ * headers stay the rule for a browser that sends no fetch metadata. A top-level navigation
+ * (`Sec-Fetch-Dest: document`) is never refused here: a link from another site, or the provider's
+ * redirect after a consent, must still open the Console.
+ */
+export function isFramedByAnotherSite(req: IncomingMessage): boolean {
+  const dest = req.headers["sec-fetch-dest"];
+  if (typeof dest !== "string" || !FRAMED_DESTINATIONS.has(dest.trim().toLowerCase())) return false;
+  const site = req.headers["sec-fetch-site"];
+  return typeof site !== "string" || site.trim().toLowerCase() !== "same-origin";
 }

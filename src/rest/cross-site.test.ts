@@ -12,7 +12,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { RestApp } from "./index.js";
@@ -51,6 +51,10 @@ let staticDir: string;
 
 beforeAll(async () => {
   staticDir = mkdtempSync(path.join(tmpdir(), "postern-cross-site-"));
+  // A stand-in Console build: the document every client-side path falls back to, and one asset.
+  writeFileSync(path.join(staticDir, "index.html"), "<!doctype html><title>Console</title>");
+  mkdirSync(path.join(staticDir, "assets"));
+  writeFileSync(path.join(staticDir, "assets", "app.js"), "console.log('console');");
   app = createRestApp({ staticDir });
   server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -211,6 +215,23 @@ describe("route table walk — the attack from the security review, on every rou
     expect((await send({ method: "POST", path: "/api/does-not-exist", headers: { host: `127.0.0.1:${port}` } })).status).toBe(404);
     expect((await send({ method: "PUT", path: "/api/agents", headers: { host: `127.0.0.1:${port}` } })).status).toBe(405);
   });
+
+  it("a request outside the table and outside /api meets the same gate (a hand-written route could not escape it)", async () => {
+    // The gate runs before dispatch, so it decides for paths the Router has never heard of: any method
+    // but a Console GET, on any path, is refused when another site sent it.
+    const attack = { host: `127.0.0.1:${port}`, origin: "https://evil.example", "sec-fetch-site": "cross-site" };
+    for (const [method, p] of [
+      ["POST", "/debug"],
+      ["DELETE", "/"],
+      ["PUT", "/sectors/health"],
+      ["HEAD", "/"],
+    ]) {
+      const r = await send({ method, path: p, headers: attack });
+      expect(r.status, `${method} ${p}`).toBe(403);
+      if (method !== "HEAD") expect(errorOf(r), `${method} ${p}`).toBe(CROSS_SITE_REFUSAL);
+    }
+    expect((await send({ method: "POST", path: "/debug", headers: { host: `127.0.0.1:${port}` } })).status).toBe(404);
+  });
 });
 
 // ── 2. The exemptions: named one by one, each with its own gate ──────────────────────────────────
@@ -299,6 +320,10 @@ describe("browser facts that mean another site — refused on every guarded rout
     ["Sec-Fetch-Site: same-site with no Origin (an image from another port)", (p) => ({ host: `localhost:${p}`, "sec-fetch-site": "same-site" })],
     ["Sec-Fetch-Site: cross-site with no Origin (a link or an image)", (p) => ({ host: `localhost:${p}`, "sec-fetch-site": "cross-site" })],
     ["a foreign Origin with a loopback Host, no Sec-Fetch-Site", (p) => ({ host: `127.0.0.1:${p}`, origin: "https://evil.example" })],
+    ["Sec-Fetch-Site: none does not excuse a foreign Origin", (p) => ({ host: `localhost:${p}`, origin: "https://evil.example", "sec-fetch-site": "none" })],
+    ["a loopback alias on another port is another program (localhost page, 127.0.0.1 Host)", (p) => ({ host: `127.0.0.1:${p}`, origin: `http://localhost:${p + 1}` })],
+    ["a loopback alias on another port is another program ([::1] page, localhost Host)", (p) => ({ host: `localhost:${p}`, origin: `http://[::1]:${p + 1}` })],
+    ["a loopback alias with no port against our port", (p) => ({ host: `127.0.0.1:${p}`, origin: "http://localhost" })],
     ["another port on localhost, no Sec-Fetch-Site", (p) => ({ host: `localhost:${p}`, origin: `http://localhost:${p + 1}` })],
     ["a port that merely starts with ours", (p) => ({ host: `localhost:${p}`, origin: `http://localhost:${p}0` })],
     ["a suffix trap on the name", (p) => ({ host: `localhost:${p}`, origin: `http://evil-localhost:${p}` })],
@@ -395,4 +420,97 @@ describe("a route that reads JSON refuses a body not declared as JSON", () => {
     expect(r.status).not.toBe(415);
     expect(dbCalls.length).toBeGreaterThan(0); // the handler ran and went for the database
   });
+});
+
+// ── 6. Framing — the Console is never shown inside another site's page ──────────────────────────
+
+describe("the Console refuses to be framed, on every response that can carry it", () => {
+  const FRAME_DENIED = { "x-frame-options": "DENY", "content-security-policy": "frame-ancestors 'none'" };
+  const framing = (r: Reply) => ({
+    "x-frame-options": r.headers["x-frame-options"],
+    "content-security-policy": r.headers["content-security-policy"],
+  });
+  const consoleGet = (p: string, extra: Record<string, string> = {}) =>
+    send({ method: "GET", path: p, headers: { host: `localhost:${port}`, ...extra } });
+
+  for (const [what, p, type] of [
+    ["the index document", "/", "text/html"],
+    ["a deep Console path (falls back to the index document)", "/sectors/health", "text/html"],
+    ["a static asset", "/assets/app.js", "text/javascript"],
+  ] as const) {
+    it(`${what}: both framing refusals, on the 200 and on a 304 revalidation`, async () => {
+      const r = await consoleGet(p);
+      expect(r.status).toBe(200);
+      expect(String(r.headers["content-type"])).toContain(type);
+      expect(framing(r)).toEqual(FRAME_DENIED);
+      const again = await consoleGet(p, { "if-none-match": String(r.headers.etag) });
+      expect(again.status).toBe(304);
+      expect(framing(again)).toEqual(FRAME_DENIED);
+    });
+  }
+
+  it("a JSON answer, a 404 and a refusal carry them too (the gate sets them on every response)", async () => {
+    const local = { host: `localhost:${port}` };
+    const answers = [
+      await send({ method: "GET", path: "/api/does-not-exist", headers: local }),
+      await send({ method: "GET", path: "/assets/missing.js", headers: local }),
+      await send({ method: "POST", path: "/api/agents", headers: { ...local, origin: "https://evil.example" } }),
+      await send({ method: "GET", path: "/healthz", headers: local }),
+    ];
+    for (const r of answers) expect(framing(r)).toEqual(FRAME_DENIED);
+  });
+
+  it("a Console document another site loads into a frame or an embed is not sent at all", async () => {
+    for (const dest of ["iframe", "frame", "embed", "object", "fencedframe"]) {
+      for (const site of ["cross-site", "same-site"]) {
+        for (const p of ["/", "/sectors/health"]) {
+          const r = await consoleGet(p, { "sec-fetch-dest": dest, "sec-fetch-site": site, "sec-fetch-mode": "navigate" });
+          expect([r.status, errorOf(r)], `${dest} ${site} ${p}`).toEqual([403, CROSS_SITE_REFUSAL]);
+          expect(r.body).not.toContain("<title>Console</title>");
+          expect(framing(r)).toEqual(FRAME_DENIED);
+        }
+      }
+    }
+  });
+
+  it("a normal navigation still opens the Console: a link from another site, the provider's redirect, a typed address", async () => {
+    const navigations: Record<string, string>[] = [
+      { "sec-fetch-dest": "document", "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate" },
+      { "sec-fetch-dest": "document", "sec-fetch-site": "none", "sec-fetch-mode": "navigate" },
+      { "sec-fetch-dest": "document", "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate" },
+      // The Console's own origin is not refused by the server; DENY still stops the browser showing it.
+      { "sec-fetch-dest": "iframe", "sec-fetch-site": "same-origin", "sec-fetch-mode": "navigate" },
+      { "sec-fetch-dest": "script", "sec-fetch-site": "same-origin", "sec-fetch-mode": "no-cors" },
+      {},
+    ];
+    for (const facts of navigations) {
+      const r = await consoleGet("/sources?credential_id=x&provider=google", facts);
+      expect(r.status, JSON.stringify(facts)).toBe(200);
+      expect(r.body).toContain("<title>Console</title>");
+    }
+  });
+});
+
+// ── 7. A path that is not valid percent-encoding — the guard first, then 400, never 500 ───────────
+
+describe("a malformed path gets the guard's answer first and a 400, never a 500", () => {
+  const attack = () => ({ host: `127.0.0.1:${port}`, origin: "https://evil.example", "sec-fetch-site": "cross-site" });
+  const local = () => ({ host: `127.0.0.1:${port}` });
+
+  for (const [method, p] of [
+    ["PATCH", "/api/agents/%E0%A4%A"], // a guarded route
+    ["DELETE", "/api/connectors/%ZZ"], // a guarded route
+    ["POST", "/api/ingest/%"], // an exempt route: the exemption is not known until the path decodes
+    ["GET", "/api/records/finance/%C0"], // an exempt (bearer) route
+    ["GET", "http://["], // not a URL at all
+  ] as const) {
+    it(`${method} ${p}`, async () => {
+      dbCalls.length = 0;
+      const refused = await send({ method, path: p, headers: attack(), body: method === "GET" ? undefined : "{}" });
+      expect([refused.status, errorOf(refused)]).toEqual([403, CROSS_SITE_REFUSAL]);
+      const local400 = await send({ method, path: p, headers: { ...local(), "content-type": "application/json" }, body: method === "GET" ? undefined : "{}" });
+      expect([local400.status, errorOf(local400)]).toEqual([400, "malformed request path"]);
+      expect(dbCalls).toEqual([]);
+    });
+  }
 });
