@@ -37,7 +37,11 @@ afterAll(async () => {
 // ── helpers ────────────────────────────────────────────────────────────────────────────────────────
 
 let credSeq = 0;
-/** A fresh credential + connector. `loaded` = it has completed a sync (so its writes are news). */
+/**
+ * A fresh credential + connector. `loaded` = its first load is over (so its writes are news): the
+ * first-load fact is planted directly (src/changes/first-load.ts), and `last_synced_at` is set too only
+ * so the row looks like a synced connection — the record never reads it.
+ */
 async function makeConn(
   sector: string,
   provider: string,
@@ -53,7 +57,9 @@ async function makeConn(
      values ($1, $2, $3, $4, 'active', now() - make_interval(days => $5), $6) returning id`,
     [USER, cred.rows[0].id, sector, provider, opts.createdDaysAgo ?? 0, opts.loaded ? new Date(Date.now() - 60_000) : null],
   );
-  return conn.rows[0].id as string;
+  const id = conn.rows[0].id as string;
+  if (opts.loaded) await pool.query(`insert into change_log_load (connection_id, loaded) values ($1, true)`, [id]);
+  return id;
 }
 
 interface Entry {
@@ -689,7 +695,7 @@ describe.skipIf(!HAS_DB)("change record: first load and history", () => {
     await pool.query(`insert into users (id, label) values ($1, 'change-record-test') on conflict (id) do nothing`, [USER]);
   });
 
-  // Mutation: drop the `last_synced_at IS NULL` check.
+  // Mutation: drop the `c.loaded IS NOT TRUE` check from the generated trigger.
   it("a first load across several batch transactions and a failed run records nothing; the next sync is news", async () => {
     const conn = await makeConn("mail", "chg_mail_first");
     // Dated INSIDE the history grace: only the first-load rule can keep these quiet (R2 would not).
@@ -734,7 +740,7 @@ describe.skipIf(!HAS_DB)("change record: first load and history", () => {
     expect((await entries(conn)).map((e) => `${e.kind}:${e.source_object_id}`)).toContain("changed:old");
   });
 
-  // Mutation: drop the erased_at check.
+  // Mutation: the erase's wipe without resetFirstLoad.
   it("after an erase, the reload is quiet until a sync completes; then changes are news again", async () => {
     const { eraseData } = await import("../core/erase.js");
     const conn = await makeConn("mail", "chg_mail_erase_reload", { loaded: true });

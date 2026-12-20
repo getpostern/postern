@@ -15,6 +15,13 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 const query = vi.fn(async () => ({ rows: [] as unknown[] }));
 vi.mock("../db.js", () => ({ pool: { query: (...a: unknown[]) => (query as (...x: unknown[]) => unknown)(...a) } }));
 
+// The record of changes' first-load bookkeeping: kept out of the observed pool calls (it has its own
+// Postgres-backed tests in src/changes/first-load.db.test.ts).
+vi.mock("../changes/first-load.js", () => ({
+  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: new Date(0) }),
+  finishFullRead: async () => {},
+}));
+
 // Mock the selector so the dispatch test controls the resolved target deterministically.
 const resolveSelector = vi.fn();
 vi.mock("../core/selector.js", () => ({

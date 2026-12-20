@@ -11,7 +11,7 @@
 // process is pruning, so this one skips).
 //
 // Also swept: staged finance rows past the age bound or whose connection is gone (the stage has no
-// foreign key, see migration 0018), and erase markers whose connection has synced since.
+// foreign key, see migration 0018).
 //
 // POSITIONS ARE NUMBERS. A position is (txid xid8, seq bigint), and every order and compare here is on
 // those types. The keep-position is read back as text for the driver, so its ORDER BY names the TABLE's
@@ -96,10 +96,6 @@ async function pruneLocked(client: PoolClient, now: Date): Promise<PruneResult> 
     staged += r.rowCount ?? 0;
     if ((r.rowCount ?? 0) < CHANGE_BOUNDS.pruneBatchRows) break;
   }
-  await client.query(
-    `delete from change_log_quiet q using connectors c
-      where c.id = q.connection_id and c.last_synced_at > q.erased_at`,
-  );
   return { ran: true, deleted, staged };
 }
 

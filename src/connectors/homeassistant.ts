@@ -31,6 +31,7 @@ import { markError, markStreamState } from "../sync/index.js";
 // reconcileObjectSnapshot — the sync barrel is the stable cross-unit surface and stays untouched.
 import { IngestBatcher, DEFAULT_INGEST_BATCH_ROWS } from "../sync/runner.js";
 import { pool } from "../db.js";
+import { finishFullRead, startFullRead } from "../changes/first-load.js";
 import { resolveSelector, type Selector, type ResolvedTarget } from "../core/selector.js";
 
 /** Normalized home entity row (matches home_entities). */
@@ -518,8 +519,14 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
    * in HA boot — protects slow-loading integrations whose states miss an early snapshot). Runs on
    * the initial start() AND after every WS re-auth. A zero-state snapshot SKIPS the reconcile
    * entirely (a fault, never mass-tombstone).
+   *
+   * The record of changes (ADR 0042): this snapshot is HA's full read, and HA's first load is over
+   * only when a non-empty one that started after the connection (or after its last erase) has landed
+   * (src/changes/first-load.ts). A zero-state snapshot is the same fault as above and ends nothing; a
+   * live event never ends it either (it stamps freshness, which is a different fact).
    */
   private async snapshotAndReconcile(connectionId: string, conn: Connection): Promise<void> {
+    const read = await startFullRead(pool, connectionId); // before get_states, like the fence below
     const snapshotStartedAt = new Date(); // captured immediately BEFORE issuing get_states
     const states = (await conn.ws.command("get_states")) as HaState[];
     await this.upsertSnapshot(connectionId, conn, states);
@@ -530,6 +537,8 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     // #5: the first-sync freshness signal (covers start() AND onWsReconnect()) — flips the badge to
     // "Live" and makes describe_context's last_synced_at honest for this push connector.
     await this.markSynced(connectionId);
+    // The full list is in: the first load is over (a no-op once it is, or if an erase overtook it).
+    await finishFullRead(pool, read);
   }
 
   /** #39: a (re)established stream → stream_state='connected' (stream_error cleared, status untouched). */

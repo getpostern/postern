@@ -60,11 +60,17 @@ create table if not exists change_log_horizon (
   primary key (user_id, sector)
 );
 
--- A connection erased at erased_at records nothing until it completes a sync that started after it: that
--- reload is history, not news.
-create table if not exists change_log_quiet (
-  connection_id uuid primary key references connectors(id) on delete cascade,
-  erased_at     timestamptz not null
+-- The first load of each connection, held as a fact (src/changes/first-load.ts). Until it is over, the
+-- connection's writes record nothing: they are history being loaded. It is over when a full read that
+-- STARTED in the current epoch has finished; every erase of the connection's data starts a new epoch, in
+-- the delete's own transaction. No row = epoch 0, not loaded. Never derived from last_synced_at, so a
+-- connection made before this migration also starts unloaded: its first full read after the upgrade is
+-- its first load.
+create table if not exists change_log_load (
+  connection_id  uuid primary key references connectors(id) on delete cascade,
+  epoch          bigint not null default 0,
+  loaded         boolean not null default false,
+  history_before timestamptz  -- push sources: an appearance dated before this is loaded history
 );
 
 -- The record's generation (row 1) and the restore witness (row 2 holds row 1's system xmin, which a
