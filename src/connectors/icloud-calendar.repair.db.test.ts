@@ -2,7 +2,8 @@
 // that ran a build from before the repeating-event fix (its rows and its old-shape cursor, written
 // through the normal ingest path), then runs ONE ordinary sync of the fixed connector with nothing
 // changed on the (faked) server, and checks the store: the wrong rows are marked deleted, the right
-// rows are live, and a row that was already right is the same row (same id, same source_object_id).
+// rows are live, and a row that was already right is the same row (same id, same source_object_id,
+// not rewritten).
 // The clock is fixed, so nothing here depends on the day or the machine's time zone. All values are
 // invented.
 
@@ -145,7 +146,7 @@ describe.skipIf(!HAS_DB)("iCloud calendar: an existing install repairs itself (D
   const live = async () => {
     const { pool } = await import("../db.js");
     const res = await pool.query(
-      `select id, source_object_id, starts_at, recurrence_master_id
+      `select id, source_object_id, starts_at, recurrence_master_id, ingested_at
          from calendar_events where connection_id = $1 and deleted_at is null`,
       [connectionId],
     );
@@ -154,10 +155,12 @@ describe.skipIf(!HAS_DB)("iCloud calendar: an existing install repairs itself (D
       source_object_id: string;
       starts_at: Date;
       recurrence_master_id: string;
+      ingested_at: Date;
     }>;
   };
 
   let courseIdsBefore: Map<string, string>;
+  let courseWrittenBefore: Map<string, number>;
 
   it("before: the old build's rows are in the store, wrong dates included", async () => {
     const { ingestRecords } = await import("../sync/index.js");
@@ -169,6 +172,11 @@ describe.skipIf(!HAS_DB)("iCloud calendar: an existing install repairs itself (D
     expect(old.soidsByHref[BDAY.href]).not.toContain("BDAY-DB::20270305");
     courseIdsBefore = new Map(
       rows.filter((r) => r.recurrence_master_id === "COURSE-DB").map((r) => [r.source_object_id, r.id]),
+    );
+    courseWrittenBefore = new Map(
+      rows
+        .filter((r) => r.recurrence_master_id === "COURSE-DB")
+        .map((r) => [r.source_object_id, r.ingested_at.getTime()]),
     );
     expect(courseIdsBefore.size).toBeGreaterThan(0);
   });
@@ -202,13 +210,18 @@ describe.skipIf(!HAS_DB)("iCloud calendar: an existing install repairs itself (D
       expect(r.starts_at.toISOString().slice(11)).toBe("17:00:00.000Z");
     }
 
-    // A row that was already right is the same row: same source_object_id, same id, still live.
-    const course = new Map(byMaster("COURSE-DB").map((r) => [r.source_object_id, r.id]));
-    for (const [soid, id] of courseIdsBefore) expect(course.get(soid)).toBe(id);
+    // A row that was already right is the same row: same source_object_id, same id, still live, and
+    // not written again (the repair writes only rows that are new or gone).
+    const course = new Map(byMaster("COURSE-DB").map((r) => [r.source_object_id, r]));
+    for (const [soid, id] of courseIdsBefore) {
+      expect(course.get(soid)?.id).toBe(id);
+      expect(course.get(soid)?.ingested_at.getTime()).toBe(courseWrittenBefore.get(soid));
+    }
 
+    // The saved cursor now carries a due date for each event that can still gain occurrences.
     const cur = await pool.query(`select cursor from connectors where id = $1`, [connectionId]);
     const parsed = JSON.parse(cur.rows[0].cursor as string);
-    expect(parsed.collections[URL].refreshedAt).toBe(new Date(TODAY).toISOString());
+    expect(Object.keys(parsed.collections[URL].rereadAt).sort()).toEqual([BDAY.href, REVIEW.href].sort());
   });
 
   it("an hour later, an unchanged calendar writes nothing", async () => {
