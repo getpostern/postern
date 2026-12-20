@@ -163,3 +163,48 @@ Four pull requests, not two:
 4. **Read:** core, MCP, REST mirror, texts.
 
 Order: 1, then 2 and 3 in parallel, then 4. Nothing reads the record before PR 4.
+
+## 11. What the build of PR 1 changed
+
+This section was added after PR 1 was built (commits `3d40b97`, `b3530ed`, `90f5b6e`). Where it disagrees with sections 1 to 10, this section is correct.
+
+1. **Restore detection uses a canary first.** Row 2 of `change_log_meta` holds the system `xmin` of row 1. A logical restore inserts both rows again, so the two values no longer agree. The txid-ahead check from section 4 stays as the second guard, because alone it misses a restore onto a cluster that has already used more transaction ids than the dump. I did not use the database oid: a fresh cluster gives the same oid (16384). **Not covered:** a physical restore or point-in-time recovery. It keeps `xmin`, so the canary holds. A stale position is refused only while its txid or seq is still ahead of the cluster. The runbook documents `pg_dump` only.
+2. **Finance staging applies no R1 or R2.** The publish step (PR 2) decides, with the members in hand. `change_log_stage.connection_id` has no foreign key. Without that, a cascade that deletes a merged row would insert a staging row naming the connector being deleted, and the delete would fail. The prune removes orphan rows.
+3. **Erase sets a quiet row.** `change_log_quiet(connection_id, erased_at)`. R1 also holds while `last_synced_at <= erased_at`. The prune removes the row after a later sync completes.
+4. **Entries stay small.** An appeared or removed entry carries identity only: sector, object, row id, source id, connection. `fields` is null. A returned entry carries the diff against the tombstoned version, or null when nothing changed. A value over 1 KB is replaced by `{omitted, bytes}`.
+5. **R2 dates.** These are the `changes.historyTime` fields in the REGISTRY:
+
+   | object | date |
+   |---|---|
+   | mail | `received_at` |
+   | calendar | `starts_at` |
+   | finance transaction | `posted_at` (staged, so PR 2 uses it) |
+   | health sample | `window_start` |
+   | workout, sleep | `started_at` |
+   | contacts, home, accounts, holdings | none, so each appearance after the first load is news |
+
+   Every number is in `src/changes/bounds.ts`: 30 days, 500,000 per sector, 7 days of grace, 1,024 bytes, prune batches of 5,000, a prune every 10 minutes. Section 5 lists what R2 wrongly hides. R2 applies to appearances only: a later change to an old record is news.
+6. **R1, connector by connector.**
+   - **Poll connectors.** These run through `syncConnection`: Gmail, iCloud, Google, Microsoft, SimpleFIN, Plaid and Whoop. The first load spans many batch transactions, and a failed run spans retries. `last_synced_at` is set only after every batch of a successful run (`runner.ts:722`), so R1 covers all of it. A test covers batches of one row and a failed run. Later backfill (Plaid history, a wider mail window) falls to R2.
+   - **Push ingest (Apple Health).** `runner.ts:872` stamps `last_synced_at` after every push. Only the first push is quiet. A first export split over several pushes records the later ones, except samples dated more than 7 days before the connection.
+   - **Home Assistant.** `markSynced` follows the snapshot, but a zero-state snapshot returns before it (`homeassistant.ts:525`). Live events also stamp `last_synced_at` on a throttle (`:753`). So R1 can end before a full snapshot loads, and the next reconnect then records every entity as appeared. After an erase, the same happens: the first event ends the quiet. This needs the connector's own mark (PR 3) or a change to `markSyncedThrottled`. PR 1 does neither.
+7. **The quiet switch has three callers:** the migrator (each migration's transaction), erase (each wipe and the reconcile after it) and disconnect (the same). Its value is the transaction's own id, and the trigger honours it only while `pg_current_xact_id()` equals that value. So a session-level `set_config(…, false)` or a plain `SET` silences nothing. Mutation: making the switch session-level stays green, as designed.
+8. **"Held back" is its own signal** (`heldBack`), separate from `more`, as decided.
+9. **The prune deletes a prefix.** It deletes the entries before the first one that is young enough, never from the middle, so the horizon stays one position. It also checks the real count, not the planner's estimate: that is a sample, and in a test it showed a sector just over its cap as under it.
+10. **No timeout bounds a write that hangs.** Neither the shipped `postgres:16` (compose passes no `-c`) nor the pool (`src/db.ts`) sets `statement_timeout` or `idle_in_transaction_session_timeout`; the probe showed 0 for both. While one write transaction stays open, a read returns no entries from after its id, with `heldBack: true` and `next` unchanged. That lasts until the transaction ends or its connection closes. Nothing in the codebase bounds it.
+11. **`get_schema` now shows the change rules.** The REGISTRY carries `changes`, and `getSchema` returns REGISTRY entries as they are (`schema.test.ts:178` pins that). So agents see `datesOnly`, `engineMarkers` and `historyTime` from PR 1 on. PR 4 decides whether that stays.
+12. **Erasing one finance provider forgets every merged-row entry for that user.** The surviving provider's row then becomes served under its own id, and nothing records that. PR 2 must decide whether that is a `replaced` entry (it names no erased data) or stays silent.
+13. **Cost, measured.** Median of 15 runs per pass, two passes, on the throwaway Postgres 16.14. The 500-row cases are one batched upsert statement.
+
+    | path | trigger off | trigger on | without the connector lookup |
+    |---|---|---|---|
+    | 500 new mail rows, loaded connection (500 entries) | 11.3–14.3 ms | 21.3–25.5 ms | 20.1–21.9 ms |
+    | 500 new rows, first load (R1 keeps them quiet) | 11.3–13.5 ms | 14.9–16.7 ms | — |
+    | 500 unchanged rows | 12.1–12.5 ms | 13.1–15.1 ms | 14.0–17.3 ms (noise) |
+    | one HA state change (one entry) | 0.41–0.47 ms | 0.61–0.65 ms | 0.55–0.57 ms |
+    | one HA upsert, only `state_timestamp` moved | 0.41–0.44 ms | 0.42 ms | 0.39–0.42 ms |
+
+    The connector lookup costs about 1 ms per 500 rows, or 0.04–0.1 ms per single upsert. A recorded change costs about 20 µs, because the entry is a second row written in the same transaction. That is the price of an entry that commits with its change. A write with nothing to record costs 2–7 µs per row. The prototype in section 7 measured less, because it compared without writing entries.
+
+    **Size of 100,000 entries, with the index:** 25.0 MB for mail read flags (250 B each), 41.0 MB for HA state changes that carry `state_timestamp` (410 B each). At 20 sensors every 5 s, the 500,000 cap holds about 1.4 days of home (about 205 MB).
+14. **Value compare.** Postgres's stored types already treat key order (jsonb) and two forms of one instant (timestamptz) as the same, even when cast to text. So no mutation of the compare can make those two cases differ, and their tests only guard against a change of column type. `1.0` against `1` is the case that catches a compare done as text: jsonb and numeric keep the scale.
