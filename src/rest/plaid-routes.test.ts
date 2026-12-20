@@ -104,11 +104,15 @@ function fakeRes() {
   };
 }
 
-/** A fake IncomingMessage that streams a JSON body (for readJson). */
+/** A fake IncomingMessage that streams a JSON body (for readJson), declared JSON as the Console
+ *  declares it — readJson parses only a body that says it is JSON (ADR 0044). */
 function fakeReq(body?: unknown): IncomingMessage {
   const stream = new PassThrough();
-  stream.end(Buffer.from(body === undefined ? "" : JSON.stringify(body), "utf8"));
-  return stream as unknown as IncomingMessage;
+  const raw = Buffer.from(body === undefined ? "" : JSON.stringify(body), "utf8");
+  stream.end(raw);
+  const req = stream as unknown as IncomingMessage;
+  req.headers = { "content-type": "application/json", "content-length": String(raw.length) };
+  return req;
 }
 
 function ctxFor(body?: unknown, params: Record<string, string> = {}) {

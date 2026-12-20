@@ -1,9 +1,13 @@
 // Minimal method+path router for the REST edge — Node built-in http only, no framework.
 //
 // Routes are registered as (METHOD, pattern) where a pattern segment ":name" captures a path param.
-// readJson caps the request body at 1 MB and rejects non-JSON. The error->HTTP-status map keeps the
-// edge honest: validation -> 400, missing/invalid bearer -> 401, AccessDenied -> 403, unknown route
-// -> 404, wrong method -> 405, anything unexpected -> 500 with NO internal detail leaked.
+// Every route is behind the cross-site guard (cross-site.ts, ADR 0044) unless its registration names
+// why another site may reach it — see Router.add; the REST listener applies the guard from that table
+// before it dispatches anything. readJson caps the request body at 1 MB and parses only a
+// body declared as JSON. The error->HTTP-status map keeps the edge honest: validation -> 400,
+// missing/invalid bearer -> 401, AccessDenied / forbidden host / cross-site -> 403, unknown route
+// -> 404, wrong method -> 405, a body not declared as JSON -> 415, anything unexpected -> 500 with NO
+// internal detail leaked.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { gzipSync } from "node:zlib";
@@ -13,6 +17,7 @@ import { QueryValidationError } from "../core/query.js";
 import { NotFoundError, FetchLiveUnavailableError } from "../core/context.js";
 import { ConfigError } from "../oauth/providers.js";
 import { ForbiddenHostError } from "./host-allowlist.js";
+import { CrossSiteRequestError, CROSS_SITE_REFUSAL } from "./cross-site.js";
 
 export const MAX_BODY_BYTES = 1024 * 1024; // 1 MB cap on request bodies (query/admin/read DSL)
 export const MAX_INGEST_BODY_BYTES = 25 * 1024 * 1024; // 25 MB cap for the push-ingest route ONLY — device exports (e.g. Apple Health) are legitimately multi-MB; the route is per-connection-secret-gated so the surface is bounded (#28)
@@ -29,6 +34,13 @@ export class UnauthorizedError extends Error {
 export class PayloadTooLargeError extends Error {
   override name = "PayloadTooLargeError";
 }
+/** A body that does not declare itself JSON on a route that reads JSON (415). */
+export class UnsupportedMediaTypeError extends Error {
+  override name = "UnsupportedMediaTypeError";
+}
+
+/** The 415 text: what to send instead. The same on every route. */
+export const JSON_BODY_REQUIRED = "the request body must be JSON, sent with Content-Type: application/json";
 
 export interface RouteContext {
   req: IncomingMessage;
@@ -39,8 +51,31 @@ export interface RouteContext {
 
 export type Handler = (ctx: RouteContext) => Promise<void> | void;
 
-interface Route {
-  method: string;
+/**
+ * Why a route may answer a request that a browser made for another site. Each value names what binds
+ * the request to something the person started, INSTEAD of the cross-site guard:
+ *   - "bearer"          the handler resolves an agent bearer before anything else (the read mirror).
+ *   - "webhook-secret"  the per-connection ingest secret, checked before the body is read.
+ *   - "oauth-callback"  a top-level navigation from the provider; the one-shot `state` that only
+ *                       `/start` mints (and its PKCE verifier) binds it to the person's own consent.
+ *   - "health-probe"    reads nothing and writes nothing.
+ * A closed list on purpose: a new reason is a decision, and the route-table test names every route
+ * that holds one, so adding one is a visible test change, never a silent default.
+ */
+export type CrossSiteAllowance = "bearer" | "webhook-secret" | "oauth-callback" | "health-probe";
+
+export interface RouteOptions {
+  crossSiteAllowed?: CrossSiteAllowance;
+}
+
+/** One row of the route table, as registered — what the route-table test walks. */
+export interface RouteEntry {
+  readonly method: string;
+  readonly pattern: string;
+  readonly crossSiteAllowed: CrossSiteAllowance | null;
+}
+
+interface Route extends RouteEntry {
   segments: string[]; // pattern segments; ":name" = capture
   handler: Handler;
 }
@@ -48,32 +83,53 @@ interface Route {
 export class Router {
   private routes: Route[] = [];
 
-  add(method: string, pattern: string, handler: Handler): this {
-    this.routes.push({ method: method.toUpperCase(), segments: splitPath(pattern), handler });
+  /**
+   * Register a route. It is behind the cross-site guard unless `crossSiteAllowed` says why it may be
+   * reached from another site — so a route added later is guarded with no action by its author, and
+   * the only way out is to write the reason down here. The REST listener reads it from `match`.
+   */
+  add(method: string, pattern: string, handler: Handler, opts: RouteOptions = {}): this {
+    const crossSiteAllowed = opts.crossSiteAllowed ?? null;
+    this.routes.push({
+      method: method.toUpperCase(),
+      pattern,
+      segments: splitPath(pattern),
+      handler,
+      crossSiteAllowed,
+    });
     return this;
   }
 
-  get(pattern: string, handler: Handler): this {
-    return this.add("GET", pattern, handler);
+  get(pattern: string, handler: Handler, opts?: RouteOptions): this {
+    return this.add("GET", pattern, handler, opts);
   }
-  post(pattern: string, handler: Handler): this {
-    return this.add("POST", pattern, handler);
+  post(pattern: string, handler: Handler, opts?: RouteOptions): this {
+    return this.add("POST", pattern, handler, opts);
   }
-  patch(pattern: string, handler: Handler): this {
-    return this.add("PATCH", pattern, handler);
+  patch(pattern: string, handler: Handler, opts?: RouteOptions): this {
+    return this.add("PATCH", pattern, handler, opts);
   }
-  delete(pattern: string, handler: Handler): this {
-    return this.add("DELETE", pattern, handler);
+  delete(pattern: string, handler: Handler, opts?: RouteOptions): this {
+    return this.add("DELETE", pattern, handler, opts);
+  }
+
+  /** The registered routes, in order. Read-only copies: the table cannot be edited through this. */
+  get table(): readonly RouteEntry[] {
+    return this.routes.map(({ method, pattern, crossSiteAllowed }) => ({ method, pattern, crossSiteAllowed }));
   }
 
   /**
    * Match method+path. Returns the handler + extracted params, or a discriminated miss:
    * - 'not_found' (no path matches) vs 'method_not_allowed' (path matches, method doesn't),
-   *   so the dispatcher can answer 404 vs 405 correctly.
+   *   so the dispatcher can answer 404 vs 405 correctly;
+   * - 'bad_path' (a route's fixed segments match but a captured one is not valid percent-encoding).
+   * Never throws: the listener's gate calls this before anything else, so a throw here would answer
+   * a request before the guard had decided.
    */
   match(method: string, pathname: string):
-    | { kind: "match"; handler: Handler; params: Record<string, string> }
+    | { kind: "match"; handler: Handler; params: Record<string, string>; crossSiteAllowed: CrossSiteAllowance | null }
     | { kind: "method_not_allowed"; allow: string[] }
+    | { kind: "bad_path" }
     | { kind: "not_found" } {
     const parts = splitPath(pathname);
     let pathMatched = false;
@@ -82,10 +138,11 @@ export class Router {
     for (const route of this.routes) {
       const params = matchSegments(route.segments, parts);
       if (params === null) continue;
+      if (params === MALFORMED) return { kind: "bad_path" };
       pathMatched = true;
       allow.add(route.method);
       if (route.method === method.toUpperCase()) {
-        return { kind: "match", handler: route.handler, params };
+        return { kind: "match", handler: route.handler, params, crossSiteAllowed: route.crossSiteAllowed };
       }
     }
     if (pathMatched) return { kind: "method_not_allowed", allow: [...allow] };
@@ -98,27 +155,75 @@ export function splitPath(p: string): string[] {
   return p.split("/").filter((s) => s.length > 0);
 }
 
-/** Match pattern segments against request segments, capturing ":name" params. null = no match. */
-function matchSegments(pattern: string[], actual: string[]): Record<string, string> | null {
+const MALFORMED = Symbol("malformed path segment");
+
+/**
+ * Match pattern segments against request segments, capturing ":name" params. null = no match;
+ * MALFORMED = the fixed segments match but a captured one is not valid percent-encoding. Every fixed
+ * segment is compared before any capture is decoded, so a bad escape never masks a plain miss.
+ */
+function matchSegments(pattern: string[], actual: string[]): Record<string, string> | typeof MALFORMED | null {
   if (pattern.length !== actual.length) return null;
+  for (let i = 0; i < pattern.length; i++) {
+    if (!pattern[i].startsWith(":") && pattern[i] !== actual[i]) return null;
+  }
   const params: Record<string, string> = {};
   for (let i = 0; i < pattern.length; i++) {
-    const pat = pattern[i];
-    if (pat.startsWith(":")) {
-      params[pat.slice(1)] = decodeURIComponent(actual[i]);
-    } else if (pat !== actual[i]) {
-      return null;
+    if (!pattern[i].startsWith(":")) continue;
+    try {
+      params[pattern[i].slice(1)] = decodeURIComponent(actual[i]);
+    } catch {
+      return MALFORMED;
     }
   }
   return params;
+}
+
+export interface ReadJsonOptions {
+  /**
+   * Parse the body as JSON whatever type it declares. ONLY for a route that checks a credential the
+   * browser cannot attach on its own before it reads the body — the bearer mirror and push ingest. A
+   * page cannot present that credential, so the declared type is not what keeps a page out there,
+   * and their clients keep today's parsing. Every other reader keeps the default.
+   */
+  anyDeclaredType?: boolean;
+}
+
+/** Does the request carry a body at all? Decided from the framing headers, before reading anything. */
+function hasBody(req: IncomingMessage): boolean {
+  if (req.headers["transfer-encoding"] !== undefined) return true;
+  const length = req.headers["content-length"];
+  return length !== undefined && Number(length) !== 0;
+}
+
+/**
+ * Does `Content-Type` declare JSON? The media type is compared EXACTLY, parameters ignored. Never a
+ * substring test: `text/plain; x=application/json` is still text/plain, and a page may send it with no
+ * preflight. A missing header is not JSON either: a page can send a typeless Blob as a body.
+ */
+function declaresJson(header: string | undefined): boolean {
+  if (header === undefined) return false;
+  return header.split(";", 1)[0].trim().toLowerCase() === "application/json";
 }
 
 /**
  * Read + JSON-parse the request body, capping at MAX_BODY_BYTES. Over the cap -> PayloadTooLargeError
  * (the stream is destroyed so we don't buffer past the limit); malformed JSON -> ValidationError.
  * An empty body parses to {}.
+ *
+ * A body is parsed only when the request declares it JSON (ADR 0044). Anything else is refused with
+ * UnsupportedMediaTypeError (415) BEFORE a byte is read. This is the second lock behind the
+ * cross-site guard: a page cannot send `application/json` to another origin without a preflight, and
+ * no preflight is ever approved here, so even a browser that states nothing cannot get a JSON body in.
  */
-export function readJson(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<unknown> {
+export function readJson(
+  req: IncomingMessage,
+  maxBytes: number = MAX_BODY_BYTES,
+  opts: ReadJsonOptions = {},
+): Promise<unknown> {
+  if (!opts.anyDeclaredType && hasBody(req) && !declaresJson(req.headers["content-type"])) {
+    return Promise.reject(new UnsupportedMediaTypeError(JSON_BODY_REQUIRED));
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -259,9 +364,10 @@ function acceptsGzip(res: ServerResponse): boolean {
  *      that is re-randomised every response there is nothing to converge on.
  *  (b) There is no CORS anywhere in src/ — no route emits an Access-Control-Allow-* header. A
  *      cross-origin page can therefore neither read one of these bodies nor size an opaque one.
- *  (c) These routes sit behind the loopback Host allowlist, which is the ONLY authz they have. Any
- *      caller able to issue the probes can equally well issue one plain request and read the key out
- *      of the response. There is no authentication for a size oracle to bypass.
+ *  (c) These routes sit behind the loopback Host allowlist, which is the ONLY authz they have (the
+ *      cross-site guard refuses a browser acting for another site; it identifies nobody). Any caller
+ *      able to issue the probes can equally well issue one plain request and read the key out of the
+ *      response. There is no authentication for a size oracle to bypass.
  *
  * MAINTENANCE: (b) and (c) are properties of today's topology, not of this function. If CORS is ever
  * added, or the REST edge is ever exposed beyond loopback, this argument must be re-derived BEFORE
@@ -299,6 +405,7 @@ export function sendJson(res: ServerResponse, status: number, body: unknown): vo
  */
 export function errorToStatus(err: unknown): { status: number; body: { error: string } } {
   if (err instanceof PayloadTooLargeError) return { status: 400, body: { error: "payload too large" } };
+  if (err instanceof UnsupportedMediaTypeError) return { status: 415, body: { error: JSON_BODY_REQUIRED } };
   if (err instanceof ValidationError) return { status: 400, body: { error: err.message } };
   if (err instanceof QueryValidationError) return { status: 400, body: { error: err.message } };
   if (err instanceof ConfigError) return { status: 400, body: { error: err.message } };
@@ -315,6 +422,7 @@ export function errorToStatus(err: unknown): { status: number; body: { error: st
   if (err instanceof NotFoundError) return { status: 404, body: { error: err.message } };
   if (err instanceof FetchLiveUnavailableError) return { status: 502, body: { error: err.message } };
   if (err instanceof ForbiddenHostError) return { status: 403, body: { error: "forbidden host" } };
+  if (err instanceof CrossSiteRequestError) return { status: 403, body: { error: CROSS_SITE_REFUSAL } };
   // Unknown: never surface the message (no internal/secret leak).
   return { status: 500, body: { error: "internal error" } };
 }
