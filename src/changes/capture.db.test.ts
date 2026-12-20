@@ -1042,6 +1042,60 @@ describe.skipIf(!HAS_DB)("change record: restore", () => {
 describe.skipIf(!HAS_DB)("change record: start-up", () => {
   beforeAll(async () => {
     pool = (await import("../db.js")).pool;
+    await pool.query(`insert into users (id, label) values ($1, 'change-record-test') on conflict (id) do nothing`, [USER]);
+  });
+
+  // Mutation: planChangeCapture treats a function whose body differs as the same (drop the prosrc
+  // compare), so the next start keeps the old trigger.
+  it("a REGISTRY change (a field added, a field moved to dates only) regenerates the trigger at the next start", async () => {
+    const { runMigrations } = await import("../db/migrate.js");
+    const { planChangeCapture } = await import("./capture.js");
+    const { REGISTRY } = await import("../core/schema.js");
+    const mail = REGISTRY.mail as unknown as { fields: Record<string, string>; changes?: Record<string, unknown> };
+    const conn = await makeConn("mail", "chg_mail_registry", { loaded: true });
+    const src = await mailSource(conn, "chg_mail_registry");
+    src.set([mailRec("g1", { subject: "Packing list", received_at: ago(1) })]);
+    await src.sync();
+    const set = (sql: string) => pool.query(`update mail_messages set ${sql} where connection_id = $1`, [conn]);
+    const kinds = async () => (await entries(conn)).map((e) => `${e.kind}:${Object.keys(e.fields ?? {}).join(",")}`);
+
+    // Before: `labels` is stored but not a REGISTRY field, so a labels-only write records nothing;
+    // `is_read` is a real field.
+    await set(`labels = array['travel']`);
+    await set(`is_read = true`);
+    expect(await kinds()).toEqual(["appeared:", "changed:is_read"]);
+
+    const savedFields = mail.fields;
+    const savedChanges = mail.changes;
+    try {
+      // The REGISTRY of the next build: labels joins the read contract (typed loosely here: the
+      // generator only needs its name), and is_read is declared as a field that only dates the row.
+      mail.fields = { ...savedFields, labels: "text" };
+      mail.changes = { ...savedChanges, datesOnly: ["is_read"] };
+      const client = await pool.connect();
+      try {
+        expect((await planChangeCapture(client)).some((d) => d.includes("postern_capture_mail_messages"))).toBe(true);
+      } finally {
+        client.release();
+      }
+      await runMigrations(); // the next start
+      await set(`labels = array['travel', 'work']`);
+      await set(`is_read = false`); // dates only now: alone, it records nothing
+      await set(`labels = array['work'], is_read = true`); // with a real change, it travels along
+      expect(await kinds()).toEqual(["appeared:", "changed:is_read", "changed:labels", "changed:labels,is_read"]);
+      const c2 = await pool.connect();
+      try {
+        expect(await planChangeCapture(c2)).toEqual([]); // and the start after that is a no-op again
+      } finally {
+        c2.release();
+      }
+    } finally {
+      mail.fields = savedFields;
+      mail.changes = savedChanges;
+      await runMigrations(); // put the trigger of this build back for the tests that follow
+    }
+    await set(`labels = array['home']`);
+    expect((await kinds()).length).toBe(4); // labels is not compared again
   });
 
   // Mutation: remove the migrator's advisory lock.
