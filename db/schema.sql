@@ -129,7 +129,7 @@ create table if not exists audit_log (
   id           bigserial primary key,
   user_id      uuid references users(id),
   agent_id     text,
-  tool         text not null,                         -- describe_context|get_schema|query|get_record|fetch_live|list_actions|invoke_action
+  tool         text not null,                         -- describe_context|get_schema|query|get_record|get_changes|fetch_live|list_actions|invoke_action
   sector       text,
   decision     text not null,                         -- allow | deny (domain-level grant check)
   deny_reason  text,
@@ -206,7 +206,7 @@ create table if not exists finance_transactions (
   authorized_at     timestamptz,                     -- enrichment; Plaid authorized_date(time); SimpleFIN null
   location_city     text,                            -- enrichment; Plaid location.city
   location_region   text,                            -- enrichment; Plaid location.region
-  pending_source_id text,                            -- a posted txn's pending one (same connection), as the source links them: Plaid pending_transaction_id; SimpleFIN null (migration 0020)
+  pending_source_id text,                            -- a posted txn's pending one (same connection), as the source links them: Plaid pending_transaction_id; SimpleFIN null (migration 0022)
   shadowed_by_id    uuid references finance_transactions(id) on delete set null,  -- #34b: → the synthetic winner (null = served); ON DELETE SET NULL auto-un-shadows
   dedup_status      text,                            -- #34b: winner | shadow | pending | ambiguous (core-applied)
   raw               jsonb,                           -- full payload: counterparties, logo_url, website, PFC.detailed; SimpleFIN memo/transacted_at/extra
@@ -224,7 +224,7 @@ create index if not exists finance_transactions_user_conn_live on finance_transa
 -- Sort and no filter walk (migration 0017).
 create index if not exists finance_transactions_user_account on finance_transactions (user_id, account_source_id, posted_at desc, id)
   where deleted_at is null and shadowed_by_id is null;
--- The publish follows a removed pending transaction to its posted one (migration 0020).
+-- The publish follows a removed pending transaction to its posted one (migration 0022).
 create index if not exists finance_transactions_pending_link on finance_transactions (connection_id, pending_source_id)
   where pending_source_id is not null;
 
@@ -635,7 +635,7 @@ create table if not exists change_log (
   kind             text not null check (kind in ('appeared', 'changed', 'removed', 'returned', 'replaced')),
   fields           jsonb,           -- {field: [before, after]}; a jsonb column diffs by top-level key
   seen_at          timestamptz not null default now(),
-  members          uuid[]           -- an entry about a merged finance row: every connection whose data it may hold (0021)
+  members          uuid[]           -- an entry about a merged finance row: every connection whose data it may hold (0022)
 );
 create index if not exists change_log_position_idx on change_log (user_id, sector, txid, seq);
 -- The finance publish finds an earlier `replaced` from a pending transaction's id (0022).
@@ -644,7 +644,7 @@ create index if not exists change_log_replaced_from_idx on change_log (user_id, 
 
 -- Finance writes are STAGED here: the agent hears about the served (deduplicated) view, which only the
 -- finance dedup decides, after the rows are written. The dedup publishes them at the end of its own
--- transaction (src/changes/publish.ts, migration 0020). A provider row is staged only when it is news
+-- transaction (src/changes/publish.ts, migration 0022). A provider row is staged only when it is news
 -- (its connection's first load is over, and it is not loaded history); a merged row is always staged and
 -- judged by its members. No foreign key on connection_id on purpose: a connector cascade that deletes a
 -- merged row fires a staging insert naming that same connector, and a foreign key would fail that
@@ -662,7 +662,7 @@ create table if not exists change_log_stage (
   served_after     boolean not null,
   fields           jsonb,
   seen_at          timestamptz not null default now(),
-  shadowed_before  uuid,             -- the merged row that hid it before the write (migration 0020)
+  shadowed_before  uuid,             -- the merged row that hid it before the write (migration 0022)
   shadowed_after   uuid              -- and after it
 );
 create index if not exists change_log_stage_position_idx on change_log_stage (user_id, txid, seq);
@@ -681,6 +681,8 @@ create table if not exists change_log_horizon (
   txid      xid8 not null,
   seq       bigint not null,
   pruned_at timestamptz not null default now(),
+  seen_at   timestamptz,           -- the newest seen_at pruned (migration 0021): a start from a time at or before it is too old
+  moved_by  xid8 not null default '1',  -- the transaction that last moved it (0021): a cursor is told of one move once
   primary key (user_id, sector)
 );
 
@@ -695,7 +697,7 @@ create table if not exists change_log_load (
   epoch          bigint not null default 0,
   loaded         boolean not null default false,
   history_before timestamptz,  -- an appearance dated before this is loaded history (push sources; a source still sending its history)
-  history_loading_until timestamptz  -- the source said more history is coming; believed until this (0021)
+  history_loading_until timestamptz  -- the source said more history is coming; believed until this (0022)
 );
 
 -- The record's generation (row 1) and the restore witness (row 2 holds row 1's system xmin, which a
@@ -703,8 +705,19 @@ create table if not exists change_log_load (
 create table if not exists change_log_meta (
   id         smallint primary key check (id in (1, 2)),
   generation uuid,
-  witness    text
+  witness    text,
+  started_at timestamptz not null default now()  -- when this generation began (migration 0021)
 );
+
+-- The record's CLOCK (migration 0021, src/changes/clock.ts): about once a minute, the time and the
+-- cluster's next transaction id. Every transaction that starts after `at` gets an id at or above `txid`,
+-- so a read that starts from a time begins at the newest row at or before it, not at the oldest entry.
+create table if not exists change_log_clock (
+  generation uuid not null,
+  at         timestamptz not null,
+  txid       xid8 not null
+);
+create index if not exists change_log_clock_at_idx on change_log_clock (generation, at);
 
 -- ── Self-host seed: one local user so single-tenant works out of the box ─────
 insert into users (id, label)

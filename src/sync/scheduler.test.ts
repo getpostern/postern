@@ -32,6 +32,8 @@ let rows: Array<{
 let syncs: string[] = [];
 /** The SQL the scan() pass last issued — lets us assert the status filter deterministically. */
 let lastScanSql = "";
+/** Calls of the record's clock writer (src/changes/clock.ts), mocked: it is not the scan under test. */
+let clockMarks = 0;
 
 let startScheduler: () => Promise<() => void>;
 let effectiveIntervalSec: (
@@ -51,6 +53,13 @@ beforeAll(async () => {
         lastScanSql = sql;
         return { rows };
       },
+    },
+  }));
+  // The record's clock writes one row a minute through the same pool; it is not the scan under test.
+  vi.doMock("../changes/clock.js", () => ({
+    markChangeClock: async () => {
+      clockMarks++;
+      return true;
     },
   }));
   vi.doMock("./runner.js", () => ({
@@ -103,12 +112,14 @@ afterAll(() => {
   vi.doUnmock("../db.js");
   vi.doUnmock("./runner.js");
   vi.doUnmock("./registry.js");
+  vi.doUnmock("../changes/clock.js");
 });
 
 beforeEach(() => {
   rows = [];
   syncs = [];
   lastScanSql = "";
+  clockMarks = 0;
   vi.useFakeTimers(); // fakes Date too — deterministic firstDelay math
   vi.setSystemTime(NOW);
 });
@@ -167,6 +178,20 @@ describe("startScheduler first-tick alignment (#25 restart catch-up)", () => {
     await vi.advanceTimersByTimeAsync(INTERVAL_MS); // and again
     expect(count("c-rec")).toBeGreaterThan(afterFirst + 1);
     stop();
+  });
+});
+
+describe("startScheduler keeps the record's clock", () => {
+  // Mutation: the scheduler never writes the clock (or only at start): a start from a time then falls back
+  // to an ever older row and returns more and more changes from before it.
+  it("writes a clock row at start and on every re-scan tick, and stops with the scheduler", async () => {
+    const stop = await startScheduler();
+    expect(clockMarks).toBe(1);
+    await vi.advanceTimersByTimeAsync(RESCAN_MS * 3);
+    expect(clockMarks).toBe(4);
+    stop();
+    await vi.advanceTimersByTimeAsync(RESCAN_MS * 3);
+    expect(clockMarks).toBe(4);
   });
 });
 

@@ -40,6 +40,29 @@ export const CHANGE_BOUNDS = {
    * the source says, so a source that never sends the word cannot keep anything quiet for ever.
    */
   historyLoadingDays: 7,
+  /**
+   * THE READ'S COST BOUND, chosen from a time budget. One call of the read examines at most this many
+   * entries past its start, over all its sectors and all its walks together, whatever its filters: a
+   * `since` start, the page and the held-back check share this ONE budget. A `kinds` filter that matches
+   * little returns a short page with a cursor that moved past what it examined, never a scan of the record.
+   * The caller is an agent that pays a model turn per call, so the bound is as large as the budget allows:
+   * about 25-30 ms for the worst call of any shape, against about 6 ms for a page of 500. A walk over the
+   * full record (6 sectors at the cap, 3,000,000 entries) then ends in about 43 calls. A page, or a `since`
+   * start that finds its time early, stops at its last row, so neither pays for the bound. It is above the
+   * largest page (500).
+   *
+   * Measured worst call per shape (design note, section 16; 140,000 entries below the gate and 70,000 above
+   * it, median of 9): a page of 500, 5.9 ms; `kinds` matching nothing, 27.2 ms; `kinds` with half a budget
+   * below the gate and the rest above it, 27.4 ms; `since` with no match in a full window, 27.0 ms;
+   * `since` + `kinds`, 24.9 ms; `since` + `kinds` with entries above the gate, 27.9 ms.
+   */
+  readScanEntries: 70_000,
+  /**
+   * A hold on the read gate older than this is not a sync: the answer tells the agent that a database
+   * session is holding changes back and that the person must look. Postern's own write transactions
+   * last milliseconds to seconds; nothing in Postern holds one open for minutes.
+   */
+  heldWarnAfterMs: 5 * 60_000,
 } as const;
 
 /** The bounds an agent is told (the read publishes this object; the internals above it are not part of it). */

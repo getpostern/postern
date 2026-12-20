@@ -58,11 +58,11 @@ What it deliberately does **not** do: no LLM runs inside the gateway, no cross-d
 
 - **One place.** One surface, one grant. A granted sector covers reading *and* acting across every provider in it.
 - **Lightning fast.** Reads come from a local cache in milliseconds. `fetch_live` is the one read path that touches a source, and actions add no gateway overhead around the single unavoidable dispatch.
-- **Harness-agnostic.** MCP, REST, or whatever comes next — every edge is an adapter over the same seven core primitives. There is never a second implementation.
+- **Harness-agnostic.** MCP, REST, or whatever comes next — every edge is an adapter over the same eight core primitives. There is never a second implementation.
 
 ## The agent surface
 
-Seven primitives, not a tool per question. The MCP adapter maps 1:1 onto them; the REST mirror serves the reads.
+Eight primitives, not a tool per question. The MCP adapter maps 1:1 onto them; the REST mirror serves the reads.
 
 | primitive | what it does |
 |---|---|
@@ -70,11 +70,12 @@ Seven primitives, not a tool per question. The MCP adapter maps 1:1 onto them; t
 | `get_schema(sector?)` | the queryable objects and fields per sector, with the semantics notes |
 | `query({sector, where?, select?, limit?})` | structured read, fields validated against the schema, results capped |
 | `get_record(sector, id)` | drill to the raw source record |
+| `get_changes({cursor?, since?, sectors?, kinds?})` | what changed since your last call: records that appeared, changed or were removed, from a bounded record of changes |
 | `fetch_live` | bounded live pull beyond the cache — sector sync-now or per-record drill |
 | `list_actions(sector?)` | the cache-served action catalog (connectors that support acting) |
 | `invoke_action(...)` | dispatch one action to the source (deterministic target resolution) |
 
-`query` and `get_record` are always cache-only and instant. `query` reads **one** sector — there are no cross-sector joins, by design; an agent fans out and correlates on its own side.
+`query`, `get_record` and `get_changes` are always cache-only. `get_changes` is new: an agent keeps the cursor from each answer and asks again later. Finance changes are not in the record yet. `query` reads **one** sector — there are no cross-sector joins, by design; an agent fans out and correlates on its own side.
 
 From the agent's side it looks like this — one gate, three agents each holding its own key, every read landing in the owner's ledger:
 

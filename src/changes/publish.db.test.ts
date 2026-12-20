@@ -1439,9 +1439,9 @@ describe.skipIf(!HAS_DB)("finance publish: the upgrade", () => {
   });
 
   // Mutation: the backfill without the provider test (it then fills SimpleFIN and merged rows too).
-  it("migration 0020 fills the pending link of existing Plaid rows from raw, and nothing else", async () => {
+  it("migration 0022 fills the pending link of existing Plaid rows from raw, and nothing else", async () => {
     const { readFile } = await import("node:fs/promises");
-    const sql = await readFile(new URL("../../db/migrations/0020_finance_publish.sql", import.meta.url), "utf8");
+    const sql = await readFile(new URL("../../db/migrations/0022_finance_publish.sql", import.meta.url), "utf8");
     const plaid = await makeConn("plaid", { loaded: true, createdDaysAgo: 400 });
     const sfin = await makeConn("simplefin", { loaded: true, createdDaysAgo: 400 });
     const plant = (conn: string, soid: string, raw: unknown) =>
@@ -1482,10 +1482,10 @@ describe.skipIf(!HAS_DB)("finance publish: the upgrade", () => {
     expect(await stagedCount()).toBe(stagedBefore); // the upgrade itself is not news
   });
 
-  // Mutation: 0021 without its delete.
-  it("migration 0021 drops what an older build staged, first loads included: the first reconcile tells nothing", async () => {
+  // Mutations: 0022 without its delete; without its horizon move.
+  it("migration 0022 drops what an older build staged, first loads included: the first reconcile tells nothing", async () => {
     const { readFile } = await import("node:fs/promises");
-    const sql = await readFile(new URL("../../db/migrations/0021_finance_publish_upgrade.sql", import.meta.url), "utf8");
+    const sql = await readFile(new URL("../../db/migrations/0022_finance_publish.sql", import.meta.url), "utf8");
     // A first load that ran on a build with staging only: its trigger staged every insert, and it ended
     // the load.
     const conn = await makeConn("plaid", { loaded: false, createdDaysAgo: 3 });

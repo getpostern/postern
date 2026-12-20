@@ -1,4 +1,4 @@
-// Read-mirror — the five read primitives, 1:1 over HTTP. TWO surfaces, ONE implementation.
+// Read-mirror — the six read primitives, 1:1 over HTTP. TWO surfaces, ONE implementation.
 //
 // 1. THE AGENT MIRROR (bearer-gated + audited). Every handler resolves `Authorization: Bearer <key>`
 //    via authcontext.resolveBearer FIRST:
@@ -44,12 +44,13 @@ import { z } from "zod";
 import { resolveBearer, resolveLocal, AccessDenied, type AuthContext } from "../auth/index.js";
 import { describeContext, getRecord, fetchLive } from "../core/context.js";
 import { query as coreQuery } from "../core/query.js";
+import { getChanges, changesAuditSector } from "../core/changes.js";
 import { getSchema, REGISTRY } from "../core/schema.js";
 import { sendJson, UnauthorizedError, type RouteContext } from "./router.js";
 import type { AuditHook } from "./index.js";
 
 /** A core tool name, for the audit entry. */
-type Tool = "describe_context" | "get_schema" | "query" | "get_record" | "fetch_live";
+type Tool = "describe_context" | "get_schema" | "query" | "get_record" | "get_changes" | "fetch_live";
 
 /** Pull the raw bearer from the Authorization header, or throw 401 if absent/malformed. */
 function requireBearer(ctx: RouteContext): string {
@@ -235,6 +236,32 @@ export async function mirrorQuery(ctx: RouteContext, body: unknown, audit?: Audi
   });
 }
 
+// `.strict()` like the others: a misnamed `cursor` must 400, not silently restart the read from now.
+const changesBody = z
+  .object({
+    cursor: z.string().nullable().optional(),
+    since: z.string().optional(),
+    sectors: z.array(z.string()).optional(),
+    kinds: z.array(z.string()).optional(),
+    limit: z.number().int().positive().optional(),
+    includeCurrent: z.boolean().optional(),
+  })
+  .strict();
+
+/**
+ * POST /api/changes — getChanges(ctx, params): what changed since a cursor, a time, or now. The same core
+ * call as the MCP `get_changes` tool, so both answer the same thing. An ungranted sector -> 403 + audit deny.
+ */
+export async function mirrorChanges(ctx: RouteContext, body: unknown, audit?: AuditHook): Promise<void> {
+  const auth = await authenticate(ctx);
+  const params = changesBody.parse(body ?? {});
+  await runAudited(ctx, auth, "get_changes", changesAuditSector(params), params, audit, async () => {
+    const out = await getChanges(auth, params);
+    sendJson(ctx.res, 200, out);
+    return out.count;
+  });
+}
+
 /** GET /api/records/:sector/:id — getRecord(ctx, sector, id). */
 export async function mirrorGetRecord(ctx: RouteContext, audit?: AuditHook): Promise<void> {
   const auth = await authenticate(ctx);
@@ -297,7 +324,7 @@ async function runAudited(
   ctx: RouteContext,
   auth: AuthContext,
   tool: Tool,
-  sector: string,
+  sector: string | null,
   args: unknown,
   audit: AuditHook | undefined,
   run: () => Promise<number | null>,
@@ -343,7 +370,8 @@ async function runAudited(
 }
 
 /** Coarse sector for the audit row (the REGISTRY key's leading segment), best-effort. */
-function baseSector(target: string): string | null {
+function baseSector(target: string | null): string | null {
+  if (target === null) return null;
   const s = target.split(".")[0];
   return REGISTRY[target] || s ? s : null;
 }

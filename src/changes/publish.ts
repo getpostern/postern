@@ -1,6 +1,6 @@
 // The finance publish: staged finance changes become entries, once the dedup has decided what is served
 // (ADR 0042; plan `know-what-changed`, "Finance (pull request 2)" and "After the review of the first
-// finance build"; design note sections 13 to 15).
+// finance build"; design note sections 17 to 19).
 //
 // WHY STAGED. An agent reads the SERVED finance view: a provider's row, or the merged (`union:`) row that
 // stands for two providers' copies of one account, charge or position. Only the dedup decides which, and

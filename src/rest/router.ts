@@ -418,7 +418,7 @@ export function errorToStatus(err: unknown): { status: number; body: { error: st
     return { status: 400, body: { error: `validation failed: ${detail}` } };
   }
   if (err instanceof UnauthorizedError) return { status: 401, body: { error: "unauthorized" } };
-  if (err instanceof AccessDenied) return { status: 403, body: { error: "access denied" } };
+  if (err instanceof AccessDenied) return { status: 403, body: { error: err.hint ? `access denied. ${err.hint}` : "access denied" } };
   if (err instanceof NotFoundError) return { status: 404, body: { error: err.message } };
   if (err instanceof FetchLiveUnavailableError) return { status: 502, body: { error: err.message } };
   if (err instanceof ForbiddenHostError) return { status: 403, body: { error: "forbidden host" } };
