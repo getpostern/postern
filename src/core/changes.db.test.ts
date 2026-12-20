@@ -123,6 +123,22 @@ async function settled(read: () => Promise<ChangesResult>, ms = 30_000): Promise
   }
 }
 
+/**
+ * A "now" cursor that is past this user's own earlier writes. "Now" is the gate, so while a transaction
+ * that began before those writes is still open anywhere on the cluster, a "now" cursor is behind them and
+ * they come again (at least once around the start). Wait, as long as that lasts, for "now" to pass them.
+ */
+async function startNow(ctx: AuthContext, userId: string, ms = 10_000): Promise<string> {
+  const { decodePosition } = await import("../changes/position.js");
+  const last = (await pool.query(`select max(txid)::text as t from change_log where user_id = $1`, [userId])).rows[0].t as string | null;
+  const end = Date.now() + ms;
+  for (;;) {
+    const cursor = (await getChanges(ctx, {})).cursor;
+    if (last === null || BigInt(decodePosition(cursor)!.txid) > BigInt(last) || Date.now() > end) return cursor;
+    await sleep(100);
+  }
+}
+
 /** Follow cursors from `cursor` until a read has nothing more and nothing held back. */
 async function drain(ctx: AuthContext, cursor: string, opts: Record<string, unknown> = {}) {
   const ids: string[] = [];
@@ -149,7 +165,7 @@ describe.skipIf(!HAS_DB)("get_changes: every entry once", () => {
     const c = await conn(u, "contacts");
     const ids = await Promise.all(["Ada", "Bo", "Cy", "Di", "Ed", "Flo"].map((n) => addContact(u, c, n)));
     const ctx = ctxFor(u, ["contacts"]);
-    let cursor = (await getChanges(ctx, {})).cursor; // start from now
+    let cursor = await startNow(ctx, u); // start from now, past the six contacts above
 
     const held = new pg.Client({ connectionString: process.env.DATABASE_URL });
     await held.connect();
@@ -253,10 +269,11 @@ describe.skipIf(!HAS_DB)("get_changes: where a read starts", () => {
     expect(first).toMatchObject({ status: "ok", truncated: false, count: 0, changes: [], has_more: false, held_back: false });
     const nullCursor = await getChanges(ctx, { cursor: null });
     expect(nullCursor.changes).toEqual([]);
+    const cursor = await startNow(ctx, u);
     await renameContact(id, "After");
-    const next = await settled(() => getChanges(ctx, { cursor: first.cursor }));
+    const next = await settled(() => getChanges(ctx, { cursor }));
     expect(next.changes.map((x) => [x.kind, x.fields])).toEqual([["changed", { display_name: ["Before", "After"] }]]);
-  });
+  }, 60_000);
 
   // Mutations: ignore `since` (read from zero); drop the record-start check; drop the horizon seen_at check.
   it("since: what was seen at or after the time; too old before the record began, or past a prune", async () => {
@@ -392,7 +409,7 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
     const c = await conn(u, "contacts");
     const [x, y] = [await addContact(u, c, "Hal"), await addContact(u, c, "Ivy")];
     const ctx = ctxFor(u, ["contacts"]);
-    const cursor = (await getChanges(ctx, {})).cursor;
+    const cursor = await startNow(ctx, u);
     const held = new pg.Client({ connectionString: process.env.DATABASE_URL });
     await held.connect();
     try {

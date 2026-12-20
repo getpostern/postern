@@ -190,7 +190,7 @@ export const GET_CHANGES_DESCRIPTION =
   "was `replaced` (now served under another id). Each carries a `change_id` that never changes and is never reused, " +
   "and `object` + `record_id` to use with get_record. Postern keeps no state for you: call with no cursor to start " +
   "from now (no changes yet, and a `cursor`), or with `since` (an ISO time) to start from a time; then pass the " +
-  "`cursor` of each answer to the next call. `has_more: true` = a full page, call again now. `held_back: true` = " +
+  "`cursor` of each answer to the next call (a start can repeat changes from just before it). `has_more: true` = a full page, call again now. `held_back: true` = " +
   "newer changes wait behind a write that is still running: wait some seconds, do not call again at once. " +
   "`status: too_old` = for the sectors in `too_old` some changes after your cursor are no longer held (the record " +
   `keeps ${CHANGE_BOUNDS.maxAgeDays} days and at most ${CHANGE_BOUNDS.maxEntriesPerSector} changes per sector): ` +
