@@ -27,10 +27,11 @@ Some browsers now ask the person before a public page may reach a local address.
 - A body is treated as JSON only when the request says it is JSON. A request that declares another type is refused on a route that expects JSON.
 - The Console keeps working, on every address a person can reach it by: the loopback names, a host name allowed through `REST_ALLOWED_HOSTS`, and behind a local reverse proxy or `tailscale serve`, where the name the browser used and the name Postern sees can differ. Prove each, or say which is not supported and what the person must set.
 - Clients that are not browsers keep working with no change: `curl`, the agent-led setup in `setup-with-your-agent.md`, scripts. They send no `Origin`. Read that document's requests and make sure each still passes.
-- Routes that a provider's website must reach by design keep working: the OAuth callback (a navigation from Google or Microsoft), Plaid's flow, the push-ingest endpoint, the MCP edge and its OAuth bridge, the health probe. For each, say why it is safe: what binds the request to something the person started.
+- Routes that a provider's website must reach by design keep working: the OAuth callback (a navigation from Google or Microsoft), the push-ingest endpoint, the health probe. For each, say why it is safe: what binds the request to something the person started. (The design check found that Plaid has no inbound callback, and that the MCP edge and its OAuth bridge are a separate server with their own guards: a bearer, and for the bridge a pasted key, a single-use token and frame refusal. They are named in the design note and are not changed here.)
 - No route changes state on a `GET`, apart from those callbacks. List every `GET` route and show it.
 - The check covers a route that is added later, with no action by its author. A test walks the router's own table and fails when a route with no bearer check accepts a cross-site request.
 - The refusal says what happened in words a person can act on, and it is the same for every route, so that it tells a page nothing about what exists.
+- The Console cannot be shown inside another site's page. A hostile page that frames the Console and gets one click from the person is the same attack by another road: the framed Console's own requests are same-origin, so the guard lets them through. A review did it against the real build: an invisible frame over "Click anywhere", one click on "Sync now", and a provider read started. Every response that can carry the Console says that it must not be framed, in the two ways browsers honour.
 
 ## What binds
 
@@ -38,6 +39,12 @@ Some browsers now ask the person before a public page may reach a local address.
 - No CORS headers are added. `src/rest/router.ts` records why compression is safe only while no route permits cross-origin reads.
 - The bearer-gated read mirror and the MCP edge are separate and are not changed.
 - The working notes say "the loopback `Host` allowlist is the only authz on the admin/OAuth/Plaid routes". After this change that sentence is still true about authorization and must gain the new guard. ADR 0044 records the rule.
+
+## Known limits, recorded and not closed here
+
+- A Console that is reached by a plain-http name from `REST_ALLOWED_HOSTS` (not loopback): browsers send neither `Origin` nor `Sec-Fetch-*` on some plain-http requests to such a name, so a guarded `GET` can still be started by a page. Reads only; a page cannot read the answer. The documents say to serve a named Console over https.
+- A navigation that the browser itself started (a bookmark, a link opened from another app) is marked as "no site". It reaches `GET` routes only.
+- A reverse proxy must forward the original `Host`, with its port. The refusal text and the documents say so.
 
 ## Traps
 
