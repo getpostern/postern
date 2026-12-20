@@ -25,16 +25,21 @@
 // EXPANSION always walks a series from its TRUE first date. (ical.js `Event.iterator(t)` does not
 // start reading at t: t REPLACES DTSTART, so the weekday, day of month, clock time, COUNT and
 // INTERVAL phase all come from t — which once gave every old series wrong dates.) The work per
-// resource is bounded by COUNTS only (ExpansionLimits: candidate dates a rule may try, occurrences
-// walked, rows produced), so the same event gives the same result on any machine. These bounds do not protect the process from a hostile
-// body: a rule ical.js never finishes inside one call (daily, only on 30 February) or a time-zone block
-// with a runaway rule hangs or exhausts memory here exactly as it did before this design; parsing
-// untrusted bodies outside the gateway process is a separate change.
+// resource is bounded by COUNTS only (ExpansionLimits), so the same event gives the same result on any
+// machine. The candidate dates a rule tries are counted WHILE ical.js walks, inside its own calls, so
+// even a rule it never finishes (daily, only on 30 February) stops at the bound. A time-zone block
+// with a runaway rule is not walked by us and still hangs or exhausts memory as it did before this
+// design; parsing untrusted bodies outside the gateway process is a separate change.
+// The two bounds on the walk answer "can this rule be read at all"; the bound on rows answers "how
+// much of it do we store". An event with more occurrences in the window than the row bound is read
+// and gets its nearest rows, from the back of the window forward; the rest come as time passes (it is
+// read again a week later). A tracked id stays only when the walk meets it as a real occurrence, or
+// when the walk bounds stop the walk before it, however far ahead it is dated.
 //
 // AN EVENT THAT CANNOT BE OPENED IN FULL NEVER COSTS ROWS. A body that does not parse, a VEVENT
 // without a UID, a rule or first date that cannot be read, a series that begins before the year 100
-// (ical.js cannot walk it), a library error while walking the dates, or a count bound reached: the
-// resource is "unreadable", nothing it held is marked deleted, nothing
+// (ical.js cannot walk it), a library error while walking the dates, or a walk bound reached before
+// the window is done: the resource is "unreadable", nothing it held is marked deleted, nothing
 // replaces it, and its tracking stays as it was so a later good read can diff against it; it is
 // read again a week later (a change on the server is read when it is reported). One bad
 // value that does not decide the dates (LAST-MODIFIED, DTEND, an EXDATE/RDATE value that cannot be
@@ -91,37 +96,34 @@ const REREAD_RETRY_MS = DAY_MS;
 const UNREADABLE_RETRY_MS = REREAD_BATCH_DAYS * DAY_MS;
 /** hrefs per re-read multiget — bounds the size of one response for a very large calendar. */
 const REREAD_MULTIGET_CHUNK = 500;
-/**
- * The walk never goes further than this past the window end, whatever an override or a tracked id
- * says: an id dated beyond it cannot have come from a read with a sane clock and is kept as it is,
- * and an override pulling an occurrence from beyond it into the window is not looked for.
- */
-const WALK_AHEAD_LIMIT_MS = 400 * DAY_MS;
 
 /**
  * The work bounds for opening ONE resource (one .ics href) into rows. Counts, never time: the same
- * body gives the same result on a fast machine and a slow one. Reaching a bound makes the resource
- * unreadable (it keeps the rows it has). Exported as a test seam; production uses the defaults.
+ * body gives the same result on a fast machine and a slow one. Reaching a walk bound before the window
+ * is done makes the resource unreadable (it keeps the rows it has); reaching one after it only stops
+ * the check of the tracked ids further on. Reaching the row bound refuses nothing. Exported as a test
+ * seam; production uses the defaults. Times below were measured on a busy laptop (load 14–22).
  */
 export interface ExpansionLimits {
   /**
-   * Candidate dates the rules may try between each series' first date and the end of the walk: the
-   * span divided by FREQ × INTERVAL, counted BEFORE walking. ical.js tries every candidate inside one
-   * step, so a fine rule with a narrow filter (every minute, but only on 29 February, since 1900:
-   * 67 million candidates, about 27 s) costs almost nothing in steps. An hourly rule begun in 2000
-   * needs about 246,000; a daily one begun in the year 1000, about 375,000. One candidate costs
-   * 0.5–1.5 µs measured, so the bound costs a hostile rule about 1.5 s at most.
+   * Candidate dates the rules may try, counted while ical.js walks (see `meter`). Measured counts: an
+   * hourly rule in working hours on weekdays since 2000, about 92,000; the last weekday of every month
+   * since 2000, about 155,000; every day of the year by a yearly rule since 2000, about 20,500. Every
+   * minute of 29 February since 1900 is stopped after 0.5 s, daily on 30 February after 4.5 s, and the
+   * last day of every month since the year 100 after 1.0 s.
    */
   maxCandidates: number;
   /**
    * Occurrences walked from each series' true first date. A daily series begun a hundred years ago
-   * needs about 37,300 to reach the end of the window; a twice-daily one begun in 1950, about 57,000.
-   * One step costs 3–7 µs measured, so the bound costs a hostile rule at most about 1–2 s.
+   * needs about 37,300 to reach the end of the window (0.4 s); one every two hours since 2010, about
+   * 79,000 (0.7 s). An hourly rule since 2000 is stopped after 1.3 s, a daily one since the year 1000
+   * after 1.8 s, and every day of the year by a yearly rule since the year 100 after 2.3 s.
    */
   maxSteps: number;
   /**
-   * Rows one resource may produce. A daily series produces about 500; an hourly reminder in working
-   * hours on weekdays, about 3,200. This also bounds an invitation that carries overrides only.
+   * Rows one resource stores. A daily series has about 500 in the window; an hourly reminder in
+   * working hours on weekdays, about 3,200; one every two hours, about 6,000, so it gets its nearest
+   * 5,000 and the rest as time passes. This also bounds an invitation that carries overrides only.
    */
   maxRows: number;
 }
@@ -336,12 +338,25 @@ export interface ExpandedResource {
   track: string[];
   /** Tracked ids the resource no longer has: mark them deleted. */
   gone: string[];
-  /** When the first occurrence without a row comes into the window (epoch ms); null if none will. */
+  /**
+   * When the first occurrence without a row starts (epoch ms): one ahead of the window, or, when the
+   * row bound shortened the read, the first one it left out. null if none will come.
+   */
   nextEntryMs: number | null;
+  /** true: the row bound was reached and later occurrences were left out (they come as time passes). */
+  shortened: boolean;
 }
 
 function unreadable(): ExpandedResource {
-  return { readable: false, records: [], soids: [], track: [], gone: [], nextEntryMs: null };
+  return {
+    readable: false,
+    records: [],
+    soids: [],
+    track: [],
+    gone: [],
+    nextEntryMs: null,
+    shortened: false,
+  };
 }
 
 /** ical.js gave up after 500 excluded dates in a row; its iterator resumes where it stopped. */
@@ -351,7 +366,8 @@ function isTooManyExclusions(err: unknown): boolean {
 
 /**
  * The latest instant a tracked id's slot can stand for (its date-time read as UTC, plus a day to
- * cover any zone), or null when the id is not in slot form. Used only to decide how far to walk.
+ * cover any zone), or null when the id is not in slot form. Used only to decide how far to walk and
+ * which ids a walk stopped by a bound could not check.
  */
 function heldSlotBoundMs(slot: string): number | null {
   const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?$/.exec(slot);
@@ -396,30 +412,117 @@ interface ExpandContext {
   /** Tracked ids this read has decided (written, kept as they are, or moved to history). */
   decided: Set<string>;
   nextEntry: number;
+  /** The row bound has been reached: every further occurrence the href does not hold is left out. */
+  full: boolean;
+  /** The start of the first occurrence left out at or after the back of the window. */
+  leftOut: number;
+  /** `candidates` when ical.js's date caches were last emptied. */
+  cacheResetAt: number;
 }
 
-/** Seconds per FREQ unit (a month and a year at their shortest, so the count is never too low). */
-const FREQ_SECONDS: Record<string, number> = {
-  SECONDLY: 1,
-  MINUTELY: 60,
-  HOURLY: 3_600,
-  DAILY: 86_400,
-  WEEKLY: 7 * 86_400,
-  MONTHLY: 28 * 86_400,
-  YEARLY: 365 * 86_400,
+/** Thrown inside the walk when a count bound is reached. Never escapes the expansion. */
+class BoundReached extends Error {}
+
+/** The ical.js iterator method that tries ONE candidate date, per FREQ. */
+const FREQ_STEP: Record<string, string> = {
+  SECONDLY: "next_second",
+  MINUTELY: "next_minute",
+  HOURLY: "next_hour",
+  DAILY: "next_day",
+  WEEKLY: "next_week",
+  MONTHLY: "next_month",
+  YEARLY: "next_year",
 };
+
+/**
+ * ical.js remembers the weekday and week number of every date it has seen in two objects shared by
+ * the whole process, and never forgets one. Past about 50,000 dates each lookup slows down: walking
+ * 200,000 dates took 18.3 s with them, 1.7 s with them emptied as it went. They are only a memo, so
+ * emptying them changes no answer.
+ */
+const ICAL_DATE_CACHES = ["_dowCache", "_wnCache"];
+const CACHE_RESET_EVERY = 16_384;
+
+function emptyIcalDateCaches(): void {
+  const time = ICAL.Time as unknown as Record<string, unknown>;
+  for (const name of ICAL_DATE_CACHES) if (name in time) time[name] = {};
+}
+
+function charge(c: ExpandContext, units: number): void {
+  c.candidates += units;
+  if (c.candidates - c.cacheResetAt >= CACHE_RESET_EVERY) {
+    c.cacheResetAt = c.candidates;
+    emptyIcalDateCaches();
+  }
+  if (c.candidates > c.limits.maxCandidates) throw new BoundReached();
+}
+
+/** Count every call of one ical.js iterator method against the candidate bound (see ExpansionLimits). */
+function meterMethod(
+  c: ExpandContext,
+  target: Record<string, unknown>,
+  name: string,
+  units: (self: Record<string, unknown>) => number,
+): void {
+  const original = target[name];
+  // A library build without this method: the walk could not be bounded, so it is not walked.
+  if (typeof original !== "function") throw new Unreadable();
+  target[name] = function (this: Record<string, unknown>, ...args: unknown[]): unknown {
+    const result: unknown = (original as (...a: unknown[]) => unknown).apply(this, args);
+    charge(c, units(this));
+    return result;
+  };
+}
+
+/**
+ * Count, WHILE it walks, every candidate date each rule of the series tries: one per call of the
+ * FREQ's step, the weekdays tested for each day checked against BYDAY, and the days a year expands to.
+ * This counts what the library actually does, so COUNT and UNTIL are honoured and a rule that expands
+ * (every day of the year) or filters (one minute a year) is measured, never estimated. The count stops
+ * a walk inside one library call, which is where a narrow filter spends its time.
+ */
+function meter(c: ExpandContext, expansion: ICAL.RecurExpansion): void {
+  const iterators: unknown = (expansion as unknown as { ruleIterators?: unknown }).ruleIterators;
+  if (!Array.isArray(iterators)) throw new Unreadable();
+  for (const it of iterators as Array<Record<string, unknown>>) {
+    const freq = (it.rule as { freq?: unknown } | undefined)?.freq;
+    const step = typeof freq === "string" ? FREQ_STEP[freq] : undefined;
+    if (step == null) throw new Unreadable();
+    const byDay = (it.by_data as { BYDAY?: unknown } | undefined)?.BYDAY;
+    const weekdays = Array.isArray(byDay) ? Math.max(1, byDay.length) : 1;
+    meterMethod(c, it, step, () => 1);
+    meterMethod(c, it, "is_day_in_byday", () => weekdays);
+    meterMethod(c, it, "expand_year_days", (self) =>
+      Array.isArray(self.days) ? Math.max(1, self.days.length) : 1,
+    );
+  }
+}
 
 function inWindow(c: ExpandContext, ms: number): boolean {
   return ms >= c.winStart && ms <= c.winEnd;
 }
 
-function produce(c: ExpandContext, raw: AppleEventInstanceRaw): void {
-  if (c.rows >= c.limits.maxRows) throw new Unreadable();
-  c.rows++;
-  c.out.records.push({ object: "calendar_event", externalId: raw.source_object_id, raw });
-  c.out.soids.push(raw.source_object_id);
-  c.out.track.push(raw.source_object_id);
-  c.decided.add(raw.source_object_id);
+/** The row bound is reached: an occurrence starting at `startMs` gets no row this read. */
+function leaveOut(c: ExpandContext, startMs: number): void {
+  c.full = true;
+  if (Number.isFinite(startMs) && startMs >= c.winStart) c.leftOut = Math.min(c.leftOut, startMs);
+}
+
+/**
+ * Write one occurrence's row. Past the row bound an occurrence the href already holds is still
+ * rewritten (that stores nothing new and keeps its row true to the body); any other is left out.
+ */
+function produce(c: ExpandContext, raw: AppleEventInstanceRaw, startMs: number): void {
+  const id = raw.source_object_id;
+  if (c.rows < c.limits.maxRows) c.rows++;
+  else if (!c.held.has(id)) {
+    leaveOut(c, startMs);
+    return;
+  }
+  c.out.records.push({ object: "calendar_event", externalId: id, raw });
+  c.out.soids.push(id);
+  c.out.track.push(id);
+  c.decided.add(id);
 }
 
 /** A tracked id whose row this read could not rebuild: it stays tracked, its row untouched. */
@@ -436,7 +539,7 @@ function enters(c: ExpandContext, ...ms: number[]): void {
 /** An invitation to occurrences of somebody else's series: each override is one concrete event. */
 function expandDetached(c: ExpandContext, uid: string, overrides: ICAL.Component[]): void {
   // Stored whatever its date, like a one-off: its set of ids is fixed by the body, not by the clock.
-  // The row bound (in produce) holds here as on every path.
+  const items: Array<{ soid: string; ev: ICAL.Event; recId: ICAL.Time; start: ICAL.Time; ms: number }> = [];
   for (const ov of overrides) {
     const ev = new ICAL.Event(ov);
     const recId = safe(() => ev.recurrenceId);
@@ -445,7 +548,22 @@ function expandDetached(c: ExpandContext, uid: string, overrides: ICAL.Component
     const soid = `${uid}::${recId.toICALString()}`;
     try {
       const start = ev.startDate;
-      if (!Number.isFinite(timeToMs(start))) throw new Error("no start");
+      const ms = timeToMs(start);
+      if (!Number.isFinite(ms)) throw new Error("no start");
+      items.push({ soid, ev, recId, start, ms });
+    } catch {
+      keep(c, soid);
+    }
+  }
+  // Under the row bound the nearest come first: from the back of the window forward, then the ones
+  // before it, latest first.
+  items.sort((a, b) => {
+    const aAhead = a.ms >= c.winStart;
+    if (aAhead !== b.ms >= c.winStart) return aAhead ? -1 : 1;
+    return aAhead ? a.ms - b.ms : b.ms - a.ms;
+  });
+  for (const { soid, ev, recId, start, ms } of items) {
+    try {
       produce(
         c,
         buildInstanceRaw(soid, uid, ev, {
@@ -458,9 +576,9 @@ function expandDetached(c: ExpandContext, uid: string, overrides: ICAL.Component
           selfEmail: c.selfEmail,
           ics: c.body,
         }),
+        ms,
       );
-    } catch (err) {
-      if (err instanceof Unreadable) throw err;
+    } catch {
       keep(c, soid);
     }
   }
@@ -469,9 +587,11 @@ function expandDetached(c: ExpandContext, uid: string, overrides: ICAL.Component
 function expandSingle(c: ExpandContext, uid: string, masterEv: ICAL.Event): void {
   // Its one date decides everything about it: if it cannot be read, the resource is unreadable.
   let start: ICAL.Time;
+  let ms: number;
   try {
     start = masterEv.startDate;
-    if (!Number.isFinite(timeToMs(start))) throw new Error("no start");
+    ms = timeToMs(start);
+    if (!Number.isFinite(ms)) throw new Error("no start");
   } catch {
     throw new Unreadable();
   }
@@ -487,6 +607,7 @@ function expandSingle(c: ExpandContext, uid: string, masterEv: ICAL.Event): void
       selfEmail: c.selfEmail,
       ics: c.body,
     }),
+    ms,
   );
 }
 
@@ -529,9 +650,14 @@ function expandSeries(
   const hasRangeExceptions =
     (masterEv as unknown as { rangeExceptions: unknown[] }).rangeExceptions.length > 0;
 
-  // Walk far enough to meet an override that moves a LATER occurrence into the window, and every id
-  // this href tracks (an occurrence ahead of the window stays accurate; one that is not real goes).
+  // Walk to the end of the window, and on as far as an override that moves a LATER occurrence into
+  // the window and every id this href tracks: a tracked id stays only when the walk meets it as a real
+  // occurrence, however far ahead it is dated. Only a count bound reached after the window is done
+  // stops that check early, and then the ids past where it stopped are kept, since they could not be
+  // checked.
   let walkUntil = c.winEnd;
+  /** No override's slot stands for an instant before this. */
+  let exceptionsFrom = Infinity;
   const exceptionSpans: Array<{ slotMs: number; startMs: number }> = [];
   for (const ex of Object.values(exceptions)) {
     let slotMs = NaN;
@@ -543,53 +669,60 @@ function expandSeries(
       // its occurrence is handled (or kept) where the walk meets its slot
     }
     exceptionSpans.push({ slotMs, startMs });
-    if (inWindow(c, startMs) && Number.isFinite(slotMs)) {
-      walkUntil = Math.max(walkUntil, Math.min(slotMs, c.winEnd + WALK_AHEAD_LIMIT_MS));
-    }
+    exceptionsFrom = Number.isFinite(slotMs) ? Math.min(exceptionsFrom, slotMs - DAY_MS) : -Infinity;
+    if (inWindow(c, startMs) && Number.isFinite(slotMs)) walkUntil = Math.max(walkUntil, slotMs);
   }
   const prefix = `${uid}::`;
+  const heldHere: Array<{ id: string; boundMs: number }> = [];
+  let heldUntil = -Infinity;
+  /** No id this href tracks stands for an instant before this. */
+  let heldFrom = Infinity;
   for (const id of c.held) {
     if (!id.startsWith(prefix)) continue;
     const bound = heldSlotBoundMs(id.slice(prefix.length));
     if (bound == null) continue; // not an occurrence id: it is gone unless produced
-    if (bound > c.winEnd + WALK_AHEAD_LIMIT_MS) keep(c, id);
-    else walkUntil = Math.max(walkUntil, bound);
+    heldHere.push({ id, boundMs: bound });
+    heldUntil = Math.max(heldUntil, bound);
+    heldFrom = Math.min(heldFrom, bound - 2 * DAY_MS);
   }
-
-  // The candidates the walk may try, counted before it starts (see ExpansionLimits.maxCandidates).
-  const dtstartMs = timeToMs(dtstart);
-  for (const prop of masterComp.getAllProperties("rrule")) {
-    const rule = safe(() => prop.getFirstValue());
-    if (!(rule instanceof ICAL.Recur)) continue;
-    const unitSec = FREQ_SECONDS[rule.freq] ?? 1;
-    const interval = Number.isFinite(rule.interval) && rule.interval >= 1 ? rule.interval : 1;
-    const untilMs = rule.until instanceof ICAL.Time ? timeToMs(rule.until) : NaN;
-    const endMs = Number.isFinite(untilMs) ? Math.min(walkUntil, untilMs) : walkUntil;
-    if (endMs > dtstartMs) c.candidates += (endMs - dtstartMs) / 1000 / (unitSec * interval);
-  }
-  if (c.candidates > c.limits.maxCandidates) throw new Unreadable();
+  walkUntil = Math.max(walkUntil, heldUntil);
+  // Before this, a slot is behind the window, tracked by no id and moved by no override: there is
+  // nothing to do with it but count it. (A range override can move any later slot, so it allows none.)
+  const quietUntil = hasRangeExceptions ? -Infinity : Math.min(c.winStart, heldFrom, exceptionsFrom);
 
   // NO argument to iterator(): in ical.js an argument REPLACES DTSTART (see the header).
   let iterator: ICAL.RecurExpansion;
   try {
     iterator = masterEv.iterator();
+    meter(c, iterator);
   } catch {
     throw new Unreadable();
   }
   const utc = ICAL.Timezone.utcTimezone;
   let ended = false;
+  /** A count bound ended the walk once the window was done; the slot it last reached. */
+  let stopped = false;
+  let lastSlotMs = -Infinity;
   for (;;) {
-    if (c.steps >= c.limits.maxSteps) throw new Unreadable();
     let next: ICAL.Time | ICAL.Period | null;
     try {
+      if (c.steps >= c.limits.maxSteps) throw new BoundReached();
       next = iterator.next() as ICAL.Time | ICAL.Period | null;
       c.steps++;
     } catch (err) {
       // 500 excluded dates in a row: the library throws but keeps its place. Count the dates it
-      // skipped against the bound and read on; anything else means the dates cannot be known.
-      if (!isTooManyExclusions(err)) throw new Unreadable();
-      c.steps += 500;
-      continue;
+      // skipped against the bound and read on.
+      if (isTooManyExclusions(err)) {
+        c.steps += 500;
+        continue;
+      }
+      // A bound reached once every row the read gets is decided (the walk is past the window, or the
+      // row bound is reached) stops only the check of the tracked ids further on.
+      if (err instanceof BoundReached && (c.full || lastSlotMs > c.winEnd)) {
+        stopped = true;
+        break;
+      }
+      throw new Unreadable(); // a bound inside the window, or a library error: the dates cannot be known
     }
     if (!next) {
       ended = true; // the series has ended (COUNT / UNTIL) — no occurrence enters after this
@@ -597,7 +730,6 @@ function expandSeries(
     }
     // An RDATE given as a PERIOD comes back as one: its start is the slot, its end the occurrence's.
     const slot = next instanceof ICAL.Period ? next.start : next;
-    const periodEnd = next instanceof ICAL.Period ? safe(() => (next as ICAL.Period).getEnd()) : null;
     let slotMs: number;
     try {
       slotMs = timeToMs(slot);
@@ -605,10 +737,14 @@ function expandSeries(
       throw new Unreadable();
     }
     if (!Number.isFinite(slotMs)) throw new Unreadable();
-    if (slotMs > walkUntil) {
+    // Past the row bound, only the tracked ids are still walked to.
+    if (slotMs > (c.full ? heldUntil : walkUntil)) {
       enters(c, slotMs); // occurrences are ascending by slot: this is the first one not walked
       break;
     }
+    lastSlotMs = slotMs;
+    if (slotMs < quietUntil) continue;
+    const periodEnd = next instanceof ICAL.Period ? safe(() => (next as ICAL.Period).getEnd()) : null;
     // An id is the slot's own recurrence-id, never where the walk began or how many steps it took.
     const soid = `${prefix}${slot.toICALString()}`;
     const tracked = c.held.has(soid);
@@ -663,9 +799,9 @@ function expandSeries(
             selfEmail: c.selfEmail,
             ics: c.body,
           }),
+          startMs,
         );
-      } catch (err) {
-        if (err instanceof Unreadable) throw err;
+      } catch {
         keep(c, soid);
       }
     } else if (behind) {
@@ -675,6 +811,11 @@ function expandSeries(
     } else {
       enters(c, slotMs, startMs); // ahead of the window, no row yet: it gets one when it enters
     }
+  }
+  if (stopped) {
+    // The ids past the last slot reached could not be checked: they stay as they are.
+    for (const h of heldHere) if (h.boundMs > lastSlotMs) keep(c, h.id);
+    enters(c, lastSlotMs + 1); // the next occurrence is no earlier than this
   }
   // An override whose slot lies past the walk but whose start is ahead of the window enters there.
   if (!ended) for (const s of exceptionSpans) if (s.slotMs > walkUntil) enters(c, s.startMs);
@@ -742,10 +883,22 @@ export function expandCalendarObject(
     candidates: 0,
     steps: 0,
     rows: 0,
-    out: { readable: true, records: [], soids: [], track: [], gone: [], nextEntryMs: null },
+    out: {
+      readable: true,
+      records: [],
+      soids: [],
+      track: [],
+      gone: [],
+      nextEntryMs: null,
+      shortened: false,
+    },
     decided: new Set(),
     nextEntry: Infinity,
+    full: false,
+    leftOut: Infinity,
+    cacheResetAt: 0,
   };
+  emptyIcalDateCaches();
   try {
     for (const [uid, g] of groups) {
       if (g.master == null) {
@@ -761,7 +914,9 @@ export function expandCalendarObject(
     return unreadable(); // a bound reached, or a library error while working out the dates
   }
   for (const id of held) if (!c.decided.has(id)) c.out.gone.push(id);
-  c.out.nextEntryMs = Number.isFinite(c.nextEntry) ? c.nextEntry : null;
+  const nextEntry = Math.min(c.nextEntry, c.leftOut);
+  c.out.nextEntryMs = Number.isFinite(nextEntry) ? nextEntry : null;
+  c.out.shortened = c.full;
   return c.out;
 }
 
@@ -881,7 +1036,9 @@ function makeBreather(sliceMs = 25): () => Promise<void> {
 
 type Remembered =
   | { kind: "state"; soids: string[]; rereadAt: number | null; retryAt: number | null }
-  | { kind: "retry"; notBefore: number };
+  | { kind: "retry"; notBefore: number }
+  /** The change report said the href is gone. */
+  | { kind: "removed" };
 
 /** A change report that wrote nothing: from `from`, the collection moved to this token and ctag. */
 interface RememberedCollection {
@@ -971,7 +1128,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
     const prior = parseCursor(ctx.cursor);
     const remembered = this.recall(ctx.connectionId, ctx.cursor, Object.keys(prior.collections).length === 0);
-    const decided = new Map<string, Remembered | null>(); // this run's outcome per href (null: removed)
+    const decided = new Map<string, Remembered>(); // this run's outcome per href
     const decidedCols = new Map<string, RememberedCollection>();
     const nextCursor: CalCursor = { collections: {} };
 
@@ -1025,6 +1182,10 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           else rereadAt[href] = r.rereadAt;
           if (r.retryAt == null) delete retryAt[href];
           else retryAt[href] = r.retryAt;
+        } else if (r.kind === "removed") {
+          delete hrefSoids[href];
+          delete rereadAt[href];
+          delete retryAt[href];
         } else if (href in hrefSoids) {
           retryAt[href] = Math.max(retryAt[href] ?? 0, r.notBefore);
         }
@@ -1068,8 +1229,17 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         }
         hrefSoids[href] = x.track;
         delete retryAt[href];
+        // Due when its first occurrence without a row is FORWARD + SLACK days away. An event the row
+        // bound shortened has such an occurrence inside the window already: it is due a week later, so
+        // its rows move forward with the window. (For any other event that date is more than a week
+        // away, since its first occurrence without a row lies past the window end.)
         const due =
-          x.nextEntryMs == null ? null : x.nextEntryMs - (FORWARD_DAYS + REREAD_SLACK_DAYS) * DAY_MS;
+          x.nextEntryMs == null
+            ? null
+            : Math.max(
+                x.nextEntryMs - (FORWARD_DAYS + REREAD_SLACK_DAYS) * DAY_MS,
+                now + REREAD_BATCH_DAYS * DAY_MS,
+              );
         if (due == null) delete rereadAt[href];
         else rereadAt[href] = due;
         decided.set(
@@ -1118,7 +1288,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           delete hrefSoids[href];
           delete rereadAt[href];
           delete retryAt[href];
-          decided.set(memKey(col.url, href), null);
+          decided.set(memKey(col.url, href), { kind: "removed" });
         }
 
         // Changed objects → expand + diff against the ids that href tracks.
@@ -1198,21 +1368,19 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       if (i === ordered.length - 1) ordered[i].cursor = cursorStr;
       yield ordered[i];
     }
-    // A zero-record run leaves the cursor untouched (idempotent re-sync next poll), mirroring gmail.
+    // A run that yields nothing leaves the stored cursor as it was; what it decided lives in this
+    // process's memory (see the note above the connector).
   }
 
   private remember(
     connectionId: string,
     before: ConnectionMemory,
-    decided: Map<string, Remembered | null>,
+    decided: Map<string, Remembered>,
     decidedCols: Map<string, RememberedCollection>,
     emitted: string | null,
   ): void {
     const hrefs = new Map(before.hrefs);
-    for (const [key, r] of decided) {
-      if (r == null) hrefs.delete(key);
-      else hrefs.set(key, r);
-    }
+    for (const [key, r] of decided) hrefs.set(key, r);
     // An entry is always relative to the token in the cursor this run was given, so a newer one
     // replaces an older one; a report that wrote leaves the older entry as it was (true still).
     const cols = new Map(before.cols);

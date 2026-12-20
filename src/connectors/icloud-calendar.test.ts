@@ -93,7 +93,15 @@ describe("expandCalendarObject", () => {
   });
 
   it("a malformed body is unreadable: no rows and nothing concluded (defensive, never throws)", () => {
-    const none = { readable: false, records: [], soids: [], track: [], gone: [], nextEntryMs: null };
+    const none = {
+      readable: false,
+      records: [],
+      soids: [],
+      track: [],
+      gone: [],
+      nextEntryMs: null,
+      shortened: false,
+    };
     expect(expandCalendarObject("not an ical", winStart, winEnd)).toEqual(none);
     expect(expandCalendarObject("", winStart, winEnd)).toEqual(none);
     // Even with rows held, an unreadable body marks none of them gone.
@@ -232,6 +240,11 @@ describe("IcloudCalendarConnector.normalize / strongKeys / execute", () => {
 
 type Row = CalendarEventRow & { uid: string };
 const rowOf = (r: RawRecord) => r.raw as Row;
+/** The instant an occurrence id names, read as UTC, e.g. "X::20270104T150000Z" → "2027-01-04T15:00:00Z". */
+const rowStart = (soid: string): string => {
+  const m = /::(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/.exec(soid) as RegExpExecArray;
+  return `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
+};
 const startsOf = (recs: RawRecord[]) => recs.map((r) => rowOf(r).starts_at);
 
 // "Today" for every fixed-date case: the day the plan's proof was run. The window is the connector's
@@ -403,6 +416,25 @@ describe("expandCalendarObject — changes, exclusions, endings and daylight sav
     expect(rowOf(records[69]).starts_at).toBe("2028-01-19T14:00:00.000Z"); // the series runs on
   });
 
+  it("an occurrence moved into the window from behind its start appears", () => {
+    const body = nyWeekly(
+      [],
+      [
+        [
+          "RECURRENCE-ID;TZID=America/New_York:20260603T090000",
+          "SUMMARY:Standup (put off)",
+          "DTSTART;TZID=America/New_York:20261230T150000",
+          "DTEND;TZID=America/New_York:20261230T160000",
+        ],
+      ],
+    );
+    const { records } = expandCalendarObject(body, WIN_START, WIN_END);
+    const late = records.filter((r) => r.externalId === "WED-NY::20260603T090000");
+    expect(late.length).toBe(1);
+    expect(rowOf(late[0]).starts_at).toBe("2026-12-30T20:00:00.000Z");
+    expect(rowOf(late[0]).summary).toBe("Standup (put off)");
+  });
+
   it("an occurrence moved into the window from beyond its end appears", () => {
     const body = nyWeekly(
       [],
@@ -544,24 +576,87 @@ describe("expandCalendarObject — the work is bounded by counts, the same on ev
     ).toBe(true);
   });
 
-  it("more rows than the bound: unreadable, never a partial series", () => {
+  it("more rows than the bound: the nearest are stored, from the back of the window forward", () => {
     const body = seriesIcs("WK", ["DTSTART:20200101T170000Z", "RRULE:FREQ=WEEKLY"]); // 70 rows here
-    expect(expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxRows: 69 } })).toMatchObject({
-      readable: false,
-      records: [],
-    });
-    expect(
-      expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxRows: 70 } }).records.length,
-    ).toBe(70);
+    const all = expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxRows: 70 } });
+    expect(all.records.length).toBe(70);
+    expect(all.shortened).toBe(false);
+    expect(all.nextEntryMs as number).toBeGreaterThan(WIN_END.getTime());
+    const ids = all.records.map((r) => r.externalId);
+
+    const cut = expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxRows: 69 } });
+    expect(cut.readable).toBe(true);
+    expect(cut.shortened).toBe(true);
+    expect(cut.records.map((r) => r.externalId)).toEqual(ids.slice(0, 69));
+    // The first one left out is when the next row is due.
+    expect(cut.nextEntryMs).toBe(Date.parse(rowOf(all.records[69]).starts_at as string));
   });
 
-  it("the row bound holds for an invitation that carries overrides only (no series)", () => {
+  it("past the row bound a held id is still checked: a real one is rewritten, a wrong one goes", () => {
+    const body = seriesIcs("WK", ["DTSTART:20200101T170000Z", "RRULE:FREQ=WEEKLY"]);
+    const ids = expandCalendarObject(body, WIN_START, WIN_END).records.map((r) => r.externalId);
+    const last = ids[69]; // real, past where a bound of 68 stops (the 69th is left out)
+    const wrongNear = last.replace("T170000Z", "T180000Z");
+    const realFar = "WK::20300605T170000Z"; // a Wednesday, ahead of the window
+    const wrongFar = "WK::20300604T170000Z"; // a Tuesday: never an occurrence
+    const out = expandCalendarObject(body, WIN_START, WIN_END, null, {
+      held: [last, wrongNear, realFar, wrongFar],
+      limits: { maxRows: 68 },
+    });
+    expect(out.readable).toBe(true);
+    expect(out.shortened).toBe(true);
+    expect(out.soids).not.toContain(ids[68]); // left out: the first row past the bound it does not hold
+    expect(out.records.length).toBe(70); // 68 nearest + the two real ones it already holds
+    expect(out.soids).toContain(last);
+    expect(out.soids).toContain(realFar);
+    expect(out.gone.sort()).toEqual([wrongFar, wrongNear].sort());
+  });
+
+  it("a dense valid event is read, never refused for being dense: its nearest rows, all real", () => {
+    for (const [uid, lines, step] of [
+      ["EVERY2H", ["DTSTART:20100101T000000Z", "DURATION:PT5M", "RRULE:FREQ=HOURLY;INTERVAL=2"], 2],
+      [
+        "WATER",
+        [
+          "DTSTART:20260601T080000Z",
+          "DURATION:PT5M",
+          "RRULE:FREQ=DAILY;BYHOUR=8,9,10,11,12,13,14,15,16,17,18,19,20,21,22",
+        ],
+        1,
+      ],
+    ] as const) {
+      const out = expandCalendarObject(seriesIcs(uid, [...lines]), WIN_START, WIN_END);
+      expect(out.readable).toBe(true);
+      expect(out.shortened).toBe(true);
+      expect(out.records.length).toBe(5_000);
+      const starts = out.records.map((r) => Date.parse(rowOf(r).starts_at as string));
+      expect(starts[0]).toBeGreaterThanOrEqual(WIN_START.getTime());
+      expect(starts[0]).toBeLessThan(WIN_START.getTime() + 2 * 3600e3);
+      for (let i = 1; i < starts.length; i++) expect(starts[i]).toBeGreaterThan(starts[i - 1]);
+      for (const ms of starts) {
+        const d = new Date(ms);
+        expect(d.getUTCMinutes()).toBe(0);
+        if (uid === "EVERY2H") expect(d.getUTCHours() % 2).toBe(0);
+        else expect(d.getUTCHours()).toBeGreaterThanOrEqual(8);
+      }
+      // The first occurrence left out is the one right after the last row.
+      const lastMs = starts[starts.length - 1];
+      expect(out.nextEntryMs as number).toBeGreaterThan(lastMs);
+      expect(out.nextEntryMs as number).toBeLessThanOrEqual(
+        lastMs + (uid === "EVERY2H" ? step : 10) * 3600e3,
+      );
+    }
+  }, 30_000);
+
+  it("an invitation that carries overrides only keeps its nearest rows under the bound", () => {
     const pad = (n: number) => String(n).padStart(2, "0");
-    const detached = (n: number) => {
+    const stamp = (d: Date) =>
+      `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}0000Z`;
+    const detached = (n: number, past: string[] = []) => {
       const lines = ["BEGIN:VCALENDAR", "VERSION:2.0"];
-      for (let i = 0; i < n; i++) {
-        const d = new Date(Date.UTC(2027, 0, 1) + i * 3600e3);
-        const t = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}0000Z`;
+      const times = [...past];
+      for (let i = 0; i < n; i++) times.push(stamp(new Date(Date.UTC(2027, 0, 1) + i * 3600e3)));
+      for (const t of times.reverse()) {
         lines.push(
           "BEGIN:VEVENT",
           "UID:THEIRS",
@@ -574,44 +669,140 @@ describe("expandCalendarObject — the work is bounded by counts, the same on ev
       lines.push("END:VCALENDAR");
       return ics(lines);
     };
-    expect(
-      expandCalendarObject(detached(30), WIN_START, WIN_END, null, { limits: { maxRows: 29 } }).readable,
-    ).toBe(false);
-    expect(
-      expandCalendarObject(detached(30), WIN_START, WIN_END, null, { limits: { maxRows: 30 } }).records
-        .length,
-    ).toBe(30);
-    // At the default bound: 5,001 overrides in one body are refused, not stored.
+    const first = (n: number) =>
+      Array.from({ length: n }, (_, i) => `THEIRS::${stamp(new Date(Date.UTC(2027, 0, 1) + i * 3600e3))}`);
+    // One from 2020 (behind the window) and 30 ahead: at a bound of 30 the 30 ahead win.
+    const withPast = expandCalendarObject(detached(30, ["20200101T090000Z"]), WIN_START, WIN_END, null, {
+      limits: { maxRows: 30 },
+    });
+    expect(withPast.readable).toBe(true);
+    expect(withPast.shortened).toBe(true);
+    expect(withPast.soids).toEqual(first(30));
+    expect(withPast.nextEntryMs).toBeNull(); // what it left out is behind the window: nothing is due
+    // Behind the window the latest go first: with room for one, 2026-06-01 wins over 2020.
+    const twoPast = expandCalendarObject(
+      detached(30, ["20200101T090000Z", "20260601T090000Z"]),
+      WIN_START,
+      WIN_END,
+      null,
+      { limits: { maxRows: 31 } },
+    );
+    expect(twoPast.soids).toEqual([...first(30), "THEIRS::20260601T090000Z"]);
+    // At 29 the nearest 29 are stored, and the 30th is when the next row is due.
+    const cut = expandCalendarObject(detached(30), WIN_START, WIN_END, null, { limits: { maxRows: 29 } });
+    expect(cut.soids).toEqual(first(29));
+    expect(cut.nextEntryMs).toBe(Date.UTC(2027, 0, 1) + 29 * 3600e3);
+    // A row it already holds past the bound is rewritten, never dropped.
+    const held = expandCalendarObject(detached(30), WIN_START, WIN_END, null, {
+      held: [first(30)[29]],
+      limits: { maxRows: 29 },
+    });
+    expect(held.soids).toEqual(first(30));
+    expect(held.gone).toEqual([]);
+    // At the default bound: 5,001 overrides in one body give the nearest 5,000.
     const big = expandCalendarObject(detached(5_001), WIN_START, WIN_END);
-    expect(big.readable).toBe(false);
-    expect(big.records).toEqual([]);
+    expect(big.readable).toBe(true);
+    expect(big.records.length).toBe(5_000);
+    expect(big.soids).toEqual(first(5_000));
   });
 
-  it("a fine rule with a narrow filter, begun long ago, is refused by the candidate count before any walk", () => {
+  it("a fine rule with a narrow filter, begun long ago, is stopped by the count of dates it tries", () => {
     // Every minute, but only on 29 February, since 1900: 67 million candidates inside a handful of
-    // steps. Walked, it takes about half a minute; counted, it is refused at once.
+    // steps. The count stops it inside the library's own call.
     const body = seriesIcs("LEAP-MIN", [
       "DTSTART:19000101T000000Z",
       "RRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=29",
     ]);
     expect(expandCalendarObject(body, WIN_START, WIN_END)).toMatchObject({ readable: false, records: [] });
-    // Begun in March 2025 it needs about 1.55 million: still more than the default allows.
+    // Begun in March 2025 its next date is in February 2028: about 1.5 million tries, still too many.
     const recent = seriesIcs("LEAP-25", [
       "DTSTART:20250301T000000Z",
       "RRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=29",
     ]);
     expect(expandCalendarObject(recent, WIN_START, WIN_END).readable).toBe(false);
-    // The same rule that ended a month after it began is counted only to its end.
-    const ended = seriesIcs("LEAP-END", [
+    // A fine rule that ended a month after it began, in 1900, is counted only to its end.
+    const ended = seriesIcs("NINE-END", [
       "DTSTART:19000101T000000Z",
-      "RRULE:FREQ=MINUTELY;BYMONTH=2;BYMONTHDAY=29;UNTIL=19000201T000000Z",
+      "RRULE:FREQ=MINUTELY;BYHOUR=9;UNTIL=19000201T000000Z",
     ]);
     expect(expandCalendarObject(ended, WIN_START, WIN_END)).toMatchObject({
       readable: true,
       records: [],
       nextEntryMs: null,
     });
+  }, 30_000);
+
+  it("COUNT is honoured: a fine rule that ends after a few occurrences is read", () => {
+    const minutes = seriesIcs("MIN-30", ["DTSTART:20270110T090000Z", "RRULE:FREQ=MINUTELY;COUNT=30"]);
+    const m = expandCalendarObject(minutes, WIN_START, WIN_END);
+    expect(m).toMatchObject({ readable: true, nextEntryMs: null, shortened: false });
+    expect(m.records.length).toBe(30);
+    const seconds = seriesIcs("SEC-10", ["DTSTART:20270110T090000Z", "RRULE:FREQ=SECONDLY;COUNT=10"]);
+    expect(expandCalendarObject(seconds, WIN_START, WIN_END).records.length).toBe(10);
+    // Long over: read, nothing to store, never due again.
+    const old = seriesIcs("SEC-OLD", ["DTSTART:19900101T090000Z", "RRULE:FREQ=SECONDLY;COUNT=10"]);
+    expect(expandCalendarObject(old, WIN_START, WIN_END)).toMatchObject({
+      readable: true,
+      records: [],
+      nextEntryMs: null,
+    });
   });
+
+  it("a rule that expands each period counts every date it tries, not one per period", () => {
+    // The last weekday of every month since 2000: about 155,000 tries (each month's days, each
+    // checked against five weekdays), though only 16 rows.
+    const body = seriesIcs("LAST-WD", [
+      "DTSTART:20000131T090000Z",
+      "RRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+    ]);
+    const out = expandCalendarObject(body, WIN_START, WIN_END);
+    expect(out.readable).toBe(true);
+    expect(out.records.length).toBe(16);
+    const at = (maxCandidates: number) =>
+      expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxCandidates } }).readable;
+    expect(at(150_000)).toBe(false);
+    expect(at(160_000)).toBe(true);
+    // Every day of the year since 2000: about 20,500 (each year's days, then one step each).
+    const daily = seriesIcs("EVERY-DAY", [
+      "DTSTART:20000101T090000Z",
+      "RRULE:FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU",
+    ]);
+    const dailyAt = (maxCandidates: number) =>
+      expandCalendarObject(daily, WIN_START, WIN_END, null, { limits: { maxCandidates } }).readable;
+    expect(dailyAt(20_000)).toBe(false);
+    expect(dailyAt(21_000)).toBe(true);
+    // The same shapes from the year 100 are stopped by the counts (they need far more).
+    for (const rule of [
+      "FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1",
+      "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=-1",
+    ]) {
+      const ancient = seriesIcs("Y100", ["DTSTART:01001231T000000Z", `RRULE:${rule}`]);
+      expect(expandCalendarObject(ancient, WIN_START, WIN_END).readable).toBe(false);
+    }
+  }, 30_000);
+
+  it("a library build whose walk cannot be counted is not walked: the series is unreadable", async () => {
+    const ICAL = (await import("ical.js")).default as unknown as {
+      RecurIterator: { prototype: Record<string, unknown> };
+    };
+    const proto = ICAL.RecurIterator.prototype;
+    const saved = proto.is_day_in_byday;
+    delete proto.is_day_in_byday;
+    try {
+      const body = seriesIcs("WK", ["DTSTART:20200101T170000Z", "RRULE:FREQ=WEEKLY"]);
+      expect(expandCalendarObject(body, WIN_START, WIN_END).readable).toBe(false);
+    } finally {
+      proto.is_day_in_byday = saved;
+    }
+  });
+
+  it("the library's date memo is emptied as the walk goes, so it cannot grow with the walk", async () => {
+    const ICAL = (await import("ical.js")).default as unknown as { Time: Record<string, object> };
+    const body = seriesIcs("CENTURY", ["DTSTART:19261219T090000Z", "RRULE:FREQ=DAILY"]); // ~37,000 days
+    expect(expandCalendarObject(body, WIN_START, WIN_END).records.length).toBe(490);
+    expect(Object.keys(ICAL.Time._dowCache).length).toBeLessThan(20_000);
+    expect(Object.keys(ICAL.Time._wnCache).length).toBeLessThan(20_000);
+  }, 30_000);
 
   it("a series that begins before the year 100 is unreadable, never walked (ical.js cannot walk it)", () => {
     // Walked, this one never returns.
@@ -634,12 +825,13 @@ describe("expandCalendarObject — the work is bounded by counts, the same on ev
     const out = expandCalendarObject(body, WIN_START, WIN_END);
     expect(out.readable).toBe(true);
     expect(out.records.length).toBeGreaterThan(3_000);
-    // About 245,000 candidates: the count decides, at any bound below it.
+    // About 92,000 tries (ical.js tries only the listed hours, then checks the weekday): the count
+    // decides, at any bound below it.
     expect(
-      expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxCandidates: 240_000 } }).readable,
+      expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxCandidates: 92_000 } }).readable,
     ).toBe(false);
     expect(
-      expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxCandidates: 250_000 } }).readable,
+      expandCalendarObject(body, WIN_START, WIN_END, null, { limits: { maxCandidates: 93_000 } }).readable,
     ).toBe(true);
   });
 
@@ -727,6 +919,51 @@ describe("expandCalendarObject — small damage stays small", () => {
   });
 });
 
+describe("expandCalendarObject — a tracked id stays only when it is shown to be real", () => {
+  const FAR = "THEIRS::20300603T150000Z"; // a Monday, 3.5 years ahead
+  const series = (rule: string, extra: string[] = []) =>
+    seriesIcs("THEIRS", ["DTSTART:20270104T150000Z", "DTEND:20270104T160000Z", rule, ...extra]);
+
+  it("a far-ahead id goes once the series shows it is not real (ended, excluded, moved)", () => {
+    for (const body of [
+      series("RRULE:FREQ=WEEKLY;UNTIL=20270301T000000Z"), // ended long before it
+      series("RRULE:FREQ=WEEKLY", ["EXDATE:20300603T150000Z"]), // running, that date excluded
+      seriesIcs("THEIRS", ["DTSTART:20270104T090000Z", "RRULE:FREQ=WEEKLY;UNTIL=20310101T000000Z"]), // moved
+    ]) {
+      const out = expandCalendarObject(body, WIN_START, WIN_END, null, { held: [FAR] });
+      expect(out.readable).toBe(true);
+      expect(out.gone).toEqual([FAR]);
+      expect(out.track).not.toContain(FAR);
+    }
+  });
+
+  it("a far-ahead id the series does have is rewritten and kept", () => {
+    const out = expandCalendarObject(series("RRULE:FREQ=WEEKLY"), WIN_START, WIN_END, null, { held: [FAR] });
+    expect(out.gone).toEqual([]);
+    expect(out.soids).toContain(FAR);
+  });
+
+  it("an id further than the count bounds let the walk check is kept as it is, and the read stands", () => {
+    const farther = "THEIRS::99990104T150000Z";
+    const out = expandCalendarObject(series("RRULE:FREQ=WEEKLY"), WIN_START, WIN_END, null, {
+      held: [FAR, farther],
+      limits: { maxSteps: 1_000 }, // reaches 2030, not 9999
+    });
+    expect(out.readable).toBe(true);
+    expect(out.soids).toContain(FAR);
+    expect(out.track).toContain(farther);
+    expect(out.gone).toEqual([]);
+    expect(out.records.length).toBeGreaterThan(50);
+    // A bound reached INSIDE the window still means the dates cannot be known.
+    expect(
+      expandCalendarObject(series("RRULE:FREQ=WEEKLY"), WIN_START, WIN_END, null, {
+        held: [farther],
+        limits: { maxSteps: 20 },
+      }).readable,
+    ).toBe(false);
+  });
+});
+
 // ── The sync: repair on upgrade, a rolling horizon, and what a poll costs ──────────────────────────
 
 describe("IcloudCalendarConnector.sync — repeating events over time (fake transport, fixed clock)", () => {
@@ -756,7 +993,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
   class Runner {
     cursor: string | undefined;
     readonly rows = new Map<string, { live: boolean; raw: Row | null }>();
-    constructor(private readonly conn: IcloudCalendarConnector) {}
+    constructor(public conn: IcloudCalendarConnector) {}
     async poll(opts: { failsLater?: boolean } = {}): Promise<RawRecord[]> {
       const recs = await drain(this.conn.sync(ctx(this.cursor)));
       if (opts.failsLater) return recs; // another record failed the run: nothing it yielded was saved
@@ -862,6 +1099,204 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     const r2 = await drain(conn.sync(ctx(lastCursor(r1))));
     expect(r2).toEqual([]);
     expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag"]);
+  });
+
+  it("a dense event gets its nearest rows on a new install, and they move forward a week at a time", async () => {
+    const EVERY2H = obj(
+      "every2h",
+      seriesIcs("EVERY2H", ["DTSTART:20100101T000000Z", "DURATION:PT5M", "RRULE:FREQ=HOURLY;INTERVAL=2"]),
+    );
+    const { factory, transport } = makeFakeCalFactory(
+      [CAL_COLLECTION],
+      [{ [URL]: { changed: [EVERY2H], nextToken: "t1", ctag: "a" } }, ...quiet(3)],
+    );
+    const c = clock(TODAY);
+    const run = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
+    const r1 = await run.poll();
+    expect(ups(r1).length).toBe(5_000);
+    const reach1 = Math.max(...run.live("EVERY2H").map((r) => Date.parse(r.starts_at as string)));
+    expect(colOf(run.cursor).rereadAt[EVERY2H.href]).toBe(TODAY + 7 * DAY);
+    transport.takeCalls();
+
+    c.set(TODAY + 3600e3); // an hour later: nothing is due
+    expect(await run.poll()).toEqual([]);
+    expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag"]);
+
+    c.set(TODAY + 7 * DAY); // a week later: read again, a week of new rows, nothing deleted
+    const r3 = await run.poll();
+    expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
+    expect(dels(r3)).toEqual([]);
+    expect(ups(r3).length).toBe(7 * 12);
+    const reach3 = Math.max(...run.live("EVERY2H").map((r) => Date.parse(r.starts_at as string)));
+    expect(reach3 - reach1).toBe(7 * DAY);
+    expect(colOf(run.cursor).rereadAt[EVERY2H.href]).toBe(TODAY + 14 * DAY);
+
+    c.set(TODAY + 7 * DAY + 3600e3);
+    expect(await run.poll()).toEqual([]);
+  }, 30_000);
+
+  it("the upgrade repairs a dense event: every wrong row goes, even past the row bound, and the nearest right rows land", async () => {
+    const OLD_RUN = TODAY - 30 * DAY + (3 * 60 + 17) * 60e3;
+    const dense = [
+      obj(
+        "every2h",
+        seriesIcs("EVERY2H", ["DTSTART:20100101T000000Z", "DURATION:PT5M", "RRULE:FREQ=HOURLY;INTERVAL=2"]),
+      ),
+      obj(
+        "water",
+        seriesIcs("WATER", [
+          "DTSTART:20260601T080000Z",
+          "DURATION:PT5M",
+          "RRULE:FREQ=DAILY;BYHOUR=8,9,10,11,12,13,14,15,16,17,18,19,20,21,22",
+        ]),
+      ),
+    ];
+    const { factory } = makeFakeCalFactory(
+      [CAL_COLLECTION],
+      [{ [URL]: { present: dense, nextToken: "tok-old", ctag: "ctag-old" } }],
+    );
+    const run = new Runner(new IcloudCalendarConnector(factory, { now: () => TODAY }));
+    const legacy: Record<string, string[]> = {};
+    for (const o of dense) {
+      const rows = legacyRows(o.body, OLD_RUN, 10_000);
+      legacy[o.href] = rows.map((r) => r.soid);
+      for (const r of rows)
+        run.rows.set(r.soid, { live: true, raw: { uid: r.uid, starts_at: r.startsAt } as Row });
+    }
+    // Sanity: the old build got every one of them wrong, and some lie past where the bound stops.
+    for (const ids of Object.values(legacy)) expect(ids.some((s) => /T\d{2}00\d{2}Z?$/.test(s))).toBe(false);
+    run.cursor = JSON.stringify({
+      collections: { [URL]: { syncToken: "tok-old", ctag: "ctag-old", hrefSoids: legacy } },
+    });
+    const r1 = await run.poll();
+    const deleted = new Set(dels(r1));
+    for (const ids of Object.values(legacy)) for (const s of ids) expect(deleted.has(s)).toBe(true);
+    for (const uid of ["EVERY2H", "WATER"]) {
+      const live = run.live(uid);
+      expect(live.length).toBe(5_000);
+      for (const r of live) expect(new Date(r.starts_at as string).getUTCMinutes()).toBe(0);
+    }
+    const reach = (uid: string) => Math.max(...run.live(uid).map((r) => Date.parse(r.starts_at as string)));
+    for (const [uid, ids] of Object.entries({
+      EVERY2H: legacy[dense[0].href],
+      WATER: legacy[dense[1].href],
+    })) {
+      const lastOld = Math.max(...ids.map((s) => Date.parse(rowStart(s))));
+      expect(lastOld).toBeGreaterThan(reach(uid)); // wrong rows past the stop point were checked too
+    }
+  }, 30_000);
+
+  it("a wrong row dated far ahead goes as soon as the series shows it is not real", async () => {
+    const href = `${URL}theirs.ics`;
+    const invite = ics([
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "BEGIN:VEVENT",
+      "UID:THEIRS",
+      "RECURRENCE-ID:20300603T150000Z",
+      "SUMMARY:Planning offsite",
+      "DTSTART:20300603T150000Z",
+      "DTEND:20300603T160000Z",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ]);
+    const ended = seriesIcs("THEIRS", [
+      "DTSTART:20270104T150000Z",
+      "DTEND:20270104T160000Z",
+      "RRULE:FREQ=WEEKLY;UNTIL=20270301T000000Z",
+    ]);
+    const { factory } = makeFakeCalFactory(
+      [CAL_COLLECTION],
+      [
+        { [URL]: { changed: [{ href, etag: "e1", body: invite }], nextToken: "t1", ctag: "a" } },
+        { [URL]: { changed: [{ href, etag: "e2", body: ended }], nextToken: "t2", ctag: "b" } },
+      ],
+    );
+    const c = clock(TODAY);
+    const run = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
+    await run.poll();
+    expect(run.rows.get("THEIRS::20300603T150000Z")?.live).toBe(true);
+    c.set(TODAY + 3600e3);
+    const r2 = await run.poll();
+    expect(dels(r2)).toContain("THEIRS::20300603T150000Z");
+    expect(run.rows.get("THEIRS::20300603T150000Z")?.live).toBe(false);
+    expect(run.live("THEIRS").length).toBe(8); // 4 Jan to 22 Feb 2027
+  });
+
+  it("an unreadable event with no rows, deleted on the server, stops being asked for, even after a restart", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const BROKEN = obj("broken", "not a calendar\r\n");
+    const { factory, transport } = makeFakeCalFactory(
+      [CAL_COLLECTION],
+      [
+        { [URL]: { changed: [ONE, BROKEN], nextToken: "t1", ctag: "a" } },
+        { [URL]: { deletions: [BROKEN.href], nextToken: "t2", ctag: "b" } },
+        ...quiet(2, "b", "t2"),
+        // After a restart the server reports the removal again from the token the store has.
+        { [URL]: { deletions: [BROKEN.href], nextToken: "t2", ctag: "b" } },
+        ...quiet(3, "b", "t2"),
+      ],
+    );
+    const c = clock(TODAY);
+    const run = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
+    await run.poll(); // a one-off lands, so this cursor (which tracks BROKEN with no rows) is saved
+    expect(colOf(run.cursor).hrefSoids[BROKEN.href]).toEqual([]);
+    c.set(TODAY + 3600e3);
+    expect(await run.poll()).toEqual([]); // the removal writes nothing: the cursor is not saved
+    transport.takeCalls();
+    warn.mockClear();
+    const askedFor = () =>
+      transport.takeCalls().some((call) => call.op === "multiget" && call.hrefs?.includes(BROKEN.href));
+    for (const at of [8 * DAY, 9 * DAY]) {
+      c.set(TODAY + at);
+      await run.poll();
+      expect(askedFor()).toBe(false);
+    }
+    // A restart: the memory is gone, the stored cursor still lists it.
+    run.conn = new IcloudCalendarConnector(factory, { now: c.now });
+    for (const at of [9 * DAY + 3600e3, 17 * DAY, 18 * DAY, 26 * DAY]) {
+      c.set(TODAY + at);
+      await run.poll();
+      expect(askedFor()).toBe(false);
+    }
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("the memory of a report counts only from the token it was read with: an older stored cursor reads again", async () => {
+    // A store handed back to an older cursor (restored from a backup while the process runs) must
+    // read what changed since THAT cursor, not jump to the token a later report reached.
+    const v1 = obj(
+      "review",
+      seriesIcs("REVIEW-1", ["DTSTART:20200101T170000Z", "RRULE:FREQ=WEEKLY"], { summary: "Review" }),
+    );
+    const v2 = obj(
+      "review",
+      seriesIcs("REVIEW-1", ["DTSTART:20200101T170000Z", "RRULE:FREQ=WEEKLY"], { summary: "Review v2" }),
+      "e2",
+    );
+    const BROKEN = obj("broken", "not a calendar\r\n");
+    const { factory, transport } = makeFakeCalFactory(
+      [CAL_COLLECTION],
+      [
+        { [URL]: { changed: [v1], nextToken: "t0", ctag: "c0" } },
+        { [URL]: { changed: [v2], nextToken: "t1", ctag: "c1" } },
+        { [URL]: { changed: [BROKEN], nextToken: "t2", ctag: "c2" } },
+        { [URL]: { changed: [v2, BROKEN], nextToken: "t2", ctag: "c2" } },
+      ],
+    );
+    const c = clock(TODAY);
+    const conn = new IcloudCalendarConnector(factory, { now: c.now });
+    const k0 = lastCursor(await drain(conn.sync(ctx(undefined))));
+    c.set(TODAY + 3600e3);
+    const k1 = lastCursor(await drain(conn.sync(ctx(k0))));
+    c.set(TODAY + 2 * 3600e3);
+    expect(await drain(conn.sync(ctx(k1)))).toEqual([]); // a report that wrote nothing: remembered
+    transport.takeCalls();
+    c.set(TODAY + 3 * 3600e3);
+    const r = await drain(conn.sync(ctx(k0)));
+    const calls = transport.takeCalls();
+    expect(calls.find((call) => call.op === "syncCollection")?.token).toBe("t0");
+    expect(ups(r).some((x) => rowOf(x).summary === "Review v2")).toBe(true);
   });
 
   it("an unchanged series keeps rows for the whole forward window, and a poll costs one probe between re-reads", async () => {
