@@ -57,6 +57,18 @@ iCloud shows what the setup could be: one address and one app password, and mail
 - A second sync of an unchanged account writes nothing.
 - Removed events and removed contacts are marked removed.
 
+#### After the reviews of the gateway build
+
+Two rounds of review changed this section. The first build skipped an entry for good when its body did not come back. The fix round then kept such an entry pending for good, and with it the whole connection. Two failures of one kind, in opposite directions, mean that the requirement was missing. Here it is.
+
+- **An event that any calendar of the account still serves is not removed.** One event can be in two calendars of one account (same UID). The row keeps its id while any copy exists. When the copy that is shown goes, the row takes the other copy's values as a change to the same row.
+- **One entry that cannot be read never holds back the rest.** An entry can fail in ways that do not heal: the server refuses that one entry every time, or its body is not valid calendar or contact data. Such an entry is tried again on the next poll and then on a slow schedule, and it is given up after a stated bound. Meanwhile, and after, the connection is healthy for everything else: it is not shown as syncing, its first load ends, and its changes are recorded. A body that came back and cannot be read is the same case whether or not that entry failed before.
+- **What could not be read is said, not hidden.** Where the person and an agent already look at a connection's health, they can see that some entries could not be read, and how many. A gap that nobody can see is the thing this product must not have. Use the surface that exists; if none fits, report what is missing and do not invent one.
+- **A broken run is still a failed run.** When a server drops a large share of the bodies in one run, that is the server failing, not a few bad entries. The run fails loudly and is tried again, as before. Say where the line is and why.
+- **An entry that arrives late is recorded as new.** If an entry is read after the first load ended, the record of changes says it appeared. That reports a little too much. It never hides a change.
+- **The position is stored together with the list of entries still owed**, so nothing is skipped and nothing is read twice. A missing entry (`404`) is a removal only in the answer to the request that the list of changes started; in a re-read it means "not back yet".
+- **Connecting adds what it names and leaves the rest as it is.** "Add contacts" does not start a calendar that the person paused. A new password for a connection in an error state makes it work again; it does not undo a pause or an unanswered same-account question.
+
 ### The password stays safe
 
 - The app password goes to named Google hosts and nowhere else, also when a server answers with a redirect. The iCloud code has a guard for Apple's hosts (`makeGuardedFetch` in `src/connectors/dav-core.ts`), but it is a rule on the end of the host name. The same rule for `google.com` would allow hosts that serve other people's content. Google needs exact host names: the trial saw `www.google.com` for calendar and `www.googleapis.com` for contacts. The property to prove: every request goes to a listed host, each hop of a redirect is checked, and any other host is refused and gets no password.
