@@ -14,8 +14,8 @@ An agent cannot be relied on to hold a copy and compare. And an agent is not alw
 
 ## Decision
 
-1. **Postern records changes.** When a sync, a live update or a removal makes a domain record different, Postern keeps an entry. The entry says which record, what kind of change (appeared, changed, removed, came back) and when Postern saw it. For a changed record it names the fields that changed, with the value before and the value after.
-2. **A change is a difference in what an agent can read.** That means the fields of the read contract (the REGISTRY). A difference only in `raw`, or only in the time of the sighting, is not a change. The row itself is still written in full, as before.
+1. **Postern records changes.** When a sync, a live update or a removal makes a domain record different, Postern keeps an entry. The entry says which record, what kind of change (appeared, changed, removed, came back, or now served under another id) and when Postern saw it. For a changed record it names the fields that changed, with the value before and the value after.
+2. **A change is a difference in the fields of the read contract** (the REGISTRY). Four things never make an entry by themselves: a difference only in `raw`, the time of the sighting, a field that only dates the observation, and a marker that Postern's own engine writes. The row itself is still written in full, as before.
 3. **This is observation, not derivation.** An entry says what Postern saw the source do, in the source's own values. ADR 0004 made the same call for removals: a tombstone is state that the provider signalled, not derived data. The rule "never write derived data into the store" stands. It now reads: Postern stores what it observed, and nothing that it concluded.
 4. **The record is bounded.** It has a limit in age and a limit in size. It is not an archive, and it is not a history feature. An agent whose position is older than the record is told so, and reads current state again.
 5. **The record belongs to the data it describes.** It has the same user scope and the same sector permission. Erase and disconnect remove it. It holds fields of the read contract only, never `raw`.
@@ -43,5 +43,8 @@ An agent cannot be relied on to hold a copy and compare. And an agent is not alw
 
 - The store now holds a short history of personal data: the old values of changed fields, for the retention period. It stays on the person's own machine. It follows the same permission as the data, and erase removes it. The retention period is stated where the person and the agent can read it.
 - The write path does more work, because it must compare before it writes. The plan asks for the cost, measured.
+- The record is not part of `export`. It is a short buffer about data that the export already holds, and the export says that it is left out.
+- A restore from a backup ends every position that was handed out before it. The agent is told that its position is too old, and reads current state again.
+- For finance, an entry is published when the dedup has decided which row is served, not when a provider's row is written. A join of two providers' rows is one entry that links the old id to the new one.
 - Texts that say "seven primitives" or "no `source_events`" become false and are corrected with this change: the working notes, the schema header, the README and the setup guide.
 - This record is the base for what comes next. Each of these is decided separately: entries about a connection (a source went quiet, a source came back), saved requests from an agent, and delivery to an agent that is not connected.

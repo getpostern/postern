@@ -25,17 +25,17 @@ All of this is in the code on `main`.
 
 ### Postern records real changes
 
-- Postern records each real change once. There are four kinds: a record appeared, a record changed, a record was removed at the source, a removed record came back.
-- A change is a difference in what an agent can read: the fields of the read contract, the named structured fields included (attendees, attributes). A difference only in `raw`, or only in the time of the sighting, is not a change. The row itself is still written as it is today, so the cache stays faithful.
+- Postern records each real change once. There are five kinds: a record appeared, a record changed, a record was removed at the source, a removed record came back, and a record is now served under another id (the finance join, below).
+- A change is a difference in the fields of the read contract, the named structured fields included (attendees, attributes). Four things never make an entry by themselves: a difference only in `raw`; the time of the sighting; a field that only dates the observation (Plaid's `balance_at` is the sync clock, and it moves on every sync); and a marker that Postern's own engine writes (`dedup_status`). Which fields only date an observation is declared in the REGISTRY, per field. Such a field still shows in an entry when something real changed with it. The row itself is still written as it is today, so the cache stays faithful.
 - A sync that finds nothing different records nothing. This holds for a normal poll, a full re-sync, a restart of Postern, and the first sync after an upgrade to the build that has this change.
 - Every path that writes or removes a domain row records its changes, or is named in the pull request with the reason it does not. A test fails when a path writes rows and records nothing. A new sector needs its REGISTRY entry and nothing more.
 - The change and its record are saved together. A crash cannot leave a changed row with no record, or a record with no changed row.
 - For a changed record, the entry names each field that changed, with the value before and the value after. A value that is too large to copy is named and not copied. Say where that line is.
 - Each entry carries the time Postern saw the change.
 - Loading history is not news. Three cases write many rows that are old at the source: the first sync of a new source, a wider sync window, and a repair that reads a source again. An agent must not get these as thousands of new things. (That a source was connected is an entry about a connection. That belongs to the next plan. Today the agent sees it in `describe_context`.)
-- A row that enters or leaves Postern's own window is not a change at the source. A weekly meeting whose next date comes inside the calendar window is not a new meeting. A mail that gets older than the mail window was not deleted. For each connector that has a window, say how the two cases are told apart. If one cannot be told apart, stop and report it. Do not guess.
-- When the finance dedup joins two providers' rows into one served row, the agent is not told that a new transaction happened. One real change at the bank gives one entry. An agent that holds the id of a row that is no longer served can learn which row replaced it.
-- Disconnecting a source, or erasing data, does not record one removal per row. The entries about that data go with it: nothing about erased data stays in the record of changes. Say what `export` does with the record.
+- A row that enters or leaves Postern's own window is not a change at the source. A weekly meeting whose next date comes inside the calendar window is not a new meeting. A mail that gets older than the mail window was not deleted. A repair that gives old records new ids is the same case: a mail folder whose ids were reset is not a folder of new mail. For each connector that has a window or such a repair, say how the cases are told apart. If one cannot be told apart, stop and report it. Do not guess.
+- When the finance dedup joins two providers' rows into one served row, the agent is not told that a new transaction happened. One real change at the bank gives one entry. Finance entries are published only when the dedup has decided what is served, so the second provider's copy of a transaction is never reported as new in the time between the sync and the dedup. A join gives one entry, and it links the id that was served to the id that is served now.
+- Disconnecting a source, or erasing data, does not record one removal per row. The entries about that data go with it: nothing about erased data stays in the record of changes, also when the erase stops half way and is run again. The record is not part of `export`, and the export says so.
 - The record has bounds. It does not keep changes for ever, and its size cannot grow without limit when a source changes a row every second.
 
 ### An agent can ask
@@ -43,7 +43,9 @@ All of this is in the code on `main`.
 - An agent can ask "what changed since this position". It gets the changes in a fixed order, and a position to continue from. The agent keeps the position. Postern does not need to remember where each agent is.
 - An agent that follows positions gets every recorded change once: none skipped and none twice. This holds while syncs are writing, across a restart of Postern, in a new session, and after its key was rotated.
 - An agent with no position can start from "now". It can also start from a time in the past that the record still covers.
-- Removals are in the answer.
+- While a write is still open, the read may hold back the newest entries so that none is skipped. When it does, it says so in a way that an agent cannot take for "ask again at once".
+- After the store is restored from a backup, a position from before the restore is answered as too old, and no change id is ever used twice.
+- Removals are in the answer. For mail, a removal means that the mail is no longer in the folders Postern syncs. An archived mail and a deleted mail look the same. The description says so.
 - Each change has an id that never changes and is never used again. A later delivery of the same change, in any form, can then be recognised as the same change.
 - The agent can narrow the question at least by sector and by kind of change. Richer filters belong to the plan for saved requests.
 - The bounds of the record are stated where an agent can read them. When an agent's position is older than what the record still holds, the answer says so in plain words, so that the agent reads the current state again. It never gets a short answer that looks complete.
@@ -59,10 +61,14 @@ All of this is in the code on `main`.
 
 ## Order of work
 
-Two pull requests, in this order. Each is reviewed and merged by itself.
+Four pull requests. Each is reviewed and merged by itself. The first goes alone. The other three can then be built at the same time, because nothing reads the record until the last one is merged, and no release is cut before all four are in.
 
-1. The record: Postern records real changes, on every write path, with the bounds and the erase rules. Tests read the record directly.
-2. The read: the core function, the MCP tool, the REST mirror and the texts.
+1. The record: the store, the compare rules, the bounds, first loads and history, erase and disconnect, restore. Finance changes are held back, not published. Tests read the record directly.
+2. Finance: entries are published when the dedup has decided, with the join.
+3. Windows and repairs: each connector says which of its rows are not news.
+4. The read: the core function, the MCP tool, the REST mirror and the texts.
+
+The builder's design is in `know-what-changed.design.md`. It is the builder's own note, and it may change during the build. Where it differs from this plan, this plan decides.
 
 ## Limits that bind
 
@@ -100,3 +106,6 @@ Two pull requests, in this order. Each is reviewed and merged by itself.
 - Values compared as text give false differences: key order in a structured field, `1.0` against `1`, two forms of the same instant. A false difference is a false alarm for the person.
 - Reads and unreads of mail are real changes, and there are many. Do not drop them here. Filtering is the agent's job now and the job of saved requests later.
 - An erase or a disconnect that leaves entries behind keeps personal data that the person asked to remove.
+- Any switch that tells Postern "do not record this" is a way to lose real changes. If the switch is a setting on a database connection, and connections are shared from a pool, a setting that outlives its transaction silences every later write on that connection. Prove that this cannot happen.
+- More than one Postern process can start against one database: the server, and one process for each agent that connects over stdio. Anything that changes the database at start must do nothing when nothing is different, and must be safe when two processes start together.
+- The first load of a source can take more than one sync run. A rule that looks only at "never synced before" stops too early.
