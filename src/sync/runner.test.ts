@@ -20,6 +20,15 @@ import { AUTH_REFUSED_MESSAGE } from "../connectors/gmail.js";
 const query = vi.fn();
 vi.mock("../db.js", () => ({ pool: { query: (...a: unknown[]) => query(...a) } }));
 
+// ── mock the record of changes' first-load bookkeeping ───────────────────────
+// DB-free like the pool: these tests script every pool.query, and the first-load fact has its own
+// Postgres-backed tests (src/changes/first-load.db.test.ts). The stub keeps its statements out of the
+// scripted SQL stream.
+vi.mock("../changes/first-load.js", () => ({
+  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: new Date(0) }),
+  finishFullRead: async () => {},
+}));
+
 // ── mock the vault open() ─────────────────────────────────────────────────────
 const open = vi.fn();
 vi.mock("../secrets/index.js", () => ({ open: (...a: unknown[]) => open(...a) }));

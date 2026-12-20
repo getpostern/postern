@@ -13,6 +13,7 @@ import { pool } from "../db.js";
 import { resolveAccessToken } from "../oauth/refresh.js";
 import { classifySyncError, type SyncErrorClass } from "./retryability.js";
 import { getConnector } from "./registry.js";
+import { finishFullRead, startFullRead } from "../changes/first-load.js";
 
 /**
  * Cross-provider finance dedup (#34b) — the final, awaited step of a finance sync/ingest, OFF the
@@ -652,6 +653,10 @@ async function attemptSync(
     }
     provider = row.provider as string;
     ctxOut.provider = provider; // so a later attempt's throw can still be reported by provider
+    // The record of changes (ADR 0042): this run is a full read of the source, and it starts HERE,
+    // before anything is read. Taken per attempt, so an erase that lands during a run (or between two
+    // attempts) keeps this run from ending the first load (src/changes/first-load.ts).
+    const read = await startFullRead(pool, connectionId);
     const userId = row.user_id as string;
     const sector = row.sector as string;
     const credentialId = row.credential_id as string;
@@ -728,7 +733,13 @@ async function attemptSync(
     // 7. Cross-provider finance dedup — final awaited step (best-effort, off the hot path).
     await reconcileFinanceBestEffort(sector, userId);
 
-    // 8. Done.
+    // 8. The record of changes: a successful run is a finished full read, so it ends the first load (a
+    //    no-op once it is over, or when an erase overtook this run). Last, after the dedup, so whatever
+    //    this run staged for finance was written while the first load was still open. A push connector
+    //    says it itself (ingestRecords, its own stream), never through an empty pull.
+    if (connector.policy.mode !== "push") await finishFullRead(pool, read);
+
+    // 9. Done.
     return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor };
   }
 }
@@ -840,6 +851,9 @@ export async function ingestRecords(
     provider = row.provider as string;
     const userId = row.user_id as string;
     const sector = row.sector as string;
+    // The record of changes: the first push is the first load (src/changes/first-load.ts). Taken before
+    // a record is written, so an erase that lands during this push keeps it from ending the first load.
+    const read = await startFullRead(pool, connectionId);
 
     const connector = getConnector(provider);
     if (!connector) {
@@ -877,6 +891,11 @@ export async function ingestRecords(
 
     // Cross-provider finance dedup — final awaited step (best-effort, off the hot path).
     await reconcileFinanceBestEffort(sector, userId);
+
+    // The record of changes: the first push that wrote a live record ends the first load. A push carries
+    // no list, so one that wrote nothing ends nothing. From then on, an appearance dated before this push
+    // started is the rest of the same export (one export can arrive as several pushes), not news.
+    if (upserted > 0) await finishFullRead(pool, read, { historyBefore: read.startedAt });
 
     return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor };
   } catch (err) {

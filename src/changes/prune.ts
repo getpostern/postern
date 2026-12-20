@@ -11,7 +11,11 @@
 // process is pruning, so this one skips).
 //
 // Also swept: staged finance rows past the age bound or whose connection is gone (the stage has no
-// foreign key, see migration 0018), and erase markers whose connection has synced since.
+// foreign key, see migration 0018).
+//
+// POSITIONS ARE NUMBERS. A position is (txid xid8, seq bigint), and every order and compare here is on
+// those types. The keep-position is read back as text for the driver, so its ORDER BY names the TABLE's
+// columns (`l.txid`): a bare `txid` would bind to the text output alias, and "100" sorts before "95".
 
 import type { PoolClient } from "pg";
 import { pool } from "../db.js";
@@ -60,9 +64,9 @@ async function pruneLocked(client: PoolClient, now: Date): Promise<PruneResult> 
       // Age: delete everything before the first entry that is still young enough.
       deleted += await deleteBefore(client, userId, sector, async () => {
         const r = await client.query<{ txid: string; seq: string }>(
-          `select txid::text as txid, seq::text as seq from change_log
-            where user_id = $1 and sector = $2 and seen_at >= $3
-            order by txid, seq limit 1`,
+          `select l.txid::text as txid, l.seq::text as seq from change_log l
+            where l.user_id = $1 and l.sector = $2 and l.seen_at >= $3
+            order by l.txid, l.seq limit 1`,
           [userId, sector, cutoff],
         );
         return r.rows[0] ?? null; // null: nothing is young enough, every entry may go
@@ -70,9 +74,9 @@ async function pruneLocked(client: PoolClient, now: Date): Promise<PruneResult> 
       // Size: keep the newest maxEntriesPerSector; delete everything before the oldest kept one.
       deleted += await deleteBefore(client, userId, sector, async () => {
         const r = await client.query<{ txid: string; seq: string }>(
-          `select txid::text as txid, seq::text as seq from change_log
-            where user_id = $1 and sector = $2
-            order by txid desc, seq desc offset $3 - 1 limit 1`,
+          `select l.txid::text as txid, l.seq::text as seq from change_log l
+            where l.user_id = $1 and l.sector = $2
+            order by l.txid desc, l.seq desc offset $3 - 1 limit 1`,
           [userId, sector, CHANGE_BOUNDS.maxEntriesPerSector],
         );
         return r.rows[0] ?? { txid: "0", seq: "0" }; // fewer than the cap: nothing to delete
@@ -92,10 +96,6 @@ async function pruneLocked(client: PoolClient, now: Date): Promise<PruneResult> 
     staged += r.rowCount ?? 0;
     if ((r.rowCount ?? 0) < CHANGE_BOUNDS.pruneBatchRows) break;
   }
-  await client.query(
-    `delete from change_log_quiet q using connectors c
-      where c.id = q.connection_id and c.last_synced_at > q.erased_at`,
-  );
   return { ran: true, deleted, staged };
 }
 
@@ -117,14 +117,14 @@ async function deleteBefore(
     try {
       const r = await client.query<{ n: number; txid: string | null; seq: string | null; seen_at: Date | null }>(
         `with doomed as (
-           select ctid from change_log
-            where user_id = $1 and sector = $2
-              and ($3::xid8 is null or (txid, seq) < ($3::xid8, $4::bigint))
-              and txid < pg_snapshot_xmin(pg_current_snapshot())
-            order by txid, seq
+           select l.ctid from change_log l
+            where l.user_id = $1 and l.sector = $2
+              and ($3::xid8 is null or (l.txid, l.seq) < ($3::xid8, $4::bigint))
+              and l.txid < pg_snapshot_xmin(pg_current_snapshot())
+            order by l.txid, l.seq
             limit $5),
          gone as (delete from change_log where ctid in (select ctid from doomed) returning txid, seq, seen_at),
-         newest as (select txid, seq from gone order by txid desc, seq desc limit 1)
+         newest as (select g.txid, g.seq from gone g order by g.txid desc, g.seq desc limit 1)
          select (select count(*)::int from gone) as n,
                 (select txid::text from newest) as txid,
                 (select seq::text from newest) as seq,

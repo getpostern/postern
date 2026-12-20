@@ -6,10 +6,10 @@
 // finance rows record nothing either).
 //
 // The order the callers follow, and why:
-//   1. `markErased` BEFORE the rows go: the next sync of an erased connection reloads what the source
-//      still has, and that reload is history, not news. The connection stays quiet until it completes a
-//      sync that started after the erase (the generated trigger compares last_synced_at with erased_at).
-//   2. The quiet per-table deletes, then the quiet finance reconcile.
+//   1. Each delete runs in its own quiet transaction, and an erase also resets the first load of every
+//      connection in scope IN THAT SAME transaction (`resetFirstLoad`, src/changes/first-load.ts): the
+//      next reload is history, not news, until a full read that started after the delete has finished.
+//   2. The quiet finance reconcile.
 //   3. `forgetChanges` AFTER the rows go, so an entry written by a sync racing the erase is caught too.
 //      Every statement is idempotent: an erase that stops half way and runs again ends in the same state.
 //
@@ -29,22 +29,6 @@ export type ForgetScope =
   | { kind: "all" };
 
 const UNION_LIKE = `${UNION_SOID_PREFIX}%`;
-
-/** Mark every connection in scope as erased now (quiet until each completes a sync that started later). */
-export async function markErased(q: Queryable, userId: string, scope: ForgetScope): Promise<void> {
-  const where =
-    scope.kind === "connection"
-      ? { sql: "id = $2 and user_id = $1", values: [userId, scope.connectionId] }
-      : scope.kind === "sector"
-        ? { sql: "sector = $2 and user_id = $1", values: [userId, scope.sector] }
-        : { sql: "user_id = $1", values: [userId] };
-  await q.query(
-    `insert into change_log_quiet (connection_id, erased_at)
-     select id, now() from connectors where ${where.sql}
-     on conflict (connection_id) do update set erased_at = excluded.erased_at`,
-    where.values,
-  );
-}
 
 /** Delete every entry and staged change about the data in scope. Idempotent. */
 export async function forgetChanges(q: Queryable, userId: string, scope: ForgetScope): Promise<void> {

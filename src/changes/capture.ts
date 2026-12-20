@@ -24,10 +24,11 @@
 //      transaction that has ended, so it can never silence a later one.
 //   2. A hard DELETE records nothing (erase, disconnect, cascades: the entries go with the data).
 //   3. A write that changes no compared column records nothing (the row is still written in full).
-//   4. First load: while the connection has never completed a sync (`connectors.last_synced_at is null`),
-//      or has not completed one since an erase (`change_log_quiet`), it records nothing.
+//   4. First load: until the connection's first load is over (`change_log_load.loaded`, a fact that
+//      src/changes/first-load.ts holds and an erase resets — never `last_synced_at`), it records nothing.
 //   5. History: an APPEARANCE dated (historyTime) more than CHANGE_BOUNDS.historyGraceDays before the
-//      connection was created records nothing.
+//      connection was created records nothing; for a push source, nor does one dated before its first
+//      push (`change_log_load.history_before`).
 //
 // FINANCE IS STAGED. For `serveDeduped` tables the agent must hear about the SERVED view, which only the
 // dedup decides, after the rows are written. Their triggers write `change_log_stage` instead, and no
@@ -171,18 +172,23 @@ function logBody(key: string, s: SectorSchema): string {
   if (cols.dates.length > 0) {
     lines.push("    IF d <> '{}'::jsonb THEN", ...cols.dates.map((f) => "  " + diffLine(f, "scalar")), "    END IF;");
   }
-  lines.push(
-    "  END IF;",
-    "  SELECT k.last_synced_at, k.created_at, q.erased_at INTO c",
-    "    FROM connectors k LEFT JOIN change_log_quiet q ON q.connection_id = k.id",
-    "   WHERE k.id = NEW.connection_id;",
-    "  IF c.last_synced_at IS NULL OR c.last_synced_at <= c.erased_at THEN",
-    "    RETURN NULL;",
-    "  END IF;",
-  );
+  // The first-load fact (src/changes/first-load.ts). No row: not loaded. Only an object with a history
+  // date needs the connection itself (its creation time); every other one reads the one small row.
+  lines.push("  END IF;");
   if (cols.historyTime) {
     lines.push(
-      `  IF kind = 'appeared' AND NEW.${qi(cols.historyTime)} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' THEN`,
+      "  SELECT k.created_at, l.loaded, l.history_before INTO c",
+      "    FROM connectors k LEFT JOIN change_log_load l ON l.connection_id = k.id",
+      "   WHERE k.id = NEW.connection_id;",
+    );
+  } else {
+    lines.push("  SELECT l.loaded INTO c FROM change_log_load l WHERE l.connection_id = NEW.connection_id;");
+  }
+  lines.push("  IF c.loaded IS NOT TRUE THEN", "    RETURN NULL;", "  END IF;");
+  if (cols.historyTime) {
+    const t = `NEW.${qi(cols.historyTime)}`;
+    lines.push(
+      `  IF kind = 'appeared' AND (${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' OR ${t} < c.history_before) THEN`,
       "    RETURN NULL;",
       "  END IF;",
     );
