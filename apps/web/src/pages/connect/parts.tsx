@@ -2,12 +2,17 @@
 // steps, and the "creates {sectors}" footer. Marks come from the frozen vault (never redrawn); the
 // sector chips in the footer are `<SectorChip>` specimens with the design's lowercase italic label.
 
+import { useRef } from "react";
+import type { ReactNode } from "react";
+import { Link } from "react-router-dom";
 import type { Sector } from "../../marks";
 import { ProviderTile, SectorChip } from "../../marks";
-import { Copyable } from "../../kit";
-import { guideUrl, type ProviderDef } from "./catalog";
+import { Copyable, FieldError } from "../../kit";
+import { guideUrl, type ConnectField, type ProviderDef } from "./catalog";
 import type { RedirectUri } from "./connectApi";
 import styles from "./connect.module.css";
+
+const cx = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
 
 /** The bordered tile box: the ported ProviderTile centred in a hairline square (the card + masthead). */
 export function ProviderTileBox({
@@ -105,5 +110,114 @@ export function CreatesFooter({ sectors, line }: { sectors: Sector[]; line: stri
       ))}
       <span className={styles.createsLine}>{line}</span>
     </div>
+  );
+}
+
+// ── Shared form pieces (the paste, OAuth and Google app-password cards) ──
+
+let fieldSeq = 0;
+
+export function FieldInput({
+  field,
+  value,
+  onChange,
+  errorMessage: err,
+  disabled,
+}: {
+  field: ConnectField;
+  value: string;
+  onChange: (v: string) => void;
+  errorMessage?: string;
+  disabled?: boolean;
+}): JSX.Element {
+  const idRef = useRef<string>();
+  if (!idRef.current) idRef.current = `connect-field-${fieldSeq++}`;
+  const id = idRef.current;
+  return (
+    <div className={styles.field}>
+      <label className={styles.fieldLabel} htmlFor={id}>
+        {field.label}
+      </label>
+      <input
+        id={id}
+        className={cx(styles.input, field.mono && styles.inputMono, err && styles.inputError)}
+        type={field.secret ? "password" : "text"}
+        value={value}
+        placeholder={field.placeholder}
+        disabled={disabled}
+        autoComplete="off"
+        spellCheck={false}
+        aria-invalid={err ? true : undefined}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      {/* An always-visible constraint the placeholder can't carry (#96 §3) — before the error, so a
+          sealed field still shows what right looks like. Not an error: never sealed, never red. */}
+      {field.hint ? <div className={styles.fieldHint}>{field.hint}</div> : null}
+      {err ? <FieldError kind="shape" message={err} /> : null}
+    </div>
+  );
+}
+
+/** The nobody's-failure banner (#55/#14.1d): already-connected, stated plainly with a route to
+ *  manage — no seal, no red. */
+export function AlreadyNotice({
+  message,
+  connectionId,
+}: {
+  message: ReactNode;
+  connectionId?: string;
+}): JSX.Element {
+  return (
+    <FieldError
+      kind="already"
+      message={
+        <>
+          {message}
+          {connectionId ? (
+            <>
+              {" "}
+              <Link className={styles.manageLink} to={`/sources/${connectionId}`}>
+                Manage this connection →
+              </Link>
+            </>
+          ) : null}
+        </>
+      }
+    />
+  );
+}
+
+/** The explicit-intent checkbox a reconnect requires (#55). */
+export function IntentCheckbox({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}): JSX.Element {
+  return (
+    <label className={styles.intentRow}>
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <span>{label}</span>
+    </label>
+  );
+}
+
+/**
+ * The other way to connect the same account, with WHEN to take it (`ProviderDef.otherPath`). A Google
+ * account connects by one app password first and by Google sign-in second (ADR 0043), and each of the
+ * two screens names the other. An in-app route, never an external link.
+ */
+export function OtherPath({ def }: { def: ProviderDef }): JSX.Element | null {
+  if (!def.otherPath) return null;
+  return (
+    <>
+      <p className={styles.secretNote}>{def.otherPath.when}</p>
+      <Link className={styles.manageLink} to={`/connect/${encodeURIComponent(def.otherPath.slug)}`}>
+        {def.otherPath.label}
+      </Link>
+    </>
   );
 }

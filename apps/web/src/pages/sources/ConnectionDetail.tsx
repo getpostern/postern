@@ -19,6 +19,7 @@ import {
   useInvalidateData,
 } from "../../api/hooks";
 import { api } from "../../api/client";
+import { sectorsReadBy } from "../../api/googleAccounts";
 import { freshnessDisplay, type FreshnessDisplay, type Tone } from "../../api/freshness";
 import { ago, hence } from "../../api/format";
 import type { ConnectorDetail, ConnectorStatus, Sector } from "../../api/types";
@@ -174,10 +175,17 @@ export function ConnectionDetail(): JSX.Element {
     ? (banksQ.data ?? []).find((b) => b.providers.some((p) => p.connectionId === c.connectionId))
     : undefined;
 
+  // The sign-in side of the same-account question (ADR 0043 §4). A Google sign-in sector that an app
+  // password also reads starts paused on consent, and the toast that said so is gone in seconds; this
+  // page is where the person answers (Resume, or Disconnect), so it is where the reason stays.
+  const alsoByAppPassword =
+    c.provider === "google" && c.status === "paused" && sectorsReadBy(allQ.data, "gmail", [c.sector]).length > 0;
+
   return (
     <DetailBody
       c={c}
       siblings={siblings}
+      alsoByAppPassword={alsoByAppPassword}
       siblingsResolved={creds.resolved}
       institution={bank?.institution ?? null}
       // AS SERVED, verbatim: `undefined` where no card matched or the gateway predates the field,
@@ -191,6 +199,7 @@ export function ConnectionDetail(): JSX.Element {
 function DetailBody({
   c,
   siblings,
+  alsoByAppPassword,
   siblingsResolved,
   institution,
   orgDomain,
@@ -198,6 +207,8 @@ function DetailBody({
 }: {
   c: ConnectorDetail;
   siblings: ConnectorStatus[];
+  /** A paused Google sign-in sector that a Google app password also reads (ADR 0043 §4). */
+  alsoByAppPassword: boolean;
   siblingsResolved: boolean;
   institution: string | null;
   /** The matched bank card's `orgDomain` as served — the mark's stable key (institutions.ts rule 1). */
@@ -379,6 +390,19 @@ function DetailBody({
           <div className={styles.sharedCredBody}>
             <div className={styles.sharedCredLabel}>Shared credential</div>
             <div className={styles.sharedCredText}>{sharedCredText(c, siblings)}</div>
+          </div>
+        </div>
+      ) : null}
+
+      {alsoByAppPassword ? (
+        <div className={styles.sharedCred}>
+          <div className={styles.sharedCredBody}>
+            <div className={styles.sharedCredLabel}>Also read by an app password</div>
+            <div className={styles.sharedCredText}>
+              This sign-in connection is paused, and a Google app password also reads {sectorLabel} here.
+              If this sign-in is another Google account, resume it. If it is the same account, disconnect
+              one of the two, or an agent gets every item in {sectorLabel} twice.
+            </div>
           </div>
         </div>
       ) : null}

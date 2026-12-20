@@ -476,3 +476,35 @@ describe("the connection masthead wears the bank's own mark, from the stable ide
     expect(tile!.textContent).toBe("C");
   });
 });
+
+// ADR 0043 §4 — the sign-in side of the same-account question. A Google sign-in sector that an app
+// password also reads starts paused; the toast that said so is gone in seconds, and THIS page is where
+// the person answers (Resume, or Disconnect), so the reason stays here.
+describe("a paused Google sign-in sector that an app password also reads says so where it is answered", () => {
+  const appPassword = (sector: string) =>
+    detail({ connectionId: `gm-${sector}`, provider: "gmail", sector, credentialId: "cred-gm" }) as ConnectorStatus;
+
+  // MUTATION: render the callout unconditionally, or never → red in one of the two cells.
+  it("names the app password and both answers, beside a Resume that is there to press", () => {
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
+    renderDetail();
+    expect(screen.getByText("Also read by an app password")).toBeTruthy();
+    expect(screen.getByText(/a Google app password also reads Calendar here/)).toBeTruthy();
+    expect(screen.getByText(/If this sign-in is another Google account, resume it/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
+  });
+
+  it("says nothing once sign-in runs it, or when no app password reads that sector", () => {
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "active", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
+    renderDetail();
+    expect(screen.queryByText("Also read by an app password")).toBeNull();
+    cleanup();
+
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("contacts")];
+    renderDetail();
+    expect(screen.queryByText("Also read by an app password")).toBeNull();
+  });
+});

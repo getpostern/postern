@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { providerBySlug } from "./catalog";
-import { runPaste, validateShape } from "./connectApi";
+import { compactAppPassword, googleOnboardBody, runPaste, validateShape } from "./connectApi";
 
 const def = (slug: string) => providerBySlug(slug)!;
 
@@ -71,6 +71,53 @@ describe("validateShape (the ours-failure kind)", () => {
   it("Gmail — an app password that isn't 16 chars is rejected (spaces ignored)", () => {
     expect(validateShape(def("gmail"), { username: "me@gmail.com", secret: "short" })?.field).toBe("secret");
     expect(validateShape(def("gmail"), { username: "me@gmail.com", secret: "abcd efgh ijkl mnop" })).toBeNull();
+  });
+
+  // The gateway's own rule (src/rest/google-onboard.ts `appPasswordOf`): sixteen LETTERS. Sixteen of
+  // anything else is most likely the normal Google password, which must never be sent.
+  // MUTATION: loosen compactAppPassword to /^\S{16}$/ → red.
+  it("Gmail — sixteen characters that are not all letters are not an app password", () => {
+    for (const secret of ["abcd efgh ijkl mno1", "abcd-efgh-ijkl-mnop", "Correct-Horse-9!x", "abcdefghijklmnopq"]) {
+      const err = validateShape(def("gmail"), { username: "me@gmail.com", secret });
+      expect(err?.field, secret).toBe("secret");
+      expect(err?.message).toMatch(/Never enter your normal Google password here/);
+    }
+  });
+});
+
+describe("the Google app password on the wire", () => {
+  it("compactAppPassword removes every space, tab and newline, and refuses anything but 16 letters", () => {
+    expect(compactAppPassword("abcd efgh ijkl mnop")).toBe("abcdefghijklmnop");
+    expect(compactAppPassword(" abcd\tefgh\nijkl  mnop ")).toBe("abcdefghijklmnop");
+    expect(compactAppPassword("ABCDefghIJKLmnop")).toBe("ABCDefghIJKLmnop");
+    expect(compactAppPassword("abcd efgh ijkl")).toBeNull();
+    expect(compactAppPassword(undefined)).toBeNull();
+  });
+
+  // MUTATION: send the raw `appPassword` in googleOnboardBody → red.
+  it("googleOnboardBody sends the trimmed address and the compact password, and the answer only when given", () => {
+    expect(googleOnboardBody(" someone@example.com ", "abcd efgh ijkl mnop", null)).toEqual({
+      address: "someone@example.com",
+      appPassword: "abcdefghijklmnop",
+    });
+    expect(googleOnboardBody("someone@example.com", "abcd efgh ijkl mnop", "leave-out")).toEqual({
+      address: "someone@example.com",
+      appPassword: "abcdefghijklmnop",
+      otherSignIn: "leave-out",
+    });
+    expect(googleOnboardBody("someone@example.com", "not one", null)).toBeNull();
+  });
+
+  // runPaste's credential + connector pair makes the MAIL connector only, around the checks the
+  // Google onboarding request makes. MUTATION: delete the gmail guard in runPaste → red.
+  it("runPaste refuses Gmail rather than make a mail-only connection around the Google checks", async () => {
+    const add = vi.spyOn(api, "addCredential");
+    const create = vi.spyOn(api, "createConnector");
+    await expect(runPaste(def("gmail"), { username: "me@gmail.com", secret: "abcd efgh ijkl mnop" })).rejects.toThrow(
+      /Google onboarding/,
+    );
+    expect(add).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("Home Assistant — a non-URL instance address is rejected", () => {

@@ -40,11 +40,15 @@ describe("catalog", () => {
     expect(apple.providerKey).toBe("apple");
     expect(appleHealth.providerKey).toBe("apple_health");
 
-    // Google fans out to calendar + contacts ONLY — Gmail is a separate IMAP connection (build-notes
-    // §2.2). The Add-a-source card artboard drew three dots incl. Mail; that is drift, corrected here.
+    // Google SIGN-IN fans out to calendar + contacts ONLY: it never asks for a Gmail scope (ADR 0002).
+    // The Add-a-source card artboard drew three dots incl. Mail; that is drift, corrected here.
     expect(google.sectors).toEqual(["calendar", "contacts"]);
     expect(google.sectors).not.toContain("mail");
-    expect(gmail.sectors).toEqual(["mail"]);
+    // ONE app password reads all three (ADR 0043): mail over IMAP, calendar and contacts over DAV.
+    expect(gmail.sectors).toEqual(["mail", "calendar", "contacts"]);
+    // Each Google path names the other, as an in-app route to that card.
+    expect(gmail.otherPath?.slug).toBe("google");
+    expect(google.otherPath?.slug).toBe("gmail");
   });
 
   it("flags confidential vs public OAuth clients correctly (drives the secret field)", () => {
@@ -166,6 +170,9 @@ describe("the connect cards state the live-caught traps (#121)", () => {
       p.footnote,
       ...p.steps.flatMap((s) => [s.before, s.warn ?? ""]),
       ...p.fields.flatMap((f) => [f.label, f.placeholder, f.hint ?? ""]),
+      p.formLead ?? "",
+      p.otherPath?.when ?? "",
+      p.otherPath?.label ?? "",
     ].join(" ");
   }
 
@@ -209,8 +216,8 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     //
     // MUTATION: plant "Gmail API" in ANY GOOGLE field — cardSub, cta, a placeholder, a warn → red.
     expect(allCardText("google")).not.toMatch(/Gmail API/);
-    // The honest separation line survives on the creates footer.
-    expect(providerBySlug("google")!.createsLine).toMatch(/Gmail is a separate IMAP connection/);
+    // The honest separation line survives on the creates footer: sign-in never reads mail.
+    expect(providerBySlug("google")!.createsLine).toMatch(/Mail connects only by app password/);
   });
 
   it("Microsoft: both exact option names — account types, and the platform under BOTH of Entra's labels", () => {
@@ -230,13 +237,79 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     expect(providerBySlug("microsoft")!.footnote).toMatch(/no secret is stored/);
   });
 
-  it("Gmail: 2SV is a stated PRECONDITION, and the app-passwords path is the direct URL", () => {
-    const steps = stepText("gmail");
-    expect(steps).toMatch(/2-Step Verification/);
-    expect(steps).toMatch(/does not exist until it is on/);
-    expect(steps).toContain("myaccount.google.com/apppasswords");
+  // The plan's first-time-user defect (docs/specs/google-by-one-app-password.md): a stranger believed
+  // Google makes the app password once 2-Step Verification is on. The steps say the person makes it.
+  it("Gmail: 2SV only makes the page appear, the person makes the password, at the direct URL", () => {
+    const steps = providerBySlug("gmail")!.steps.map((s) => s.before);
+    expect(steps[0]).toMatch(/2-Step Verification/);
+    expect(steps[0]).toMatch(/only makes the app-passwords page appear/);
+    expect(steps[0]).toMatch(/does not make a password/);
+    expect(steps[1]).toContain("myaccount.google.com/apppasswords");
+    expect(steps[1]).toMatch(/make an app password yourself/);
+    expect(steps[1]).toMatch(/shows the password once/);
+    expect(steps[2]).toMatch(/Paste your Google address and that app password here/);
+    const text = stepText("gmail");
+    // A work or school account may forbid app passwords: the way round it is named.
+    expect(text).toMatch(/work or school account may not allow app passwords/);
+    expect(text).toMatch(/Google sign-in/);
     // The path proven invisible pre-2SV is gone.
-    expect(steps).not.toMatch(/Security → App passwords/);
+    expect(text).not.toMatch(/Security → App passwords/);
+  });
+
+  // The rest of that defect: the form read as a Google sign-in. The label says it is not the Google
+  // password, and one ink line at the top of the card says never to enter it.
+  it("Gmail: the card cannot be taken for a Google sign-in", () => {
+    const gmail = providerBySlug("gmail")!;
+    const pw = gmail.fields.find((f) => f.wire === "secret")!;
+    expect(pw.label).toBe("App password (not your Google password)");
+    expect(pw.secret).toBe(true);
+    expect(gmail.formLead).toMatch(/^This is not a Google sign-in\./);
+    expect(gmail.formLead).toMatch(/Never enter your normal Google password/);
+  });
+
+  // ADR 0043: an app password has no scopes and can do more than read. "Scoped" was false.
+  it("Gmail: the footnote says what one app password opens and that Postern only reads, and never 'scoped'", () => {
+    const f = providerBySlug("gmail")!.footnote;
+    expect(f).toMatch(/opens your mail, calendar and contacts/);
+    expect(f).toMatch(/can do more than read/);
+    expect(f).toMatch(/Postern only reads/);
+    expect(f).toMatch(/does not promise/);
+    expect(f).not.toMatch(/scoped/i);
+  });
+
+  // The plan: the app-password path reads every calendar; sign-in reads the main one. Both cards say it.
+  it("both Google cards say which calendars each path reads", () => {
+    expect(providerBySlug("gmail")!.footnote).toMatch(/every calendar the account lists/);
+    expect(providerBySlug("gmail")!.otherPath!.when).toMatch(/only your main calendar/);
+    expect(providerBySlug("google")!.otherPath!.when).toMatch(/every calendar the account lists/);
+    expect(providerBySlug("google")!.otherPath!.when).toMatch(/only your main calendar/);
+  });
+
+  // The coordinator's copy rules for this unit: no em-dash in the short copy, no "real-time", no "all".
+  it("the Google copy written for ADR 0043 has no em-dash, no 'real-time' and never says 'all'", () => {
+    const gmail = providerBySlug("gmail")!;
+    const google = providerBySlug("google")!;
+    const lanes = [
+      gmail.cardSub,
+      gmail.mastheadSub,
+      gmail.stepsHeader,
+      ...gmail.steps.flatMap((s) => [s.before, s.warn ?? ""]),
+      gmail.footnote,
+      gmail.formLead ?? "",
+      ...gmail.fields.flatMap((f) => [f.label, f.hint ?? ""]),
+      gmail.cta,
+      gmail.createsLine,
+      gmail.otherPath!.when,
+      gmail.otherPath!.label,
+      google.createsLine,
+      google.otherPath!.when,
+      google.otherPath!.label,
+    ];
+    for (const line of lanes) {
+      expect(line).not.toContain("—");
+      expect(line).not.toMatch(/real-?time/i);
+      expect(line).not.toMatch(/\ball\b/i);
+    }
   });
 
   it("Apple Health: Health Auto Export leads, with the exact settings that run in production", () => {

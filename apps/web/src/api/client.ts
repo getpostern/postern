@@ -41,6 +41,8 @@ import type {
   FinanceDedupCandidate,
   FinanceDedupConfirmation,
   FinanceDedupRef,
+  GoogleOnboardBody,
+  GoogleOnboardResult,
   HealthzResult,
   MintIngestSecretResult,
   OAuthStartResult,
@@ -353,6 +355,9 @@ export interface RestClient {
   /** Apple / iCloud one-step fan-out (#26): one app-specific-password credential → mail + calendar +
    *  contacts connectors, created atomically server-side. The ASP is sealed and never echoed. */
   appleOnboard(body: AppleOnboardBody): Promise<AppleOnboardResult>;
+  /** One Google account by one app password (ADR 0043). A 409 with `code: "signed_in_overlap"` and
+   *  `sectors` asks the same-account question; every other refusal carries its own `error` words. */
+  googleOnboard(body: GoogleOnboardBody): Promise<GoogleOnboardResult>;
   /** Fetch the provider's consent URL from its start endpoint (`GET /api/oauth/:provider/start`,
    *  which answers JSON `{ authorizationUrl }`). */
   oauthAuthorizationUrl(provider: string): Promise<string>;
@@ -556,6 +561,9 @@ export const api: RestClient = {
   },
   appleOnboard(body) {
     return request<AppleOnboardResult>("POST", "/api/onboard/apple", body);
+  },
+  googleOnboard(body) {
+    return request<GoogleOnboardResult>("POST", "/api/onboard/google", body);
   },
   async oauthAuthorizationUrl(provider) {
     const r = await request<OAuthStartResult>("GET", `/api/oauth/${seg(provider)}/start`);

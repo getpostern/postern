@@ -33,9 +33,11 @@
 // the field-guide slug on the public site — one string, two uses, no mapping to keep in step
 // (#136; see `guideUrl` at the foot of this file).
 //
-// Provider taxonomy is honest (#55): Gmail (IMAP) and Google (OAuth calendar+contacts) are distinct
-// cards; Apple/iCloud (mail+calendar+contacts) and Apple Health (device push) are distinct cards.
-// Google fans out to calendar+contacts only — Gmail is a separate IMAP connection (build-notes §2.2).
+// Provider taxonomy is honest (#55): Gmail and Google are distinct cards, and so are Apple/iCloud
+// (mail+calendar+contacts) and Apple Health (device push). Since ADR 0043 both Google cards connect a
+// Google ACCOUNT, by two paths: `gmail` is the first path, one app password for mail (IMAP), calendar
+// (CalDAV) and contacts (CardDAV); `google` is the second, Google sign-in with your own app, for
+// calendar and contacts only (it never asks for a Gmail scope, ADR 0002). Each names the other.
 
 import type { ProviderId } from "../../marks";
 import type { Sector } from "../../marks";
@@ -110,6 +112,12 @@ export interface ProviderDef {
   cta: string;
   /** The "creates {sectors} — …" footer line after the sector chips. */
   createsLine: string;
+  /** One line under the right card's header, in ink, for the thing a person must not get wrong on
+   *  this form (the Google app-password card: this is not a Google sign-in). */
+  formLead?: string;
+  /** The other way to connect the same account, with WHEN to take it. Rendered under the form as an
+   *  in-app route to that card's screen (ADR 0043: Google's two paths name each other). */
+  otherPath?: { when: string; label: string; slug: string };
 
   // ── OAuth-specific ──
   oauthProvider?: OAuthProvider;
@@ -150,40 +158,66 @@ const ICLOUD: ProviderDef = {
   createsLine: "— from this one credential.",
 };
 
+// ONE Google account by ONE app password: mail over IMAP, calendar over CalDAV, contacts over CardDAV
+// (ADR 0043, plan docs/specs/google-by-one-app-password.md). The fan-out is server-side
+// (POST /api/onboard/google), so there is no single `connectSector`. The slug stays `gmail`: it is the
+// route and the field-guide slug, and the provider key the backend registers.
+//
+// The plan's first-time-user defect is why the copy reads as it does: a stranger took this form for a
+// Google sign-in, and believed Google makes the app password once 2-Step Verification is on. So the
+// steps come first and say the person makes it; the field label says it is not the Google password;
+// and one ink line at the top of the card (`formLead`) says never to enter the normal one.
 const GMAIL: ProviderDef = {
   slug: "gmail",
   providerKey: "gmail",
   tile: "gmail",
   name: "Gmail",
   custody: "paste",
-  sectors: ["mail"],
-  connectSector: "mail",
-  cardSub: "app-password over IMAP",
-  cardSectorRun: "Mail",
-  mastheadSub: "app-password over IMAP",
-  stepsHeader: "Get an app password",
+  sectors: ["mail", "calendar", "contacts"],
+  cardSub: "your Google account, by one app password",
+  cardSectorRun: "Mail · Calendar · Contacts",
+  mastheadSub: "your Google account, by one app password",
+  stepsHeader: "Make an app password yourself",
   steps: [
     {
-      // The page the next step needs DOES NOT EXIST until 2SV is on — "no amount of searching the
-      // Security page finds it", watched live on the G1 walkthrough (#121).
-      before: "Turn on 2-Step Verification in your Google Account first — the app-passwords page does not exist until it is on.",
+      // The page the next step needs DOES NOT EXIST until 2SV is on (G1 walkthrough, #121), and turning
+      // 2SV on does not make a password: the person makes it, in step 2.
+      before:
+        "Turn on 2-Step Verification for your Google account. It only makes the app-passwords page appear. It does not make a password.",
     },
     {
-      // The old step said "Security → App passwords", a path that is invisible pre-2SV and hard to
-      // find after. The working instruction is the DIRECT URL (onboarding-guide §2 Gmail).
-      before: "Go directly to myaccount.google.com/apppasswords — searching the Security page won't find it.",
+      // The DIRECT URL is the working instruction (onboarding-guide §2 Gmail): the Security page's
+      // search does not find the page. Google shows the password in one dialog only.
+      before:
+        "Open myaccount.google.com/apppasswords and make an app password yourself. Name it Postern. Google shows the password once, as four groups of four letters, so copy it before you close that window.",
+      warn: "Go to that address directly: searching the Security page does not find it. A work or school account may not allow app passwords. Then use Google sign-in, below the form.",
     },
-    { before: 'Name it "Postern" and copy the 16-character code.' },
+    { before: "Paste your Google address and that app password here." },
   ],
+  // "Scoped" was false: an app password has no scopes, and opens more than these three services
+  // (ADR 0043). What is true is what Postern does with it.
   footnote:
-    "Postern never sees your Google password — only this scoped, revocable app-password, read-only over IMAP, sealed in the local vault.",
+    "One app password opens your mail, calendar and contacts, and it can do more than read. Postern only reads, every calendar the account lists included, and keeps the password sealed in the local vault. Google accepts an app password for calendar and contacts today, but does not promise to keep doing so.",
   formHeader: "Paste it here",
+  formLead: "This is not a Google sign-in. Never enter your normal Google password here, only the app password you made.",
   fields: [
-    { label: "Gmail address", placeholder: "you@gmail.com", wire: "username" },
-    { label: "App password", placeholder: "xxxx xxxx xxxx xxxx", mono: true, secret: true, wire: "secret" },
+    { label: "Google address", placeholder: "you@gmail.com", wire: "username" },
+    {
+      label: "App password (not your Google password)",
+      placeholder: "xxxx xxxx xxxx xxxx",
+      mono: true,
+      secret: true,
+      wire: "secret",
+      hint: "Paste it as Google shows it. The spaces are removed before it is sent.",
+    },
   ],
-  cta: "Connect Gmail",
-  createsLine: "— envelopes only; bodies are fetched on demand, never stored.",
+  cta: "Connect with app password",
+  createsLine: "from one app password. Postern only reads them.",
+  otherPath: {
+    when: "Use Google sign-in instead if your account cannot make app passwords (a work or school administrator turned them off, or Advanced Protection is on), or if Google stops accepting the app password for calendar and contacts. Google sign-in reads calendar and contacts, and only your main calendar.",
+    label: "Connect with Google sign-in →",
+    slug: "google",
+  },
 };
 
 const SIMPLEFIN: ProviderDef = {
@@ -310,9 +344,11 @@ const GOOGLE: ProviderDef = {
   custody: "oauth",
   oauthProvider: "google",
   confidential: true,
-  // calendar + contacts ONLY. Gmail is a separate IMAP connection (build-notes §2.2). The
-  // Add-a-source card artboard drew three dots incl. Mail; that is drift — the Google connect screen
-  // (5B9-0) and the backend both fan out to calendar+contacts. Ported honest; drift reported.
+  // calendar + contacts ONLY: sign-in never asks for a Gmail scope (ADR 0002), so mail is read only
+  // by the app-password path (the `gmail` card). The Add-a-source card artboard drew three dots incl.
+  // Mail; that is drift — the Google connect screen (5B9-0) and the backend both fan out to
+  // calendar+contacts. Ported honest; drift reported. This is the SECOND path for a Google account
+  // (ADR 0043), so it names the first one (`otherPath`).
   sectors: ["calendar", "contacts"],
   cardSub: "confidential · client id + secret",
   cardSectorRun: "Calendar · Contacts",
@@ -323,8 +359,8 @@ const GOOGLE: ProviderDef = {
   // decoy — the cause of the 403-after-consent, twice), the missing consent-screen/Test-users step
   // (Google refuses the app's own creator until listed), and the two consent screens that read as
   // failures. NEVER add a Gmail scope or suggest enabling the Gmail API here (ADR 0002 — it would
-  // trigger Google's annual CASA assessment for every self-hosted deployment); Gmail stays a
-  // separate IMAP connection.
+  // trigger Google's annual CASA assessment for every self-hosted deployment); mail stays on the
+  // app-password path.
   steps: [
     {
       before:
@@ -352,7 +388,12 @@ const GOOGLE: ProviderDef = {
     { label: "Client secret", placeholder: "GOCSPX-…", mono: true, secret: true, wire: "clientSecret" },
   ],
   cta: "Save & sign in with Google",
-  createsLine: "— from this one consent. Gmail is a separate IMAP connection.",
+  createsLine: "from this one consent. Mail connects only by app password.",
+  otherPath: {
+    when: "Most Google accounts can connect mail, calendar and contacts with one app password instead, with no Google Cloud project. The app password reads every calendar the account lists; Google sign-in reads only your main calendar.",
+    label: "Connect with an app password →",
+    slug: "gmail",
+  },
 };
 
 const WHOOP: ProviderDef = {

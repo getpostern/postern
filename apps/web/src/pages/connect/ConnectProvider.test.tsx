@@ -128,18 +128,20 @@ describe("the three connect-failure kinds (§14.1d)", () => {
     expect(add).not.toHaveBeenCalled(); // never spent a round-trip
   });
 
+  // On Home Assistant since ADR 0043: Gmail no longer takes the credential + connector pair (its card is
+  // GoogleAppPasswordForm, tested on its own), and this cell is about the generic paste card.
   it("THEIRS — a provider refusal renders the provider's string VERBATIM in mono", async () => {
     vi.spyOn(api, "addCredential").mockRejectedValue(
       new RestError(401, "AUTHENTICATIONFAILED · invalid credentials", { error: "AUTHENTICATIONFAILED · invalid credentials" }),
     );
-    renderAt("/connect/gmail", routes);
+    renderAt("/connect/home-assistant", routes);
 
-    fireEvent.change(screen.getByLabelText("Gmail address"), { target: { value: "me@gmail.com" } });
-    fireEvent.change(screen.getByLabelText("App password"), { target: { value: "abcd efgh ijkl mnop" } });
-    fireEvent.click(screen.getByRole("button", { name: "Connect Gmail" }));
+    fireEvent.change(screen.getByLabelText("Instance URL"), { target: { value: "http://192.168.1.50:8123" } });
+    fireEvent.change(screen.getByLabelText("Long-lived token"), { target: { value: "a-made-up-token" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect Home Assistant" }));
 
     // Our plain sentence, and their literal string untouched (never paraphrased).
-    expect(await screen.findByText("Gmail refused it.")).toBeTruthy();
+    expect(await screen.findByText("Home Assistant refused it.")).toBeTruthy();
     const verbatim = await screen.findByText("AUTHENTICATIONFAILED · invalid credentials");
     expect(verbatim.tagName.toLowerCase()).toBe("code");
   });

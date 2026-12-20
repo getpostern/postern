@@ -547,7 +547,9 @@
 
 /* ---------- plaid hosted-link progress ---------- */
 
-.plaidLead {
+/* The lead paragraph of a form card, in ink: Plaid's "Link opened in a new tab" and the Google
+ * app-password card's "This is not a Google sign-in" (it was `.plaidLead`; one class, two cards). */
+.formLead {
   font-family: var(--font-body);
   font-size: var(--text-base);
   line-height: 1.5;

@@ -303,6 +303,27 @@ describe("landing back from an OAuth consent (#96 §1.5)", () => {
     expect(screen.queryByText(/Google connected/)).toBeNull();
   });
 
+  // ADR 0043 §4: the gateway names in `held` the sectors it started paused because a Google app
+  // password already reads them. Announcing off the SERVED paused rows, never the param alone.
+  it("landing back from a consent whose sectors were held names them, never 'granted no sectors'", async () => {
+    h.connectors = [
+      conn({
+        connectionId: "g-cal", provider: "google", sector: "calendar", credentialId: "cred-x",
+        status: "paused", freshness: fresh("paused"),
+      }),
+      conn({ connectionId: "g-con", provider: "google", sector: "contacts", credentialId: "cred-x" }),
+      conn({ connectionId: "gm-cal", provider: "gmail", sector: "calendar", credentialId: "cred-gm" }),
+    ];
+    // `contacts` is in `held` but RUNS on the served list: a stale param cannot call it paused.
+    renderPage(["/sources?credential_id=cred-x&provider=google&held=calendar,contacts"]);
+    expect(
+      await screen.findByText(
+        "Google connected: Contacts. Calendar is paused, because a Google app password already reads it here. Open it to choose.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/granted no sectors/)).toBeNull();
+  });
+
   it("the consent params are cleared so a re-render cannot announce twice", async () => {
     h.connectors = [
       conn({ connectionId: "m-mail", provider: "microsoft", sector: "mail", credentialId: "cred-x" }),
