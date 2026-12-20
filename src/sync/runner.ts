@@ -726,7 +726,8 @@ async function attemptSync(
     //    Status guard (#41, the markError pattern): a slow sync that lands AFTER an operator
     //    pause/revoke must not resurrect the row — the operator verb wins, the whole write is skipped.
     //    A run the connector says it could not finish (ctx.unfinished) is written the same way, but is
-    //    left 'syncing' with that reason: what it read is stored, and it is not a plain success.
+    //    left 'syncing' with that reason: what it read is stored, and it is not a plain success. It is
+    //    not a finished full read either, so it never ends the first load (step 8 is not reached).
     if (ctx.unfinished != null && ctx.unfinished !== "") {
       const reason = maskError(ctx.unfinished);
       await pool.query(

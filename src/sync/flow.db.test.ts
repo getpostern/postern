@@ -482,6 +482,11 @@ describe.skipIf(!HAS_DB)("a run the connector could not finish (SyncContext.unfi
       lastErrorAt: row.last_error_at,
     });
     expect(fresh.state).not.toBe("ok");
+    // Not a finished full read: what it could not read is still history when it comes, so the first
+    // load is not over (ADR 0042, src/changes/first-load.ts).
+    const loaded = async () =>
+      (await pool.query(`select loaded from change_log_load where connection_id = $1`, [connectionId])).rows[0]?.loaded ?? false;
+    expect(await loaded()).toBe(false);
 
     // A paused row is never flipped by it (the operator verb wins).
     await pool.query(`update connectors set status = 'paused' where id = $1`, [connectionId]);
@@ -497,6 +502,7 @@ describe.skipIf(!HAS_DB)("a run the connector could not finish (SyncContext.unfi
     expect(after.status).toBe("active");
     expect(after.last_error).toBeNull();
     expect(after.cursor).toBe("cur-2");
+    expect(await loaded()).toBe(true);
   });
 });
 
