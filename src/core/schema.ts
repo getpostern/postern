@@ -477,12 +477,25 @@ export function getSchema(sector?: string): Record<string, SectorSchema> {
   });
 }
 
+/**
+ * What get_schema serves: the REGISTRY WITHOUT `changes`. Those are the record of changes' internal compare
+ * rules (which fields only date a row, which are engine markers, which date marks loaded history). An agent
+ * reads changes through get_changes, whose answers already apply them, so publishing the rules would only
+ * add tokens to every get_schema call. Built once (the REGISTRY is static), so a call costs no copy.
+ */
+const PUBLIC_REGISTRY: Record<string, SectorSchema> = Object.fromEntries(
+  Object.entries(REGISTRY).map(([key, entry]) => {
+    const { changes: _internal, ...published } = entry;
+    return [key, published];
+  }),
+);
+
 function resolveSchema(sector?: string): Record<string, SectorSchema> {
-  if (!sector) return REGISTRY;
-  if (REGISTRY[sector]) return { [sector]: REGISTRY[sector] };
+  if (!sector) return PUBLIC_REGISTRY;
+  if (PUBLIC_REGISTRY[sector]) return { [sector]: PUBLIC_REGISTRY[sector] };
 
   const prefix = `${sector}.`;
-  const matches = Object.entries(REGISTRY).filter(([key]) => key.startsWith(prefix));
+  const matches = Object.entries(PUBLIC_REGISTRY).filter(([key]) => key.startsWith(prefix));
   if (matches.length === 0) throw new Error(`unknown sector: ${sector}`);
   return Object.fromEntries(matches);
 }

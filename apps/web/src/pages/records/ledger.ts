@@ -80,7 +80,7 @@ export function sectorFilterCaveat(sector: string): string | null {
 }
 
 /**
- * The MCP tool vocabulary — the seven core primitives. There is no served "distinct tools"
+ * The MCP tool vocabulary — the core primitives. There is no served "distinct tools"
  * endpoint, so the Tool filter offers this fixed contract list (the same posture as `SECTOR_OBJECTS`
  * in types.ts: a compile-time contract, not an invented runtime value). If a primitive is added,
  * this list and the core change together.
@@ -91,6 +91,7 @@ export const AUDIT_TOOLS = [
   "fetch_live",
   "describe_context",
   "get_schema",
+  "get_changes",
   "list_actions",
   "invoke_action",
 ] as const;

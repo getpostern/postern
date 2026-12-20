@@ -84,6 +84,7 @@ import {
   mirrorContext,
   mirrorSchema,
   mirrorQuery,
+  mirrorChanges,
   mirrorGetRecord,
   mirrorFetchLive,
   operatorContext,
@@ -102,7 +103,7 @@ export { mintAgentKey };
 export type AuditHook = (entry: {
   userId: string | null;
   agentId: string | null;
-  tool: "describe_context" | "get_schema" | "query" | "get_record" | "fetch_live";
+  tool: "describe_context" | "get_schema" | "query" | "get_record" | "get_changes" | "fetch_live";
   sector?: string | null;
   decision: "allow" | "deny";
   denyReason?: string | null;
@@ -346,6 +347,7 @@ function buildRouter(deps: RestDeps): Router {
   router.get("/api/schema", (ctx) => mirrorSchema(ctx, audit), bearer);
   router.post("/api/query", (ctx) => withBody(ctx, (c, body) => mirrorQuery(c, body, audit), anyType), bearer);
   router.get("/api/records/:sector/:id", (ctx) => mirrorGetRecord(ctx, audit), bearer);
+  router.post("/api/changes", (ctx) => withBody(ctx, (c, body) => mirrorChanges(c, body, audit), anyType), bearer);
   router.post(
     "/api/fetch_live",
     (ctx) => withBody(ctx, (c, body) => mirrorFetchLive(c, body, audit), anyType),

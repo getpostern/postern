@@ -50,7 +50,7 @@ Violating these is how a *helpful* agent breaks the product. They change only by
 - **Control plane** (`db/schema.sql` — its header carries the domain-table template, tombstone rule and column conventions): `users` → `secrets` → `provider_credentials` (one row per consent) → `connectors` (one row per credential×sector) → `agent_grants` (default-deny) → `audit_log`.
 - **`connectors.id` IS the `connection_id`** on every domain row. One credential fans out to N sector connectors — and each Plaid Item is its *own* credential, so **one bank = one connection**. There is no single "Plaid connector"; any doc implying one is wrong.
 - **A new sector is a new table plus a REGISTRY entry — never a control-plane change.** No joins between domains.
-- `src/core/` is the API core: seven primitives — `describeContext`, `getSchema`, `query`, `getRecord`, `fetchLive`, `listActions`, `invokeAction`. **Everything else is an adapter over core.** MCP (`src/mcp/`) maps 1:1 onto them; REST mirrors the reads plus the onboarding/admin contract. Never a second implementation.
+- `src/core/` is the API core: eight primitives — `describeContext`, `getSchema`, `query`, `getRecord`, `getChanges`, `fetchLive`, `listActions`, `invokeAction`. **Everything else is an adapter over core.** MCP (`src/mcp/`) maps 1:1 onto them; REST mirrors the reads plus the onboarding/admin contract. Never a second implementation.
 - `query`/`get_record` are always cache-only and instant. `fetch_live` is the one read-time upstream path.
 
 ## Where the detail lives

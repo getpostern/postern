@@ -38,6 +38,12 @@ vi.mock("../core/query.js", async () => {
   return { ...actual, query: (...a: unknown[]) => coreQuery(...a) };
 });
 
+const getChanges = vi.fn();
+vi.mock("../core/changes.js", async () => {
+  const actual = await vi.importActual<typeof import("../core/changes.js")>("../core/changes.js");
+  return { ...actual, getChanges: (...a: unknown[]) => getChanges(...a) };
+});
+
 import { QueryValidationError } from "../core/query.js";
 import { NotFoundError, FetchLiveUnavailableError } from "../core/context.js";
 import {
@@ -46,6 +52,7 @@ import {
   mirrorQuery,
   mirrorGetRecord,
   mirrorFetchLive,
+  mirrorChanges,
   operatorContext,
   operatorSchema,
   operatorFetchLive,
@@ -588,5 +595,44 @@ describe("operator mirror — loopback, no bearer", () => {
       ZodError,
     );
     expect(fetchLive).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/changes (get_changes over the bearer mirror)", () => {
+  const ANSWER = { status: "ok", truncated: false, count: 2, changes: [{}, {}], cursor: "c1.x", has_more: false, held_back: false };
+
+  // Mutation: `await audit(entry)` in fireAudit, or awaiting the hook in mirrorChanges — the race goes red.
+  it("serves the core answer without waiting for the audit hook, and audits it as get_changes", async () => {
+    resolveBearer.mockResolvedValueOnce(GRANTED);
+    getChanges.mockResolvedValueOnce(ANSWER);
+    const audit = vi.fn((_e: unknown) => new Promise<void>(() => {}) as unknown as void);
+    const { ctx, r } = rc("Bearer k");
+    const served = mirrorChanges(ctx, { sectors: ["finance"], limit: 2 }, audit);
+    const outcome = await Promise.race([served.then(() => "answered"), new Promise((res) => setTimeout(() => res("waited"), 2000))]);
+    expect(outcome).toBe("answered");
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body)).toEqual(ANSWER);
+    expect(getChanges.mock.calls[0][0]).toBe(GRANTED);
+    expect(getChanges.mock.calls[0][1]).toEqual({ sectors: ["finance"], limit: 2 });
+    await new Promise((res) => setImmediate(res));
+    expect(audit.mock.calls[0][0]).toMatchObject({ tool: "get_changes", decision: "allow", sector: "finance", resultCount: 2 });
+  });
+
+  it("a misnamed parameter is a 400, never a silent restart from now", async () => {
+    resolveBearer.mockResolvedValueOnce(GRANTED);
+    const { ctx } = rc("Bearer k");
+    await expect(mirrorChanges(ctx, { position: "c1.x" })).rejects.toBeInstanceOf(ZodError);
+    expect(getChanges).not.toHaveBeenCalled();
+  });
+
+  it("an ungranted sector is a 403 and an audited deny", async () => {
+    resolveBearer.mockResolvedValueOnce(GRANTED);
+    getChanges.mockRejectedValueOnce(new AccessDenied("mail"));
+    const audit = vi.fn();
+    const { ctx } = rc("Bearer k");
+    const err = await mirrorChanges(ctx, { sectors: ["mail"] }, audit).catch((e: unknown) => e);
+    expect(errorToStatus(err).status).toBe(403);
+    await new Promise((res) => setImmediate(res));
+    expect(audit.mock.calls[0][0]).toMatchObject({ tool: "get_changes", decision: "deny", sector: "mail" });
   });
 });
