@@ -240,13 +240,19 @@ export async function readChangesAfter(
               order by l.txid, l.seq
               limit $4)`;
   });
+  // Held back: an entry after `from` at or above the gate. ONE lower bound, the later of `from` and
+  // (gate, -1), ordered like the index with limit 1, so the check reads a few index pages. Written as two
+  // bounds (`> from` and `txid >= gate`), the planner took a sequential scan of the whole record for this
+  // `exists` (it expects an early match; there is none when nothing is held back).
+  const heldStart = `(greatest($2::xid8, (select xmin from gate)),
+                      case when $2::xid8 >= (select xmin from gate) then $3::bigint else -1::bigint end)`;
   const held = sectors
     .map(
-      (_s, i) => `exists (select 1 from change_log l
+      (_s, i) => `exists (select 1 from (select l.txid from change_log l
                      where l.user_id = $1 and l.sector = $${6 + i}
-                       and (l.txid, l.seq) > ($2::xid8, $3::bigint)
-                       and l.txid >= (select xmin from gate)
-                       ${kindClause})`,
+                       and (l.txid, l.seq) > ${heldStart}
+                       ${kindClause}
+                     order by l.txid, l.seq limit 1) h)`,
     )
     .join(" or ");
   const res = await q.query<{ entries: RawEntry[]; held_back: boolean; gate: string }>(

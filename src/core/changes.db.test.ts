@@ -562,3 +562,54 @@ describe.skipIf(!HAS_DB)("get_changes: the MCP tool and the REST mirror", () => 
     await client.close();
   });
 });
+
+// ── 7. It stays fast ────────────────────────────────────────────────────────────────────────────────
+
+describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
+  // Mutation: write the held-back check as two bounds (`> from` and `txid >= gate`): the planner then walks
+  // the whole record (a sequential scan, or the index from the cursor up to the gate) on every read.
+  it("a page of 100 reads a few pages of the index, not the record: buffers do not grow with its size", async () => {
+    const { encodePosition, currentGeneration } = await import("../changes/position.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind)
+       select $1, $2, 'contacts', 'contact', 'changed' from generate_series(1, 30000)`,
+      [u, c],
+    );
+    await pool.query("analyze change_log");
+    const first = (await pool.query(`select txid::text t, seq::text s from change_log where user_id = $1 order by txid, seq limit 1`, [u])).rows[0];
+    const cursor = encodePosition({ generation: (await currentGeneration(pool))!, txid: first.t, seq: first.s });
+
+    // Capture the page statement exactly as get_changes sends it, then explain it.
+    const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
+    let captured: [string, unknown[]] | null = null;
+    const spy = vi.spyOn(pool, "connect").mockImplementation((async () => {
+      const client = await realConnect();
+      const realQuery = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
+      (client as unknown as { query: unknown }).query = async (...a: unknown[]) => {
+        if (typeof a[0] === "string" && a[0].includes("with gate as materialized")) captured = [a[0], a[1] as unknown[]];
+        return realQuery(...a);
+      };
+      const realRelease = client.release.bind(client);
+      client.release = (e?: Error | boolean) => {
+        (client as unknown as { query: unknown }).query = realQuery;
+        return realRelease(e);
+      };
+      return client;
+    }) as unknown as typeof pool.connect);
+    let a;
+    try {
+      a = await getChanges(ctxFor(u, ["contacts"]), { cursor, limit: 100, sectors: ["contacts"] });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(a.count).toBe(100);
+    expect(captured).not.toBeNull();
+    const [sql, values] = captured!;
+    const plan = (await pool.query(`explain (analyze, buffers, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan;
+    const blocks = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+    // 30,000 entries span well over 100 index pages and several hundred heap pages; a bounded read is ~10.
+    expect(blocks).toBeLessThan(60);
+  });
+});
