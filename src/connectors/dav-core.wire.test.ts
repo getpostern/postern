@@ -10,7 +10,8 @@
 //
 // Commit 2f650ea holds the record as main passed it, including what main did with a failed answer:
 // an empty list, or "nothing changed" with a moved position. Pull request 1 changed those on purpose
-// (section "failed answers"), and each change to a good-path expectation is named in its commit.
+// (sections "failed answers" and "a list of changes in parts"), and each change to a good-path
+// expectation is named in its commit.
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 import { getDavTransportFactory, setDavTransportFactory, type DavTransport } from "./dav-core.js";
@@ -198,17 +199,6 @@ describe("record: iCloud, a good path", () => {
         "PROPFIND https://caldav.icloud.com/ depth=0 props=current-user-principal",
         "PROPFIND https://caldav.icloud.com/123456789/principal/ depth=0 props=calendar-home-set",
         "REPORT https://caldav.icloud.com/123456789/calendars/home/ depth=1 calendar-multiget props=getetag,calendar-data hrefs=/123456789/calendars/home/evt-1.ics,/123456789/calendars/home/evt-2.ics",
-        "PROPFIND https://caldav.icloud.com/.well-known/caldav props=resourcetype",
-        "PROPFIND https://caldav.icloud.com/ props=resourcetype",
-        "GET https://caldav.icloud.com/.well-known/caldav",
-        "PROPFIND https://caldav.icloud.com/ depth=0 props=current-user-principal",
-        "PROPFIND https://caldav.icloud.com/123456789/principal/ depth=0 props=calendar-home-set",
-        "PROPFIND https://caldav.icloud.com/.well-known/caldav props=resourcetype",
-        "PROPFIND https://caldav.icloud.com/ props=resourcetype",
-        "GET https://caldav.icloud.com/.well-known/caldav",
-        "PROPFIND https://caldav.icloud.com/ depth=0 props=current-user-principal",
-        "PROPFIND https://caldav.icloud.com/123456789/principal/ depth=0 props=calendar-home-set",
-        "PROPFIND https://caldav.icloud.com/123456789/calendars/home/ depth=0 props=sync-token",
       ]
     `);
     expect(out.changed.map((o) => [o.href, o.etag, o.body.includes("UID:")])).toMatchInlineSnapshot(`
@@ -261,17 +251,6 @@ describe("record: iCloud, a good path", () => {
         "PROPFIND https://caldav.icloud.com/ depth=0 props=current-user-principal",
         "PROPFIND https://caldav.icloud.com/123456789/principal/ depth=0 props=calendar-home-set",
         "REPORT https://caldav.icloud.com/123456789/calendars/home/ depth=1 calendar-multiget props=getetag,calendar-data hrefs=/123456789/calendars/home/evt-1.ics",
-        "PROPFIND https://caldav.icloud.com/.well-known/caldav props=resourcetype",
-        "PROPFIND https://caldav.icloud.com/ props=resourcetype",
-        "GET https://caldav.icloud.com/.well-known/caldav",
-        "PROPFIND https://caldav.icloud.com/ depth=0 props=current-user-principal",
-        "PROPFIND https://caldav.icloud.com/123456789/principal/ depth=0 props=calendar-home-set",
-        "PROPFIND https://caldav.icloud.com/.well-known/caldav props=resourcetype",
-        "PROPFIND https://caldav.icloud.com/ props=resourcetype",
-        "GET https://caldav.icloud.com/.well-known/caldav",
-        "PROPFIND https://caldav.icloud.com/ depth=0 props=current-user-principal",
-        "PROPFIND https://caldav.icloud.com/123456789/principal/ depth=0 props=calendar-home-set",
-        "PROPFIND https://caldav.icloud.com/123456789/calendars/home/ depth=0 props=sync-token",
       ]
     `);
     expect(out.changed.map((o) => [o.href, o.etag, o.body.includes("Dentist, moved")]))
@@ -514,7 +493,7 @@ describe("record: failed answers", () => {
     expect(server.lines().filter((l) => l.includes("sync-collection"))).toHaveLength(2);
   });
 
-  it("syncCollection: a report cut into parts returns the first part and the NEWEST position", async () => {
+  it("syncCollection: a report cut into parts is read to its end, not just its first part", async () => {
     const from = server.currentToken(CAL_HOME);
     const hrefs = [1, 2, 3, 4, 5].map((i) =>
       server.put(CAL_HOME, `evt-${i}.ics`, singleEventIcs(`EVT-${i}`, SOON)),
@@ -522,11 +501,11 @@ describe("record: failed answers", () => {
     server.cutReportsAt(CAL_HOME, 2);
     server.clearLog();
     const out = await t.syncCollection(CAL_HOME, from);
-    // Parts two and three are never asked for, and the position is past them.
-    expect(out.changed.map((o) => o.href)).toEqual(hrefs.slice(0, 2));
+    // main read part one only and returned the newest position, past parts two and three.
+    expect(out.changed.map((o) => o.href)).toEqual(hrefs);
     expect(out.deletions).toEqual([]);
     expect(out.nextToken).toBe(server.currentToken(CAL_HOME));
-    expect(server.lines().filter((l) => l.includes("sync-collection"))).toHaveLength(1);
+    expect(server.lines().filter((l) => l.includes("sync-collection"))).toHaveLength(3);
   });
 
   it("multiget: a server error is already an error", async () => {
@@ -734,5 +713,183 @@ describe("record: a failed answer writes nothing", () => {
     ]);
     const homeReports = server.lines().filter((l) => l.includes(`REPORT ${CAL_HOME} sync-collection`));
     expect(homeReports).toEqual([expect.stringContaining("token=HwoQ-home-2")]);
+  });
+});
+
+// ── A list of changes in parts ──────────────────────────────────────────────────────────
+//
+// RFC 6578 §3.6: a server may cut a change report; each part but the last carries a 507 entry and a
+// token to continue from. On main (commit 2f650ea) only the first part was read and the position
+// jumped past the rest. Now every part is read before a position is returned.
+
+/** A cut answer with no members: only the 507 mark and, when given, a token. */
+function cutAnswer(token: string | null, mark = "/123456789/calendars/home/"): Response {
+  const tokenXml = token == null ? "" : `<sync-token>${token}</sync-token>`;
+  return new Response(
+    `<?xml version="1.0" encoding="UTF-8"?>\n<multistatus xmlns="DAV:"><response><href>${mark}</href>` +
+      `<status>HTTP/1.1 507 Insufficient Storage</status></response>${tokenXml}</multistatus>`,
+    { status: 207, headers: { "content-type": "text/xml; charset=UTF-8" } },
+  );
+}
+
+const reportLines = () => server.lines().filter((l) => l.includes("sync-collection"));
+
+describe("syncCollection: a list of changes in parts", () => {
+  it("reads every part, fetches each part's bodies, and returns the last part's position", async () => {
+    const from = server.currentToken(CAL_HOME);
+    const hrefs = [1, 2, 3, 4, 5].map((i) =>
+      server.put(CAL_HOME, `evt-${i}.ics`, singleEventIcs(`EVT-${i}`, SOON)),
+    );
+    server.cutReportsAt(CAL_HOME, 2);
+    server.clearLog();
+    const out = await t.syncCollection(CAL_HOME, from);
+    expect(out.changed.map((o) => o.href)).toEqual(hrefs);
+    expect(out.changed.every((o) => o.body.includes("BEGIN:VEVENT") && o.etag.startsWith('"C='))).toBe(true);
+    expect(out.deletions).toEqual([]);
+    expect(out.nextToken).toBe(server.currentToken(CAL_HOME));
+    expect(reportLines()).toEqual([
+      expect.stringContaining(`token=${from}`),
+      expect.stringContaining("token=HwoQ-home-3"),
+      expect.stringContaining("token=HwoQ-home-5"),
+    ]);
+    expect(server.lines().filter((l) => l.includes("calendar-multiget"))).toHaveLength(3);
+    expect(server.lines().some((l) => l.includes("props=sync-token"))).toBe(false);
+  });
+
+  it("a later part replaces what an earlier part said about an href", async () => {
+    const h0 = server.put(CAL_HOME, "evt-0.ics", singleEventIcs("EVT-0", SOON));
+    const from = server.currentToken(CAL_HOME);
+    server.remove(CAL_HOME, "evt-0.ics");
+    const h1 = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    const h2 = server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON));
+    const h3 = server.put(CAL_HOME, "evt-3.ics", singleEventIcs("EVT-3", SOON));
+    server.cutReportsAt(CAL_HOME, 2);
+    let reports = 0;
+    server.answer((r) => {
+      // Part one says EVT-0 is removed and EVT-1 changed. Before part two, EVT-0 comes back, EVT-1
+      // is removed and EVT-2 changes again.
+      if (isReport(CAL_HOME, "sync-collection")(r) && ++reports === 2) {
+        server.put(CAL_HOME, "evt-0.ics", singleEventIcs("EVT-0", SOON, "Back again"));
+        server.remove(CAL_HOME, "evt-1.ics");
+        server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON, "Piano lesson, moved"));
+      }
+      return undefined;
+    });
+    const out = await t.syncCollection(CAL_HOME, from);
+    expect(reportLines()).toHaveLength(3);
+    expect(out.deletions).toEqual([h1]);
+    expect(out.changed.map((o) => o.href).sort()).toEqual([h0, h2, h3].sort());
+    expect(out.changed.find((o) => o.href === h0)?.body).toContain("Back again");
+    expect(out.changed.find((o) => o.href === h2)?.body).toContain("Piano lesson, moved");
+    expect(out.nextToken).toBe(server.currentToken(CAL_HOME));
+  });
+
+  it("a later part replaces an earlier one when it names the href in another form", async () => {
+    const h1 = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    const escaped = "/123456789/calendars/home/evt%2D1.ics";
+    let reports = 0;
+    server.answer((r) => {
+      if (!isReport(CAL_HOME, "sync-collection")(r)) return undefined;
+      reports++;
+      const member =
+        reports === 1
+          ? `<response><href>${h1}</href><propstat><prop><getetag>"C=2@U=evt-1.ics"</getetag></prop>` +
+            "<status>HTTP/1.1 200 OK</status></propstat></response>"
+          : `<response><href>${escaped}</href><status>HTTP/1.1 404 Not Found</status></response>`;
+      const mark =
+        reports === 1
+          ? "<response><href>/123456789/calendars/home/</href><status>HTTP/1.1 507 Insufficient Storage</status></response>"
+          : "";
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?>\n<multistatus xmlns="DAV:">${member}${mark}` +
+          `<sync-token>HwoQ-home-part${reports}</sync-token></multistatus>`,
+        { status: 207, headers: { "content-type": "text/xml; charset=UTF-8" } },
+      );
+    });
+    const out = await t.syncCollection(CAL_HOME, "HwoQ-home-1");
+    expect(out.changed).toEqual([]);
+    expect(out.deletions).toEqual([escaped]);
+    expect(out.nextToken).toBe("HwoQ-home-part2");
+  });
+
+  it("a failure in a later part fails the call, and no position is read", async () => {
+    const from = server.currentToken(CAL_HOME);
+    [1, 2, 3].forEach((i) => server.put(CAL_HOME, `evt-${i}.ics`, singleEventIcs(`EVT-${i}`, SOON)));
+    server.cutReportsAt(CAL_HOME, 2);
+    let reports = 0;
+    server.answer((r) =>
+      isReport(CAL_HOME, "sync-collection")(r) && ++reports === 2 ? httpError(503) : undefined,
+    );
+    server.clearLog();
+    await expect(t.syncCollection(CAL_HOME, from)).rejects.toThrow("apple: sync-collection failed");
+    expect(server.lines().some((l) => l.includes("props=sync-token"))).toBe(false);
+  });
+
+  it("a cut answer with no token to continue from fails the call", async () => {
+    server.answer((r) => (isReport(CAL_HOME, "sync-collection")(r) ? cutAnswer(null) : undefined));
+    await expect(t.syncCollection(CAL_HOME, server.currentToken(CAL_HOME))).rejects.toThrow(
+      "apple: sync-collection failed",
+    );
+    expect(reportLines()).toHaveLength(1);
+  });
+
+  it("a cut answer whose token did not move fails the call", async () => {
+    const from = server.currentToken(CAL_HOME);
+    server.answer((r) => (isReport(CAL_HOME, "sync-collection")(r) ? cutAnswer(from) : undefined));
+    await expect(t.syncCollection(CAL_HOME, from)).rejects.toThrow("apple: sync-collection failed");
+    expect(reportLines()).toHaveLength(1);
+  });
+
+  it("a server that sends a token it sent before fails the call", async () => {
+    let n = 0;
+    server.answer((r) =>
+      isReport(CAL_HOME, "sync-collection")(r)
+        ? cutAnswer(++n % 2 === 1 ? "HwoQ-loop-a" : "HwoQ-loop-b")
+        : undefined,
+    );
+    await expect(t.syncCollection(CAL_HOME, "HwoQ-home-1")).rejects.toThrow("apple: sync-collection failed");
+    // a → b → a: the third answer names a token already asked from.
+    expect(reportLines()).toHaveLength(3);
+  });
+
+  it("a server that never stops cutting fails the call at the bound", async () => {
+    let n = 0;
+    server.answer((r) =>
+      isReport(CAL_HOME, "sync-collection")(r) ? cutAnswer(`HwoQ-loop-${++n}`) : undefined,
+    );
+    await expect(t.syncCollection(CAL_HOME, "HwoQ-home-1")).rejects.toThrow("apple: sync-collection failed");
+    expect(reportLines()).toHaveLength(200);
+  });
+
+  it("the 507 mark is the cut in whatever form it names the collection, and never a change", async () => {
+    const from = server.currentToken(CAL_HOME);
+    const h1 = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    let reports = 0;
+    // Part one: only the mark, naming the collection with an escaped letter (not the same string).
+    server.answer((r) =>
+      isReport(CAL_HOME, "sync-collection")(r) && ++reports === 1
+        ? cutAnswer(from.replace(/\d+$/, "0"), "/123456789/calendars/ho%6De/")
+        : undefined,
+    );
+    const out = await t.syncCollection(CAL_HOME, from);
+    expect(out.changed.map((o) => o.href)).toEqual([h1]);
+    expect(server.lines().some((l) => l.includes("hrefs=/123456789/calendars/ho%6De/"))).toBe(false);
+  });
+
+  it("the position is the report's own: a change made while the bodies are fetched is not skipped", async () => {
+    const from = server.currentToken(CAL_HOME);
+    server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    const reportPosition = server.currentToken(CAL_HOME);
+    server.answer((r) => {
+      if (isReport(CAL_HOME, "calendar-multiget")(r) && !r.body.includes("evt-9")) {
+        server.put(CAL_HOME, "evt-9.ics", singleEventIcs("EVT-9", SOON, "Booked meanwhile"));
+      }
+      return undefined;
+    });
+    const out = await t.syncCollection(CAL_HOME, from);
+    expect(out.nextToken).toBe(reportPosition);
+    server.answer(null);
+    const next = await t.syncCollection(CAL_HOME, out.nextToken);
+    expect(next.changed.map((o) => o.href)).toEqual(["/123456789/calendars/home/evt-9.ics"]);
   });
 });
