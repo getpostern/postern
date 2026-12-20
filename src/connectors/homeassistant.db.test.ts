@@ -86,11 +86,11 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
 
   /** The private write/read paths under test, driven on a real connector instance. */
   interface HaPrivate {
-    upsertEntity(connectionId: string, userId: string, row: unknown, raw: unknown): Promise<void>;
+    upsertEntity(connectionId: string, conn: unknown, row: unknown, raw: unknown): Promise<void>;
     tombstoneEntity(connectionId: string, entityId: string): Promise<void>;
     onEvent(connectionId: string, ev: { event_type: string; data: unknown }): Promise<void>;
     onWsReconnect(connectionId: string): Promise<void>;
-    reconcileSnapshot(connectionId: string, liveIds: Set<string>, snapshotStartedAt: Date): Promise<void>;
+    reconcileSnapshot(connectionId: string, liveIds: Set<string>, drawn: string): Promise<void>;
   }
 
   /** A minimal HomeEntityRow for upsertEntity. */
@@ -109,20 +109,31 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     };
   }
 
-  /** Seed a row with an explicit ingested_at / deleted_at (raw SQL — the reconcile fence needs control). */
-  async function seed(eid: string, ingestedAt: Date, deletedAt: Date | null): Promise<void> {
+  /** Seed a row with an explicit ingested_at / deleted_at / write draw (raw SQL — the reconcile fence
+   *  needs control; a null draw is a row an older build wrote). */
+  async function seed(eid: string, ingestedAt: Date, deletedAt: Date | null, writtenSeq: string | null = null): Promise<void> {
     const { pool } = await import("../db.js");
     const domain = eid.slice(0, eid.indexOf("."));
     await pool.query(
       `insert into home_entities
          (connection_id, user_id, source_object_id, entity_id, domain, state, availability,
-          attributes, raw, ingested_at, deleted_at)
-       values ($1,$2,$3,$3,$4,'on','online','{}','{}',$5,$6)
+          attributes, raw, ingested_at, deleted_at, written_seq)
+       values ($1,$2,$3,$3,$4,'on','online','{}','{}',$5,$6,$7)
        on conflict (connection_id, source_object_id) do update set
-         ingested_at = excluded.ingested_at, deleted_at = excluded.deleted_at`,
-      [connectionId, SEED_USER, eid, domain, ingestedAt, deletedAt],
+         ingested_at = excluded.ingested_at, deleted_at = excluded.deleted_at, written_seq = excluded.written_seq`,
+      [connectionId, SEED_USER, eid, domain, ingestedAt, deletedAt, writtenSeq],
     );
   }
+
+  /** One draw from the write sequence, as a list takes it before it asks for the states. */
+  async function draw(): Promise<string> {
+    const { pool } = await import("../db.js");
+    const r = await pool.query(`select nextval('home_entities_write_seq')::text as seq`);
+    return r.rows[0].seq as string;
+  }
+
+  /** The runtime state upsertEntity reads (who the rows belong to, and that Home Assistant runs). */
+  const CONN = { userId: SEED_USER, running: true };
 
   async function deletedAtOf(eid: string): Promise<Date | null> {
     const { pool } = await import("../db.js");
@@ -164,11 +175,11 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     const { HomeAssistantConnector } = await import("./homeassistant.js");
     const ha = new HomeAssistantConnector() as unknown as HaPrivate;
 
-    await ha.upsertEntity(connectionId, SEED_USER, row("light.rez"), {});
+    await ha.upsertEntity(connectionId, CONN, row("light.rez"), {});
     await seed("light.rez", past(60), past(30)); // tombstone it
     expect(await deletedAtOf("light.rez")).not.toBeNull();
 
-    await ha.upsertEntity(connectionId, SEED_USER, row("light.rez", "off"), {});
+    await ha.upsertEntity(connectionId, CONN, row("light.rez", "off"), {});
     expect(await deletedAtOf("light.rez")).toBeNull(); // last live writer resurrects
   });
 
@@ -208,15 +219,18 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     const { HomeAssistantConnector } = await import("./homeassistant.js");
     const priv = new HomeAssistantConnector() as unknown as HaPrivate;
 
-    await seed("light.gone", past(60), null); // absent from liveIds → tombstone
+    await seed("light.gone", past(60), null); // absent from liveIds, an older build's row → tombstone
+    await seed("light.gone_too", past(60), null, await draw()); // absent, written before the list → tombstone
     await seed("light.live", past(60), null); // in liveIds → stays
-    await seed("light.racer", new Date(Date.now() + 60_000), null); // ingested after the snapshot started → fenced
+    const listed = await draw(); // the list begins
+    await seed("light.racer", past(60), null, await draw()); // written after the list began → fenced, whatever its time
     await seed("light.old_tomb", past(60), past(30)); // keeps its original timestamp
     const originalTomb = await deletedAtOf("light.old_tomb");
 
-    await priv.reconcileSnapshot(connectionId, new Set(["light.live"]), new Date());
+    await priv.reconcileSnapshot(connectionId, new Set(["light.live"]), listed);
 
     expect(await deletedAtOf("light.gone")).not.toBeNull();
+    expect(await deletedAtOf("light.gone_too")).not.toBeNull();
     expect(await deletedAtOf("light.live")).toBeNull();
     expect(await deletedAtOf("light.racer")).toBeNull();
     expect((await deletedAtOf("light.old_tomb"))?.getTime()).toBe(originalTomb?.getTime());
@@ -263,7 +277,7 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await expect(ha.upsertEntity(connectionId, SEED_USER, row("union:x"), {})).resolves.toBeUndefined();
+      await expect(ha.upsertEntity(connectionId, CONN, row("union:x"), {})).resolves.toBeUndefined();
       expect(warn).toHaveBeenCalledTimes(1);
     } finally {
       warn.mockRestore();
@@ -276,7 +290,7 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     expect(forged.rows).toHaveLength(0);
 
     // The guard is a per-entity skip, not a batch abort: a normal entity still lands.
-    await ha.upsertEntity(connectionId, SEED_USER, row("light.after_union"), {});
+    await ha.upsertEntity(connectionId, CONN, row("light.after_union"), {});
     expect(await deletedAtOf("light.after_union")).toBeNull();
   });
 
@@ -303,7 +317,7 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     const { pool } = await import("../db.js");
     const ha = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
     // 250 entities → more than one 200-row batch; attributes/raw are jsonb, state_timestamp is
-    // timestamptz fed from HA's ISO string, ingested_at is a bound Date.
+    // timestamptz fed from HA's ISO string, ingested_at is stamped by the database.
     const states = Array.from({ length: 250 }, (_, i) => ({
       entity_id: `sensor.batch_${String(i).padStart(3, "0")}`,
       state: String(i),

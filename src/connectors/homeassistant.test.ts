@@ -522,7 +522,9 @@ const isReconcile = (c: { sql: string }) =>
 // runner's shared builder, which quotes identifiers (`insert into "home_entities"`). Both are upserts.
 const isUpsert = (c: { sql: string }) => /insert into "?home_entities"?/.test(c.sql);
 /** How many VALUES tuples one insert statement carries (1 = the single-row live path). */
-const tupleCount = (sql: string) => (sql.match(/\(\$\d+(?:, \$\d+)*\)/g) ?? []).length;
+// A tuple's own values are bound; the database stamps its clock and its write-sequence draw.
+const tupleCount = (sql: string) =>
+  (sql.match(/\(\$\d+(?:, \$\d+)*, now\(\), nextval\('home_entities_write_seq'\)\)/g) ?? []).length;
 
 describe("onEvent — removal signals tombstone (ADR 0004)", () => {
   it("state_changed with new_state:null issues the dedicated tombstone UPDATE, never the upsert", async () => {
@@ -595,7 +597,7 @@ describe("onEvent — removal signals tombstone (ADR 0004)", () => {
 });
 
 describe("onWsReconnect — re-fetch the cache, re-snapshot, reconcile", () => {
-  it("upserts the snapshot and reconciles against states ∪ registry with the time fence", async () => {
+  it("upserts the snapshot and reconciles against states ∪ registry behind the list's draw", async () => {
     const conn = new HomeAssistantConnector();
     const ws = fakeWsSnapshot({
       states: [{ entity_id: "light.kitchen", state: "on", attributes: {} }],
@@ -603,7 +605,11 @@ describe("onWsReconnect — re-fetch the cache, re-snapshot, reconcile", () => {
       registryEntities: [{ entity_id: "sensor.slow", device_id: null, area_id: null }],
     });
     conn.registerConnection("c1", ws as never, cacheWith(), "u1");
-    const before = new Date();
+    // The list's draw from the write sequence (the mocked pool answers it; every other call: no row).
+    (query as unknown as { mockImplementation(f: (sql: unknown) => Promise<unknown>): void }).mockImplementation(
+      async (sql) =>
+        String(sql).startsWith("select nextval('home_entities_write_seq')") ? { rows: [{ seq: "41" }] } : { rows: [] },
+    );
 
     await (conn as unknown as HaPrivate).onWsReconnect("c1");
 
@@ -617,17 +623,19 @@ describe("onWsReconnect — re-fetch the cache, re-snapshot, reconcile", () => {
     expect(calls.filter(isUpsert)).toHaveLength(1); // the one live state
     const reconciles = calls.filter(isReconcile);
     expect(reconciles).toHaveLength(1);
-    const [connectionId, fence, liveIds] = reconciles[0].params as [string, Date, string[]];
+    const [connectionId, fence, liveIds] = reconciles[0].params as [string, string, string[]];
     expect(connectionId).toBe("c1");
-    // The fence was captured immediately before get_states (a real timestamp, not a string).
-    expect(fence).toBeInstanceOf(Date);
-    expect(fence.getTime()).toBeGreaterThanOrEqual(before.getTime());
+    // The fence is the list's draw, taken before get_states: an order of writes, not a time.
+    expect(fence).toBe("41");
+    const draw = calls.findIndex((c) => c.sql.startsWith("select nextval('home_entities_write_seq')"));
+    expect(draw).toBeGreaterThanOrEqual(0);
     // The union: the snapshot's states AND the registry's ids both count as live.
     expect(liveIds).toContain("light.kitchen");
     expect(liveIds).toContain("sensor.slow");
     // Guards in the SQL itself: never re-stamp a tombstone, never cross the fence.
     expect(reconciles[0].sql).toContain("deleted_at is null");
-    expect(reconciles[0].sql).toContain("ingested_at < $2");
+    expect(reconciles[0].sql).toContain("coalesce(written_seq, 0) < $2::bigint");
+    expect(reconciles[0].sql).not.toMatch(/ingested_at </); // no time fence
   });
 
   it("a zero-state snapshot SKIPS the reconcile entirely (a fault, never mass-tombstone)", async () => {
@@ -788,10 +796,9 @@ describe("fetchRecordLive — one get_states, upsert-or-tombstone", () => {
     expect(out).toBeNull();
     const tombstones = sqlCalls().filter(isTombstone);
     expect(tombstones).toHaveLength(1);
-    // No removal time (a list says "absent", not when), and the list's fence: a row a live event
-    // wrote after the list was taken is newer than the list.
-    expect(tombstones[0].params.slice(0, 3)).toEqual(["c1", "light.gone", null]);
-    expect(tombstones[0].params[3]).toBeInstanceOf(Date);
+    // No removal time (a list says "absent", not when), and the list's draw as its fence: a row a live
+    // event wrote after the list was taken is newer than the list (the mocked draw is "0").
+    expect(tombstones[0].params).toEqual(["c1", "light.gone", null, "0"]);
     // The dedicated UPDATE, never the upsert — a deletion never inserts a ghost row (ADR 0004 #4).
     expect(sqlCalls().filter(isUpsert)).toHaveLength(0);
   });

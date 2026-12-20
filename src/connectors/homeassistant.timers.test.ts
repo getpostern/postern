@@ -17,23 +17,46 @@ vi.mock("../changes/first-load.js", () => ({
   firstLoadDone: (...a: unknown[]) => (firstLoadDone as (...x: unknown[]) => unknown)(...a),
 }));
 
-const ha = { coreState: "RUNNING", lists: 0 };
+const ha = {
+  coreState: "RUNNING",
+  lists: 0,
+  /** Home Assistant changes the study light right after it assembles the FIRST list (X6). */
+  changeDuringFirstList: false,
+};
 vi.mock("./homeassistant-ws.js", () => ({
   HaWsClient: class {
+    private handlers: ((ev: unknown) => void)[] = [];
+    private subscribed = new Set<string>();
     async connect(): Promise<void> {}
     async command(t: string): Promise<unknown> {
       if (t === "get_states") {
         ha.lists++;
-        return [{ entity_id: "light.study", state: "on", attributes: {} }];
+        const list = [{ entity_id: "light.study", state: "on", attributes: {}, last_updated: "2026-04-01T10:00:00.000000+00:00" }];
+        if (ha.changeDuringFirstList && ha.lists === 1 && this.subscribed.has("state_changed")) {
+          // Home Assistant sends the event only to a socket subscribed to it, to the handlers registered.
+          const ev = {
+            event_type: "state_changed",
+            time_fired: "2026-04-01T10:00:05.000000+00:00",
+            data: {
+              entity_id: "light.study",
+              new_state: { entity_id: "light.study", state: "off", attributes: {}, last_updated: "2026-04-01T10:00:05.000000+00:00" },
+            },
+          };
+          for (const h of this.handlers) h(ev);
+        }
+        return list;
       }
       if (t === "get_config") return { state: ha.coreState };
       if (t === "get_services") return {};
       return [];
     }
-    async subscribe(): Promise<number> {
+    async subscribe(fields: { event_type?: string }): Promise<number> {
+      if (fields.event_type) this.subscribed.add(fields.event_type);
       return 1;
     }
-    onEvent(): void {}
+    onEvent(h: (ev: unknown) => void): void {
+      this.handlers.push(h);
+    }
     onReconnect(): void {}
     onUp(): void {}
     onDown(): void {}
@@ -48,6 +71,8 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
   ha.coreState = "RUNNING";
   ha.lists = 0;
+  ha.changeDuringFirstList = false;
+  query.mockClear();
   firstLoadDone.mockReset();
   firstLoadDone.mockResolvedValue(true);
 });
@@ -88,6 +113,33 @@ describe("a started Home Assistant connection's timers", () => {
     expect(ha.lists).toBe(2); // the scheduled re-read (the check said "loaded", it read nothing)
     await vi.advanceTimersByTimeAsync(300_000);
     expect(ha.lists).toBe(2); // once whole, nothing more is scheduled
+    c.stop("c-timers");
+  });
+
+  // Mutation: the starting re-read without backoff, or the first-load check reading beside it.
+  it("while Home Assistant starts and the first load is owed, one reader lists it, with backoff", async () => {
+    ha.coreState = "STARTING";
+    firstLoadDone.mockResolvedValue(false); // a new connection: the first load is owed
+    const c = new HomeAssistantConnector();
+    await c.start(CTX);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    // Lists at 0, 30, 90, 210, 450 s, then every 300 s (the cap) up to 3,450 s: 15 in the hour. Two timers
+    // without backoff listed it 241 times.
+    expect(ha.lists).toBe(15);
+    c.stop("c-timers");
+  });
+
+  // Mutation: start() reads the list before it subscribes (and before it registers its handler).
+  it("start() subscribes before its first list: a change Home Assistant makes while the list travels is written", async () => {
+    ha.changeDuringFirstList = true;
+    const c = new HomeAssistantConnector();
+    await c.start(CTX);
+    await vi.advanceTimersByTimeAsync(0);
+    const live = query.mock.calls.filter((call: unknown[]) => {
+      const [sql, params] = call as [string, unknown[] | undefined];
+      return /^\s*insert into home_entities/.test(sql) && params?.[2] === "light.study" && params?.[6] === "off";
+    });
+    expect(live).toHaveLength(1);
     c.stop("c-timers");
   });
 });

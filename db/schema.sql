@@ -468,6 +468,7 @@ create table if not exists home_entities (
   ingested_at      timestamptz not null default now(),
   deleted_at        timestamptz,                     -- tombstone: source removed this object (null = live; ADR 0004)
   source_updated_at timestamptz,                     -- infra (0019): HA's own time of the held version (last_updated, or a removal's time_fired); the newer-wins order, not in the REGISTRY
+  written_seq      bigint,                           -- infra (0019): home_entities_write_seq drawn by the write that last wrote the row; a full list wins over a lower draw, not in the REGISTRY
   unique (connection_id, source_object_id)
 );
 create index if not exists home_entities_scope on home_entities (user_id, connection_id, state_timestamp);
@@ -489,10 +490,13 @@ alter table calendar_events        add column if not exists deleted_at timestamp
 alter table home_entities          add column if not exists deleted_at timestamptz;
 
 -- ── Home Assistant's own order of an entity's versions (0019) ────────────────
--- Infra column, not in the REGISTRY: the time Home Assistant gave the version the row holds. Every
--- Home Assistant write refuses a version older than it (src/connectors/homeassistant.ts). Keep in sync
--- with db/migrations/0019_home_source_order.sql. Idempotent on existing volumes.
+-- Infra columns, not in the REGISTRY: the time Home Assistant gave the version the row holds, and the
+-- sequence draw of the write that wrote it (a full list replaces a row written before the list began).
+-- The rules are in src/connectors/homeassistant.ts. Keep in sync with
+-- db/migrations/0019_home_source_order.sql. Idempotent on existing volumes.
 alter table home_entities add column if not exists source_updated_at timestamptz;
+create sequence if not exists home_entities_write_seq;
+alter table home_entities add column if not exists written_seq bigint;
 
 -- ── Push-ingest webhook secret (push-ingest) ─────────────────────────────────
 -- Per-connection webhook secret for the authenticated push endpoint (POST /api/ingest/:connectionId).

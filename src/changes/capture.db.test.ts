@@ -366,7 +366,7 @@ describe.skipIf(!HAS_DB)("change record: every write and remove path records", (
     const { HomeAssistantConnector, buildCapabilityCache } = await import("../connectors/homeassistant.js");
     const conn = await makeConn("home", "home_assistant", { loaded: true });
     interface HaPrivate {
-      upsertEntity(c: string, u: string, row: unknown, raw: unknown): Promise<void>;
+      upsertEntity(c: string, conn: { userId: string }, row: unknown, raw: unknown): Promise<void>;
       tombstoneEntity(c: string, e: string): Promise<void>;
       onWsReconnect(c: string): Promise<void>;
     }
@@ -375,10 +375,10 @@ describe.skipIf(!HAS_DB)("change record: every write and remove path records", (
       availability: "online", state_timestamp: null, attributes: {},
     });
     const ha = new HomeAssistantConnector() as unknown as HaPrivate;
-    await ha.upsertEntity(conn, USER, row("lock.front", "locked"), {});
-    await ha.upsertEntity(conn, USER, row("lock.front", "unlocked"), {});
+    await ha.upsertEntity(conn, { userId: USER }, row("lock.front", "locked"), {});
+    await ha.upsertEntity(conn, { userId: USER }, row("lock.front", "unlocked"), {});
     await ha.tombstoneEntity(conn, "lock.front");
-    await ha.upsertEntity(conn, USER, row("lock.front", "unlocked"), {});
+    await ha.upsertEntity(conn, { userId: USER }, row("lock.front", "unlocked"), {});
     const live = new HomeAssistantConnector();
     live.registerConnection(
       conn,

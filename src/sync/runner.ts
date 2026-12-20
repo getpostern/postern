@@ -273,8 +273,15 @@ export function buildBatchUpsert(
   if (!cols.includes("source_object_id")) {
     throw new Error("buildBatchUpsert: row is missing required column 'source_object_id'");
   }
+  const stamps = Object.entries(opts?.stamps ?? {});
+  for (const [col] of stamps) {
+    if (cols.includes(col) || CONFLICT_KEYS.includes(col as (typeof CONFLICT_KEYS)[number])) {
+      throw new Error(`buildBatchUpsert: stamped column '${col}' is also a row column or a conflict key`);
+    }
+  }
 
-  const values: unknown[] = [];
+  // The condition's own values come first ($1..$k), so the constant condition can name them.
+  const values: unknown[] = [...(opts?.updateWhereValues ?? [])];
   const tuples: string[] = [];
   for (const row of rows) {
     // Fail-closed uniformity check (see the doc comment): a divergent shape is a caller bug, and
@@ -286,11 +293,12 @@ export function buildBatchUpsert(
       values.push(row[col]);
       return `$${values.length}`;
     });
-    tuples.push(`(${placeholders.join(", ")})`);
+    tuples.push(`(${[...placeholders, ...stamps.map(([, expr]) => expr)].join(", ")})`);
   }
 
-  const colList = cols.map(quoteIdent).join(", ");
-  const updateCols = cols.filter((col) => !CONFLICT_KEYS.includes(col as (typeof CONFLICT_KEYS)[number]));
+  const allCols = [...cols, ...stamps.map(([col]) => col)];
+  const colList = allCols.map(quoteIdent).join(", ");
+  const updateCols = allCols.filter((col) => !CONFLICT_KEYS.includes(col as (typeof CONFLICT_KEYS)[number]));
   const updateSet = updateCols
     .map((col) => `${quoteIdent(col)} = excluded.${quoteIdent(col)}`)
     .join(", ");
@@ -306,13 +314,20 @@ export function buildBatchUpsert(
 }
 
 /**
- * Options for a batched upsert. `updateWhere` is a condition on the conflict arm (`do update set …
- * where <it>`): a stored row is replaced only when it holds. It is a CONSTANT owned by the calling
- * connector's code, never built from a record or from agent input (it may name only the table, its
- * infra columns and `excluded`). Home Assistant uses it for its newer-wins order; nothing else does.
+ * Options for a batched upsert. Home Assistant uses them for the order of an entity's versions;
+ * nothing else does. Every string here is a CONSTANT owned by the calling connector's code, never
+ * built from a record or from agent input.
+ *   * `updateWhere` — a condition on the conflict arm (`do update set … where <it>`): a stored row is
+ *     replaced only when it holds. It may name only the table, its infra columns and `excluded`.
+ *   * `updateWhereValues` — values the condition needs, bound as `$1..$k` (the rows' values follow).
+ *   * `stamps` — infra columns set by a SQL expression on the database (`now()`, a sequence draw), in
+ *     the insert and in the conflict arm alike, so a time the database compares later is the
+ *     database's own, at full precision, and never a value carried through this process.
  */
 export interface BatchUpsertOptions {
   updateWhere?: string;
+  updateWhereValues?: readonly unknown[];
+  stamps?: Readonly<Record<string, string>>;
 }
 
 /**
