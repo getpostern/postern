@@ -37,6 +37,14 @@ export interface SyncContext {
    * connectors leave it null and ignore it.
    */
   windowDays?: number | null;
+  /**
+   * Set BY THE CONNECTOR during sync(): what this run could not read, in words with no data in them
+   * ("2 changed events could not be read; …"). The records it did yield are written and its cursor
+   * saved, but the run is not reported as a plain success: the connection is left `syncing` with this
+   * as its last error, so a person and an agent can see that part of the source was not read. Unset =
+   * a complete run.
+   */
+  unfinished?: string;
 }
 
 export type SyncMode = "push" | "poll" | "on_demand";

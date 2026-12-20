@@ -25,6 +25,7 @@ import type {
 } from "./types.js";
 import {
   runCtagEtagDiff,
+  davHrefKey,
   type DavConnectorNames,
   type DavCredential,
   type DavObject,
@@ -240,13 +241,20 @@ function parseCursor(cursor: string | undefined): ContactsCursor {
       for (const [url, v] of Object.entries(books as Record<string, unknown>)) {
         if (v == null || typeof v !== "object") continue;
         const o = v as Record<string, unknown>;
-        out.books[url] = {
-          ctag: typeof o.ctag === "string" ? o.ctag : null,
-          hrefEtags:
-            o.hrefEtags != null && typeof o.hrefEtags === "object" && !Array.isArray(o.hrefEtags)
-              ? sanitizeHrefEtags(o.hrefEtags as Record<string, unknown>)
-              : {},
-        };
+        const stored =
+          o.hrefEtags != null && typeof o.hrefEtags === "object" && !Array.isArray(o.hrefEtags)
+            ? sanitizeHrefEtags(o.hrefEtags as Record<string, unknown>)
+            : {};
+        // Every href is read as its key (davHrefKey), so a cursor that stored hrefs as the server wrote
+        // them works as it is. Two forms of one href that a build before this one tracked apart become
+        // one entry, read again (its etag is unknown) so that it is written once.
+        const hrefEtags: Record<string, { etag: string; soid: string }> = {};
+        for (const [href, e] of Object.entries(stored)) {
+          const key = davHrefKey(href, url);
+          const had = hrefEtags[key];
+          hrefEtags[key] = had == null ? e : { etag: "", soid: had.soid };
+        }
+        out.books[url] = { ctag: typeof o.ctag === "string" ? o.ctag : null, hrefEtags };
       }
       return out;
     }
@@ -318,9 +326,14 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
     const books = await transport.discover("carddav");
     const deletions: RawRecord[] = [];
     const upserts: RawRecord[] = [];
+    let unread = 0;
 
     for (const book of books) {
-      const stored = prior.books[book.url] ?? { ctag: null, hrefEtags: {} };
+      // A book is found in the cursor by its key too (another form of its URL is the same book).
+      const bookKey = davHrefKey(book.url, book.url);
+      const storedAs =
+        book.url in prior.books ? book.url : Object.keys(prior.books).find((u) => davHrefKey(u, u) === bookKey);
+      const stored = (storedAs != null ? prior.books[storedAs] : undefined) ?? { ctag: null, hrefEtags: {} };
       const hrefEtags: Record<string, { etag: string; soid: string }> = { ...stored.hrefEtags };
 
       // ctag gate (Depth:0).
@@ -340,29 +353,44 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
 
       const diff = await runCtagEtagDiff(transport, book.url, priorEtags, liveCtag ?? undefined, "carddav");
 
-      // Vanished hrefs → tombstone their stored soids.
-      for (const href of diff.removedHrefs) {
-        const soid = stored.hrefEtags[href]?.soid;
+      // Vanished hrefs (keys) → tombstone their stored soids.
+      for (const key of diff.removedHrefs) {
+        const soid = stored.hrefEtags[key]?.soid;
         if (soid != null) deletions.push({ object: "contact", deleted: true, externalId: soid, raw: null });
-        delete hrefEtags[href];
+        delete hrefEtags[key];
       }
 
-      // Changed/new hrefs → multiget + parse.
+      // Changed/new hrefs → multiget + parse. Every lookup is by key (davHrefKey).
+      let notBack = 0;
       if (diff.changed.length > 0) {
         const objs = (await transport.multiget("carddav", book.url, diff.changed)) as DavObject[];
-        const byHref = new Map<string, DavObject>();
-        for (const o of objs) byHref.set(o.href, o);
+        const byKey = new Map<string, DavObject>();
+        for (const o of objs) byKey.set(davHrefKey(o.href, book.url), o);
         for (const href of diff.changed) {
-          const obj = byHref.get(href);
-          if (obj == null) continue; // multiget didn't return it — leave the stored etag so we retry
-          const raw = parseVCard(obj.body, hrefBasename(href));
+          const key = davHrefKey(href, book.url);
+          const obj = byKey.get(key);
+          if (obj == null) {
+            // Asked for and not returned (left out, or its own entry failed): not read, and not
+            // removed. The stored etag stays, and so that the next poll asks again the stored ctag
+            // is not moved (an unchanged ctag would skip the book).
+            notBack++;
+            continue;
+          }
+          // A card with no UID is named after its href; one already tracked keeps the id it has, so
+          // another form of its href never makes it a second row.
+          const raw = parseVCard(obj.body, hrefEtags[key]?.soid ?? hrefBasename(href));
           if (raw == null) continue; // unusable card — skip (etag not advanced → retried next run)
           upserts.push({ object: "contact", externalId: raw.source_object_id, raw });
-          hrefEtags[href] = { etag: obj.etag, soid: raw.source_object_id };
+          hrefEtags[key] = { etag: obj.etag, soid: raw.source_object_id };
         }
       }
+      unread += notBack;
 
-      nextCursor.books[book.url] = { ctag: diff.ctag || liveCtag, hrefEtags };
+      nextCursor.books[book.url] = { ctag: notBack > 0 ? null : diff.ctag || liveCtag, hrefEtags };
+    }
+    if (unread > 0) {
+      // Not a plain success: what was read is written, and the run says what is still to read.
+      ctx.unfinished = `${unread} changed contact(s) could not be read; they are asked for again on the next poll`;
     }
 
     const cursorStr = JSON.stringify(nextCursor);

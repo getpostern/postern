@@ -281,7 +281,9 @@ describe.skipIf(!HAS_DB)("POST /api/onboard/google (DB)", () => {
   });
 
   it("a password not shaped like an app password is refused before it is sent anywhere", async () => {
-    for (const appPassword of ["my-normal-Password-1", "abcd1234efgh5678", "abcdefghijklmno"]) {
+    // A separator Google never shows is not stripped into a password: "abcd-efgh-ijkl-mnop" is
+    // somebody's own password as much as it is an app password.
+    for (const appPassword of ["my-normal-Password-1", "abcd1234efgh5678", "abcdefghijklmno", "abcd-efgh-ijkl-mnop", "abcd efgh ijkl mnop!"]) {
       const r = await onboard(fresh({ appPassword }));
       expect(r.status).toBe(422);
       expect(r.json.code).toBe("not_an_app_password");
@@ -346,6 +348,9 @@ describe.skipIf(!HAS_DB)("POST /api/onboard/google (DB)", () => {
     const r1 = await onboard({ address: OTHER_ADDRESS, appPassword: "qwer tyui opas dfgh" });
     expect(r1.status).toBe(409);
     expect(r1.json.code).toBe("another_address");
+    // It says that another address is stored, never which one: only the sentence and the code.
+    expect(Object.keys(r1.json).sort()).toEqual(["code", "error"]);
+    for (const a of [GOOGLE_ADDRESS, encodeURIComponent(GOOGLE_ADDRESS), OTHER_ADDRESS]) expect(r1.body).not.toContain(a);
 
     const { postCredential } = await import("./admin.js");
     const { ctx, r: r2 } = ctxFor();
@@ -788,6 +793,30 @@ describe.skipIf(!HAS_DB)("one Google account, one rule, an exact vault (DB)", ()
     expect(await strandedSecrets()).toBe(0);
   });
 
+  // The one Gmail credential write is the last guard, whatever its caller checked before it.
+  it("the one credential write never deletes or takes over another account's credential that has connections", async () => {
+    expect((await onboard(fresh())).status).toBe(201);
+    const before = await gmailCredential();
+    const sectorsBefore = (await connectorsOf("gmail")).map((c) => c.sector);
+    const secretsBefore = await secretCount();
+    const { pool } = await import("../db.js");
+    const { storedGmail, writeGmailCredential } = await import("./google-onboard.js");
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      const now = await storedGmail(client, LOCAL_USER, true);
+      expect(now?.hasConnectors).toBe(true);
+      expect(await writeGmailCredential(client, LOCAL_USER, now, OTHER_ADDRESS, "qwertyuiopasdfgh")).toBeNull();
+      await client.query("commit");
+    } finally {
+      client.release();
+    }
+    expect(await gmailCredential()).toEqual(before);
+    expect((await connectorsOf("gmail")).map((c) => c.sector)).toEqual(sectorsBefore);
+    expect(await secretCount()).toBe(secretsBefore);
+    expect(await strandedSecrets()).toBe(0);
+  });
+
   // Fix 5 — a credential with nothing connected does not block another address for good.
 
   it("an unconnected credential for another address is removed, not taken over: new id, its secret gone", async () => {
@@ -954,6 +983,27 @@ describe.skipIf(!HAS_DB)("one Google account, one rule, an exact vault (DB)", ()
     const { pool } = await import("../db.js");
     await pool.query(`delete from provider_credentials where provider = 'homeassistant' and user_id = $1`, [LOCAL_USER]);
     await pool.query(`delete from secrets where user_id = $1 and aad like '%|homeassistant|%'`, [LOCAL_USER]);
+  });
+
+  it("B3: any provider: a credential write that fails after the seal leaves nothing in the vault", async () => {
+    const { pool } = await import("../db.js");
+    const { postCredential } = await import("./admin.js");
+    const before = await strandedSecrets(["%|homeassistant|%"]);
+    await pool.query(
+      `create or replace function test_refuse_ha_credential() returns trigger language plpgsql as $$
+       begin if new.provider = 'homeassistant' then raise exception 'test: refused'; end if; return new; end $$`,
+    );
+    await pool.query(
+      `create trigger test_refuse_ha_credential before insert or update on provider_credentials for each row execute function test_refuse_ha_credential()`,
+    );
+    try {
+      const r = await callRoute((ctx) => postCredential(ctx, { provider: "homeassistant", secret: "invented-token-three", instanceUrl: "http://ha.example.test:8123" }));
+      expect(r.status).toBeGreaterThanOrEqual(400);
+      expect(await strandedSecrets(["%|homeassistant|%"])).toBe(before);
+    } finally {
+      await pool.query(`drop trigger if exists test_refuse_ha_credential on provider_credentials`);
+      await pool.query(`drop function if exists test_refuse_ha_credential()`);
+    }
   });
 
   it("B3: a second Google sign-in replaces both tokens in the vault", async () => {

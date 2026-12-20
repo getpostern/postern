@@ -29,12 +29,13 @@
 
 import {
   createDAVClient,
+  DAVNamespace,
   DAVNamespaceShort,
   createAccount,
+  davRequest,
+  getDAVAttribute,
   propfind as davPropfind,
   syncCollection as davSyncCollection,
-  calendarMultiGet as davCalendarMultiGet,
-  addressBookMultiGet as davAddressBookMultiGet,
 } from "tsdav";
 import type { DAVResponse } from "tsdav";
 import { RetryableError } from "../sync/errors.js";
@@ -85,6 +86,14 @@ export interface SyncCollectionResult {
   fullRead?: boolean;
   /** On a full read: every member href the report listed (readable or not), as the server wrote it. */
   members?: string[];
+  /**
+   * Changed members whose body was asked for and did not come back (left out of the multiget answer,
+   * or a 5xx or other non-404 status on its own entry), and members the report listed as changed
+   * with a refusal on their entry (a 403). None of them is removed; none was read. A caller that
+   * stores the position past them skips their change, so it must not (see the calendar and contacts
+   * connectors). Absent from transports that never leave a change unread.
+   */
+  unread?: string[];
 }
 
 export interface CtagEtagDiffResult {
@@ -164,14 +173,20 @@ export async function runCtagEtagDiff(
 ): Promise<CtagEtagDiffResult> {
   const ctag = knownCtag ?? (await transport.fetchCtag(collectionUrl, kind)) ?? "";
   const listing = await transport.listEtags(collectionUrl, kind);
+  // Both sides are compared by key (davHrefKey): a listing that writes an href in another form than
+  // the stored one names the same member. `changed` keeps the listing's own form (it is sent).
+  const prior = new Map<string, string>();
+  for (const [href, etag] of Object.entries(priorEtags)) prior.set(davHrefKey(href, collectionUrl), etag);
   const seen = new Set<string>();
   const changed: string[] = [];
   for (const { href, etag, unreadable } of listing) {
-    seen.add(href);
+    const key = davHrefKey(href, collectionUrl);
+    if (seen.has(key)) continue;
+    seen.add(key);
     if (unreadable) continue; // there, but not readable now: keep what is stored, fetch nothing
-    if (priorEtags[href] !== etag) changed.push(href);
+    if (prior.get(key) !== etag) changed.push(href);
   }
-  const removedHrefs = Object.keys(priorEtags).filter((h) => !seen.has(h));
+  const removedHrefs = Object.keys(priorEtags).filter((h) => !seen.has(davHrefKey(h, collectionUrl)));
   return { changed, removedHrefs, ctag };
 }
 
@@ -326,25 +341,54 @@ function propStr(props: Record<string, unknown> | undefined, name: string): stri
   const v = props[name];
   if (v == null) return null;
   if (typeof v === "string") return v;
+  // tsdav turns text that is all digits into a number (only when the number is exact: a longer run of
+  // digits stays text), so "<getctag>63912</getctag>" arrives as 63912. Its decimal form is the text.
+  if (typeof v === "number" && Number.isSafeInteger(v)) return String(v);
   if (typeof v === "object") {
     const o = v as Record<string, unknown>;
     for (const key of ["_cdata", "_text", "value"]) {
       if (typeof o[key] === "string") return o[key] as string;
+      if (typeof o[key] === "number" && Number.isSafeInteger(o[key])) return String(o[key]);
     }
   }
   return null;
 }
 
-/** Normalize an href for comparison (trailing content only; used to drop the collection self-href). */
+/**
+ * THE key of an href, made here and nowhere else. A server names one resource in more than one form:
+ * relative or absolute, "@" or "%40" in the account's address, with or without a trailing slash. Two
+ * hrefs with one key are one resource. The key is the path, each segment with its escapes read and
+ * then written again in one form (so "a%2Fb" stays one segment), with no trailing slash. Every store
+ * and every lookup of an href uses it: the change report, the multiget, the listing, a collection's own
+ * entry, and the cursors of the calendar and contacts connectors. What is sent to a server is always
+ * an href the server wrote, never a key.
+ */
+export function davHrefKey(href: string, base: string): string {
+  let path = href;
+  try {
+    path = new URL(href, base).pathname;
+  } catch {
+    // keep the raw form
+  }
+  return path
+    .split("/")
+    .map((seg) => {
+      let read = seg;
+      try {
+        read = decodeURIComponent(seg);
+      } catch {
+        // a malformed escape: the segment as it was (still one form)
+      }
+      return encodeURIComponent(read);
+    })
+    .join("/")
+    .replace(/\/+$/, "");
+}
+
+/** Is this href the collection's own entry (in any form), or no href at all? */
 function isSelfHref(href: string | undefined, collectionUrl: string): boolean {
   if (!href) return true;
-  try {
-    const a = new URL(href, collectionUrl).pathname.replace(/\/+$/, "");
-    const b = new URL(collectionUrl, collectionUrl).pathname.replace(/\/+$/, "");
-    return a === b;
-  } catch {
-    return href.replace(/\/+$/, "") === collectionUrl.replace(/\/+$/, "");
-  }
+  return davHrefKey(href, collectionUrl) === davHrefKey(collectionUrl, collectionUrl);
 }
 
 function displayNameStr(v: unknown): string {
@@ -447,32 +491,6 @@ function tooLongMessage(provider: string, kind: DavKind): string {
   );
 }
 
-/**
- * The form-independent key of an href: its path with percent-escapes decoded and no trailing slash
- * (the same rule as the calendar connector's re-read key). Two parts of one report, or a report and
- * the multiget after it, may name one resource in different forms; this key is how a later part's
- * word about an href replaces an earlier one. The hrefs returned are the ones the server wrote.
- */
-function hrefKey(href: string, base: string): string {
-  let path = href;
-  try {
-    path = new URL(href, base).pathname;
-  } catch {
-    // keep the raw form
-  }
-  return path
-    .split("/")
-    .map((seg) => {
-      try {
-        return decodeURIComponent(seg);
-      } catch {
-        return seg;
-      }
-    })
-    .join("/")
-    .replace(/\/+$/, "");
-}
-
 // The collection listing at the home set. These are the props, in the order, that tsdav's
 // fetchCalendars / fetchAddressBooks ask for, so the request is the one iCloud has always been sent.
 const CALENDAR_LIST_PROPS = {
@@ -542,14 +560,75 @@ function addressBooksFrom(entries: DAVResponse[], rootUrl: string): DavCollectio
 interface ChangeReportIo {
   /** One sync-collection REPORT from `token`. Throws the call's failure when the request fails. */
   report(token: string | null): Promise<DAVResponse[]>;
-  /** The bodies of these member hrefs (a multiget). Throws the call's failure. */
-  multiget(hrefs: string[]): Promise<DavObject[]>;
+  /** The bodies of these member hrefs, and the ones it says are gone (a multiget). Throws the call's failure. */
+  multiget(hrefs: string[]): Promise<MultigetAnswer>;
   /** The collection's current token, or null (lenient: a failure reads as none). */
   collectionToken(): Promise<string | null>;
   /** The error for an answer that is not a multistatus, or for a list that cannot be read to its end. */
   failed(responses: DAVResponse[]): Error;
   /** The error for a list of changes with more parts than one call reads (MAX_REPORT_PARTS). */
   tooLong(): Error;
+}
+
+/** What one multiget answered, entry by entry. */
+interface MultigetAnswer {
+  /** The bodies that came back. */
+  objects: DavObject[];
+  /** Members whose own entry says 404: removed (between the report and the multiget, say). */
+  gone: string[];
+}
+
+/**
+ * The multiget REPORT body, as tsdav's calendarMultiGet / addressBookMultiGet build it (same element
+ * order, same namespaces), so the request on the wire is the one that has always been sent. dav-core
+ * sends it itself because tsdav's multiget fails the whole answer when ONE entry is not 2xx: one
+ * event deleted during the read would fail every other event with it.
+ */
+function multigetInit(kind: DavKind, hrefs: string[], headers: Record<string, string>) {
+  return {
+    method: "REPORT" as const,
+    headers: { depth: "1", ...headers },
+    namespace: kind === "caldav" ? "c" : "card",
+    body:
+      kind === "caldav"
+        ? {
+            "calendar-multiget": {
+              _attributes: getDAVAttribute([DAVNamespace.DAV, DAVNamespace.CALDAV]),
+              [`${S.DAV}:prop`]: CAL_PROPS,
+              [`${S.DAV}:href`]: hrefs,
+            },
+          }
+        : {
+            "addressbook-multiget": {
+              _attributes: getDAVAttribute([DAVNamespace.DAV, DAVNamespace.CARDDAV]),
+              [`${S.DAV}:prop`]: CARD_PROPS,
+              [`${S.DAV}:href`]: hrefs,
+            },
+          },
+  };
+}
+
+/**
+ * Read a multiget answer entry by entry: a body that came back, a member whose own entry is 404
+ * (gone), or neither (a 5xx, a 403, an entry with no body: not back, and not removed).
+ */
+function multigetEntries(kind: DavKind, collectionUrl: string, entries: DAVResponse[]): MultigetAnswer {
+  const statuses = ownStatuses(entries);
+  const dataKey = DATA_KEY[kind];
+  const objects: DavObject[] = [];
+  const gone: string[] = [];
+  entries.forEach((r, i) => {
+    if (r.href == null || isSelfHref(r.href, collectionUrl)) return;
+    if (statuses[i] === 404) {
+      gone.push(r.href);
+      return;
+    }
+    if (statuses[i] >= 300) return;
+    const body = propStr(r.props, dataKey);
+    if (body == null) return;
+    objects.push({ href: r.href, etag: propStr(r.props, "getetag") ?? "", body });
+  });
+  return { objects, gone };
 }
 
 /**
@@ -598,6 +677,7 @@ async function readChangesInParts(
   const removed = new Map<string, string>(); // key → the href the report named
   const bodies = new Map<string, DavObject>(); // key → the changed body, as the multiget gave it
   const present = new Map<string, string>(); // key → a member the report listed (for a full read)
+  const unread = new Map<string, string>(); // key → a changed member that was not read (see `unread`)
   const etagByKey = new Map<string, string>();
   const asked = new Set<string>([from ?? ""]);
   let partToken: string | null = null;
@@ -616,27 +696,52 @@ async function readChangesInParts(
       if (statuses[i] === 507) return;
       const href = r.href;
       if (href == null || isSelfHref(href, collectionUrl)) return;
-      const key = hrefKey(href, collectionUrl);
+      const key = davHrefKey(href, collectionUrl);
       if (statuses[i] === 404) {
         removed.set(key, href);
         bodies.delete(key);
         present.delete(key);
+        unread.delete(key);
         return;
       }
       removed.delete(key);
       present.set(key, href);
       if (statuses[i] >= 300) {
-        bodies.delete(key); // what an earlier part said is no longer known to be current
+        // Listed as changed, and refused: its change is not read (and what an earlier part said is
+        // no longer known to be current).
+        bodies.delete(key);
+        unread.set(key, href);
         return;
       }
       changedHrefs.push(href);
       const etag = propStr(r.props, "getetag");
       if (etag != null) etagByKey.set(key, etag);
     });
-    // Fetch the changed bodies with a multiget (the calendar-data / address-data come back here).
+    // Fetch the changed bodies with a multiget (the calendar-data / address-data come back here). A
+    // member the multiget says is gone was removed meanwhile; one it did not answer is not read.
     if (changedHrefs.length > 0) {
-      for (const o of await io.multiget(changedHrefs)) {
-        bodies.set(hrefKey(o.href, collectionUrl), o);
+      const got = await io.multiget(changedHrefs);
+      const answered = new Set<string>();
+      for (const o of got.objects) {
+        const key = davHrefKey(o.href, collectionUrl);
+        bodies.set(key, o);
+        unread.delete(key);
+        answered.add(key);
+      }
+      for (const href of got.gone) {
+        const key = davHrefKey(href, collectionUrl);
+        if (answered.has(key)) continue;
+        removed.set(key, href);
+        bodies.delete(key);
+        present.delete(key);
+        unread.delete(key);
+        answered.add(key);
+      }
+      for (const href of changedHrefs) {
+        const key = davHrefKey(href, collectionUrl);
+        if (answered.has(key)) continue;
+        bodies.delete(key);
+        unread.set(key, href);
       }
     }
     if (!cut) break;
@@ -658,9 +763,10 @@ async function readChangesInParts(
   const nextToken = partToken ?? (await io.collectionToken()) ?? from ?? "";
   // A read from the start (none asked for, or the token was refused) lists every member and no
   // removal: the caller removes what it holds that is not in `members`.
+  const notRead = unread.size > 0 ? { unread: [...unread.values()] } : {};
   return from == null
-    ? { changed, deletions, nextToken, fullRead: true, members: [...present.values()] }
-    : { changed, deletions, nextToken };
+    ? { changed, deletions, nextToken, fullRead: true, members: [...present.values()], ...notRead }
+    : { changed, deletions, nextToken, ...notRead };
 }
 
 /**
@@ -766,7 +872,7 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
       };
       return readChangesInParts(collectionUrl, syncToken, {
         report,
-        multiget: (hrefs) => this.multiget(kind, collectionUrl, hrefs),
+        multiget: (hrefs) => this.multigetAnswer(kind, collectionUrl, hrefs),
         collectionToken: () => this.fetchSyncToken(collectionUrl),
         failed: () => new Error(failure),
         tooLong: () => new Error(tooLongMessage("apple", kind)),
@@ -827,40 +933,25 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
     },
 
     async multiget(kind, collectionUrl, hrefs) {
-      if (hrefs.length === 0) return [];
+      return (await this.multigetAnswer(kind, collectionUrl, hrefs)).objects;
+    },
+
+    // Not on the frozen interface: the multiget with each entry read on its own (multigetEntries).
+    async multigetAnswer(kind: DavKind, collectionUrl: string, hrefs: string[]): Promise<MultigetAnswer> {
+      if (hrefs.length === 0) return { objects: [], gone: [] };
       assertIcloudHost(collectionUrl); // the multiget REPORT is issued to this URL with the ASP
       const { client } = await connect(kind, cred);
       let res: DAVResponse[];
       try {
-        res =
-          kind === "caldav"
-            ? await client.calendarMultiGet({
-                url: collectionUrl,
-                props: CAL_PROPS,
-                objectUrls: hrefs,
-                depth: "1",
-              })
-            : await client.addressBookMultiGet({
-                url: collectionUrl,
-                props: CARD_PROPS,
-                objectUrls: hrefs,
-                depth: "1",
-              });
+        // The client's own davRequest, with the Basic header in the request (its defaults put the
+        // header where davRequest does not read it) and its host-guarded fetch.
+        res = await client.davRequest({ url: collectionUrl, init: multigetInit(kind, hrefs, basicAuth(cred)) });
       } catch {
         throw new Error("apple: multiget failed");
       }
-      // tsdav's multiget already throws for an HTTP error. It returns [] for an empty body or a
-      // multistatus with no entries, and a web page as one entry without props: none of those is an
-      // answer to the hrefs that were asked for.
-      const dataKey = DATA_KEY[kind];
-      const out: DavObject[] = [];
-      for (const r of entriesOrThrow(res, "apple: multiget failed", false)) {
-        if (r.href == null || isSelfHref(r.href, collectionUrl)) continue;
-        const body = propStr(r.props, dataKey);
-        if (body == null) continue;
-        out.push({ href: r.href, etag: propStr(r.props, "getetag") ?? "", body });
-      }
-      return out;
+      // An HTTP error, an empty body, a multistatus with no entries, or a web page: none of those is
+      // an answer to the hrefs that were asked for.
+      return multigetEntries(kind, collectionUrl, entriesOrThrow(res, "apple: multiget failed", false));
     },
 
     async healthProbe(kind) {
@@ -889,6 +980,7 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
     },
   } as DavTransport & {
     fetchSyncToken(collectionUrl: string): Promise<string | null>;
+    multigetAnswer(kind: DavKind, collectionUrl: string, hrefs: string[]): Promise<MultigetAnswer>;
   };
 }
 
@@ -1128,7 +1220,10 @@ export const googleDavTransportFactory: DavTransportFactory = (cred) => {
     if (!isListedHost(url, GOOGLE_DAV_HOSTS)) throw googleFailure(kind, { ...newRecord(), offHost: true });
   };
 
-  const transport: DavTransport & { fetchSyncToken(url: string): Promise<string | null> } = {
+  const transport: DavTransport & {
+    fetchSyncToken(url: string): Promise<string | null>;
+    multigetAnswer(kind: DavKind, collectionUrl: string, hrefs: string[]): Promise<MultigetAnswer>;
+  } = {
     async discover(kind) {
       return call(kind, async (f, record) => {
         const fail = failAnswer(kind, record);
@@ -1179,7 +1274,7 @@ export const googleDavTransportFactory: DavTransportFactory = (cred) => {
               headers,
               fetch: f,
             }),
-          multiget: (hrefs) => transport.multiget(kind, collectionUrl, hrefs),
+          multiget: (hrefs) => transport.multigetAnswer(kind, collectionUrl, hrefs),
           collectionToken: () => transport.fetchSyncToken(collectionUrl),
           failed: failAnswer(kind, record),
           tooLong: () => {
@@ -1240,22 +1335,15 @@ export const googleDavTransportFactory: DavTransportFactory = (cred) => {
     },
 
     async multiget(kind, collectionUrl, hrefs) {
-      if (hrefs.length === 0) return [];
+      return (await transport.multigetAnswer(kind, collectionUrl, hrefs)).objects;
+    },
+
+    async multigetAnswer(kind, collectionUrl, hrefs) {
+      if (hrefs.length === 0) return { objects: [], gone: [] };
       checkUrl(kind, collectionUrl);
       return call(kind, async (f, record) => {
-        const res =
-          kind === "caldav"
-            ? await davCalendarMultiGet({ url: collectionUrl, props: CAL_PROPS, objectUrls: hrefs, depth: "1", headers, fetch: f })
-            : await davAddressBookMultiGet({ url: collectionUrl, props: CARD_PROPS, objectUrls: hrefs, depth: "1", headers, fetch: f });
-        const dataKey = DATA_KEY[kind];
-        const out: DavObject[] = [];
-        for (const r of entriesOrThrow(res, failAnswer(kind, record), false)) {
-          if (r.href == null || isSelfHref(r.href, collectionUrl)) continue;
-          const body = propStr(r.props, dataKey);
-          if (body == null) continue;
-          out.push({ href: r.href, etag: propStr(r.props, "getetag") ?? "", body });
-        }
-        return out;
+        const res = await davRequest({ url: collectionUrl, init: multigetInit(kind, hrefs, headers), fetch: f });
+        return multigetEntries(kind, collectionUrl, entriesOrThrow(res, failAnswer(kind, record), false));
       });
     },
 

@@ -139,6 +139,9 @@ describe("postCredential — Gmail paste-path fixes", () => {
       "abcd efgh ijkl mnopq",
       "abcdefghijklmnopqrstuvwx",
       "ab cd efgh ijkl mnop",
+      "abcd-efgh-ijkl-mnop",
+      "abcd.efgh.ijkl.mnop",
+      "abcd efgh ijkl mnop!",
     ]) {
       const { ctx } = ctxFor();
       const err = await postCredential(ctx, { provider: "gmail", secret, username: "operator@example.com" }).catch(

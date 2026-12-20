@@ -10,8 +10,10 @@
 //      Postern cannot see whether an account has 2-Step Verification; without it there is no app
 //      password, so what arrives is the normal Google password. It is refused here, before it is sent
 //      anywhere (422).
-//   2. ONE ACCOUNT. A stored Gmail credential for another Google address is never replaced: the old
-//      account's cursor would carry over to the new one. Refused with words that say why (409).
+//   2. ONE ACCOUNT. A stored Gmail credential for another Google address that still has connections
+//      is never replaced: the old account's cursor would carry over to the new one. Refused with words
+//      that say why (409). One with no connection left is removed with its secret when the new one is
+//      written, so it never blocks another address for good.
 //   3. THE SAME ACCOUNT BY BOTH PATHS. Postern cannot tell from what it stores whether a Google
 //      sign-in connection is the same account, so it does not guess. When Google sign-in already reads
 //      calendar or contacts here, the request stops (409) until the person answers in `otherSignIn`:
