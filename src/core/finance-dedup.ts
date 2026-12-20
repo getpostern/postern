@@ -36,7 +36,8 @@ import { audit, type AuditTool } from "../audit/index.js";
 import { QueryValidationError } from "./query.js";
 import { NotFoundError } from "./context.js";
 import { quietThisTransaction } from "../changes/quiet.js";
-import { publishStaged, snapshotForPublish } from "../changes/publish.js";
+import { CHANGE_BOUNDS } from "../changes/bounds.js";
+import { discardStaged, publishStaged, snapshotForPublish } from "../changes/publish.js";
 
 // ── Single-source-of-truth policy constants (the comparator's only knobs) ─────────────────────────
 
@@ -412,9 +413,42 @@ interface ValidGroup {
  * the merged rows that fall apart because the person removed data are a consequence of that act, not a
  * change at the source. Every other caller's writes are staged for the record (src/changes/capture.ts),
  * and its last step publishes the stage as the dedup has just decided it (src/changes/publish.ts). A quiet
- * reconcile publishes nothing: what is staged waits for the next reconcile.
+ * reconcile publishes nothing and drops what is staged (`discardStaged`: the horizon moves if anything was).
+ *
+ * One publish takes a bounded number of records (`publishBatchRecords`). When more are staged, the
+ * reconcile runs again, in a new transaction with its own dedup pass, until the stage is published or a
+ * round makes no progress: the per-user lock is held for one batch at a time, never for the whole stage.
  */
-export async function reconcileFinance(userId: string, opts?: { quiet?: boolean }): Promise<ReconcileResult> {
+export async function reconcileFinance(
+  userId: string,
+  opts?: { quiet?: boolean; /** Tests only: the batch bound, default `publishBatchRecords`. */ maxRecordsPerPublish?: number },
+): Promise<ReconcileResult> {
+  let total: ReconcileResult | null = null;
+  // At the stage's size bound, this many rounds publish it all; the cap only stops a loop that cannot end.
+  const maxRounds = Math.ceil(CHANGE_BOUNDS.maxEntriesPerSector / CHANGE_BOUNDS.publishBatchRecords) + 2;
+  for (let round = 0; ; round++) {
+    const { result, more, records } = await reconcileOnce(userId, opts);
+    if (total === null) total = result;
+    else {
+      // Counts of what the passes did add up; the rest describe the state, which the last round saw.
+      const prev: ReconcileResult = total;
+      total = {
+        ...result,
+        created: prev.created + result.created,
+        recomputed: prev.recomputed + result.recomputed,
+        dropped: prev.dropped + result.dropped,
+      };
+    }
+    if (!more || records === 0 || round + 1 >= maxRounds) return total;
+  }
+}
+
+async function reconcileOnce(
+  userId: string,
+  opts?: { quiet?: boolean; maxRecordsPerPublish?: number },
+): Promise<{ result: ReconcileResult; more: boolean; records: number }> {
+  let more = false;
+  let records = 0;
   const result: ReconcileResult = {
     accountGroups: 0,
     syntheticAccounts: 0,
@@ -445,7 +479,23 @@ export async function reconcileFinance(userId: string, opts?: { quiet?: boolean 
     await reconcileTransactions(client, userId, validGroups, result);
     await reconcileHoldings(client, userId, validGroups, result);
 
-    if (snapshot) await publishStaged(client, userId, snapshot);
+    if (snapshot) {
+      // The publish fails alone: the dedup's decision commits, so a failing publish never leaves both
+      // providers' copies served (spending counted twice). Its staged rows stay for the next reconcile,
+      // and the stage's bounds hold if it keeps failing (src/changes/prune.ts).
+      await client.query("savepoint finance_publish");
+      try {
+        const p = await publishStaged(client, userId, snapshot, { maxRecords: opts?.maxRecordsPerPublish });
+        more = p.more;
+        records = p.records;
+        await client.query("release savepoint finance_publish");
+      } catch (e) {
+        await client.query("rollback to savepoint finance_publish");
+        console.error(`finance publish failed for one user; the dedup is kept, the changes wait: ${String(e)}`);
+      }
+    } else {
+      await discardStaged(client, userId);
+    }
     await client.query("commit");
   } catch (e) {
     await client.query("rollback").catch(() => {});
@@ -453,7 +503,7 @@ export async function reconcileFinance(userId: string, opts?: { quiet?: boolean 
   } finally {
     client.release();
   }
-  return result;
+  return { result, more, records };
 }
 
 // ── Account pass ────────────────────────────────────────────────────────────────────────────────

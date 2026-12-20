@@ -40,9 +40,10 @@ export interface SyncContext {
   /**
    * The record of changes (ADR 0042): call it when the SOURCE says that more of its past is still on
    * the way, so this run has not read the whole history (Plaid: `transactions_update_status` before
-   * HISTORICAL_UPDATE_COMPLETE). The run then does not end the connection's first load, and what the
-   * later history brings is loaded quietly too. Call it only on the source's own word: a run that does
-   * not call it ends the first load when it succeeds, which can report too much but never silences.
+   * HISTORICAL_UPDATE_COMPLETE). The run still ends the connection's first load; from then on only an
+   * appearance dated before that first load is history, while the source keeps saying so and for at
+   * most CHANGE_BOUNDS.historyLoadingDays (src/changes/first-load.ts). Call it only on the source's own
+   * word: a run that does not call it ends that state, which can report too much but never silences.
    * Set by the runner on every poll and on-demand run; absent elsewhere (call it as `?.()`).
    */
   historyStillLoading?: () => void;

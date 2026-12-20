@@ -113,6 +113,13 @@ export interface ChangeRules {
    * removal is a removal.
    */
   replaces?: string;
+  /**
+   * Fields that name another record by its `source_object_id` WITHIN the record's own connection (a
+   * transaction's or a position's account). Compared like any field while a record keeps its id. A
+   * `replaced` entry between records of two connections leaves them out: there they differ by
+   * construction, as the ids do, and say nothing about the record. Omitted ⇒ none.
+   */
+  sourceRefs?: readonly string[];
 }
 
 /**
@@ -197,7 +204,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
       category:
         "Plaid's taxonomy when the provider supplies one; null for SimpleFIN rows. Absence means 'not categorised', never 'uncategorised spending'.",
       pending_source_id:
-        "On a posted transaction: the source_object_id of the pending transaction it replaced, WITHIN THE SAME connection, when the provider links the two (Plaid). null otherwise, and on merged rows. When the pending one is removed, the record of changes reports one `replaced` from it to this one.",
+        "On a posted transaction: the source_object_id of the pending transaction it replaced, WITHIN THE SAME connection, when the provider links the two (Plaid). null otherwise, and on merged rows. The record of changes reports the pair as one `replaced` from the pending id to this one's served id, with the fields that differ (a tip changes the amount), whichever of the two arrives first.",
     },
     fields: {
       id: "uuid",
@@ -220,7 +227,12 @@ export const REGISTRY: Record<string, SectorSchema> = {
     },
     jsonb: ["raw"],
     serveDeduped: true,
-    changes: { engineMarkers: ["dedup_status"], historyTime: "posted_at", replaces: "pending_source_id" },
+    changes: {
+      engineMarkers: ["dedup_status"],
+      historyTime: "posted_at",
+      replaces: "pending_source_id",
+      sourceRefs: ["account_source_id"],
+    },
   },
   "finance.holding": {
     object: "holding",
@@ -255,7 +267,7 @@ export const REGISTRY: Record<string, SectorSchema> = {
     jsonb: ["raw"],
     serveDeduped: true,
     // as_of falls back to the sync time (Plaid) and moves on every bridge refresh (SimpleFIN).
-    changes: { datesOnly: ["as_of"], engineMarkers: ["dedup_status"] },
+    changes: { datesOnly: ["as_of"], engineMarkers: ["dedup_status"], sourceRefs: ["account_source_id"] },
   },
 
   // ── HEALTH (Whoop + Apple Health) ──

@@ -13,15 +13,16 @@
 //   3. `forgetChanges` AFTER the rows go, so an entry written by a sync racing the erase is caught too.
 //      Every statement is idempotent: an erase that stops half way and runs again ends in the same state.
 //
-// Merged finance rows carry values from every provider in them, and an entry about one names only its
-// anchor connection. So erasing ANY finance connection also forgets every entry and staged change about
-// merged rows of that user: the ones under a merged id, and every `replaced` whose OLD id is no longer a
-// provider's row (src/changes/publish.ts: an unjoin names the merged row it ended only by its id, under
-// a provider's id). That over-deletes, deliberately: forgetting a little too much is the safe side of
-// "nothing about erased data stays".
+// Merged finance rows carry values from every connection in them. An entry that names a merged row lists
+// those connections (`change_log.members`, written by src/changes/publish.ts), so erasing one connection
+// forgets its own entries and every entry that lists it, and never another bank's. Those entries are about
+// a record that stays (served again under the other connection's id), so when one goes the sector's horizon
+// moves to the present: a reader from before is told "too old" and re-reads, never handed a short answer
+// that looks complete. Staged rows of merged records are dropped by the quiet reconcile that erase and
+// disconnect run (`discardStaged`, which moves the horizon too if it dropped anything).
 
 import type { Pool, PoolClient } from "pg";
-import { REGISTRY, UNION_SOID_PREFIX } from "../core/schema.js";
+import { HORIZON_FORWARD_ONLY } from "./horizon.js";
 
 type Queryable = Pool | PoolClient;
 
@@ -30,19 +31,30 @@ export type ForgetScope =
   | { kind: "sector"; sector: string }
   | { kind: "all" };
 
-const UNION_LIKE = `${UNION_SOID_PREFIX}%`;
-
 /** Delete every entry and staged change about the data in scope. Idempotent. */
 export async function forgetChanges(q: Queryable, userId: string, scope: ForgetScope): Promise<void> {
   switch (scope.kind) {
-    case "connection":
-      await q.query(`delete from change_log where user_id = $1 and connection_id = $2`, [userId, scope.connectionId]);
+    case "connection": {
+      // One statement: the entries go and, when one of them was about a merged record, the horizon
+      // moves, together. An erase that stopped between the two and ran again would find nothing left to
+      // delete, and the gap would have no sign.
+      await q.query(
+        `with gone as (
+           delete from change_log
+            where user_id = $1 and (connection_id = $2 or $2::uuid = any(members))
+           returning members is not null as about_merged)
+         insert into change_log_horizon (user_id, sector, txid, seq, pruned_at)
+         select $1, $3, pg_current_xact_id(), 1, now()
+          where exists (select 1 from gone where about_merged)
+         ${HORIZON_FORWARD_ONLY}`,
+        [userId, scope.connectionId, scope.sector],
+      );
       await q.query(`delete from change_log_stage where user_id = $1 and connection_id = $2`, [
         userId,
         scope.connectionId,
       ]);
-      if (scope.sector === "finance") await forgetMerged(q, userId);
       return;
+    }
     case "sector":
       await q.query(`delete from change_log where user_id = $1 and sector = $2`, [userId, scope.sector]);
       if (scope.sector === "finance") await q.query(`delete from change_log_stage where user_id = $1`, [userId]);
@@ -52,39 +64,4 @@ export async function forgetChanges(q: Queryable, userId: string, scope: ForgetS
       await q.query(`delete from change_log_stage where user_id = $1`, [userId]);
       return;
   }
-}
-
-const IDENT = /^[a-z_][a-z0-9_]*$/;
-
-/** The served-deduped (finance) tables, from the REGISTRY: the only names that reach the SQL below. */
-function mergedTables(): string[] {
-  return Object.values(REGISTRY)
-    .filter((s) => s.serveDeduped === true)
-    .map((s) => {
-      if (!IDENT.test(s.table)) throw new Error(`change forget: refusing table ${JSON.stringify(s.table)}`);
-      return s.table;
-    });
-}
-
-async function forgetMerged(q: Queryable, userId: string): Promise<void> {
-  await q.query(
-    `delete from change_log where user_id = $1 and sector = 'finance' and source_object_id like $2`,
-    [userId, UNION_LIKE],
-  );
-  // A `replaced` from an id that is not a provider's row any more: a merged row (dropped, or about to be).
-  // A malformed id never matches a row, so it goes too, and the erase never fails on one.
-  const oldId = `case when l.fields -> 'id' ->> 0 ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                     then (l.fields -> 'id' ->> 0)::uuid end`;
-  const isProviderRow = mergedTables()
-    .map((t) => `exists (select 1 from "${t}" x where x.id = ${oldId} and x.source_object_id not like $2)`)
-    .join(" or ");
-  await q.query(
-    `delete from change_log l
-      where l.user_id = $1 and l.sector = 'finance' and l.kind = 'replaced' and not (${isProviderRow})`,
-    [userId, UNION_LIKE],
-  );
-  await q.query(`delete from change_log_stage where user_id = $1 and source_object_id like $2`, [
-    userId,
-    UNION_LIKE,
-  ]);
 }

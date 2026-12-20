@@ -27,8 +27,9 @@
 //   4. First load: until the connection's first load is over (`change_log_load.loaded`, a fact that
 //      src/changes/first-load.ts holds and an erase resets — never `last_synced_at`), it records nothing.
 //   5. History: an APPEARANCE dated (historyTime) more than CHANGE_BOUNDS.historyGraceDays before the
-//      connection was created records nothing; for a push source, nor does one dated before its first
-//      push (`change_log_load.history_before`).
+//      connection was created records nothing; nor does one dated before `change_log_load.history_before`
+//      (a push source: its first push; a source whose history is still arriving: its first load), until
+//      `history_loading_until` when that is set.
 //
 // FINANCE IS STAGED. For `serveDeduped` tables the agent must hear about the SERVED view, which only the
 // dedup decides, after the rows are written. Their triggers write `change_log_stage` instead, and the
@@ -99,6 +100,7 @@ export function compareColumns(key: string, s: SectorSchema): {
   const declared = [...(rules.datesOnly ?? []), ...(rules.engineMarkers ?? [])];
   if (rules.historyTime) declared.push(rules.historyTime);
   if (rules.replaces) declared.push(rules.replaces);
+  declared.push(...(rules.sourceRefs ?? []));
   for (const f of declared) {
     if (!fieldNames.includes(f)) throw new Error(`change capture: ${key}.changes names ${f}, which is not a field`);
   }
@@ -200,7 +202,7 @@ function newsRules(cols: ReturnType<typeof compareColumns>, insertTest: string, 
   // date needs the connection itself (its creation time); every other one reads the one small row.
   if (cols.historyTime) {
     lines.push(
-      "SELECT k.created_at, l.loaded, l.history_before INTO c",
+      "SELECT k.created_at, l.loaded, l.history_before, l.history_loading_until INTO c",
       "  FROM connectors k LEFT JOIN change_log_load l ON l.connection_id = k.id",
       " WHERE k.id = NEW.connection_id;",
     );
@@ -211,12 +213,26 @@ function newsRules(cols: ReturnType<typeof compareColumns>, insertTest: string, 
   if (cols.historyTime) {
     const t = `NEW.${qi(cols.historyTime)}`;
     lines.push(
-      `IF ${insertTest} AND (${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' OR ${t} < c.history_before) THEN`,
+      `IF ${insertTest} AND (${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days'`,
+      `    OR (${t} < c.history_before AND (c.history_loading_until IS NULL OR c.history_loading_until > now()))) THEN`,
       "  RETURN NULL;",
       "END IF;",
     );
   }
   return lines.map((l) => indent + l);
+}
+
+/** A deleted row's compared values, as `{field: [value, null]}` in the stage's own encoding. */
+function lastValues(cols: ReturnType<typeof compareColumns>): string {
+  const scalar = [...cols.real, ...cols.dates].filter((f) => !cols.jsonb.includes(f));
+  const parts = [
+    ...scalar.map((f) => `${ql(f)}, postern_change_pair(to_jsonb(OLD.${qi(f)}), NULL)`),
+    ...cols.jsonb.map((f) => `${ql(f)}, postern_change_pair(OLD.${qi(f)}, NULL)`),
+  ];
+  if (parts.length === 0) return "NULL";
+  // jsonb_build_object takes at most 100 arguments: 50 fields.
+  if (parts.length > 50) throw new Error("change capture: more than 50 compared fields on a staged table");
+  return `jsonb_build_object(${parts.join(", ")})`;
 }
 
 /**
@@ -252,7 +268,9 @@ function stageBody(key: string, s: SectorSchema): string {
     "    IF OLD.source_object_id NOT LIKE 'union:%' THEN",
     "      RETURN NULL;",
     "    END IF;",
-    "  " + insert("OLD", "'delete'", "OLD.deleted_at IS NULL AND OLD.shadowed_by_id IS NULL", "false", "NULL", "OLD.shadowed_by_id", "NULL").join("\n  "),
+    // It carries the row's last values ([value, null] per compared field): the publish compares them
+    // with the rows that serve the record next (a `replaced` says which served values differ).
+    "  " + insert("OLD", "'delete'", "OLD.deleted_at IS NULL AND OLD.shadowed_by_id IS NULL", "false", lastValues(cols), "OLD.shadowed_by_id", "NULL").join("\n  "),
     "    RETURN NULL;",
     "  END IF;",
     "  IF TG_OP = 'INSERT' THEN",

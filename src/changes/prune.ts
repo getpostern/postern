@@ -25,6 +25,7 @@ import type { PoolClient } from "pg";
 import { pool } from "../db.js";
 import { REGISTRY, allDomainTables } from "../core/schema.js";
 import { CHANGE_BOUNDS } from "./bounds.js";
+import { moveHorizonToNow } from "./horizon.js";
 
 // hashtext('postern change record prune'), fixed; distinct from the migrator's key.
 const PRUNE_LOCK_NAME = "postern change record prune";
@@ -35,8 +36,13 @@ export interface PruneResult {
   staged: number;
 }
 
-export async function pruneChangeLog(opts?: { now?: Date }): Promise<PruneResult> {
+/**
+ * `maxStagedPerUser` overrides the stage's size bound (default `maxEntriesPerSector`). Tests only: it
+ * lets a test cross the bound with a thousand rows instead of half a million on a shared database.
+ */
+export async function pruneChangeLog(opts?: { now?: Date; maxStagedPerUser?: number }): Promise<PruneResult> {
   const now = opts?.now ?? new Date();
+  const stagedCap = opts?.maxStagedPerUser ?? CHANGE_BOUNDS.maxEntriesPerSector;
   const client = await pool.connect();
   try {
     const got = await client.query<{ ok: boolean }>(
@@ -45,7 +51,7 @@ export async function pruneChangeLog(opts?: { now?: Date }): Promise<PruneResult
     );
     if (!got.rows[0].ok) return { ran: false, deleted: 0, staged: 0 };
     try {
-      return await pruneLocked(client, now);
+      return await pruneLocked(client, now, stagedCap);
     } finally {
       await client.query("select pg_advisory_unlock(hashtext($1)::bigint)", [PRUNE_LOCK_NAME]);
     }
@@ -54,7 +60,7 @@ export async function pruneChangeLog(opts?: { now?: Date }): Promise<PruneResult
   }
 }
 
-async function pruneLocked(client: PoolClient, now: Date): Promise<PruneResult> {
+async function pruneLocked(client: PoolClient, now: Date, stagedCap: number): Promise<PruneResult> {
   const cutoff = new Date(now.getTime() - CHANGE_BOUNDS.maxAgeDays * 86_400_000);
   const sectors = [...new Set(allDomainTables().map((t) => t.sector))];
   const users = (await client.query<{ id: string }>("select id from users")).rows.map((r) => r.id);
@@ -111,7 +117,7 @@ async function pruneLocked(client: PoolClient, now: Date): Promise<PruneResult> 
          select s.seq from change_log_stage s where s.user_id = u.id
           order by s.seq desc offset $1 - 1 limit 1
        ) k`,
-    [CHANGE_BOUNDS.maxEntriesPerSector],
+    [stagedCap],
   );
   for (const b of big.rows) {
     staged += await dropStaged(client, `s.user_id = $2 and s.seq < $3::bigint`, [b.user_id, b.keep_from]);
@@ -162,21 +168,7 @@ async function dropStaged(client: PoolClient, where: string, values: unknown[]):
         users.push(row.user_id);
         sectors.push(sector);
       }
-      if (n > 0) {
-        // A position after every one a reader can hold now: an entry's has a transaction id below this
-        // one's, and "now" is (xmin, 0) with xmin at most this transaction's id. (xmin, 0) itself would
-        // not do: a reader can hold exactly that, and it is not behind it. Readers that start after
-        // this commits may be told "too old" too, which is the safe side.
-        await client.query(
-          `insert into change_log_horizon (user_id, sector, txid, seq, pruned_at)
-           select d.user_id, d.sector, pg_current_xact_id(), 1, now()
-             from (select distinct * from unnest($1::uuid[], $2::text[]) as x(user_id, sector)) d
-           on conflict (user_id, sector) do update
-             set txid = excluded.txid, seq = excluded.seq, pruned_at = excluded.pruned_at
-             where (change_log_horizon.txid, change_log_horizon.seq) < (excluded.txid, excluded.seq)`,
-          [users, sectors],
-        );
-      }
+      if (n > 0) await moveHorizonToNow(client, users, sectors);
       await client.query("commit");
     } catch (e) {
       await client.query("rollback").catch(() => {});

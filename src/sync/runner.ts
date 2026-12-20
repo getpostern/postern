@@ -739,11 +739,14 @@ async function attemptSync(
 
     // 8. The record of changes: a successful run is a finished full read, so it ends the first load (a
     //    no-op once it is over, or when an erase overtook this run). Last, after the dedup, so the dedup's
-    //    own writes for this run are still judged as first load. Not when the source said that more of
-    //    its history is on the way (SyncContext.historyStillLoading: Plaid until its history is
-    //    complete). A push connector says it itself (ingestRecords, its own stream), never through an
-    //    empty pull.
-    if (connector.policy.mode !== "push" && historyComplete) await finishFullRead(pool, read);
+    //    own writes for this run are still judged as first load. When the source said that more of its
+    //    history is on the way (SyncContext.historyStillLoading: Plaid until its history is complete),
+    //    the first load ends all the same, and only an appearance dated before it is history, for a
+    //    bounded time (finishFullRead). A push connector says it itself (ingestRecords, its own stream),
+    //    never through an empty pull.
+    if (connector.policy.mode !== "push") {
+      await finishFullRead(pool, read, { historyStillLoading: !historyComplete });
+    }
 
     // 9. Done.
     return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor };

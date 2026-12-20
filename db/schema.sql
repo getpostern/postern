@@ -634,9 +634,13 @@ create table if not exists change_log (
   source_object_id text,
   kind             text not null check (kind in ('appeared', 'changed', 'removed', 'returned', 'replaced')),
   fields           jsonb,           -- {field: [before, after]}; a jsonb column diffs by top-level key
-  seen_at          timestamptz not null default now()
+  seen_at          timestamptz not null default now(),
+  members          uuid[]           -- an entry about a merged finance row: every connection whose data it may hold (0021)
 );
 create index if not exists change_log_position_idx on change_log (user_id, sector, txid, seq);
+-- The finance publish finds an earlier `replaced` from a pending transaction's id (0022).
+create index if not exists change_log_replaced_from_idx on change_log (user_id, (fields -> 'id' ->> 0))
+  where kind = 'replaced';
 
 -- Finance writes are STAGED here: the agent hears about the served (deduplicated) view, which only the
 -- finance dedup decides, after the rows are written. The dedup publishes them at the end of its own
@@ -662,6 +666,13 @@ create table if not exists change_log_stage (
   shadowed_after   uuid              -- and after it
 );
 create index if not exists change_log_stage_position_idx on change_log_stage (user_id, txid, seq);
+-- One publish's work is bounded by its batch (0022): the oldest rows, a record's rows, a merged row's members.
+create index if not exists change_log_stage_user_seq_idx on change_log_stage (user_id, seq);
+create index if not exists change_log_stage_row_idx on change_log_stage (row_id);
+create index if not exists change_log_stage_shadowed_before_idx on change_log_stage (shadowed_before)
+  where shadowed_before is not null;
+create index if not exists change_log_stage_shadowed_after_idx on change_log_stage (shadowed_after)
+  where shadowed_after is not null;
 
 -- The newest pruned position per (user, sector): a reader behind it is told "too old".
 create table if not exists change_log_horizon (
@@ -683,7 +694,8 @@ create table if not exists change_log_load (
   connection_id  uuid primary key references connectors(id) on delete cascade,
   epoch          bigint not null default 0,
   loaded         boolean not null default false,
-  history_before timestamptz  -- push sources: an appearance dated before this is loaded history
+  history_before timestamptz,  -- an appearance dated before this is loaded history (push sources; a source still sending its history)
+  history_loading_until timestamptz  -- the source said more history is coming; believed until this (0021)
 );
 
 -- The record's generation (row 1) and the restore witness (row 2 holds row 1's system xmin, which a

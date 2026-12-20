@@ -11,7 +11,9 @@
 // HOW IT IS HELD. `change_log_load`, one row per connection; no row means epoch 0, not loaded.
 //   epoch    — bumped by every erase of the connection's data, in the same transaction as the delete.
 //   loaded   — a full read that started in the CURRENT epoch has finished.
-//   history_before — push sources only, see `finishFullRead`.
+//   history_before — an appearance dated before this is loaded history, see `finishFullRead`.
+//   history_loading_until — the source said more of its history is still arriving (Plaid, until it
+//     reports its history complete); believed until this instant, see `finishFullRead`.
 // A reader takes the epoch BEFORE it reads the source (`startFullRead`) and hands it back when the read
 // is complete (`finishFullRead`). The finish is a compare-and-set on that epoch, so a read that an erase
 // overtook can never end the quiet, however late it finishes. Nothing here compares a time.
@@ -29,6 +31,7 @@
 // publish step decides, see the design note).
 
 import type { ClientBase, Pool } from "pg";
+import { CHANGE_BOUNDS } from "./bounds.js";
 import type { ForgetScope } from "./forget.js";
 
 type Queryable = Pool | ClientBase;
@@ -38,7 +41,7 @@ export interface FullRead {
   connectionId: string;
   /** The erase epoch the read started in (bigint, as decimal text — only ever compared by Postgres). */
   epoch: string;
-  /** The first load was already over when the read started: `finishFullRead` has nothing to do. */
+  /** The first load was already over when the read started (`finishFullRead` can only end a loading state). */
   loaded: boolean;
   /** When the read started, on the database clock. */
   startedAt: Date;
@@ -59,7 +62,8 @@ export async function startFullRead(q: Queryable, connectionId: string): Promise
 /**
  * Call when the full read that `read` started has completely landed. Ends the first load unless an
  * erase came in between (then the epoch moved, and this is a no-op). Writes nothing when the first load
- * was already over at the start, so a routine poll adds no write.
+ * was already over at the start and the source has nothing more to say about its history, so a routine
+ * poll adds no write.
  *
  * `historyBefore` (push sources): appearances dated before this instant are loaded history from now on.
  * A push source sends its own past in its first export, and one export can arrive as several pushes;
@@ -67,20 +71,55 @@ export async function startFullRead(q: Queryable, connectionId: string): Promise
  * caller passes the moment its first push started. What it wrongly hides: a sample measured before the
  * first push that reaches Postern only later (a device that synced late, a metric added to the export
  * afterwards). Both are about the time before Postern heard from the source.
+ *
+ * `historyStillLoading` (a source that says more of its history is on the way: Plaid, until
+ * HISTORICAL_UPDATE_COMPLETE). The first load still ends with this read: from now on a purchase, a
+ * balance, a holding or a removal is news. Only an appearance dated before the day this first load
+ * started is history, while the source keeps saying so, and for at most `historyLoadingDays`: the
+ * capture trigger stops at that instant, and the first run after it, or after the source says its history
+ * is complete, clears the state (the history-grace rule is then the only one). A source that never says
+ * so keeps nothing quiet for ever. What it wrongly hides: a charge dated before the first load that the
+ * bank posts late, while the history is still arriving. The deadline is Postern's own, set here; no
+ * source or sync time stamp decides it.
  */
 export async function finishFullRead(
   q: Queryable,
   read: FullRead,
-  opts?: { historyBefore?: Date },
+  opts?: { historyBefore?: Date; historyStillLoading?: boolean },
 ): Promise<void> {
-  if (read.loaded) return;
+  const loading = opts?.historyStillLoading === true;
+  if (read.loaded) {
+    await q.query(
+      `update change_log_load set history_before = null, history_loading_until = null
+        where connection_id = $1 and epoch = $2::bigint and history_loading_until is not null
+          and (not $3::boolean or history_loading_until <= now())`,
+      [read.connectionId, read.epoch, loading],
+    );
+    return;
+  }
+  // While the history is arriving, the line is the start of the UTC day BEFORE the first load started: a
+  // bank dates a purchase by its own calendar day (Plaid: a date, read as 00:00 UTC), and in every time
+  // zone "today" is that day or one of its neighbours. So a purchase made today is never history; one made
+  // the day before can be told too (more is told, never less).
   await q.query(
-    `insert into change_log_load (connection_id, epoch, loaded, history_before)
-     values ($1, $2::bigint, true, $3)
+    `insert into change_log_load (connection_id, epoch, loaded, history_before, history_loading_until)
+     values ($1, $2::bigint, true,
+             case when $4::boolean
+                  then (date_trunc('day', $5::timestamptz at time zone 'UTC') - interval '1 day') at time zone 'UTC'
+                  else $3::timestamptz end,
+             case when $4::boolean then $5::timestamptz + make_interval(days => $6::int) end)
      on conflict (connection_id) do update
-       set loaded = true, history_before = excluded.history_before
+       set loaded = true, history_before = excluded.history_before,
+           history_loading_until = excluded.history_loading_until
      where change_log_load.epoch = excluded.epoch and not change_log_load.loaded`,
-    [read.connectionId, read.epoch, opts?.historyBefore ?? null],
+    [
+      read.connectionId,
+      read.epoch,
+      opts?.historyBefore ?? null,
+      loading,
+      read.startedAt,
+      CHANGE_BOUNDS.historyLoadingDays,
+    ],
   );
 }
 
@@ -102,7 +141,7 @@ export async function resetFirstLoad(q: Queryable, userId: string, scope: Forget
     `insert into change_log_load (connection_id, epoch, loaded, history_before)
      select id, 1, false, null from connectors where ${where.sql}
      on conflict (connection_id) do update
-       set epoch = change_log_load.epoch + 1, loaded = false, history_before = null`,
+       set epoch = change_log_load.epoch + 1, loaded = false, history_before = null, history_loading_until = null`,
     where.values,
   );
 }
