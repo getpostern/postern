@@ -326,6 +326,35 @@ describe("defaultDavTransportFactory — real transport, tsdav faked (the layer 
     expect((client.calendarMultiGet.mock.calls[0][0] as { objectUrls: string[] }).objectUrls).toEqual([hrefA]);
   });
 
+  // tsdav keeps the body of a failed answer as `raw` today, and the record (dav-core.wire.test.ts)
+  // proves those answers fail. These two shapes have no `raw`, as a later tsdav could send them: an
+  // answer is still failed by its HTTP status, or by naming the URL that answered.
+  it("syncCollection: a failed answer with no raw still fails, and no position is read", async () => {
+    const client = {
+      createAccount: vi.fn().mockResolvedValue({}),
+      syncCollection: vi.fn().mockResolvedValue([{ status: 503, statusText: "Service Unavailable", ok: false }]),
+      propfind: vi.fn().mockResolvedValue([{ status: 207, props: { syncToken: "moved" } }]),
+    };
+    installClient(client);
+    await expect(getDavTransportFactory()(CRED).syncCollection(COLLECTION_CAL, "sync-1")).rejects.toThrow(
+      "apple: sync-collection failed",
+    );
+    expect(client.propfind).not.toHaveBeenCalled();
+  });
+
+  it("syncCollection: a 2xx answer that is not a multistatus, with no raw, still fails", async () => {
+    installClient({
+      createAccount: vi.fn().mockResolvedValue({}),
+      syncCollection: vi
+        .fn()
+        .mockResolvedValue([{ href: COLLECTION_CAL, status: 200, statusText: "OK", ok: true }]),
+      propfind: vi.fn().mockResolvedValue([{ status: 207, props: { syncToken: "moved" } }]),
+    });
+    await expect(getDavTransportFactory()(CRED).syncCollection(COLLECTION_CAL, "sync-1")).rejects.toThrow(
+      "apple: sync-collection failed",
+    );
+  });
+
   it("syncCollection: an all-clear report (no member responses) yields nothing changed and no deletions", async () => {
     installClient({
       createAccount: vi.fn().mockResolvedValue({}),

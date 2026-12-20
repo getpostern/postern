@@ -8,8 +8,9 @@
 // dav-core, and passed there. A later change that moves an expectation here changes what iCloud is
 // sent or what Postern makes of iCloud's answer: its commit must name the expectation and the reason.
 //
-// The section "failed answers, as main reads them" records the defects pull request 1 fixes. Those
-// expectations are the ones that change, on purpose.
+// Commit 2f650ea holds the record as main passed it, including what main did with a failed answer:
+// an empty list, or "nothing changed" with a moved position. Pull request 1 changed those on purpose
+// (section "failed answers"), and each change to a good-path expectation is named in its commit.
 
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 import { getDavTransportFactory, setDavTransportFactory, type DavTransport } from "./dav-core.js";
@@ -25,6 +26,7 @@ import {
   CAL_HOME_SET,
   CAL_WORK,
   CARD_BOOK,
+  CARD_HOME_SET,
   type FakeIcloud,
 } from "./dav-core.wire.fixtures.js";
 import { IcloudContactsConnector } from "./icloud-contacts.js";
@@ -84,6 +86,17 @@ async function drain(it: AsyncIterable<RawRecord>): Promise<RawRecord[]> {
   return out;
 }
 
+/** Every record a run yielded before it ended, and what it threw, if it threw. */
+async function runToEnd(it: AsyncIterable<RawRecord>): Promise<{ records: RawRecord[]; error: unknown }> {
+  const records: RawRecord[] = [];
+  try {
+    for await (const r of it) records.push(r);
+    return { records, error: null };
+  } catch (error) {
+    return { records, error };
+  }
+}
+
 /** What a run would store: the cursor on the last record (the runner writes nothing without one). */
 function cursorOf(records: RawRecord[]): string | undefined {
   return records.length > 0 ? records[records.length - 1].cursor : undefined;
@@ -107,9 +120,6 @@ describe("record: iCloud, a good path", () => {
         "PROPFIND https://caldav.icloud.com/ depth=0 props=current-user-principal",
         "PROPFIND https://caldav.icloud.com/123456789/principal/ depth=0 props=calendar-home-set",
         "PROPFIND https://p07-caldav.icloud.com/123456789/calendars/ depth=1 props=calendar-description,calendar-timezone,displayname,calendar-color,getctag,resourcetype,supported-calendar-component-set,sync-token",
-        "PROPFIND https://caldav.icloud.com/123456789/calendars/home/ depth=0 props=supported-report-set",
-        "PROPFIND https://caldav.icloud.com/123456789/calendars/work/ depth=0 props=supported-report-set",
-        "PROPFIND https://caldav.icloud.com/123456789/calendars/tasks/ depth=0 props=supported-report-set",
       ]
     `);
     expect(out).toMatchInlineSnapshot(`
@@ -145,7 +155,6 @@ describe("record: iCloud, a good path", () => {
         "PROPFIND https://contacts.icloud.com/ depth=0 props=current-user-principal",
         "PROPFIND https://contacts.icloud.com/123456789/principal/ depth=0 props=addressbook-home-set",
         "PROPFIND https://p07-contacts.icloud.com/123456789/carddavhome/ depth=1 props=displayname,getctag,resourcetype,sync-token",
-        "PROPFIND https://contacts.icloud.com/123456789/carddavhome/card/ depth=0 props=supported-report-set",
       ]
     `);
     expect(out).toMatchInlineSnapshot(`
@@ -418,61 +427,91 @@ describe("record: iCloud, a good path", () => {
   });
 });
 
-// ── Failed answers, as main reads them ──────────────────────────────────────────────────
+// ── Failed answers ──────────────────────────────────────────────────────────────────────
 //
-// Each case answers ONE request badly and lets the server answer the rest. The comment on each
-// expectation says what main does with it. Pull request 1 changes these on purpose.
+// Each case answers ONE request badly and lets the server answer the rest. On main (commit 2f650ea)
+// a listing, a report, a multiget or a ctag read that failed came back as an empty list or as
+// "nothing", and a failed report let the position move. Now each fails the call with the message
+// the call throws when its request cannot be sent at all.
 
 const isListing = (url: string) => (r: { method: string; url: string; depth: string | null }) =>
   r.method === "PROPFIND" && r.url === url && r.depth === "1";
 const isReport = (url: string, root: string) => (r: { method: string; url: string; body: string }) =>
   r.method === "REPORT" && r.url === url && r.body.includes(root);
+const isCtagRead =
+  (url: string) => (r: { method: string; url: string; depth: string | null; body: string }) =>
+    r.method === "PROPFIND" && r.url === url && r.depth === "0" && r.body.includes("getctag");
 
-describe("record: failed answers, as main reads them", () => {
-  it("listEtags: a server error reads as an EMPTY book", async () => {
+describe("record: failed answers", () => {
+  it("listEtags: a server error is an error, not an empty book", async () => {
     server.put(CARD_BOOK, "card-1.vcf", fullVcard("CARD-1"));
     server.answer((r) => (isListing(CARD_BOOK)(r) ? httpError(503) : undefined));
-    expect(await t.listEtags(CARD_BOOK)).toEqual([]);
+    await expect(t.listEtags(CARD_BOOK)).rejects.toThrow("apple: etag listing failed");
   });
 
-  it("listEtags: a web page with status 200 reads as an EMPTY book", async () => {
+  it("listEtags: a web page with status 200 is an error, not an empty book", async () => {
     server.put(CARD_BOOK, "card-1.vcf", fullVcard("CARD-1"));
     server.answer((r) => (isListing(CARD_BOOK)(r) ? htmlPage() : undefined));
-    expect(await t.listEtags(CARD_BOOK)).toEqual([]);
+    await expect(t.listEtags(CARD_BOOK)).rejects.toThrow("apple: etag listing failed");
   });
 
-  it("listEtags: a refusal of the listing reads as an EMPTY book", async () => {
+  it("listEtags: a refusal of the listing is an error, not an empty book", async () => {
     server.put(CARD_BOOK, "card-1.vcf", fullVcard("CARD-1"));
     server.answer((r) => (isListing(CARD_BOOK)(r) ? unauthorized() : undefined));
-    expect(await t.listEtags(CARD_BOOK)).toEqual([]);
+    await expect(t.listEtags(CARD_BOOK)).rejects.toThrow("apple: etag listing failed");
   });
 
-  it("syncCollection: a failed report, then a good token read, MOVES the position past unread changes", async () => {
+  it("syncCollection: a failed report is an error, and no position is read after it", async () => {
     const from = server.currentToken(CAL_HOME);
     server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
     server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON));
     server.answer((r) => (isReport(CAL_HOME, "sync-collection")(r) ? httpError(503) : undefined));
     server.clearLog();
-    const out = await t.syncCollection(CAL_HOME, from);
-    // Nothing read, and the position is the collection's newest: the two events are skipped.
-    expect(out).toEqual({ changed: [], deletions: [], nextToken: server.currentToken(CAL_HOME) });
-    expect(out.nextToken).not.toBe(from);
-    expect(server.lines().filter((l) => l.includes("props=sync-token"))).toHaveLength(1);
+    await expect(t.syncCollection(CAL_HOME, from)).rejects.toThrow("apple: sync-collection failed");
+    expect(server.lines().filter((l) => l.includes("props=sync-token"))).toHaveLength(0);
   });
 
-  it("syncCollection: a web page instead of the report also moves the position", async () => {
+  it("syncCollection: a web page instead of the report is an error", async () => {
     const from = server.currentToken(CAL_HOME);
     server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
     server.answer((r) => (isReport(CAL_HOME, "sync-collection")(r) ? htmlPage() : undefined));
-    const out = await t.syncCollection(CAL_HOME, from);
-    expect(out).toEqual({ changed: [], deletions: [], nextToken: server.currentToken(CAL_HOME) });
+    await expect(t.syncCollection(CAL_HOME, from)).rejects.toThrow("apple: sync-collection failed");
   });
 
-  it("syncCollection: a token the server no longer accepts jumps to the newest position", async () => {
+  it("syncCollection: a token the server no longer accepts reads the collection again from the start", async () => {
+    const h1 = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    server.clearLog();
+    const out = await t.syncCollection(CAL_HOME, "HwoQ-home-expired");
+    expect(out.changed.map((o) => o.href)).toEqual([h1]);
+    expect(out.deletions).toEqual([]);
+    expect(out.nextToken).toBe(server.currentToken(CAL_HOME));
+    expect(server.lines().filter((l) => l.includes("sync-collection"))).toEqual([
+      expect.stringContaining("token=HwoQ-home-expired"),
+      expect.stringContaining("token=(element absent)"),
+    ]);
+  });
+
+  it("syncCollection: after a refused token, the refused token is never handed back", async () => {
+    server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    // The position read after the report fails, so the fallback decides the position.
+    server.answer((r) =>
+      r.method === "PROPFIND" && r.url === CAL_HOME && r.body.includes("sync-token")
+        ? httpError(503)
+        : undefined,
+    );
+    const out = await t.syncCollection(CAL_HOME, "HwoQ-home-expired");
+    expect(out.changed).toHaveLength(1);
+    expect(out.nextToken).not.toBe("HwoQ-home-expired");
+  });
+
+  it("syncCollection: a refused token is read again from the start only once", async () => {
     server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
     server.answer((r) => (isReport(CAL_HOME, "sync-collection")(r) ? invalidSyncToken() : undefined));
-    const out = await t.syncCollection(CAL_HOME, "HwoQ-home-expired");
-    expect(out).toEqual({ changed: [], deletions: [], nextToken: server.currentToken(CAL_HOME) });
+    server.clearLog();
+    await expect(t.syncCollection(CAL_HOME, "HwoQ-home-expired")).rejects.toThrow(
+      "apple: sync-collection failed",
+    );
+    expect(server.lines().filter((l) => l.includes("sync-collection"))).toHaveLength(2);
   });
 
   it("syncCollection: a report cut into parts returns the first part and the NEWEST position", async () => {
@@ -496,20 +535,20 @@ describe("record: failed answers, as main reads them", () => {
     await expect(t.multiget("caldav", CAL_HOME, [h1])).rejects.toThrow("apple: multiget failed");
   });
 
-  it("multiget: a web page with status 200 reads as NO bodies", async () => {
+  it("multiget: a web page with status 200 is an error, not 'no bodies'", async () => {
     const h1 = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
     server.answer((r) => (isReport(CAL_HOME, "calendar-multiget")(r) ? htmlPage() : undefined));
-    expect(await t.multiget("caldav", CAL_HOME, [h1])).toEqual([]);
+    await expect(t.multiget("caldav", CAL_HOME, [h1])).rejects.toThrow("apple: multiget failed");
   });
 
-  it("fetchCtag: a server error reads as 'no ctag'", async () => {
-    server.answer((r) => (r.method === "PROPFIND" && r.url === CAL_HOME ? httpError(503) : undefined));
-    expect(await t.fetchCtag(CAL_HOME)).toBeNull();
+  it("fetchCtag: a server error is an error, not 'no ctag'", async () => {
+    server.answer((r) => (isCtagRead(CAL_HOME)(r) ? httpError(503) : undefined));
+    await expect(t.fetchCtag(CAL_HOME)).rejects.toThrow("apple: ctag probe failed");
   });
 
-  it("discover: a server error on the home listing reads as NO calendars", async () => {
+  it("discover: a server error on the home listing is an error, not 'no calendars'", async () => {
     server.answer((r) => (isListing(CAL_HOME_SET)(r) ? httpError(503) : undefined));
-    expect(await t.discover("caldav")).toEqual([]);
+    await expect(t.discover("caldav")).rejects.toThrow("apple: DAV collection discovery failed");
   });
 
   it("discover: a refused password fails at connect, after sending the password this many times", async () => {
@@ -526,10 +565,131 @@ describe("record: failed answers, as main reads them", () => {
   });
 });
 
-// ── The connectors over the wire: what main WRITES from a failed answer ─────────────────
+// ── Every call checks its answer ────────────────────────────────────────────────────────
+//
+// Each call, against each kind of answer that is not a multistatus. A call that fails throws the
+// message it throws for a request that could not be sent, so src/sync/retryability.ts classifies
+// it exactly as before.
 
-describe("record: what main writes from a failed answer", () => {
-  it("contacts: a server error on the listing removes EVERY contact", async () => {
+function xmlBody(status: number, body: string): Response {
+  return new Response(body, { status, headers: { "content-type": "text/xml; charset=UTF-8" } });
+}
+
+const NOT_A_MULTISTATUS: Array<[string, () => Response]> = [
+  ["a 500", () => httpError(500)],
+  ["a 503", () => httpError(503)],
+  ["a 401 refusal", () => unauthorized()],
+  ["a 403", () => httpError(403)],
+  ["a web page with status 200", () => htmlPage(200)],
+  ["an empty body with status 200", () => xmlBody(200, "")],
+  ["XML that is not a multistatus, status 200", () => xmlBody(200, '<error xmlns="DAV:"/>')],
+];
+
+const EMPTY_MULTISTATUS = () => xmlBody(207, '<?xml version="1.0"?><multistatus xmlns="DAV:"></multistatus>');
+
+interface Call {
+  name: string;
+  match: (r: { method: string; url: string; depth: string | null; body: string }) => boolean;
+  run: () => Promise<unknown>;
+  failure: string;
+}
+
+function calls(): Call[] {
+  const ev = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+  const card = server.put(CARD_BOOK, "card-1.vcf", fullVcard("CARD-1"));
+  const from = server.currentToken(CAL_HOME);
+  server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON));
+  return [
+    {
+      name: "discover(caldav)",
+      match: isListing(CAL_HOME_SET),
+      run: () => t.discover("caldav"),
+      failure: "apple: DAV collection discovery failed",
+    },
+    {
+      name: "discover(carddav)",
+      match: isListing(CARD_HOME_SET),
+      run: () => t.discover("carddav"),
+      failure: "apple: DAV collection discovery failed",
+    },
+    {
+      name: "fetchCtag",
+      match: isCtagRead(CAL_HOME),
+      run: () => t.fetchCtag(CAL_HOME),
+      failure: "apple: ctag probe failed",
+    },
+    {
+      name: "listEtags",
+      match: isListing(CARD_BOOK),
+      run: () => t.listEtags(CARD_BOOK),
+      failure: "apple: etag listing failed",
+    },
+    {
+      name: "multiget(caldav)",
+      match: isReport(CAL_HOME, "calendar-multiget"),
+      run: () => t.multiget("caldav", CAL_HOME, [ev]),
+      failure: "apple: multiget failed",
+    },
+    {
+      name: "multiget(carddav)",
+      match: isReport(CARD_BOOK, "addressbook-multiget"),
+      run: () => t.multiget("carddav", CARD_BOOK, [card]),
+      failure: "apple: multiget failed",
+    },
+    {
+      name: "syncCollection",
+      match: isReport(CAL_HOME, "sync-collection"),
+      run: () => t.syncCollection(CAL_HOME, from),
+      failure: "apple: sync-collection failed",
+    },
+  ];
+}
+
+const CALL_NAMES = [
+  "discover(caldav)",
+  "discover(carddav)",
+  "fetchCtag",
+  "listEtags",
+  "multiget(caldav)",
+  "multiget(carddav)",
+  "syncCollection",
+];
+
+describe("every call checks its answer", () => {
+  for (const name of CALL_NAMES) {
+    for (const [what, answer] of NOT_A_MULTISTATUS) {
+      it(`${name}: ${what} is an error`, async () => {
+        const call = calls().find((c) => c.name === name)!;
+        server.answer((r) => (call.match(r) ? answer() : undefined));
+        await expect(call.run()).rejects.toThrow(call.failure);
+        expect(server.requests.some((r) => call.match(r))).toBe(true); // the bad answer was given
+      });
+    }
+
+    it(`${name}: a multistatus with no entries is ${name === "syncCollection" ? "'nothing changed'" : "an error"}`, async () => {
+      const call = calls().find((c) => c.name === name)!;
+      server.answer((r) => (call.match(r) ? EMPTY_MULTISTATUS() : undefined));
+      if (name === "syncCollection") {
+        // A change report with nothing in it is a real answer; the position is read as on main.
+        await expect(call.run()).resolves.toEqual({
+          changed: [],
+          deletions: [],
+          nextToken: server.currentToken(CAL_HOME),
+        });
+      } else {
+        await expect(call.run()).rejects.toThrow(call.failure);
+      }
+    });
+  }
+});
+
+// ── The connectors over the wire: a failed answer writes nothing ────────────────────────
+//
+// On main (commit 2f650ea) the contacts run below removed every contact, and the calendar run wrote
+// the work calendar's event with a cursor that moved home past EVT-2, which was then never read.
+
+describe("record: a failed answer writes nothing", () => {
+  it("contacts: a server error on the listing fails the run; no contact is removed", async () => {
     server.put(CARD_BOOK, "card-1.vcf", fullVcard("CARD-1"));
     server.put(CARD_BOOK, "card-2.vcf", fullVcard("CARD-2"));
     const conn = new IcloudContactsConnector();
@@ -541,16 +701,17 @@ describe("record: what main writes from a failed answer", () => {
 
     server.put(CARD_BOOK, "card-1.vcf", fullVcard("CARD-1")); // the book changed, so the ctag moved
     server.answer((r) => (isListing(CARD_BOOK)(r) ? httpError(503) : undefined));
-    const second = await drain(conn.sync(ctx("contacts", cursorOf(first))));
-    // Both contacts are tombstoned, and the cursor that forgets them rides the last tombstone.
-    expect(second.map((r) => [r.externalId, r.deleted ?? false])).toEqual([
-      ["CARD-1", true],
-      ["CARD-2", true],
-    ]);
-    expect(cursorOf(second)).toBeDefined();
+    const second = await runToEnd(conn.sync(ctx("contacts", cursorOf(first))));
+    expect(second.records).toEqual([]);
+    expect((second.error as Error).message).toBe("apple: etag listing failed");
+
+    // The next good run, from the cursor that was stored, reads the change and removes nothing.
+    server.answer(null);
+    const third = await drain(conn.sync(ctx("contacts", cursorOf(first))));
+    expect(third.map((r) => [r.externalId, r.deleted ?? false])).toEqual([["CARD-1", false]]);
   });
 
-  it("calendar: a failed report moves the position, and the next run never reads the skipped events", async () => {
+  it("calendar: a failed report fails the run; the next run reads the events from the old position", async () => {
     const conn = new IcloudCalendarConnector(undefined, { now: () => NOW });
     server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON, "Dentist"));
     const first = await drain(conn.sync(ctx("calendar")));
@@ -560,21 +721,18 @@ describe("record: what main writes from a failed answer", () => {
     server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON, "Piano lesson"));
     server.put(CAL_WORK, "evt-3.ics", singleEventIcs("EVT-3", SOON, "Standup"));
     server.answer((r) => (isReport(CAL_HOME, "sync-collection")(r) ? httpError(503) : undefined));
-    const second = await drain(conn.sync(ctx("calendar", stored)));
-    // The work calendar's event is written, and the cursor on it holds home's moved position.
-    expect(second.map((r) => r.externalId)).toEqual([expect.stringContaining("EVT-3")]);
-    const home = (
-      JSON.parse(cursorOf(second) ?? "{}") as { collections: Record<string, { syncToken: string }> }
-    ).collections[CAL_HOME];
-    expect(home.syncToken).toBe(server.currentToken(CAL_HOME));
+    const second = await runToEnd(conn.sync(ctx("calendar", stored)));
+    expect(second.records).toEqual([]);
+    expect((second.error as Error).message).toBe("apple: sync-collection failed");
 
     server.answer(null);
     server.clearLog();
-    const third = await drain(conn.sync(ctx("calendar", cursorOf(second))));
-    // Nothing is read for home again: EVT-2 never arrives.
-    expect(third).toEqual([]);
-    expect(
-      server.lines().some((l) => l.includes(`REPORT ${CAL_HOME}`) && l.includes("sync-collection")),
-    ).toBe(false);
+    const third = await drain(conn.sync(ctx("calendar", stored)));
+    expect(third.map((r) => r.externalId)).toEqual([
+      expect.stringContaining("EVT-2"),
+      expect.stringContaining("EVT-3"),
+    ]);
+    const homeReports = server.lines().filter((l) => l.includes(`REPORT ${CAL_HOME} sync-collection`));
+    expect(homeReports).toEqual([expect.stringContaining("token=HwoQ-home-2")]);
   });
 });
