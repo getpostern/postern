@@ -158,11 +158,12 @@ export function seriesIcs(
  * window start to `ICAL.Event.iterator()`, which REPLACES the series' first date, so an old series got
  * rows on the wrong days. Reproduced here ONLY so a test can stand up an install that ran that build
  * (its rows + its cursor) and prove the upgrade repairs it. A series whose first date was inside that
- * window was read correctly then, and these are its right ids.
+ * window was read correctly then, and these are its right ids. `max` caps the occurrences per series.
  */
 export function legacyRows(
   body: string,
   now: number,
+  max = 2000,
 ): Array<{ soid: string; uid: string; summary: string | null; startsAt: string; endsAt: string | null }> {
   const day = 24 * 60 * 60 * 1000;
   const winStart = now - 90 * day;
@@ -189,7 +190,7 @@ export function legacyRows(
     const it = ev.iterator(seed);
     let next: ICAL.Time | null;
     let n = 0;
-    while ((next = it.next()) && n < 2000) {
+    while ((next = it.next()) && n < max) {
       n++;
       const d = ev.getOccurrenceDetails(next);
       const ms = d.startDate.toJSDate().getTime();
