@@ -515,7 +515,7 @@ function sqlCalls(): { sql: string; params: unknown[] }[] {
 }
 
 const isTombstone = (c: { sql: string }) =>
-  /update home_entities set deleted_at = now\(\)/.test(c.sql) && c.sql.includes("source_object_id = $2");
+  /update home_entities\s+set deleted_at = now\(\)/.test(c.sql) && c.sql.includes("source_object_id = $2");
 const isReconcile = (c: { sql: string }) =>
   /update home_entities set deleted_at = now\(\)/.test(c.sql) && c.sql.includes("any($3)");
 // The live path writes `insert into home_entities`; the batched snapshot path goes through the
@@ -537,7 +537,8 @@ describe("onEvent — removal signals tombstone (ADR 0004)", () => {
     const calls = sqlCalls();
     const tombstones = calls.filter(isTombstone);
     expect(tombstones).toHaveLength(1);
-    expect(tombstones[0].params).toEqual(["c1", "light.gone"]);
+    // [connection, entity, Home Assistant's removal time (none in this frame), no list fence]
+    expect(tombstones[0].params).toEqual(["c1", "light.gone", null, null]);
     expect(tombstones[0].sql).toContain("deleted_at is null"); // preserves an existing timestamp
     expect(calls.filter(isUpsert)).toHaveLength(0); // a deletion stub never inserts a ghost row
   });
@@ -572,7 +573,7 @@ describe("onEvent — removal signals tombstone (ADR 0004)", () => {
 
     const tombstones = sqlCalls().filter(isTombstone);
     expect(tombstones).toHaveLength(1);
-    expect(tombstones[0].params).toEqual(["c1", "lock.front"]);
+    expect(tombstones[0].params).toEqual(["c1", "lock.front", null, null]);
     // The existing registry-event behavior is preserved: the cache is re-fetched.
     expect(ws.calls.map((c) => c.type)).toContain("get_services");
     expect(ws.calls.map((c) => c.type)).toContain("config/entity_registry/list");
@@ -787,7 +788,10 @@ describe("fetchRecordLive — one get_states, upsert-or-tombstone", () => {
     expect(out).toBeNull();
     const tombstones = sqlCalls().filter(isTombstone);
     expect(tombstones).toHaveLength(1);
-    expect(tombstones[0].params).toEqual(["c1", "light.gone"]);
+    // No removal time (a list says "absent", not when), and the list's fence: a row a live event
+    // wrote after the list was taken is newer than the list.
+    expect(tombstones[0].params.slice(0, 3)).toEqual(["c1", "light.gone", null]);
+    expect(tombstones[0].params[3]).toBeInstanceOf(Date);
     // The dedicated UPDATE, never the upsert — a deletion never inserts a ghost row (ADR 0004 #4).
     expect(sqlCalls().filter(isUpsert)).toHaveLength(0);
   });
@@ -1040,7 +1044,7 @@ describe("capability refresh coalescing (findings sync-5 / act-3)", () => {
     await Promise.resolve();
     const tombstones = sqlCalls().filter(isTombstone);
     expect(tombstones).toHaveLength(1);
-    expect(tombstones[0].params).toEqual(["c1", "lock.front"]);
+    expect(tombstones[0].params).toEqual(["c1", "lock.front", null, null]);
     await pending;
   });
 });

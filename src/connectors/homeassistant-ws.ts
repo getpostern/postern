@@ -24,7 +24,11 @@ export interface HaMessage {
   [k: string]: unknown;
 }
 
-export type HaEventHandler = (event: { event_type: string; data: unknown }) => void;
+/**
+ * One event as the handlers see it. `time_fired` is Home Assistant's own time of the event (its clock,
+ * ISO 8601), passed on when the frame carries it: it orders a removal against the states around it.
+ */
+export type HaEventHandler = (event: { event_type: string; data: unknown; time_fired?: string }) => void;
 
 export interface HaWsOptions {
   /** Base HA URL, e.g. "http://homeassistant.local:8123" or "https://ha.example.com". */
@@ -151,9 +155,11 @@ export class HaWsClient {
         return;
       }
       case "event": {
-        const ev = msg.event as { event_type?: string; data?: unknown } | undefined;
+        const ev = msg.event as { event_type?: string; data?: unknown; time_fired?: unknown } | undefined;
         if (ev && typeof ev.event_type === "string") {
-          for (const h of this.eventHandlers) h({ event_type: ev.event_type, data: ev.data });
+          const out: { event_type: string; data: unknown; time_fired?: string } = { event_type: ev.event_type, data: ev.data };
+          if (typeof ev.time_fired === "string") out.time_fired = ev.time_fired;
+          for (const h of this.eventHandlers) h(out);
         }
         return;
       }

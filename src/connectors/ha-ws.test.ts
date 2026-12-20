@@ -217,6 +217,36 @@ describe("events", () => {
     expect(seen[0].event_type).toBe("state_changed");
     expect((seen[0].data as { entity_id: string }).entity_id).toBe("light.x");
   });
+
+  // Mutation: the handler payload drops `time_fired`. It is Home Assistant's own time of a removal and
+  // the stream's clock (the connector orders a removal and sees the clock go back with it).
+  it("an event's time_fired reaches the handler; a frame without one carries none", async () => {
+    const { client, sock } = makeClient();
+    const connected = client.connect();
+    sock.open();
+    sock.server({ type: "auth_required" });
+    await connected;
+    const seen: { event_type: string; data: unknown; time_fired?: string }[] = [];
+    client.onEvent((e) => seen.push(e));
+    const subP = client.subscribe({ event_type: "state_changed" });
+    const subId = sock.lastSent().id as number;
+    sock.server({ type: "result", id: subId, success: true });
+    await subP;
+
+    sock.server({
+      type: "event",
+      id: subId,
+      event: {
+        event_type: "state_changed",
+        time_fired: "2026-04-01T10:00:00.123456+00:00",
+        origin: "LOCAL",
+        data: { entity_id: "light.x", new_state: null },
+      },
+    });
+    sock.server({ type: "event", id: subId, event: { event_type: "state_changed", data: { entity_id: "light.y" } } });
+    expect(seen[0].time_fired).toBe("2026-04-01T10:00:00.123456+00:00");
+    expect("time_fired" in seen[1]).toBe(false);
+  });
 });
 
 // ── onReconnect — fired per RE-auth, never on the initial connect ───────────────

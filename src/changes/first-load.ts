@@ -20,8 +20,11 @@
 //   * poll and on-demand (src/sync/runner.ts, a successful run). The runner cannot tell an empty source
 //     from an empty answer, and a source that is really empty (a new card, a new calendar) must not
 //     silence its first real record, so an empty successful run counts.
-//   * stream (Home Assistant): its own snapshot, and only a non-empty one — a zero-state snapshot is a
-//     known fault (HA still booting) and ends nothing. A live event never ends the first load.
+//   * stream (Home Assistant): its own snapshot, and only a non-empty one taken while Home Assistant
+//     says it is RUNNING — a zero-state snapshot is a known fault and a snapshot taken while it starts
+//     is not whole, so neither ends anything. A live event never ends the first load. A stream is not
+//     told about an erase (it may run in another process), so it asks `firstLoadDone` on a short timer
+//     and reads its full list when the answer is no.
 //   * push (src/sync/runner.ts `ingestRecords`): the first push that wrote a live record. A push
 //     carries no list, so an empty one ends nothing.
 //
@@ -54,6 +57,21 @@ export async function startFullRead(q: Queryable, connectionId: string): Promise
   );
   const row = r.rows[0];
   return { connectionId, epoch: row.epoch, loaded: row.loaded, startedAt: row.started_at };
+}
+
+/**
+ * Is the first load of this connection over? `null` when the connection does not exist (deleted, or
+ * never was). One indexed lookup; no write. A stream source polls it to learn, from any process, that
+ * an erase made its first full list owed again (Home Assistant: its first-load check).
+ */
+export async function firstLoadDone(q: Queryable, connectionId: string): Promise<boolean | null> {
+  const r = await q.query<{ loaded: boolean }>(
+    `select coalesce(l.loaded, false) as loaded
+       from connectors k left join change_log_load l on l.connection_id = k.id
+      where k.id = $1`,
+    [connectionId],
+  );
+  return r.rows[0] ? r.rows[0].loaded === true : null;
 }
 
 /**

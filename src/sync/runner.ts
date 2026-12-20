@@ -265,6 +265,7 @@ const MAX_BIND_PARAMS = 30_000;
 export function buildBatchUpsert(
   table: string,
   rows: ReadonlyArray<Record<string, unknown>>,
+  opts?: BatchUpsertOptions,
 ): { sql: string; values: unknown[] } {
   const first = rows[0];
   if (!first) throw new Error("buildBatchUpsert: no rows");
@@ -298,9 +299,20 @@ export function buildBatchUpsert(
 
   const sql =
     `insert into ${quoteIdent(table)} (${colList}) values ${tuples.join(", ")} ` +
-    `on conflict (${conflictList}) do update set ${updateSet}`;
+    `on conflict (${conflictList}) do update set ${updateSet}` +
+    (opts?.updateWhere ? ` where ${opts.updateWhere}` : "");
 
   return { sql, values };
+}
+
+/**
+ * Options for a batched upsert. `updateWhere` is a condition on the conflict arm (`do update set …
+ * where <it>`): a stored row is replaced only when it holds. It is a CONSTANT owned by the calling
+ * connector's code, never built from a record or from agent input (it may name only the table, its
+ * infra columns and `excluded`). Home Assistant uses it for its newer-wins order; nothing else does.
+ */
+export interface BatchUpsertOptions {
+  updateWhere?: string;
 }
 
 /**
@@ -357,12 +369,16 @@ type PendingWrite =
 export class IngestBatcher {
   upserted = 0;
   deleted = 0;
+  /** Rows the upserts actually inserted or replaced (rowCount). Below `upserted` only when an
+   *  `updateWhere` refused a stored row (or a record repeated one soid in one batch). */
+  written = 0;
   private pending: PendingWrite | null = null;
   private pendingCursor: string | null = null;
 
   constructor(
     private readonly connectionId: string,
     private readonly batchRows: number,
+    private readonly upsertOptions?: BatchUpsertOptions,
   ) {}
 
   /** Buffer one live record; `cursor` is the committed-through cursor it carries (or null). */
@@ -430,8 +446,9 @@ export class IngestBatcher {
     this.pendingCursor = null;
     if (batch) {
       if (batch.kind === "upsert") {
-        const { sql, values } = buildBatchUpsert(batch.table, batch.rows);
-        await pool.query(sql, values);
+        const { sql, values } = buildBatchUpsert(batch.table, batch.rows, this.upsertOptions);
+        const res = await pool.query(sql, values);
+        this.written += res?.rowCount ?? 0;
       } else {
         // Table name is REGISTRY-derived; both values parameterized (the SQL-safety invariant is
         // unchanged). `deleted_at is null` keeps the original tombstone timestamp on re-delivery.

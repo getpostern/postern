@@ -1,0 +1,17 @@
+-- 0019 — Home Assistant's own order of an entity's versions (plan docs/specs/know-what-changed.md,
+-- "Home Assistant (pull request 3a)").
+--
+-- Two writers write one Home Assistant entity: the full list read after a (re)connect and the live
+-- event stream. Every Postern process (the server, and one process for each agent on stdio) runs its
+-- own stream. Written without a condition, the writer that commits last wins, and that can be the
+-- older value: the cache then holds a stale state and the record of changes gets a false change.
+--
+-- Home Assistant gives every version of a state its own time (`last_updated`: "when the state or the
+-- attributes last changed"), and every removal event its own time (`time_fired`). This column holds
+-- that time for the version the row holds, so every write can refuse a version that is older than the
+-- one already stored (src/connectors/homeassistant.ts holds the rule and its bounds).
+--
+-- An infra column, like ingested_at and deleted_at: NOT in the REGISTRY, so no agent reads it and the
+-- capture trigger never compares it. No backfill: a row written by an older build has null here, and
+-- null never refuses a write, so an upgrade cannot freeze an entity. Idempotent DDL only.
+alter table home_entities add column if not exists source_updated_at timestamptz;

@@ -467,6 +467,7 @@ create table if not exists home_entities (
   raw              jsonb,
   ingested_at      timestamptz not null default now(),
   deleted_at        timestamptz,                     -- tombstone: source removed this object (null = live; ADR 0004)
+  source_updated_at timestamptz,                     -- infra (0019): HA's own time of the held version (last_updated, or a removal's time_fired); the newer-wins order, not in the REGISTRY
   unique (connection_id, source_object_id)
 );
 create index if not exists home_entities_scope on home_entities (user_id, connection_id, state_timestamp);
@@ -486,6 +487,12 @@ alter table mail_messages          add column if not exists deleted_at timestamp
 alter table contacts               add column if not exists deleted_at timestamptz;
 alter table calendar_events        add column if not exists deleted_at timestamptz;
 alter table home_entities          add column if not exists deleted_at timestamptz;
+
+-- ── Home Assistant's own order of an entity's versions (0019) ────────────────
+-- Infra column, not in the REGISTRY: the time Home Assistant gave the version the row holds. Every
+-- Home Assistant write refuses a version older than it (src/connectors/homeassistant.ts). Keep in sync
+-- with db/migrations/0019_home_source_order.sql. Idempotent on existing volumes.
+alter table home_entities add column if not exists source_updated_at timestamptz;
 
 -- ── Push-ingest webhook secret (push-ingest) ─────────────────────────────────
 -- Per-connection webhook secret for the authenticated push endpoint (POST /api/ingest/:connectionId).
