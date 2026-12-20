@@ -70,6 +70,8 @@ import type {
 // ── IMAP constants ───────────────────────────────────────────────────────────────
 const IMAP_HOST = "imap.gmail.com";
 const IMAP_PORT = 993;
+/** The connect-time sign-in check gives up after this long (connect, then the server's greeting). */
+const SIGN_IN_CHECK_TIMEOUT_MS = 20_000;
 
 // Fixed synced set this wave (operator-decided: INBOX + Sent only, matching the Outlook connector).
 // INBOX is the well-known root path; the Sent path is DISCOVERED via the RFC-6154 SPECIAL-USE flag
@@ -893,6 +895,34 @@ export class GmailConnector implements Connector<MailMessageRow> {
       if (err instanceof Error && err.message.startsWith("gmail:")) throw err;
       throw new Error("gmail: live record fetch failed");
     }
+  }
+
+  /**
+   * The connect-time check (POST /api/onboard/google): one IMAP login and logout with this address
+   * and app password, nothing selected or read. "refused" means the server refused the credential
+   * (the same evidence rule as sync, isImapAuthRefusal); anything else that stops the login is
+   * "failed" (unreachable, timed out, a server that would not speak IMAP). Bounded in time, because
+   * a person is waiting on it. Throws nothing and logs nothing.
+   */
+  async checkSignIn(address: string, password: string): Promise<"ok" | "refused" | "failed"> {
+    let client: ImapClient;
+    try {
+      client = this.makeClient({
+        ...buildClientOptions(address, password),
+        connectionTimeout: SIGN_IN_CHECK_TIMEOUT_MS,
+        greetingTimeout: SIGN_IN_CHECK_TIMEOUT_MS,
+      });
+    } catch {
+      return "failed";
+    }
+    try {
+      await client.connect();
+    } catch (err) {
+      await safeLogout(client);
+      return isImapAuthRefusal(err) ? "refused" : "failed";
+    }
+    await safeLogout(client);
+    return "ok";
   }
 
   /** Read-only: no actions on the source side (ADR 0002 — IMAP read path only). */

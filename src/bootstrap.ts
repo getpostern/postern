@@ -14,7 +14,7 @@ import { SimpleFinConnector } from "./connectors/simplefin.js";
 import { PlaidConnector } from "./connectors/plaid.js";
 import { HomeAssistantConnector } from "./connectors/homeassistant.js";
 import { MicrosoftConnector } from "./connectors/microsoft.js";
-import { GmailConnector } from "./connectors/gmail.js";
+import { GmailAccountConnector } from "./connectors/gmail-account.js";
 import { GoogleConnector } from "./connectors/google.js";
 import { WhoopConnector } from "./connectors/whoop.js";
 import { AppleHealthConnector } from "./connectors/apple-health.js";
@@ -63,7 +63,9 @@ export function registerConnectors(): void {
   registerConnector(new PlaidConnector());
   registerConnector(new HomeAssistantConnector());
   registerConnector(new MicrosoftConnector());
-  registerConnector(new GmailConnector());
+  // ONE entry for provider "gmail": the composite serves mail (IMAP) and, once the person asks for
+  // them, calendar (CalDAV) and contacts (CardDAV) off one Google app password. ADR 0043.
+  registerConnector(new GmailAccountConnector());
   registerConnector(new GoogleConnector());
   registerConnector(new WhoopConnector());
   registerConnector(new AppleHealthConnector());
