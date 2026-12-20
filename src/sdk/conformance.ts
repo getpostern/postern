@@ -17,6 +17,7 @@ import { describe, it, beforeAll, afterAll, expect } from "vitest";
 import { tableForObject, buildUpsert } from "../sync/runner.js";
 import type { SyncResult } from "../sync/runner.js";
 import { REGISTRY } from "../core/schema.js";
+import { claimRefusal } from "../changes/claim.js";
 import type { Connector, RawRecord, ActionContext } from "./contract.js";
 
 // ── Fixtures + options (the spec surface) ──────────────────────────────────────────
@@ -79,7 +80,7 @@ export interface ConformanceCheck {
 
 /** The contract-layer check ids, in registration order. (S1/S2/S9 + H6/H7/H8 are integration-only; S5 is an it.todo.) */
 export const CONTRACT_CHECK_IDS = [
-  "H-types", "S6", "S12", "S4",
+  "H-types", "S6", "S12", "H9", "S4",
   "H1", "H2", "H3", "H4", "H5",
   "S3", "S7", "S8", "S10", "S11",
 ] as const;
@@ -88,6 +89,7 @@ const NAMES: Record<string, string> = {
   "H-types": "required Connector members are present",
   S6: "static (sector, objectType) is a valid REGISTRY pair",
   S12: "policy.mode ∈ {push,poll,on_demand}; poll ⇒ positive defaultIntervalSec",
+  H9: "every declared claim names a non-staged object, with a reason; every fixture claim is one the runner accepts",
   S4: "read-only execute() throws / action connector rejects an unknown id",
   H1: "every emitted record resolves to a REGISTRY table via tableForObject",
   H2: "normalize() emits ONLY columns in the REGISTRY allow-list",
@@ -204,6 +206,37 @@ export async function runContractChecks(
       if (typeof i !== "number" || !(i > 0)) detail = "poll policy requires a positive defaultIntervalSec";
     }
     push("S12", detail == null, detail);
+  }
+
+  // ── H9: claims (src/changes/claim.ts). Every declared claim is one the runner would accept — the SAME
+  //    claimRefusal the runner calls — and so is every claim a fixture record carries. ──
+  {
+    let detail: string | undefined;
+    const keyOf = (object: string): string | undefined => {
+      for (const sector of fixtures.sectors) {
+        try {
+          return tableForObject(sector, object).key;
+        } catch {
+          // not under this sector
+        }
+      }
+      return undefined;
+    };
+    for (const [object, kinds] of Object.entries(connector.policy?.claims ?? {})) {
+      const key = keyOf(object);
+      if (key === undefined) {
+        detail ??= `policy.claims names '${object}', which resolves under none of [${fixtures.sectors.join(", ")}]`;
+        continue;
+      }
+      for (const kind of Object.keys(kinds ?? {})) detail ??= claimRefusal(connector.policy, REGISTRY[key], kind) ?? undefined;
+    }
+    for (const rec of [...fixtures.live, ...(fixtures.deletions ?? [])]) {
+      if (rec.claim == null) continue;
+      const key = keyOf(rec.object ?? connector.objectType);
+      if (key === undefined) continue; // H1 reports an unresolvable record
+      detail ??= claimRefusal(connector.policy, REGISTRY[key], rec.claim, rec.deleted === true) ?? undefined;
+    }
+    push("H9", detail == null, detail);
   }
 
   // ── S4: read-only execute() throws; an action connector rejects an unknown action id. ──

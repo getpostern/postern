@@ -32,6 +32,18 @@ So, for any new source:
 - **`strongKeys()`** — deterministic and stable across runs (S3). Recorded now, used by chapter-3 resolution later.
 - **Cache footprint** — this is the connector's choice, and the sync engine doesn't change either way. Bounded sources (finance, home, calendar, contacts, health) cache every row in full. Unbounded sources (mail; later Drive/Notion) cache only the envelope, bounded by the per-connection recency window the runner threads in as `SyncContext.windowDays`, and fetch bodies on demand via `fetchRecordLive`.
 
+## Windows, repairs and claims
+
+Postern records what changed (ADR 0042), and an agent acts on it. A write the source did not cause is a false report. So:
+
+1. **Name every window and every repair** your connector has: anything that writes a row the source did not change. Examples: a date window that moves forward, a scheduled re-read, a reset that issues new ids, a one-time fix of rows Postern stored wrong.
+2. **For each one, prove it writes nothing, or claim it.** Stable ids prove it: the capture trigger finds no difference and records nothing. Otherwise set `RawRecord.claim`: `appeared` ("this appearance is not news") on the live record, `removed` ("this removal is not news") on the deletion.
+3. **Claim only with evidence in hand at write time.** Without the evidence, make no claim. The agent then hears too much, which is safe; a wrong claim hides a real change, which is not. `src/connectors/microsoft.ts` (`CAL_SEEN_MARGIN_MS`) is the worked case: an event is a window entry only if it starts past the end of the last window read completely AND the source last changed it before the last successful sync, less a margin.
+4. **Declare each claim** in `policy.claims`, per object, with the reason. An undeclared claim fails the run (H9). A claim cannot silence `changed` or `returned`, so it is never a way to hide an update.
+5. **Add the test:** a real change in the same run as the window move or repair is still recorded. `src/connectors/microsoft.calendar-claims.db.test.ts` is the model.
+
+A writer with its own SQL uses `withDeclaredClaim` (`src/changes/claim.ts`). Claims on finance objects are refused for now: those rows are staged for the dedup, which decides what is news.
+
 ## Wiring a new provider in
 
 Register the connector in `src/bootstrap.ts:33` — the registry is keyed by `provider`, so a credential that fans out to several sectors registers **one** composite entry whose sub-connectors branch on `ctx.sector` (`apple` → mail+calendar+contacts is the worked case; microsoft and google are the same pattern).

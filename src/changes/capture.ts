@@ -29,6 +29,10 @@
 //   5. History: an APPEARANCE dated (historyTime) more than CHANGE_BOUNDS.historyGraceDays before the
 //      connection was created records nothing; for a push source, nor does one dated before its first
 //      push (`change_log_load.history_before`).
+//   6. A claim (src/changes/claim.ts): an `appeared` or `removed` entry the writing transaction claimed,
+//      with its own transaction id, as not news. Read last, only for a row about to be recorded, and only
+//      the setting of that row's kind: a write that claims nothing pays one setting read beside the entry
+//      it inserts anyway. `changed` and `returned` never read one, so nothing can claim them.
 //
 // FINANCE IS STAGED. For `serveDeduped` tables the agent must hear about the SERVED view, which only the
 // dedup decides, after the rows are written. Their triggers write `change_log_stage` instead, and no
@@ -40,6 +44,7 @@ import { randomUUID } from "node:crypto";
 import type { ClientBase } from "pg";
 import { REGISTRY, type SectorSchema } from "../core/schema.js";
 import { CHANGE_BOUNDS } from "./bounds.js";
+import { CLAIM_SETTINGS } from "./claim.js";
 
 /** The one trigger name, on every domain table. */
 export const CAPTURE_TRIGGER = "postern_capture";
@@ -193,6 +198,23 @@ function logBody(key: string, s: SectorSchema): string {
       "  END IF;",
     );
   }
+  // Rule 6, claims: each kind reads only its own setting, nested so nothing else ever reads one.
+  const claimed = (k: "appeared" | "removed"): string[] => {
+    const name = CLAIM_SETTINGS[k];
+    if (!/^postern\.[a-z_]+$/.test(name)) throw new Error(`change capture: refusing setting ${JSON.stringify(name)}`);
+    return [
+      `    IF current_setting('${name}', true) = pg_current_xact_id()::text THEN`,
+      "      RETURN NULL;",
+      "    END IF;",
+    ];
+  };
+  lines.push(
+    "  IF kind = 'appeared' THEN",
+    ...claimed("appeared"),
+    "  ELSIF kind = 'removed' THEN",
+    ...claimed("removed"),
+    "  END IF;",
+  );
   lines.push(
     "  INSERT INTO change_log (user_id, connection_id, sector, object, row_id, source_object_id, kind, fields)",
     `  VALUES (NEW.user_id, NEW.connection_id, ${sector}, ${object}, NEW.id, NEW.source_object_id, kind, NULLIF(d, '{}'::jsonb));`,

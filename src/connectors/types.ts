@@ -1,3 +1,10 @@
+/**
+ * What a connector may say about its own write (ADR 0042, src/changes/claim.ts): `appeared` = "this
+ * appearance is not news", `removed` = "this removal is not news". Nothing can silence a change to a
+ * record or a record that came back.
+ */
+export type ClaimKind = "appeared" | "removed";
+
 /** A single raw record pulled from a source, before normalization. */
 export interface RawRecord {
   externalId: string;
@@ -11,6 +18,13 @@ export interface RawRecord {
   object?: string;
   /** Deletion record: the source removed this object. The runner tombstones instead of upserting. */
   deleted?: boolean;
+  /**
+   * The connector's claim that this write is not news (src/changes/claim.ts): `appeared` on a live
+   * record, `removed` on a deletion. Set it only with evidence in hand at write time, and only for a
+   * claim the policy declares for this object (SyncPolicy.claims) — anything else fails the run. It
+   * silences only the one kind it names; a real difference or a return is still recorded.
+   */
+  claim?: ClaimKind;
 }
 
 export interface SyncContext {
@@ -74,6 +88,12 @@ export interface SyncPolicy {
    * NOT set this.
    */
   cursorCommittedThrough?: boolean;
+  /**
+   * The claims this connector may put on a record (RawRecord.claim), per object, each with the reason
+   * it is not news — e.g. `{ calendar_event: { appeared: "…" } }`. A claim not declared here, or
+   * declared with an empty reason, fails the run. Undefined = no claims: every write is recorded.
+   */
+  claims?: Readonly<Record<string, Readonly<Partial<Record<ClaimKind, string>>>>>;
 }
 
 /** A typed parameter of an action — the schema-as-contract for writes. */
