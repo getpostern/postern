@@ -208,3 +208,28 @@ This section was added after PR 1 was built (commits `3d40b97`, `b3530ed`, `90f5
 
     **Size of 100,000 entries, with the index:** 25.0 MB for mail read flags (250 B each), 41.0 MB for HA state changes that carry `state_timestamp` (410 B each). At 20 sensors every 5 s, the 500,000 cap holds about 1.4 days of home (about 205 MB).
 14. **Value compare.** Postgres's stored types already treat key order (jsonb) and two forms of one instant (timestamptz) as the same, even when cast to text. So no mutation of the compare can make those two cases differ, and their tests only guard against a change of column type. `1.0` against `1` is the case that catches a compare done as text: jsonb and numeric keep the scale.
+
+## 12. What the build of the read (PR 4) decided and found
+
+1. **One snapshot.** The position check, the page and the current values run in one read-only REPEATABLE READ transaction. Read separately, a prune that commits between the check and the page deletes entries the check said were still held, and the answer is short but says `ok`. A test runs a real prune between the two steps.
+2. **`too_old` delivers what is still held.** One cursor spans several sectors. A reset when one sector is pruned past the cursor would silently skip the other sectors' changes. So `too_old` names the sectors, the entries that remain still come, and the cursor continues.
+3. **An empty poll moves the cursor.** A page that is not full continues from the gate (or from the cursor, if that is later). So a poll with nothing new does not read the same entries again.
+4. **`since` is exact.** The start is just before the first entry, in position order, seen at or after `since`, over the asked sectors, and never after the gate. To tell what a time is too old for, the record must know two times it did not keep: when its generation began, and the newest `seen_at` a prune removed in each sector. Migration 0019 adds both. Neither default rewrites a row: on a table shaped like 0018, the migration kept row 1's `xmin` and the file node, so the restore canary does not fire.
+5. **"Ahead of the cluster" is `> xmax`, not `>=`.** A fresh cursor IS the gate, and on an idle cluster xmin equals xmax. With `>=`, every fresh cursor used before the next write was a reset.
+6. **The held-back check had two lower bounds** (after the cursor, and at or above the gate). For that `exists`, the planner chose a sequential scan of the whole `change_log`: 1,725 buffers, while the page itself read 6. It is now one row-comparison start, ordered like the index, `limit 1`. A test bounds the buffers of a page of 100 out of 30,000 entries (under 60; 450 with either old form).
+7. **`get_schema` serves the REGISTRY without `changes`.** The read already applies those rules, and an agent cannot act on them. Serving them would make every `get_schema` answer bigger for nothing.
+8. **`includeCurrent` uses `query`'s own SELECT builder,** so it has the same rules by construction: user scope, live rows only, served finance rows only, default fields only. It shares one exposure with `query`: with no statistics (after a bulk load, before autovacuum analyzes the table), the built statement walks the user's primary-time index. That was 26 ms for 100 ids among 100,000 contacts, against 0.55 ms with statistics.
+9. **Cost** (local Docker, 100,000 contact entries made by real writes, statistics current, p50 / p95):
+
+    | read | ms |
+    |---|---|
+    | page of 100, one sector | 3.7 / 5.0 |
+    | page of 100, every granted sector | 4.8 / 6.1 |
+    | page of 100, with current values | 5.7 / 8.1 |
+    | page of 500, with current values | 12.7 / 22.9 |
+    | start from now | 1.5 / 2.3 |
+    | `since` the middle of the record | 11.9 / 14.1 |
+    | `since` the last 1,000 entries | 16.1 / 26.6 |
+
+    A page with current values is about twice the bytes (55 KB against 29 KB for 100 contacts). A `since` start reads the sector from its oldest entry, filtered on `seen_at`, so its cost grows with the sector, up to the 500,000 cap. It is a start, not the poll.
+10. **Gap to decide:** Gmail labels and stars are not recorded (section 1, item 9).
