@@ -555,7 +555,7 @@ describe("get_changes at the MCP edge", () => {
   const ANSWER = { status: "ok", truncated: false, count: 0, changes: [], cursor: "c1.x", has_more: false, held_back: false };
 
   // Mutation: delete any one of the description's sentences (the held-back one, the too-old one, the mail
-  // one, the kinds, the cursor's question, labels and stars, a start under a hold) — the matching
+  // one, the kinds, the cursor's question and how it narrows, labels and stars, a start under a hold) — the matching
   // expectation goes red. The numbers must come from CHANGE_BOUNDS.
   it("the description teaches the kinds, the cursor, now, too old, reset, held back and mail removals", async () => {
     const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
@@ -568,7 +568,9 @@ describe("get_changes at the MCP edge", () => {
     expect(d).toMatch(/has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches/);
     expect(d).toMatch(/Under a filter, an empty page with `has_more: true` is normal: call again with the new cursor/);
     // A cursor belongs to its question; labels and stars are not recorded; a start under a hold can repeat.
-    expect(d).toMatch(/A cursor follows the `sectors` and `kinds` it was made with: keep them the same for that cursor/);
+    expect(d).toMatch(/A cursor follows the `sectors` and `kinds` it was made with\. Under a cursor, leave them out to keep them, or name fewer to narrow it/);
+    expect(d).toMatch(/naming more is refused, because it would skip changes: start another cursor for a wider question/);
+    expect(d).toMatch(/If a sector is taken away, the cursor goes on with the sectors still granted/);
     expect(d).toMatch(/Changes to Gmail labels and stars are not recorded/);
     expect(d).toMatch(/While changes are held back, a start from now begins before the open write, so it can repeat changes/);
     expect(d).toMatch(/`held_since` says since when, and a `message` says when that is too long to be a sync/);

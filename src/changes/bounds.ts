@@ -29,13 +29,19 @@ export const CHANGE_BOUNDS = {
   pruneEveryMs: 10 * 60_000,
   /**
    * THE READ'S COST BOUND, chosen from a time budget. One call of the read examines at most this many
-   * entries past its start, over all its sectors together, whatever its filters: a `kinds` filter that
-   * matches little returns a short page with a cursor that moved past what it examined, never a scan of the
-   * record. The caller is an agent that pays a model turn per call, so the bound is as large as the budget
-   * allows: about 25 ms for the worst call (a filter that matches nothing), against about 4 ms for a page.
-   * Measured (design note, section 15): about 0.25-0.3 us per examined entry on top of that 4 ms. A walk
-   * over the full record (6 sectors at the cap, 3,000,000 entries) then ends in about 43 calls. A page or a
-   * `since` start stops at its last row, so neither pays for the bound. It is above the largest page (500).
+   * entries past its start, over all its sectors and all its walks together, whatever its filters: a
+   * `since` start, the page and the held-back check share this ONE budget. A `kinds` filter that matches
+   * little returns a short page with a cursor that moved past what it examined, never a scan of the record.
+   * The caller is an agent that pays a model turn per call, so the bound is as large as the budget allows:
+   * about 25-30 ms for the worst call of any shape, against about 6 ms for a page of 500. A walk over the
+   * full record (6 sectors at the cap, 3,000,000 entries) then ends in about 43 calls. A page, or a `since`
+   * start that finds its time early, stops at its last row, so neither pays for the bound. It is above the
+   * largest page (500).
+   *
+   * Measured worst call per shape (design note, section 16; 140,000 entries below the gate and 70,000 above
+   * it, median of 9): a page of 500, 5.9 ms; `kinds` matching nothing, 27.2 ms; `kinds` with half a budget
+   * below the gate and the rest above it, 27.4 ms; `since` with no match in a full window, 27.0 ms;
+   * `since` + `kinds`, 24.9 ms; `since` + `kinds` with entries above the gate, 27.9 ms.
    */
   readScanEntries: 70_000,
   /**

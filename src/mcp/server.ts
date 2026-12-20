@@ -191,8 +191,10 @@ export const GET_CHANGES_DESCRIPTION =
   "and `object` + `record_id` to use with get_record. Postern keeps no state for you: call with no cursor to start " +
   "from now (no changes yet, and a `cursor`), or with `since` (an ISO time with a zone, in the past) to start from a " +
   "time; then pass the `cursor` of each answer to the next call (a start can repeat changes from just before it). " +
-  "A cursor follows the `sectors` and `kinds` it was made with: keep them the same for that cursor (other ones are " +
-  "refused, because they would skip changes), and start another cursor for another question. " +
+  "A cursor follows the `sectors` and `kinds` it was made with. Under a cursor, leave them out to keep them, or name " +
+  "fewer to narrow it (the next cursor follows what you asked); naming more is refused, because it would skip " +
+  "changes: start another cursor for a wider question. If a sector is taken away, the cursor goes on with the " +
+  "sectors still granted. " +
   "`has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches was looked at " +
   "and the cursor moved past it. Under a filter, an empty page with `has_more: true` is normal: call again with " +
   "the new cursor. `held_back: true` = newer changes wait behind a write that is still running: wait " +

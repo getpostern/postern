@@ -431,7 +431,7 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
     const c = await conn(u, "contacts");
     await addContact(u, c, "Gale");
     const ctx = ctxFor(u, ["contacts"]);
-    for (const cursor of [`c1.${randomUUID()}.1.0.0.*.*`, "not-a-cursor"]) {
+    for (const cursor of [`c1.${randomUUID()}.1.0.0.0.*.*`, "not-a-cursor"]) {
       const a = await getChanges(ctx, { cursor });
       expect(a).toMatchObject({ status: "reset", truncated: true, count: 0, changes: [] });
       expect(a.message).toMatch(/restored from a backup/);
@@ -797,16 +797,23 @@ describe.skipIf(!HAS_DB)("get_changes: every input is checked at the edge", () =
     // [label, arguments, what core must answer: a status, or the start of the refusal, and "schema" when the
     // adapters' input schemas refuse it before core (core itself takes only `includeCurrent: true`)]
     const cases: Array<[string, Record<string, unknown>, string, "schema"?]> = [
-      ["seq 2^63", { cursor: `c1.${gen}.1.9223372036854775808.0.*.*` }, "reset"],
-      ["seq twenty nines", { cursor: `c1.${gen}.1.99999999999999999999.0.*.*` }, "reset"],
-      ["txid twenty nines", { cursor: `c1.${gen}.99999999999999999999.0.0.*.*` }, "reset"],
-      ["txid xid8 max", { cursor: `c1.${gen}.18446744073709551615.0.0.*.*` }, "reset"],
-      ["told twenty nines", { cursor: `c1.${gen}.1.0.99999999999999999999.*.*` }, "reset"],
-      ["told xid8 max", { cursor: `c1.${gen}.1.0.18446744073709551615.*.*` }, "reset"],
-      ["negative", { cursor: `c1.${gen}.-1.0.0.*.*` }, "reset"],
+      ["seq 2^63", { cursor: `c1.${gen}.1.9223372036854775808.0.0.*.*` }, "reset"],
+      ["seq twenty nines", { cursor: `c1.${gen}.1.99999999999999999999.0.0.*.*` }, "reset"],
+      ["txid twenty nines", { cursor: `c1.${gen}.99999999999999999999.0.0.0.*.*` }, "reset"],
+      ["txid xid8 max", { cursor: `c1.${gen}.18446744073709551615.0.0.0.*.*` }, "reset"],
+      ["told twenty nines", { cursor: `c1.${gen}.1.0.99999999999999999999.0.*.*` }, "reset"],
+      ["told xid8 max", { cursor: `c1.${gen}.1.0.18446744073709551615.0.*.*` }, "reset"],
+      ["negative", { cursor: `c1.${gen}.-1.0.0.0.*.*` }, "reset"],
       ["empty", { cursor: "" }, "reset"],
       ["huge", { cursor: `c1.${gen}.${"1".repeat(600)}` }, "reset"],
-      ["unknown kind in cursor", { cursor: `c1.${gen}.1.0.0.*.nope` }, "reset"],
+      ["unknown kind in cursor", { cursor: `c1.${gen}.1.0.0.0.*.nope` }, "reset"],
+      ["unknown sector in cursor", { cursor: `c1.${gen}.1.0.0.0.weather.*` }, "reset"],
+      ["told-for mask of five digits", { cursor: `c1.${gen}.1.0.0.fffff.*.*` }, "reset"],
+      ["told-for mask not hex", { cursor: `c1.${gen}.1.0.0.zz.*.*` }, "reset"],
+      ["told-for mask, every bit", { cursor: `c1.${gen}.1.0.0.ffff.*.*` }, "ok"],
+      ["a wider question under a cursor", { cursor: `c1.${gen}.1.0.0.0.contacts.*`, sectors: ["calendar", "contacts"] }, "this cursor follows"],
+      ["more kinds under a cursor", { cursor: `c1.${gen}.1.0.0.0.*.removed`, kinds: ["changed", "removed"] }, "this cursor follows"],
+      ["an ungranted sector under a cursor", { cursor: `c1.${gen}.1.0.0.0.contacts.*`, sectors: ["mail"] }, "access denied: mail. A cursor goes on without mail"],
       ["year -10000", { since: "-010000-01-01T00:00:00Z" }, "since must be an ISO-8601 time"],
       ["year 275760", { since: "+275760-09-13T00:00:00.000Z" }, "since must be an ISO-8601 time"],
       ["a bare number", { since: "1" }, "since must be an ISO-8601 time"],
@@ -830,7 +837,7 @@ describe.skipIf(!HAS_DB)("get_changes: every input is checked at the edge", () =
       ["limit 1.5", { limit: 1.5 }, "limit must be"],
       ["limit 501", { limit: 501 }, "ok"], // capped at 500
       ["limit 1e308", { limit: 1e308 }, "ok", "schema"], // core caps it at 500; zod's int() refuses an unsafe integer
-      ["cursor and since", { cursor: `c1.${gen}.1.0.0.*.*`, since: "2026-01-01T00:00:00Z" }, "give cursor or since"],
+      ["cursor and since", { cursor: `c1.${gen}.1.0.0.0.*.*`, since: "2026-01-01T00:00:00Z" }, "give cursor or since"],
       ["includeCurrent on a reset", { includeCurrent: true, cursor: "x" }, "reset"],
       ["includeCurrent false", { includeCurrent: false }, "ok"],
       ["includeCurrent a string", { includeCurrent: "yes" }, "ok", "schema"],
@@ -862,7 +869,7 @@ describe.skipIf(!HAS_DB)("get_changes: every input is checked at the edge", () =
           end() {},
         } as unknown as ServerResponse;
         const req = new EventEmitter() as unknown as IncomingMessage;
-        req.headers = { authorization: "Bearer test" };
+        req.headers = { authorization: "Bearer test", "content-type": "application/json" };
         await mirrorChanges({ req, res, params: {}, query: new URLSearchParams() }, args);
       } catch (e) {
         status = errorToStatus(e).status;
@@ -1145,7 +1152,7 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
   });
 
   // Mutations: no held_since; held_since from the oldest waiting entry even when the holder is visible; no
-  // message past CHANGE_BOUNDS.heldWarnAfterMs.
+  // message past CHANGE_BOUNDS.heldWarnAfterMs; the hold's age taken from this process's clock (Date.now()).
   it("a hold says since when, and past the threshold tells the agent that a session must be ended", async () => {
     const { CHANGE_BOUNDS } = await import("../changes/bounds.js");
     const u = await newUser();
@@ -1165,14 +1172,31 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
       const since = new Date(a.held_since!);
       // The holder's start (or an older holder's, if another session on the server holds an older id).
       expect(since.getTime()).toBeLessThanOrEqual((mine.started as Date).getTime());
-      const gate = (await pool.query(`select pg_snapshot_xmin(pg_current_snapshot())::text as g`)).rows[0].g as string;
-      if (gate === mine.id) expect(a.message).toBeUndefined(); // a fresh hold is not yet worth a message
-      const now = vi.spyOn(Date, "now").mockReturnValue(since.getTime() + CHANGE_BOUNDS.heldWarnAfterMs + 60_000);
+      // The hold is measured by the DATABASE's clock, the clock its start comes from: this process's clock an
+      // hour ahead changes nothing. (Only while this test's hold is the gate: an older hold elsewhere on the
+      // shared server may really be old. Wait a little for one to end.)
+      const gateIs = async () => (await pool.query(`select pg_snapshot_xmin(pg_current_snapshot())::text as g`)).rows[0].g as string;
+      for (let i = 0; i < 100 && (await gateIs()) !== mine.id; i++) await sleep(100);
+      const ours = (await gateIs()) === mine.id;
+      if (ours) expect(a.message).toBeUndefined(); // a fresh hold is not yet worth a message
+      const ahead = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_600_000);
+      let skewed: ChangesResult;
+      try {
+        skewed = await getChanges(ctx, { cursor });
+      } finally {
+        ahead.mockRestore();
+      }
+      expect(skewed.held_back).toBe(true);
+      if (ours) expect(skewed.message).toBeUndefined();
+      // Past the threshold (set here to 1 ms), by the database's clock: the message.
+      const b = CHANGE_BOUNDS as { heldWarnAfterMs: number };
+      const was = b.heldWarnAfterMs;
+      b.heldWarnAfterMs = 1;
       let late: ChangesResult;
       try {
         late = await getChanges(ctx, { cursor });
       } finally {
-        now.mockRestore();
+        b.heldWarnAfterMs = was;
       }
       expect(late.held_back).toBe(true);
       expect(late.message).toMatch(/held back since .*idle in a transaction.*pg_stat_activity.*keep your cursor/s);
@@ -1182,27 +1206,104 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
     }
   });
 
-  // Mutation: the filter check in resolveRequest removed: the wider question then reads from where the narrow
-  // one stopped, and skips the change the narrow one never looked at.
-  it("a cursor follows the sectors and kinds it was made with; another question under it is refused", async () => {
+  // Mutations: the widening check in resolveRequest removed (a wider question then reads from where the narrow
+  // one stopped, and skips the change the narrow one never looked at); the next cursor keeps the cursor's
+  // filter instead of the narrowed one (the narrowed question then gets the wider one's changes back).
+  it("a cursor narrows to fewer sectors or kinds, and the next cursor follows that; more is refused", async () => {
     const { QueryValidationError } = await import("./query.js");
+    const { decodeCursor } = await import("./changes.js");
     const u = await newUser();
     const contacts = await conn(u, "contacts");
     const calendar = await conn(u, "calendar");
     const ctx = ctxFor(u, ["contacts", "calendar"]);
+
+    // Wider is refused: sectors, and kinds (every kind named is no filter, so it is wider too).
     const narrow = await startNow(ctx, u, { sectors: ["contacts"] });
+    const removals = await startNow(ctx, u, { kinds: ["removed"] });
     await addEvent(u, calendar, "Not looked at by the narrow question");
-    await addContact(u, contacts, "Nia");
-    const read = await settled(() => getChanges(ctx, { cursor: narrow, sectors: ["contacts"] }));
-    expect(read.changes.map((x) => x.sector)).toEqual(["contacts"]);
-    for (const other of [{ sectors: ["calendar", "contacts"] }, {}, { sectors: ["contacts"], kinds: ["removed"] }]) {
-      const e = await getChanges(ctx, { cursor: read.cursor, ...other }).catch((err: unknown) => err);
-      expect(e).toBeInstanceOf(QueryValidationError);
-      expect((e as Error).message).toMatch(/this cursor follows sectors: contacts; kinds: every kind.*would skip changes/);
+    const nia = await addContact(u, contacts, "Nia");
+    const wider: Array<[string, { sectors?: string[]; kinds?: string[] }]> = [
+      [narrow, { sectors: ["calendar", "contacts"] }],
+      [narrow, { sectors: ["calendar"] }],
+      [removals, { kinds: ["changed", "removed"] }],
+      [removals, { kinds: ["replaced", "appeared", "changed", "removed", "returned"] }],
+    ];
+    for (const [cursor, other] of wider) {
+      const e = await getChanges(ctx, { cursor, ...other }).catch((err: unknown) => err);
+      expect(e, JSON.stringify(other)).toBeInstanceOf(QueryValidationError);
+      expect((e as Error).message).toMatch(/this cursor follows .*and this call adds .*never more: a wider question would skip changes/);
     }
-    // Every kind named is the question with no kinds: the same cursor.
-    const all = await getChanges(ctx, { cursor: read.cursor, sectors: ["contacts"], kinds: ["replaced", "appeared", "changed", "removed", "returned"] });
-    expect(all.status).toBe("ok");
+    // Left out: the cursor's own question.
+    const kept = await settled(() => getChanges(ctx, { cursor: narrow }));
+    expect(kept.changes.map((x) => x.record_id)).toEqual([nia]);
+    expect(decodeCursor(kept.cursor)!.filter).toEqual({ sectors: "contacts", kinds: "*" });
+
+    // Fewer: a cursor over every sector and kind narrows to contacts, then to removals; each next cursor
+    // follows the narrower question, so leaving the filter out afterwards keeps it.
+    const wide = await startNow(ctx, u);
+    await addEvent(u, calendar, "Not in the narrowed question");
+    const ora = await addContact(u, contacts, "Ora");
+    const toContacts = await settled(() => getChanges(ctx, { cursor: wide, sectors: ["contacts"], limit: 1 }));
+    expect(toContacts.changes.map((x) => x.record_id)).toEqual([ora]);
+    expect(decodeCursor(toContacts.cursor)!.filter).toEqual({ sectors: "contacts", kinds: "*" });
+    await addEvent(u, calendar, "Still not in it");
+    await renameContact(ora, "Ora Renamed");
+    await pool.query(`update contacts set deleted_at = now() where id = $1`, [ora]);
+    const toRemovals = await settled(() => getChanges(ctx, { cursor: toContacts.cursor, kinds: ["removed"] }));
+    expect(toRemovals.changes.map((x) => [x.kind, x.record_id])).toEqual([["removed", ora]]);
+    expect(decodeCursor(toRemovals.cursor)!.filter).toEqual({ sectors: "contacts", kinds: "removed" });
+    await addEvent(u, calendar, "And not now");
+    const pia = await addContact(u, contacts, "Pia");
+    await pool.query(`update contacts set deleted_at = now() where id = $1`, [pia]);
+    const after = await settled(() => getChanges(ctx, { cursor: toRemovals.cursor }));
+    expect(after.changes.map((x) => [x.kind, x.sector, x.record_id])).toEqual([["removed", "contacts", pia]]);
+  });
+
+  // Mutations: a cursor that names its sectors keeps a sector taken away (every call is then a 403, and the
+  // change committed after the last read is never given); the 403 without its way on.
+  it("a sector taken away never strands a cursor: it goes on with the sectors still granted, and misses nothing", async () => {
+    const { AccessDenied } = await import("../auth/index.js");
+    const { decodeCursor } = await import("./changes.js");
+    const { errorToStatus } = await import("../rest/router.js");
+    const u = await newUser();
+    const contacts = await conn(u, "contacts");
+    await conn(u, "calendar");
+    const both = ctxFor(u, ["contacts", "calendar"]);
+    const start = await startNow(both, u, { sectors: ["contacts", "calendar"] });
+    const first = await addContact(u, contacts, "Quin");
+    const r1 = await settled(() => getChanges(both, { cursor: start, sectors: ["calendar", "contacts"] }));
+    expect(r1.changes.map((x) => x.record_id)).toEqual([first]);
+    const e = await addContact(u, contacts, "Rae"); // committed after the agent's last read
+    const contactsOnly = ctxFor(u, ["contacts"]); // the person takes calendar away
+
+    // Naming the sector taken away: a 403 that says how to go on, over REST too.
+    const denied = await getChanges(contactsOnly, { cursor: r1.cursor, sectors: ["calendar", "contacts"] }).catch((x: unknown) => x);
+    expect(denied).toBeInstanceOf(AccessDenied);
+    expect((denied as Error).message).toMatch(/^access denied: calendar\. A cursor goes on without calendar: call again naming only sectors you are granted, or leave sectors out/);
+    const rest = errorToStatus(denied);
+    expect(rest.status).toBe(403);
+    expect(rest.body.error).toMatch(/A cursor goes on without calendar/);
+
+    // Both ways on deliver the change committed after the last read.
+    const named = await settled(() => getChanges(contactsOnly, { cursor: r1.cursor, sectors: ["contacts"] }));
+    expect(named.changes.map((x) => x.record_id)).toEqual([e]);
+    const left = await settled(() => getChanges(contactsOnly, { cursor: r1.cursor }));
+    expect(left.changes.map((x) => x.record_id)).toEqual([e]);
+    expect(left.message).toMatch(/calendar is no longer granted: this cursor now follows contacts\./);
+    expect(decodeCursor(left.cursor)!.filter.sectors).toBe("contacts");
+    // Given back later, calendar is not in this cursor: it never looked at calendar while it was away.
+    const after = await settled(() => getChanges(both, { cursor: left.cursor }));
+    expect(after.message).toBeUndefined();
+    expect(decodeCursor(after.cursor)!.filter.sectors).toBe("contacts");
+
+    // None of the cursor's sectors still granted: a 403 that says to start a new cursor.
+    const none = await getChanges(ctxFor(u, ["mail"]), { cursor: r1.cursor }).catch((x: unknown) => x);
+    expect(none).toBeInstanceOf(AccessDenied);
+    expect((none as Error).message).toMatch(/follows only sectors that are no longer granted \(calendar, contacts\): start a new cursor/);
+    // Naming one of them then says the same: leaving sectors out would not help.
+    const namedNone = await getChanges(ctxFor(u, ["mail"]), { cursor: r1.cursor, sectors: ["contacts"] }).catch((x: unknown) => x);
+    expect(namedNone).toBeInstanceOf(AccessDenied);
+    expect((namedNone as Error).message).toMatch(/^access denied: calendar\. This cursor follows only sectors that are no longer granted/);
   });
 
   // A walk past the horizon is not told again whatever `told` says: its position is above the horizon. The
@@ -1322,5 +1423,315 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
     expect(b).toMatchObject({ count: 2, has_more: true });
     const c2 = await settled(() => getChanges(ctx, { cursor: b.cursor, limit: 2 }));
     expect(c2).toMatchObject({ count: 1, has_more: false });
+  });
+});
+
+// ── 9. The second review round (design note, section 16) ────────────────────────────────────────────
+
+/**
+ * How many entries of the record one statement examined, by EXPLAIN (ANALYZE): the rows every scan of
+ * change_log produced, over all its loops. That is what the read's bound counts, and unlike buffers it does
+ * not depend on how the rows lie on disk. Replayed under the read's own prelude, like `buffersOf`.
+ */
+async function examinedOf(sent: Sent[]): Promise<number> {
+  let n = 0;
+  const walk = (node: Record<string, unknown>): void => {
+    if (node["Relation Name"] === "change_log") n += Number(node["Actual Rows"] ?? 0) * Number(node["Actual Loops"] ?? 1);
+    for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? []) walk(child);
+  };
+  for (const [sql, values, prelude] of sent) {
+    const client = await pool.connect();
+    try {
+      if (prelude.length === 0) await client.query("begin");
+      for (const p of prelude) await client.query(p);
+      walk((await client.query(`explain (analyze, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan);
+    } finally {
+      await client.query("rollback").catch(() => {});
+      client.release();
+    }
+  }
+  return n;
+}
+
+/** Follow a cursor to the end, as the contract says: again while has_more or held_back. */
+async function walkAll(ctx: AuthContext, cursor: string, opts: Record<string, unknown>) {
+  const ids: string[] = [];
+  let c = cursor;
+  for (let i = 0; i < 2000; i++) {
+    const a = await getChanges(ctx, { cursor: c, ...opts });
+    ids.push(...a.changes.map((x) => x.change_id));
+    if (a.has_more && a.cursor === c) throw new Error(`has_more with a cursor that did not move, call ${i}`);
+    c = a.cursor;
+    if (!a.has_more && !a.held_back) return { ids, cursor: c, calls: i + 1 };
+    if (a.held_back && !a.has_more) await sleep(50);
+  }
+  throw new Error("the walk did not end");
+}
+
+describe.skipIf(!HAS_DB)("get_changes: one budget per call, and the cursor's memory", () => {
+  // Mutations: the held-back walk run on every call (also when has_more throws its answer away), or with its
+  // own full window; the page given its own full window after a `since` start. Each adds a second window of
+  // examined entries to one call. Counted as entries examined (EXPLAIN ANALYZE rows), not as time.
+  it("every shape of call examines one budget of entries, never two", async () => {
+    const B = 3_000;
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const { started, now } = await recordSpan();
+    const t = (f: number) => new Date(started.getTime() + Math.floor((now.getTime() - started.getTime()) * f));
+    // 2B entries below the gate, all seen before `since`; then B committed entries ABOVE the gate, as a long
+    // hold leaves them. They are planted at a transaction id far past the cluster's, so no session on the
+    // shared server is held for this test, and deleted after it.
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
+       select $1, $2, 'contacts', 'contact', 'changed', $3 from generate_series(1, $4)`,
+      [u, c, t(0.2), 2 * B],
+    );
+    const rows = (await pool.query(`select txid::text t, seq::text s from change_log where user_id = $1 order by txid, seq`, [u])).rows;
+    const xmax = (await pool.query(`select pg_snapshot_xmax(pg_current_snapshot())::text as x`)).rows[0].x as string;
+    await pool.query(
+      `insert into change_log (txid, user_id, connection_id, sector, object, kind, seen_at)
+       select $3::xid8, $1, $2, 'contacts', 'contact', 'changed', $4 from generate_series(1, $5)`,
+      [u, c, (BigInt(xmax) + 50_000_000n).toString(), t(0.3), B],
+    );
+    try {
+      await pool.query("analyze change_log");
+      const ctx = ctxFor(u, ["contacts"]);
+      const reads = (q: string) => q.includes("change_log l");
+      const since = t(0.5).toISOString();
+      const fromZero = await cursorAt("0", "0", { sectors: "*", kinds: "replaced" });
+      const mid = rows[Math.floor(1.5 * B)]; // half a budget below the gate, then the entries above it
+      const fromMid = await cursorAt(mid.t, mid.s, { sectors: "*", kinds: "replaced" });
+      const shapes: Array<[string, () => Promise<ChangesResult>]> = [
+        ["kinds, a full window below the gate", () => getChanges(ctx, { cursor: fromZero, kinds: ["replaced"] })],
+        ["kinds, half below the gate and the rest above it", () => getChanges(ctx, { cursor: fromMid, kinds: ["replaced"] })],
+        ["since with no match in a full window", () => getChanges(ctx, { since, limit: 100 })],
+        ["since and kinds", () => getChanges(ctx, { since, kinds: ["replaced"] })],
+        ["a page of 100", () => getChanges(ctx, { cursor: fromZero.replace(/\.replaced$/, ".*"), limit: 100 })],
+      ];
+      const seen: string[] = [];
+      for (const [label, call] of shapes) {
+        const r = await withScanBound(B, () => capturing(call, reads));
+        const n = await examinedOf(r.sent);
+        seen.push(`${label}: ${n}`);
+        // One budget, plus the page (a page without kinds is not part of the budget: it is what was asked
+        // for) and the one row each walk looks past its end.
+        expect(n, seen.join("; ")).toBeLessThanOrEqual(B + 100 + 10);
+      }
+      // The kinds call below the gate is the whole budget (so the bound in use is the one set here).
+      expect(Number(seen[0].split(": ")[1])).toBeGreaterThanOrEqual(B);
+    } finally {
+      await pool.query(`delete from change_log where user_id = $1 and txid > $2::xid8`, [u, xmax]);
+    }
+  }, 120_000);
+
+  // Mutation: each sector's walk given a share of the window (window / sectors) in place of the whole window.
+  // The merged window then ends past entries of the dense sector that no walk examined, and the matches
+  // among them are lost; a plain walk loses the entries themselves.
+  it("a window over sectors of very different density examines every entry of each, in order", async () => {
+    const u = await newUser();
+    const ca = await conn(u, "contacts");
+    const cb = await conn(u, "calendar");
+    // One transaction, in order: contacts dense (a removal every 97th), calendar sparse across the whole span.
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind)
+       select $1, case when g % 40 = 0 then $3::uuid else $2::uuid end,
+              case when g % 40 = 0 then 'calendar' else 'contacts' end, 'contact',
+              case when g % 97 = 0 and g % 40 <> 0 then 'removed' else 'changed' end
+         from generate_series(1, 1200) g order by g`,
+      [u, ca, cb],
+    );
+    const want = async (kind?: string) => (await pool.query(
+      `select change_id from change_log where user_id = $1 ${kind ? "and kind = $2" : ""} order by txid, seq`,
+      kind ? [u, kind] : [u],
+    )).rows.map((r) => r.change_id as string);
+    const removed = await want("removed");
+    expect(removed.length).toBeGreaterThan(10);
+    const ctx = ctxFor(u, ["contacts", "calendar"]);
+    await withScanBound(200, async () => {
+      for (const sectors of [["calendar", "contacts"], undefined]) {
+        for (const limit of [1, 100]) {
+          const filter = { sectors: sectors ? "calendar,contacts" : "*", kinds: "removed" };
+          const r = await walkAll(ctx, await cursorAt("0", "0", filter), { kinds: ["removed"], limit, ...(sectors ? { sectors } : {}) });
+          expect(r.ids, `${filter.sectors} limit ${limit}`).toEqual(removed);
+        }
+      }
+      const all = await walkAll(ctx, await cursorAt("0", "0"), { limit: 7 });
+      expect(all.ids).toEqual(await want());
+    });
+  }, 120_000);
+
+  // Mutation: has_more from a full window alone, without looking one entry past it: a window that ends
+  // exactly at the last entry below the gate then says more, and costs one empty call.
+  it("under kinds, a window that ends exactly at the last entry says has_more false", async () => {
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    // 50 entries, removals at the 48th, 49th and 50th: the last match is the window's last entry.
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind)
+       select $1, $2, 'contacts', 'contact', case when g >= 48 then 'removed' else 'changed' end
+         from generate_series(1, 50) g order by g`,
+      [u, c],
+    );
+    await withScanBound(50, async () => {
+      const start = await cursorAt("0", "0", { sectors: "*", kinds: "removed" });
+      const a = await settled(() => getChanges(ctx, { cursor: start, kinds: ["removed"], limit: 3 }));
+      expect(a).toMatchObject({ count: 3, has_more: false });
+      const b = await settled(() => getChanges(ctx, { cursor: start, kinds: ["removed"], limit: 2 }));
+      expect(b).toMatchObject({ count: 2, has_more: true });
+      const b2 = await settled(() => getChanges(ctx, { cursor: b.cursor, kinds: ["removed"], limit: 2 }));
+      expect(b2).toMatchObject({ count: 1, has_more: false });
+      // One entry more: the window is full and something lies past it, so has_more stays true.
+      await plant(u, c, "contacts", new Date(), "changed");
+      const more = await settled(() => getChanges(ctx, { cursor: start, kinds: ["removed"], limit: 3 }));
+      expect(more).toMatchObject({ count: 3, has_more: true });
+    });
+  });
+
+  // Mutation: a `since` window that fills with no entry seen at or after `since` starts at the gate (it
+  // must start after the last entry examined): every entry past that window is skipped.
+  it("since: a window that holds only older entries goes on from its end, and finds what came after", async () => {
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const { started, now } = await recordSpan();
+    const t = (f: number) => new Date(started.getTime() + Math.floor((now.getTime() - started.getTime()) * f));
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
+       select $1, $2, 'contacts', 'contact', 'changed', $3 from generate_series(1, 120)`,
+      [u, c, t(0.2)],
+    );
+    const later: string[] = [];
+    for (let i = 0; i < 5; i++) later.push(await plant(u, c, "contacts", t(0.8)));
+    const ctx = ctxFor(u, ["contacts"]);
+    await withScanBound(50, async () => {
+      const first = await settled(() => getChanges(ctx, { since: t(0.5).toISOString(), limit: 500 }));
+      expect(first.status).toBe("ok");
+      const rest = await walkAll(ctx, first.cursor, { limit: 500 });
+      const got = [...first.changes.map((x) => x.change_id), ...rest.ids];
+      expect(got.slice(-5)).toEqual(later);
+    });
+  });
+
+  // Mutation: `>` for `>=` in the since walk. A since is cut to milliseconds and seen_at keeps microseconds,
+  // so only an entry seen on a whole millisecond can tie: this one is planted on one.
+  it("since: an entry seen exactly at the time comes, and the one before it does not", async () => {
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const { started, now } = await recordSpan();
+    const at = new Date(started.getTime() + Math.floor((now.getTime() - started.getTime()) / 2)); // a whole millisecond
+    const before = await plant(u, c, "contacts", new Date(at.getTime() - 1));
+    const tie = await plant(u, c, "contacts", at);
+    const after = await plant(u, c, "contacts", new Date(at.getTime() + 1));
+    const a = await settled(() => getChanges(ctxFor(u, ["contacts"]), { since: at.toISOString() }));
+    expect(a.changes.map((x) => x.change_id)).toEqual([tie, after]);
+    expect(a.changes.map((x) => x.change_id)).not.toContain(before);
+  });
+
+  // Mutations: the walk plan set for the session (`set` in place of `set local`): the next read on that
+  // pooled connection, any read, then runs without table scans; the defaults not restored before the current
+  // values are read (QUERY_PLAN dropped): query's own statement then runs under the walks' plan.
+  it("the walks' plan holds for the walks only: the current values and the next user of the connection get the defaults", async () => {
+    const SHOW = `select pg_backend_pid() as pid, current_setting('enable_seqscan') || '/' ||
+                         current_setting('enable_bitmapscan') || '/' || current_setting('jit') as plan`;
+    const defaults = async () => {
+      const k = await pool.connect();
+      try {
+        return (await k.query(SHOW)).rows[0] as { pid: number; plan: string };
+      } finally {
+        k.release();
+      }
+    };
+    const base = (await defaults()).plan;
+    expect(base.startsWith("on/on/")).toBe(true);
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const cursor = await startNow(ctx, u);
+    await addContact(u, c, "Sol");
+    const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
+    const during: string[] = [];
+    let pid = -1;
+    const spy = vi.spyOn(pool, "connect").mockImplementation((async () => {
+      during.length = 0;
+      const client = await realConnect();
+      const realQuery = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
+      pid = ((await realQuery(SHOW)) as { rows: { pid: number }[] }).rows[0].pid;
+      (client as unknown as { query: unknown }).query = async (...a: unknown[]) => {
+        const sql = typeof a[0] === "string" ? a[0] : "";
+        const what = sql.includes("change_log l") ? "walk" : /\bfrom\s+"?contacts"?/i.test(sql) ? "current" : null;
+        if (what) during.push(`${what}:${((await realQuery(SHOW)) as { rows: { plan: string }[] }).rows[0].plan}`);
+        return realQuery(...a);
+      };
+      const realRelease = client.release.bind(client);
+      client.release = (e?: Error | boolean) => {
+        (client as unknown as { query: unknown }).query = realQuery;
+        return realRelease(e);
+      };
+      return client;
+    }) as unknown as typeof pool.connect);
+    let out: ChangesResult;
+    try {
+      out = await settled(() => getChanges(ctx, { cursor, includeCurrent: true }));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(out.changes[0].current).toMatchObject({ display_name: "Sol" });
+    expect(during.some((d) => d.startsWith("current:")), during.join(" ")).toBe(true);
+    for (const d of during) expect(d, during.join(" ")).toBe(d.startsWith("walk:") ? "walk:off/off/off" : `current:${base}`);
+    // The pool hands the same idle connection out next (last in, first out): it has the defaults.
+    const next = await defaults();
+    expect(next.pid).toBe(pid);
+    expect(next.plan).toBe(base);
+  });
+
+  // Mutation: `told` advanced on every call (to the newest move over the asked sectors), not only when a
+  // prune was reported: a call while calendar was taken away then counts calendar's prune as told.
+  it("told moves only when something is said: a prune made while a sector was away is said when it returns", async () => {
+    const u = await newUser();
+    const contacts = await conn(u, "contacts");
+    const calendar = await conn(u, "calendar");
+    const both = ctxFor(u, ["contacts", "calendar"]);
+    const x0 = await plant(u, contacts, "contacts", new Date()); // below the cursor
+    const cursor = await startNow(both, u);
+    const y1 = await plant(u, contacts, "contacts", new Date());
+    for (let i = 0; i < 2; i++) await plant(u, calendar, "calendar", new Date(Date.now() - 40 * 86_400_000));
+    await plant(u, calendar, "calendar", new Date());
+    await plant(u, contacts, "contacts", new Date());
+    // Calendar is taken away; its prune moves its horizon past the cursor. Then a prune of contacts that
+    // removed only what lies below the cursor (a later move, so a higher moved_by).
+    const contactsOnly = ctxFor(u, ["contacts"]);
+    await pruneOld(u, "calendar");
+    await pool.query(`update change_log set seen_at = now() - interval '40 days' where change_id = $1`, [x0]);
+    await pruneOld(u, "contacts");
+    const away = await settled(() => getChanges(contactsOnly, { cursor, limit: 1 }));
+    expect(away).toMatchObject({ status: "ok" }); // contacts lost nothing after the cursor
+    expect(away.changes.map((x) => x.change_id)).toEqual([y1]);
+    const back = await settled(() => getChanges(both, { cursor: away.cursor, limit: 1 }));
+    expect(back.too_old).toEqual(["calendar"]);
+  });
+
+  // Mutation: `told` applied to every asked sector (toldFor ignored): a sector granted after the cursor was
+  // told of another sector's later prune looks told of its own older one, and its loss is never said.
+  it("a sector granted after the cursor was told of a prune is told of its own older prune", async () => {
+    const u = await newUser();
+    const contacts = await conn(u, "contacts");
+    const calendar = await conn(u, "calendar");
+    const contactsOnly = ctxFor(u, ["contacts"]);
+    const cursor = await startNow(contactsOnly, u);
+    const gone = [await plant(u, contacts, "contacts", new Date()), await plant(u, contacts, "contacts", new Date())];
+    const young = await plant(u, contacts, "contacts", new Date());
+    for (let i = 0; i < 2; i++) await plant(u, calendar, "calendar", new Date(Date.now() - 40 * 86_400_000));
+    const kept = await plant(u, calendar, "calendar", new Date());
+    const later = await plant(u, contacts, "contacts", new Date()); // keeps the first page below calendar's horizon
+    await pruneOld(u, "calendar"); // the older move
+    await pool.query(`update change_log set seen_at = now() - interval '40 days' where change_id = any($1::uuid[])`, [gone]);
+    await pruneOld(u, "contacts"); // the later one, so a higher moved_by
+    const first = await settled(() => getChanges(contactsOnly, { cursor, limit: 1 }));
+    expect(first).toMatchObject({ status: "too_old", too_old: ["contacts"], has_more: true });
+    expect(first.changes.map((x) => x.change_id)).toEqual([young]);
+    // The person grants calendar: the cursor was never told about it, whatever `told` says.
+    const granted = await settled(() => getChanges(ctxFor(u, ["contacts", "calendar"]), { cursor: first.cursor }));
+    expect(granted.too_old).toEqual(["calendar"]);
+    expect(granted.changes.map((x) => x.change_id)).toEqual([kept, later]);
   });
 });

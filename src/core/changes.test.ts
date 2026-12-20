@@ -3,17 +3,35 @@
 // checks guarded where that suite does not run. All data is invented.
 
 import { describe, it, expect } from "vitest";
-import { decodeCursor, encodeCursor, parseSince } from "./changes.js";
+import { ALL_SECTORS } from "../auth/index.js";
+import { CURSOR_SECTOR_BITS, decodeCursor, encodeCursor, parseSince } from "./changes.js";
 import { QueryValidationError } from "./query.js";
 
 const GEN = "0b6f3a52-4c1e-4f7a-9d2b-5e8c1a7f3d90";
-const at = (txid: string, seq: string, told = "0", sectors = "*", kinds = "*") =>
-  `c1.${GEN}.${txid}.${seq}.${told}.${sectors}.${kinds}`;
+const at = (txid: string, seq: string, told = "0", sectors = "*", kinds = "*", mask = "0") =>
+  `c1.${GEN}.${txid}.${seq}.${told}.${mask}.${sectors}.${kinds}`;
 
 describe("decodeCursor: a cursor is either one Postern could have given, or null (answered as reset)", () => {
-  it("round-trips a cursor", () => {
-    const c = { position: { generation: GEN, txid: "1234", seq: "56" }, told: "77", filter: { sectors: "calendar,contacts", kinds: "removed" } };
+  it("round-trips a cursor, with the sectors its told value speaks for", () => {
+    const c = {
+      position: { generation: GEN, txid: "1234", seq: "56" },
+      told: "77",
+      toldFor: ["contacts", "calendar"],
+      filter: { sectors: "*", kinds: "removed" },
+    };
+    expect(encodeCursor(c)).toBe(`c1.${GEN}.1234.56.77.18.*.removed`); // contacts = bit 3, calendar = bit 4
     expect(decodeCursor(encodeCursor(c))).toEqual(c);
+    // Without toldFor, the sectors the cursor follows.
+    const named = { position: c.position, told: "0", filter: { sectors: "calendar,contacts", kinds: "*" } };
+    expect(decodeCursor(encodeCursor(named))?.toldFor).toEqual(["contacts", "calendar"]);
+  });
+
+  // Mutation: reorder CURSOR_SECTOR_BITS, or add a sector to the REGISTRY without a bit. A reordered list
+  // makes a cursor in an agent's hands look told about a sector it never was.
+  it("gives every sector a bit, and never moves one", () => {
+    expect(CURSOR_SECTOR_BITS.slice(0, 6)).toEqual(["finance", "health", "mail", "contacts", "calendar", "home"]);
+    for (const s of ALL_SECTORS) expect(CURSOR_SECTOR_BITS, s).toContain(s);
+    expect(new Set(CURSOR_SECTOR_BITS).size).toBe(CURSOR_SECTOR_BITS.length);
   });
 
   // Mutation: isXid8Text / isSeqText reduced to the digit test — the out-of-range numbers then decode, and
@@ -34,8 +52,13 @@ describe("decodeCursor: a cursor is either one Postern could have given, or null
       "",
       "c1.x",
       `c1.${GEN}.1.0`, // the first build's four parts
-      `c2.${GEN}.1.0.0.*.*`,
-      `c1.${GEN.toUpperCase()}.1.0.0.*.*`,
+      `c1.${GEN}.1.0.0.*.*`, // the seven parts before the told-for mask
+      `c2.${GEN}.1.0.0.0.*.*`,
+      `c1.${GEN.toUpperCase()}.1.0.0.0.*.*`,
+      at("1", "0", "0", "*", "*", "G"),
+      at("1", "0", "0", "*", "*", "12345"),
+      at("1", "0", "0", "*", "*", ""),
+      at("1", "0", "0", "weather"), // a sector this build does not know
       at("1", "0", "0", "Contacts"),
       at("1", "0", "0", "contacts,"),
       at("1", "0", "0", "*", "nope"),

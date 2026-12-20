@@ -8,8 +8,9 @@
 // THE CONTRACT
 //   in:  cursor?  a cursor from an earlier answer. Absent or null: start from now (no changes, a cursor).
 //        since?   an ISO-8601 time with a zone, from 1970 to now: start with what Postern saw at or after it.
-//        sectors? bare sector names (default: every granted sector). Each is checked before any SQL.
-//        kinds?   any of appeared | changed | removed | returned | replaced.
+//        sectors? bare sector names (default: every granted sector; under a cursor, the cursor's sectors that
+//                 are still granted). Each is checked before any SQL.
+//        kinds?   any of appeared | changed | removed | returned | replaced (default under a cursor: its own).
 //        limit?   1..500, default 100.
 //        includeCurrent?  attach each record's CURRENT values, exactly as `query` would serve them.
 //   out: status   ok       every change after the cursor, in the asked sectors, is here or on a later page;
@@ -27,12 +28,15 @@
 // refused with a QueryValidationError an agent can act on, or (a cursor) answered as `reset`. No input can
 // reach the database as a value it would refuse, so no input can make a database error.
 //
-// A CURSOR FOLLOWS ONE QUESTION. It carries the sectors and kinds it was made with, and a call that asks
-// for other ones is refused. A cursor continues from the last place it looked, so a wider question under
-// the same cursor would skip what the narrower one never looked at.
+// A CURSOR CAN NARROW, NEVER WIDEN. It carries the sectors and kinds it follows. Under a cursor, a call may
+// leave `sectors` and `kinds` out (the cursor's own, less any sector no longer granted) or name fewer of
+// them; the next cursor follows what the call asked. A call that names a sector or kind the cursor does not
+// follow is refused: a cursor continues from the last place it looked, so a wider question under it would
+// skip what the narrower one never looked at. So a sector taken away never strands a cursor: it goes on
+// with the sectors still granted, and misses nothing in them.
 //
-// THE COST OF ONE CALL IS BOUNDED (src/changes/position.ts): every scan stops after a fixed number of
-// entries, so a filter that matches little returns a short page whose cursor has moved on.
+// THE COST OF ONE CALL IS BOUNDED (src/changes/position.ts): one budget of examined entries covers every
+// walk of one call, so a filter that matches little returns a short page whose cursor has moved on.
 //
 // THE POLL MODE OF THE MCP EVENTS EXTENSION is the shape this keeps close to, without implementing it: an
 // absent cursor starts from now with no events; an unusable cursor is not an error but a fresh cursor with
@@ -48,7 +52,7 @@
 
 import type { PoolClient } from "pg";
 import { pool } from "../db.js";
-import { assertSector, sectorOf, ALL_SECTORS, type AuthContext } from "../auth/index.js";
+import { AccessDenied, assertSector, sectorOf, ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import { timed } from "../obs/duration.js";
 import { REGISTRY } from "./schema.js";
 import { QueryValidationError, buildSelect } from "./query.js";
@@ -131,10 +135,13 @@ const RECORDED_SECTORS = new Set(Object.keys(REGISTRY).map((k) => k.split(".")[0
 
 // ── The cursor ──────────────────────────────────────────────────────────────────────────────────────
 //
-// `c1.<generation>.<txid>.<seq>.<told>.<sectors>.<kinds>`. Opaque to an agent; stable for us.
+// `c1.<generation>.<txid>.<seq>.<told>.<toldFor>.<sectors>.<kinds>`. Opaque to an agent; stable for us.
 //   generation, txid, seq  the position (src/changes/position.ts).
 //   told     the newest horizon move this cursor was already told about (0: none), so a prune is
 //            reported once per cursor walk.
+//   toldFor  the sectors `told` speaks for, as a bit mask in hex (CURSOR_SECTOR_BITS). Under `*` the
+//            sectors asked change with the grants; a sector granted later was told nothing, whatever
+//            `told` says, so its older prunes are still reported.
 //   sectors  `*` (the default: every sector granted at each call) or the sorted names, comma-separated.
 //   kinds    `*` (every kind) or the sorted kinds, comma-separated.
 
@@ -143,6 +150,29 @@ const MAX_CURSOR_CHARS = 512;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SECTOR_LIST = /^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$/;
 const ALL = "*";
+const MASK = /^[0-9a-f]{1,4}$/;
+
+/**
+ * Each sector's bit in a cursor's `toldFor` mask. APPEND ONLY: cursors in agents' hands name sectors by
+ * these bits, so a sector moved to another bit would make a cursor look told about a sector it never
+ * was. A sector missing here is never in a mask, so it is weighed as told nothing (a prune may be said
+ * twice, never not at all); a unit test fails until a new sector is added at the end.
+ */
+export const CURSOR_SECTOR_BITS: readonly string[] = ["finance", "health", "mail", "contacts", "calendar", "home"];
+
+function encodeMask(sectors: readonly string[]): string {
+  let m = 0;
+  for (const s of sectors) {
+    const bit = CURSOR_SECTOR_BITS.indexOf(s);
+    if (bit >= 0) m |= 1 << bit;
+  }
+  return m.toString(16);
+}
+
+function decodeMask(hex: string): string[] {
+  const m = parseInt(hex, 16);
+  return CURSOR_SECTOR_BITS.filter((_s, bit) => (m & (1 << bit)) !== 0);
+}
 
 /** What a cursor follows: `*` or a sorted, comma-separated list, for sectors and for kinds. */
 export interface CursorFilter {
@@ -153,30 +183,52 @@ export interface CursorFilter {
 export interface ChangeCursor {
   position: ChangePosition;
   told: string;
+  /** The sectors `told` speaks for (sorted as CURSOR_SECTOR_BITS). Absent: the sectors the cursor follows. */
+  toldFor?: string[];
   filter: CursorFilter;
 }
 
 export function encodeCursor(c: ChangeCursor): string {
   const p = c.position;
-  return [CURSOR_PREFIX, p.generation, p.txid, p.seq, c.told, c.filter.sectors, c.filter.kinds].join(".");
+  const toldFor = c.toldFor ?? (c.filter.sectors === ALL ? [] : c.filter.sectors.split(","));
+  return [CURSOR_PREFIX, p.generation, p.txid, p.seq, c.told, encodeMask(toldFor), c.filter.sectors, c.filter.kinds].join(".");
 }
 
 /** null for anything that is not a cursor Postern could have given (the caller answers that as a reset). */
 export function decodeCursor(s: string): ChangeCursor | null {
   if (s.length > MAX_CURSOR_CHARS) return null;
   const parts = s.split(".");
-  if (parts.length !== 7 || parts[0] !== CURSOR_PREFIX) return null;
-  const [, generation, txid, seq, told, sectors, kinds] = parts;
-  if (!UUID.test(generation) || !isXid8Text(txid) || !isSeqText(seq) || !isXid8Text(told)) return null;
-  if (sectors !== ALL && !SECTOR_LIST.test(sectors)) return null;
+  if (parts.length !== 8 || parts[0] !== CURSOR_PREFIX) return null;
+  const [, generation, txid, seq, told, mask, sectors, kinds] = parts;
+  if (!UUID.test(generation) || !isXid8Text(txid) || !isSeqText(seq) || !isXid8Text(told) || !MASK.test(mask)) return null;
+  // Only sectors this build knows: a cursor Postern gave names nothing else.
+  if (sectors !== ALL && (!SECTOR_LIST.test(sectors) || !sectors.split(",").every((x) => ALL_SECTORS.includes(x)))) return null;
   if (kinds !== ALL && !kinds.split(",").every((k) => (CHANGE_KINDS as readonly string[]).includes(k))) return null;
-  return { position: { generation, txid, seq }, told, filter: { sectors, kinds } };
+  return { position: { generation, txid, seq }, told, toldFor: decodeMask(mask), filter: { sectors, kinds } };
 }
 
 function describeFilter(f: CursorFilter): string {
   const sectors = f.sectors === ALL ? "every granted sector" : f.sectors.split(",").join(", ");
   const kinds = f.kinds === ALL ? "every kind" : f.kinds.split(",").join(", ");
   return `sectors: ${sectors}; kinds: ${kinds}`;
+}
+
+/** The one sentence a 403 under a cursor adds: how the cursor goes on without the sector. */
+function goOnWithout(sector: string): string {
+  return (
+    `A cursor goes on without ${sector}: call again naming only sectors you are granted, or leave sectors out ` +
+    "to follow the cursor's sectors that are still granted"
+  );
+}
+
+/** The 403 for a cursor that names its sectors when none of them is granted any more. */
+function noSectorLeft(gone: string[]): AccessDenied {
+  return new AccessDenied(
+    gone[0],
+    undefined,
+    `This cursor follows only sectors that are no longer granted (${gone.join(", ")}): start a new cursor ` +
+      "for the sectors you are granted (call without cursor, or with since)",
+  );
 }
 
 // ── `since` ─────────────────────────────────────────────────────────────────────────────────────────
@@ -244,32 +296,40 @@ interface ChangesRequest {
   limit: number;
   filter: CursorFilter;
   start: Start;
+  /** Plain words for the answer: the cursor's sectors that are no longer granted, now left out. */
+  notice?: string;
 }
 
 /** Validate everything, then check every named sector. Throws before any SQL; nothing unchecked goes on. */
 function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest {
-  let sectors: string[];
-  let sectorSpec = ALL;
+  // Decoded first (no SQL), so that a refusal under a cursor can say how that cursor goes on.
+  const given = typeof params.cursor === "string" ? decodeCursor(params.cursor) : null;
+  const givenSectors = given && given.filter.sectors !== ALL ? given.filter.sectors.split(",") : null;
+  let named: string[] | undefined;
   if (params.sectors !== undefined) {
     if (!Array.isArray(params.sectors) || params.sectors.length === 0) {
       throw new QueryValidationError("sectors must name at least one sector (omit it for every granted sector)");
     }
     for (const s of params.sectors) {
       if (typeof s !== "string") throw new QueryValidationError("sectors takes sector names");
-      assertSector(ctx, s); // the permission check, first, for every named sector
+      try {
+        assertSector(ctx, s); // the permission check, first, for every named sector
+      } catch (err) {
+        // Under a cursor, a real sector that is not granted (any more) is refused with the way on.
+        if (err instanceof AccessDenied && given && err.sector && ALL_SECTORS.includes(err.sector)) {
+          if (givenSectors && !givenSectors.some((x) => ctx.grantedSectors.has(x))) throw noSectorLeft(givenSectors);
+          throw new AccessDenied(err.sector, undefined, goOnWithout(err.sector));
+        }
+        throw err;
+      }
       if (s.includes(".")) {
         throw new QueryValidationError(`sectors takes bare sector names (${s.split(".")[0]}, not ${s})`);
       }
     }
-    sectors = [...new Set(params.sectors)].sort();
-    sectorSpec = sectors.join(",");
-  } else {
-    // Every sector granted NOW: a sector taken away is simply not read, old entries included.
-    sectors = ALL_SECTORS.filter((s) => ctx.grantedSectors.has(s) && RECORDED_SECTORS.has(s)).sort();
+    named = [...new Set(params.sectors)].sort();
   }
 
-  let kinds: ChangeKind[] | undefined;
-  let kindSpec = ALL;
+  let namedKinds: ChangeKind[] | undefined;
   if (params.kinds !== undefined) {
     if (!Array.isArray(params.kinds) || params.kinds.length === 0) {
       throw new QueryValidationError(`kinds must name at least one of ${CHANGE_KINDS.join(", ")}`);
@@ -279,41 +339,74 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest
         throw new QueryValidationError(`unknown kind: ${quoted(k)} (allowed: ${CHANGE_KINDS.join(", ")})`);
       }
     }
-    const unique = [...new Set(params.kinds)].sort() as ChangeKind[];
-    // Every kind named is the same question as no kinds: no filter, and the same cursor.
-    if (unique.length < CHANGE_KINDS.length) {
-      kinds = unique;
-      kindSpec = unique.join(",");
-    }
+    namedKinds = [...new Set(params.kinds)].sort() as ChangeKind[];
   }
 
   if (params.limit !== undefined && (typeof params.limit !== "number" || !Number.isInteger(params.limit) || params.limit < 1)) {
     throw new QueryValidationError(`limit must be an integer >= 1 (capped at ${MAX_LIMIT})`);
   }
   const limit = Math.min(params.limit ?? DEFAULT_LIMIT, MAX_LIMIT);
-  const filter: CursorFilter = { sectors: sectorSpec, kinds: kindSpec };
 
   if (params.cursor != null && params.since !== undefined) {
     throw new QueryValidationError("give cursor or since, not both");
   }
   let start: Start;
+  let cursor: ChangeCursor | null = null;
   if (params.since !== undefined) {
     start = { from: "since", at: parseSince(params.since, Date.now()) };
   } else if (params.cursor == null) {
     start = { from: "now" };
   } else {
     if (typeof params.cursor !== "string") throw new QueryValidationError("cursor must be a string");
-    const cursor = decodeCursor(params.cursor);
-    if (cursor && (cursor.filter.sectors !== filter.sectors || cursor.filter.kinds !== filter.kinds)) {
-      throw new QueryValidationError(
-        `this cursor follows ${describeFilter(cursor.filter)}, and this call asks for ${describeFilter(filter)}. ` +
-          "A cursor follows one question: under other sectors or kinds it would skip changes. Ask with the same " +
-          "sectors and kinds, or start another cursor for the new question (call without cursor, or with since).",
-      );
-    }
+    cursor = given;
     start = { from: "cursor", cursor };
   }
-  return { sectors, kinds, limit, filter, start };
+
+  // Sectors. Named: those (each checked above). Left out: every sector granted NOW (a sector taken away is
+  // simply not read, old entries included), or, under a cursor that names its sectors, those still granted.
+  let sectors: string[];
+  let sectorSpec = ALL;
+  let notice: string | undefined;
+  const followed = cursor && cursor.filter.sectors !== ALL ? cursor.filter.sectors.split(",") : null;
+  if (named) {
+    const wider = followed ? named.filter((x) => !followed.includes(x)) : [];
+    if (wider.length > 0) throw widening(cursor!.filter, `sectors ${wider.join(", ")}`);
+    sectors = named;
+    sectorSpec = named.join(",");
+  } else if (followed) {
+    sectors = followed.filter((x) => ctx.grantedSectors.has(x));
+    const gone = followed.filter((x) => !ctx.grantedSectors.has(x));
+    if (sectors.length === 0) throw noSectorLeft(gone);
+    sectorSpec = sectors.join(",");
+    if (gone.length > 0) {
+      notice = `${gone.join(", ")} ${gone.length > 1 ? "are" : "is"} no longer granted: this cursor now follows ${sectors.join(", ")}.`;
+    }
+  } else {
+    sectors = ALL_SECTORS.filter((s) => ctx.grantedSectors.has(s) && RECORDED_SECTORS.has(s)).sort();
+  }
+
+  // Kinds. Every kind named is the same question as no kinds: no filter, and the same cursor.
+  const followedKinds = cursor && cursor.filter.kinds !== ALL ? (cursor.filter.kinds.split(",") as ChangeKind[]) : null;
+  let kinds: ChangeKind[] | undefined;
+  if (namedKinds) {
+    const wider = followedKinds ? namedKinds.filter((k) => !followedKinds.includes(k)) : [];
+    if (wider.length > 0) throw widening(cursor!.filter, `kinds ${wider.join(", ")}`);
+    if (namedKinds.length < CHANGE_KINDS.length) kinds = namedKinds;
+  } else if (followedKinds) {
+    kinds = followedKinds;
+  }
+  const filter: CursorFilter = { sectors: sectorSpec, kinds: kinds ? kinds.join(",") : ALL };
+  return { sectors, kinds, limit, filter, start, notice };
+}
+
+/** The refusal of a wider question under a cursor. */
+function widening(followed: CursorFilter, extra: string): QueryValidationError {
+  return new QueryValidationError(
+    `this cursor follows ${describeFilter(followed)}, and this call adds ${extra}. Under a cursor a call may ask ` +
+      "for fewer sectors or kinds, never more: a wider question would skip changes the cursor never looked at. " +
+      "Ask for the cursor's sectors and kinds or fewer, or start another cursor for the wider question " +
+      "(call without cursor, or with since).",
+  );
 }
 
 function tooOldMessage(sectors: string[]): string {
@@ -437,7 +530,8 @@ async function readInOneSnapshot(
   req: ChangesRequest,
 ): Promise<ChangesResult> {
   const { sectors, kinds, limit, filter, start } = req;
-  const fresh = async (): Promise<string> => encodeCursor({ position: await positionNow(q), told: "0", filter });
+  const fresh = async (): Promise<string> =>
+    encodeCursor({ position: await positionNow(q), told: "0", toldFor: sectors, filter });
   const empty = (cursor: string): ChangesResult => ({
     status: "ok",
     truncated: false,
@@ -451,28 +545,42 @@ async function readInOneSnapshot(
   let from: ChangePosition;
   let tooOld: string[] = [];
   let told = "0";
+  let toldFor: string[] = sectors; // the sectors `told` speaks for in the next cursor
   let gate: string | null = null; // this snapshot's gate, read with the position: the page need not read it again
+  // ONE budget of examined entries for the whole call: what the `since` start used is not the page's.
+  let budget = CHANGE_BOUNDS.readScanEntries;
   if (start.from === "since") {
-    const at = await positionAtTime(q, ctx.userId, sectors, start.at);
+    const at = await positionAtTime(q, ctx.userId, sectors, start.at, budget);
     from = at.position;
     gate = at.gate;
     tooOld = at.tooOld;
     told = at.newestMove ?? "0"; // every horizon was weighed against `since`, so all count as told
+    budget -= at.examined;
   } else if (start.from === "now") {
     return empty(await fresh()); // start from now: no changes, a cursor
   } else {
     const cursor = start.cursor;
-    const examined = cursor ? await examinePosition(q, ctx.userId, sectors, cursor.position, cursor.told) : null;
+    const covered = cursor?.toldFor ?? [];
+    const examined = cursor ? await examinePosition(q, ctx.userId, sectors, cursor.position, cursor.told, covered) : null;
     if (!cursor || !examined || examined.reset) {
       return { ...empty(await fresh()), status: "reset", truncated: true, message: RESET_MESSAGE, bounds: bounds() };
     }
     from = cursor.position;
     gate = examined.gate;
     tooOld = examined.tooOld;
-    told = tooOld.length > 0 ? maxXid8Text(cursor.told, examined.newestMove) : cursor.told;
+    if (tooOld.length > 0) {
+      // Told now, of every asked sector's horizon: the new value speaks for these sectors and no others.
+      told = maxXid8Text(cursor.told, examined.newestMove);
+      toldFor = sectors;
+    } else {
+      // Nothing said: `told` still speaks for what it did, and every asked sector now counts as told up to
+      // it (each was weighed, the new ones against 0, and none had a prune past the cursor).
+      told = cursor.told;
+      toldFor = [...new Set([...covered, ...sectors])];
+    }
   }
 
-  const page = await readChangesAfter(q, ctx.userId, sectors, from, limit, { kinds, gate });
+  const page = await readChangesAfter(q, ctx.userId, sectors, from, limit, { kinds, gate, budget });
   let current = null;
   if (params.includeCurrent === true) {
     await q.query(QUERY_PLAN);
@@ -486,11 +594,12 @@ async function readInOneSnapshot(
     truncated: tooOld.length > 0,
     count: changes.length,
     changes,
-    cursor: encodeCursor({ position: page.next, told, filter }),
+    cursor: encodeCursor({ position: page.next, told, toldFor, filter }),
     has_more: page.more,
     held_back: heldBack,
   };
   const messages: string[] = [];
+  if (req.notice) messages.push(req.notice);
   if (tooOld.length > 0) {
     result.too_old = tooOld;
     messages.push(tooOldMessage(tooOld));
@@ -498,8 +607,9 @@ async function readInOneSnapshot(
   }
   if (heldBack && page.heldSince) {
     result.held_since = page.heldSince.toISOString();
-    const now = Date.now();
-    if (now - page.heldSince.getTime() > CHANGE_BOUNDS.heldWarnAfterMs) messages.push(heldTooLongMessage(page.heldSince, now));
+    // How long, by the database's clock: the clock the hold's start comes from.
+    const forMs = page.heldForMs ?? 0;
+    if (forMs > CHANGE_BOUNDS.heldWarnAfterMs) messages.push(heldTooLongMessage(page.heldSince, page.heldSince.getTime() + forMs));
   }
   if (messages.length > 0) result.message = messages.join(" ");
   return result;
