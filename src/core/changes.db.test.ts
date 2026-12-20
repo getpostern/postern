@@ -12,6 +12,7 @@ import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import pg from "pg";
 import type { AuthContext } from "../auth/index.js";
+import type { ChangesResult } from "./changes.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 
@@ -108,6 +109,20 @@ async function plantAt(userId: string, c: string, txid: bigint, seq: bigint): Pr
   return r.rows[0].change_id as string;
 }
 
+/**
+ * Ask again until nothing is held back, as the contract tells an agent to. The gate is the CLUSTER's
+ * xmin: an open write anywhere on it (another suite running on the shared test cluster, in another
+ * database) holds every reader back for as long as it stays open.
+ */
+async function settled(read: () => Promise<ChangesResult>, ms = 30_000): Promise<ChangesResult> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const a = await read();
+    if (!a.held_back || Date.now() > end) return a;
+    await sleep(100);
+  }
+}
+
 /** Follow cursors from `cursor` until a read has nothing more and nothing held back. */
 async function drain(ctx: AuthContext, cursor: string, opts: Record<string, unknown> = {}) {
   const ids: string[] = [];
@@ -117,6 +132,7 @@ async function drain(ctx: AuthContext, cursor: string, opts: Record<string, unkn
     ids.push(...a.changes.map((x) => x.change_id));
     c = a.cursor;
     if (!a.has_more && !a.held_back) break;
+    if (a.held_back) await sleep(100);
   }
   return { ids, cursor: c };
 }
@@ -238,7 +254,7 @@ describe.skipIf(!HAS_DB)("get_changes: where a read starts", () => {
     const nullCursor = await getChanges(ctx, { cursor: null });
     expect(nullCursor.changes).toEqual([]);
     await renameContact(id, "After");
-    const next = await getChanges(ctx, { cursor: first.cursor });
+    const next = await settled(() => getChanges(ctx, { cursor: first.cursor }));
     expect(next.changes.map((x) => [x.kind, x.fields])).toEqual([["changed", { display_name: ["Before", "After"] }]]);
   });
 
@@ -254,12 +270,12 @@ describe.skipIf(!HAS_DB)("get_changes: where a read starts", () => {
     const late = await plant(u, c, "contacts", at(30));
     const ctx = ctxFor(u, ["contacts", "calendar"]);
 
-    const a = await getChanges(ctx, { since: at(20).toISOString() });
+    const a = await settled(() => getChanges(ctx, { since: at(20).toISOString() }));
     expect(a.status).toBe("ok");
     expect(a.changes.map((x) => x.change_id)).toEqual([late]);
     expect(a.changes.map((x) => x.change_id)).not.toContain(early);
 
-    const before = await getChanges(ctx, { since: at(-1).toISOString() });
+    const before = await settled(() => getChanges(ctx, { since: at(-1).toISOString() }));
     expect(before).toMatchObject({ status: "too_old", truncated: true, too_old: ["calendar", "contacts"] });
     expect(before.message).toMatch(/Read the current state of calendar, contacts with query/);
     expect(before.changes.map((x) => x.change_id)).toEqual([early, late]); // what is held still comes
@@ -269,7 +285,7 @@ describe.skipIf(!HAS_DB)("get_changes: where a read starts", () => {
       `insert into change_log_horizon (user_id, sector, txid, seq, seen_at) values ($1, 'contacts', '1', 1, $2)`,
       [u, at(25)],
     );
-    const pruned = await getChanges(ctx, { since: at(20).toISOString() });
+    const pruned = await settled(() => getChanges(ctx, { since: at(20).toISOString() }));
     expect(pruned).toMatchObject({ status: "too_old", too_old: ["contacts"] });
     expect(pruned.changes.map((x) => x.change_id)).toEqual([late]);
     expect((await getChanges(ctx, { since: at(26).toISOString() })).status).toBe("ok");
@@ -292,7 +308,7 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
     const event = await addEvent(u, calendar, "Planning");
     await pruneChangeLog(); // the 40-day-old contacts entries go, and the contacts horizon moves past the cursor
 
-    const a = await getChanges(ctx, { cursor });
+    const a = await settled(() => getChanges(ctx, { cursor }));
     expect(a).toMatchObject({ status: "too_old", truncated: true, too_old: ["contacts"] });
     expect(a.bounds).toEqual({ max_age_days: 30, max_entries_per_sector: 500_000 });
     expect(a.changes.map((x) => x.change_id)).toContain(keptContact);
@@ -313,6 +329,8 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
     const old: string[] = [];
     for (let i = 0; i < 3; i++) old.push(await plant(u, c, "contacts", new Date(Date.now() - 40 * 86_400_000)));
     const young = await plant(u, c, "contacts", new Date());
+    // Nothing held back before the armed read (an open write elsewhere on the cluster would hide them).
+    expect((await settled(() => getChanges(ctx, { cursor }))).count).toBe(4);
 
     // Run a real prune on another connection right after get_changes checks the position.
     const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
@@ -349,7 +367,7 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
     expect(a.status).toBe("ok");
     expect(a.changes.map((x) => x.change_id)).toEqual([...old, young]); // all of it, as of one moment
     // Read again from the same cursor, after the prune: now it is too old, and says so.
-    const again = await getChanges(ctx, { cursor });
+    const again = await settled(() => getChanges(ctx, { cursor }));
     expect(again).toMatchObject({ status: "too_old", too_old: ["contacts"] });
     expect(again.changes.map((x) => x.change_id)).toEqual([young]);
   });
@@ -384,7 +402,7 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
       const a = await getChanges(ctx, { cursor });
       expect(a).toMatchObject({ status: "ok", count: 0, has_more: false, held_back: true });
       await held.query("commit");
-      const b = await getChanges(ctx, { cursor: a.cursor });
+      const b = await settled(() => getChanges(ctx, { cursor: a.cursor }));
       expect(b.changes.map((e) => (e.fields as Record<string, unknown[]>).display_name[1])).toEqual([
         "Hal (held)",
         "Ivy (committed)",
@@ -426,9 +444,9 @@ describe.skipIf(!HAS_DB)("get_changes: permission", () => {
     const cursor = (await getChanges(both, {})).cursor;
     await addContact(u, contacts, "Jo");
     await addEvent(u, calendar, "Review");
-    expect((await getChanges(both, { cursor })).changes.map((x) => x.sector).sort()).toEqual(["calendar", "contacts"]);
+    expect((await settled(() => getChanges(both, { cursor }))).changes.map((x) => x.sector).sort()).toEqual(["calendar", "contacts"]);
     const narrowed = ctxFor(u, ["calendar"]); // the grant now: calendar only
-    expect((await getChanges(narrowed, { cursor })).changes.map((x) => x.sector)).toEqual(["calendar"]);
+    expect((await settled(() => getChanges(narrowed, { cursor }))).changes.map((x) => x.sector)).toEqual(["calendar"]);
   });
 
   // Mutation: drop `l.user_id = $1` from the page read.
@@ -440,7 +458,7 @@ describe.skipIf(!HAS_DB)("get_changes: permission", () => {
     const cursorA = (await getChanges(ctxFor(a, ["contacts"]), {})).cursor;
     await addContact(a, ca, "Kai");
     const bRow = await addContact(b, cb, "Lu");
-    const asB = await getChanges(ctxFor(b, ["contacts"]), { cursor: cursorA });
+    const asB = await settled(() => getChanges(ctxFor(b, ["contacts"]), { cursor: cursorA }));
     expect(asB.changes.map((x) => x.record_id)).toEqual([bRow]);
     expect(asB.changes.every((x) => x.connection_id === cb)).toBe(true);
   });
@@ -461,15 +479,15 @@ describe.skipIf(!HAS_DB)("get_changes: filters and current values", () => {
     await pool.query(`update contacts set deleted_at = now() where id = $1`, [id]);
     await addEvent(u, calendar, "Standup");
 
-    const removed = await getChanges(ctx, { cursor, kinds: ["removed"] });
+    const removed = await settled(() => getChanges(ctx, { cursor, kinds: ["removed"] }));
     expect(removed.changes.map((x) => [x.kind, x.sector])).toEqual([["removed", "contacts"]]);
     expect(removed.changes[0]).not.toHaveProperty("fields"); // identity only
-    const cal = await getChanges(ctx, { cursor, sectors: ["calendar"] });
+    const cal = await settled(() => getChanges(ctx, { cursor, sectors: ["calendar"] }));
     expect(cal.changes.map((x) => [x.kind, x.sector, x.object])).toEqual([["appeared", "calendar", "calendar"]]);
-    const all = await getChanges(ctx, { cursor });
+    const all = await settled(() => getChanges(ctx, { cursor }));
     expect(all.changes.map((x) => x.kind)).toEqual(["appeared", "changed", "removed", "appeared"]);
     // Nothing matched: the cursor still moves past what was looked at.
-    const none = await getChanges(ctx, { cursor, kinds: ["replaced"] });
+    const none = await settled(() => getChanges(ctx, { cursor, kinds: ["replaced"] }));
     expect(none.changes).toEqual([]);
     expect(none.cursor).not.toBe(cursor);
   });
@@ -488,7 +506,7 @@ describe.skipIf(!HAS_DB)("get_changes: filters and current values", () => {
     await pool.query(`update contacts set deleted_at = now() where id = $1`, [gone]);
     const ev = await addEvent(u, calendar, "Lunch");
 
-    const a = await getChanges(ctx, { cursor, includeCurrent: true });
+    const a = await settled(() => getChanges(ctx, { cursor, includeCurrent: true }));
     const byRecord = (rid: string, kind = "appeared") => a.changes.find((x) => x.record_id === rid && x.kind === kind)!;
     const served = (await query(ctx, { sector: "contacts", where: { id: kept } })).rows?.[0];
     expect(byRecord(kept).current).toEqual(served);
@@ -500,7 +518,7 @@ describe.skipIf(!HAS_DB)("get_changes: filters and current values", () => {
     expect(event).not.toHaveProperty("attendees");
     expect(event.summary).toBe("Lunch");
     // Without includeCurrent there is no `current` at all.
-    expect((await getChanges(ctx, { cursor })).changes[0]).not.toHaveProperty("current");
+    expect((await settled(() => getChanges(ctx, { cursor }))).changes[0]).not.toHaveProperty("current");
   });
 });
 
@@ -533,28 +551,36 @@ describe.skipIf(!HAS_DB)("get_changes: the MCP tool and the REST mirror", () => 
     const [ct, st] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "t", version: "0" });
     await Promise.all([server.connect(st), client.connect(ct)]);
-    const viaMcp = JSON.parse(
-      ((await client.callTool({ name: "get_changes", arguments: args })).content as Array<{ text: string }>)[0].text,
-    );
-
-    let status = 0;
-    let body = "";
-    const res = {
-      headersSent: false,
-      writeHead(s: number) {
-        status = s;
-        return this;
-      },
-      setHeader() {},
-      end(p?: string) {
-        body += p ?? "";
-      },
-    } as unknown as ServerResponse;
-    const req = new EventEmitter() as unknown as IncomingMessage;
-    req.headers = { authorization: `Bearer ${key}` };
-    await mirrorChanges({ req, res, params: {}, query: new URLSearchParams() }, args);
-    expect(status).toBe(200);
-    const viaRest = JSON.parse(body);
+    const viaMcpOnce = async () =>
+      JSON.parse(((await client.callTool({ name: "get_changes", arguments: args })).content as Array<{ text: string }>)[0].text);
+    const viaRestOnce = async () => {
+      let status = 0;
+      let body = "";
+      const res = {
+        headersSent: false,
+        writeHead(s: number) {
+          status = s;
+          return this;
+        },
+        setHeader() {},
+        end(p?: string) {
+          body += p ?? "";
+        },
+      } as unknown as ServerResponse;
+      const req = new EventEmitter() as unknown as IncomingMessage;
+      req.headers = { authorization: `Bearer ${key}` };
+      await mirrorChanges({ req, res, params: {}, query: new URLSearchParams() }, args);
+      expect(status).toBe(200);
+      return JSON.parse(body);
+    };
+    // Both edges from one settled state (an open write elsewhere on the cluster holds every reader back).
+    let viaMcp = await viaMcpOnce();
+    let viaRest = await viaRestOnce();
+    for (let i = 0; i < 300 && (viaMcp.held_back || viaRest.held_back); i++) {
+      await sleep(100);
+      viaMcp = await viaMcpOnce();
+      viaRest = await viaRestOnce();
+    }
 
     expect(viaMcp.changes).toHaveLength(1);
     expect(viaMcp.changes[0].current.display_name).toBe("Pia Q");
@@ -600,7 +626,7 @@ describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
     }) as unknown as typeof pool.connect);
     let a;
     try {
-      a = await getChanges(ctxFor(u, ["contacts"]), { cursor, limit: 100, sectors: ["contacts"] });
+      a = await settled(() => getChanges(ctxFor(u, ["contacts"]), { cursor, limit: 100, sectors: ["contacts"] }));
     } finally {
       spy.mockRestore();
     }
