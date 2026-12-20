@@ -304,6 +304,17 @@ describe.skipIf(!HAS_DB)("finance publish: what the agent is told", () => {
     expect(e).toHaveLength(3);
   });
 
+  // Mutation (the review's X9): served-before is read from the record's LAST staged row.
+  it("removed and back again before one publish: nothing", async () => {
+    const conn = await makeConn("simplefin", { loaded: true, createdDaysAgo: 400 });
+    await txn(conn, "s-110", "s-acct-0110", "-5.00", 2);
+    await reconcile();
+    await tombstone("finance_transactions", conn, "s-110");
+    await pool.query(`update finance_transactions set deleted_at = null where connection_id = $1`, [conn]);
+    await reconcile();
+    expect(await told()).toEqual(["appeared s-110"]);
+  });
+
   // Mutation: a merged row that ends with no successor is never told (drop the `removed` for merged).
   it("a merged charge that both providers remove: removed, under the merged id", async () => {
     const { plaid, sfin, pAcct, sAcct } = await twoProviders("0106", { plaid: true, simplefin: true });
@@ -917,6 +928,28 @@ describe.skipIf(!HAS_DB)("finance publish: balances, holdings, erase, bridges", 
     expect(served.rows.map((r) => r.source_object_id)).toEqual(["s-403"]);
   });
 
+  // Mutation: the erase's wipe without the quiet switch (its cascades are staged, and the reconcile that
+  // drops them moves the horizon although no entry the agent held went).
+  it("erasing one provider of a merged charge that no entry names: no horizon moves", async () => {
+    const { eraseData } = await import("../core/erase.js");
+    const t = await twoProviders("0417", { plaid: true, simplefin: true });
+    await txn(t.sfin, "s-417", t.sAcct, "-70.00", 5);
+    await txn(t.plaid, "p-417", t.pAcct, "-70.00", 5);
+    await reconcile();
+    await pool.query(`delete from change_log where user_id = $1`, [USER]); // pruned, say
+    await pool.query(`delete from change_log_horizon where user_id = $1`, [USER]);
+    const m = await pool.query<{ connection_id: string }>(
+      `select connection_id from finance_transactions where user_id = $1 and source_object_id = $2`,
+      [USER, union("p-417", "s-417")],
+    );
+    const ctx = { userId: USER, agentId: "finance-publish-test", grantedSectors: new Set(["finance"]) };
+    await eraseData(ctx, { scope: "connection", connectionId: m.rows[0].connection_id }); // the anchor
+    expect(await stagedCount()).toBe(0);
+    expect(await horizonOf()).toBeNull();
+    await reconcile();
+    expect(await told()).toEqual([]);
+  });
+
   // Mutation: the erase's reconcile without { quiet: true }. The forget after it deletes what that
   // reconcile would tell, so only an erase whose last step fails shows it (the entry is also visible to
   // a reader between the two steps).
@@ -1039,6 +1072,28 @@ describe.skipIf(!HAS_DB)("finance publish: balances, holdings, erase, bridges", 
     await disconnectConnection(ctx, t.sfin, { confirmToken: t.sfin });
     await reconcile();
     expect(await told()).toEqual([]);
+  });
+
+  // Mutation: disconnect skips forgetChanges (the connector's cascade takes only the entries filed
+  // under it).
+  it("disconnecting one provider after an unjoin: the entries that hold its data go, with the horizon", async () => {
+    const { disconnectConnection } = await import("../core/lifecycle.js");
+    const t = await twoProviders("0418", { plaid: true, simplefin: true });
+    await txn(t.sfin, "s-418", t.sAcct, "-72.00", 5);
+    await txn(t.plaid, "p-418", t.pAcct, "-72.00", 5);
+    await reconcile();
+    await remember();
+    await pool.query(
+      `update finance_transactions set amount = '-73.00' where connection_id = $1 and source_object_id = 'p-418'`,
+      [t.plaid],
+    ); // the unjoin
+    await reconcile();
+    expect(await told()).toContain(`replaced s-418 from ${union("p-418", "s-418")}`);
+    await pool.query(`delete from change_log_horizon where user_id = $1`, [USER]);
+    const ctx = { userId: USER, agentId: "finance-publish-test", grantedSectors: new Set(["finance"]) };
+    await disconnectConnection(ctx, t.plaid, { confirmToken: t.plaid });
+    expect(await told()).toEqual([]);
+    expect(await horizonOf()).not.toBeNull();
   });
 
   // Mutation: a provider row's removal is told only when it was served (drop the provider `removed`).
