@@ -1143,7 +1143,9 @@ describe("MicrosoftConnector.syncCalendar — a window entry is claimed as not n
     await expect(
       (async () => {
         for await (const r of new MicrosoftConnector().sync(
-          calCtx({ cursor: storedCursor(), since: since(), watchingSince: watched() }),
+          // The SAME window as `old`: two calls of oldWindow() a millisecond apart differ, and the
+          // comparison below then fails by the clock.
+          calCtx({ cursor: storedCursor(old), since: since(), watchingSince: watched() }),
         )) run1.push(r);
       })(),
     ).rejects.toThrow();
