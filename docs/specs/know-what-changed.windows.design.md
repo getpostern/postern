@@ -80,3 +80,21 @@ Read from `feat/know-what-changed` at `fcaa188`; the iCloud calendar from `main`
 4. **Labels**, after the decision.
 
 Finance (Plaid status, pending → posted) belongs to PR 2.
+
+## 8. What the Home Assistant build changed (pull request 3a)
+
+Section 5, checked against the code and against Home Assistant's documentation and core source:
+
+- **Right:** the 40-of-40 fix; the race on reconnect (subscriptions re-sent before the list, both writers unconditional); every process runs its own stream (`index.ts` always starts stdio and the push streams; the only guard is the per-process map in `bootstrap.ts`); "unavailable" and back is real; the `restored: true` placeholder. The placeholder is now grounded: Home Assistant's state-object documentation says `restored` is `true` "if the integration of the entity has not set it up", the state is then `unavailable`, and the other attributes come from the registry.
+- **Incomplete:** "a newer-wins guard in both upserts". There are four writers (live event, list, post-action re-sync, `fetch_live`) and three removals (null event, registry `remove`, `fetch_live` absent). A removal is a version too. And a pure newer-wins rule freezes an entity when Home Assistant's clock moves back.
+- **Wrong:** "`new_state: null` for an entity still in the registry is an unload". Home Assistant core (`Entity.async_remove`) writes the placeholder when a registered, enabled entity unloads. A null comes for a registry removal, a rename (the old id), a disable ("removes it right away", Home Assistant's registry documentation), and an entity with no registry entry. "Exact through the capability cache" is also not exact: the cache is rebuilt one debounce window after the registry event, so it can be stale when the null arrives.
+- **Missed:** a list read while Home Assistant starts lacks the entities not loaded yet, and the sweep removed those with no registry entry (removed, then returned, at every restart). And the first `start()` read the list before it subscribed, so a change in between was lost until the entity changed again.
+
+What was built:
+
+1. **Order.** A new infra column `home_entities.source_updated_at` (migration 0019, not in the REGISTRY) holds Home Assistant's time of the stored version: `last_updated`, or a removal's `time_fired`. Every write carries one condition in its conflict arm: an older version, or the same version of a removed row, is refused. The condition runs on the latest committed row, so two connections cannot both pass it.
+2. **Clocks.** The order binds only between two writes less than 120 s apart on the gateway's clock (a race). After that, any version replaces the row. A clock that goes back is seen (a `time_fired` below the stream's highest, or a list refused for a row written before the list began), and a full read runs after the window. So a refusal delays a value by at most the window. No clock is ever compared with the other one. A row from an older build has no time and never refuses.
+3. **Placeholder.** It never replaces a stored row. It is inserted only when there is no row. A real `unavailable` is written and recorded.
+4. **Unload.** A list taken while `get_config` says Home Assistant is not `RUNNING` removes nothing, ends no first load, and is read again 30 s later. A disabled registry entry no longer protects its row from the sweep. An entity with no registry entry that reloads still reads as removed, then returned: the two cannot be told apart.
+5. **After an erase.** Each started connection checks the first-load fact every 30 s and reads the full list when it is owed. This works from any process, and needs no live event.
+6. `start()` subscribes before its first list. All full reads are single-flight.
