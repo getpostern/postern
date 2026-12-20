@@ -89,9 +89,9 @@ From the agent's side it looks like this — one gate, three agents each holding
 | SimpleFIN | paste a setup token | finance | [field guide](https://docs.getpostern.com/connect/simplefin) |
 | Plaid | your own Plaid app + a hosted Link session | finance | [field guide](https://docs.getpostern.com/connect/plaid) |
 | iCloud | Apple ID + an app-specific password | mail, calendar, contacts | [field guide](https://docs.getpostern.com/connect/icloud) |
-| Gmail | address + an app password (IMAP) | mail | [field guide](https://docs.getpostern.com/connect/gmail) |
+| Gmail | your Google address + one app password | mail, calendar, contacts | [field guide](https://docs.getpostern.com/connect/gmail) |
 | Microsoft | your own OAuth app | mail, calendar, contacts | [field guide](https://docs.getpostern.com/connect/microsoft) |
-| Google | your own OAuth app | calendar, contacts | [field guide](https://docs.getpostern.com/connect/google) |
+| Google | your own OAuth app, for an account that cannot make app passwords | calendar, contacts | [field guide](https://docs.getpostern.com/connect/google) |
 | WHOOP | your own OAuth app | health | [field guide](https://docs.getpostern.com/connect/whoop) |
 | Apple Health | a Shortcut on your iPhone pushes to your gateway | health | [field guide](https://docs.getpostern.com/connect/apple-health) |
 | Home Assistant | instance URL + a long-lived token | home | [field guide](https://docs.getpostern.com/connect/home-assistant) |

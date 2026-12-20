@@ -175,17 +175,22 @@ export function ConnectionDetail(): JSX.Element {
     ? (banksQ.data ?? []).find((b) => b.providers.some((p) => p.connectionId === c.connectionId))
     : undefined;
 
-  // The sign-in side of the same-account question (ADR 0043 §4). A Google sign-in sector that an app
-  // password also reads starts paused on consent, and the toast that said so is gone in seconds; this
-  // page is where the person answers (Resume, or Disconnect), so it is where the reason stays.
-  const alsoByAppPassword =
-    c.provider === "google" && c.status === "paused" && sectorsReadBy(allQ.data, "gmail", [c.sector]).length > 0;
+  // The same-account question, on the side that waits for it (ADR 0043 §4). A Google connection that
+  // is paused while the OTHER Google path reads its sector resumes only with the person's answer: a
+  // sign-in sector starts paused on consent when an app password reads it, and the toast that said so
+  // is gone in seconds. This page is where the person answers (Resume as another account, or
+  // Disconnect), so it is where the reason stays. Either direction: the gateway asks in both.
+  const otherPath = c.provider === "google" ? "gmail" : c.provider === "gmail" ? "google" : null;
+  const heldBy =
+    otherPath != null && c.status === "paused" && sectorsReadBy(allQ.data, otherPath, [c.sector]).length > 0
+      ? otherPath
+      : null;
 
   return (
     <DetailBody
       c={c}
       siblings={siblings}
-      alsoByAppPassword={alsoByAppPassword}
+      heldBy={heldBy}
       siblingsResolved={creds.resolved}
       institution={bank?.institution ?? null}
       // AS SERVED, verbatim: `undefined` where no card matched or the gateway predates the field,
@@ -199,7 +204,7 @@ export function ConnectionDetail(): JSX.Element {
 function DetailBody({
   c,
   siblings,
-  alsoByAppPassword,
+  heldBy,
   siblingsResolved,
   institution,
   orgDomain,
@@ -207,8 +212,9 @@ function DetailBody({
 }: {
   c: ConnectorDetail;
   siblings: ConnectorStatus[];
-  /** A paused Google sign-in sector that a Google app password also reads (ADR 0043 §4). */
-  alsoByAppPassword: boolean;
+  /** The OTHER Google path ("gmail" app password, or "google" sign-in) when this is a paused Google
+   *  connection whose sector that path also reads, so resuming needs the person's answer (ADR 0043 §4). */
+  heldBy: "gmail" | "google" | null;
   siblingsResolved: boolean;
   institution: string | null;
   /** The matched bank card's `orgDomain` as served — the mark's stable key (institutions.ts rule 1). */
@@ -260,7 +266,9 @@ function DetailBody({
 
   const pauseMutation = useMutation({
     mutationFn: async () => {
-      if (c.status === "paused") await api.resume(c.connectionId);
+      // Beside the question, Resume IS the answer "another account": the button says so, and the
+      // gateway refuses a resume without it.
+      if (c.status === "paused") await api.resume(c.connectionId, heldBy != null ? { anotherAccount: true } : undefined);
       else await api.pause(c.connectionId);
     },
     onSuccess: () => refresh(),
@@ -394,14 +402,18 @@ function DetailBody({
         </div>
       ) : null}
 
-      {alsoByAppPassword ? (
+      {heldBy != null ? (
         <div className={styles.sharedCred}>
           <div className={styles.sharedCredBody}>
-            <div className={styles.sharedCredLabel}>Also read by an app password</div>
+            <div className={styles.sharedCredLabel}>
+              {heldBy === "gmail" ? "Also read by an app password" : "Also read by Google sign-in"}
+            </div>
             <div className={styles.sharedCredText}>
-              This sign-in connection is paused, and a Google app password also reads {sectorLabel} here.
-              If this sign-in is another Google account, resume it. If it is the same account, disconnect
-              one of the two, or an agent gets every item in {sectorLabel} twice.
+              {heldBy === "gmail"
+                ? `This sign-in connection is paused, and a Google app password also reads ${sectorLabel} here. If this sign-in is another Google account, press Resume as another account.`
+                : `This app-password connection is paused, and Google sign-in also reads ${sectorLabel} here. If the app password is for another Google account, press Resume as another account.`}{" "}
+              If it is the same account, disconnect one of the two, or an agent gets every item in{" "}
+              {sectorLabel} twice. Nothing syncs here until you answer.
             </div>
           </div>
         </div>
@@ -417,6 +429,7 @@ function DetailBody({
           onWindow={(days) => windowMutation.mutate(days)}
           onSync={() => syncMutation.mutate()}
           onPause={() => pauseMutation.mutate()}
+          held={heldBy != null}
           busy={syncMutation.isPending || pauseMutation.isPending}
         />
       ) : mode === "plaid" ? (
@@ -554,6 +567,7 @@ function PollMiddle({
   onWindow,
   onSync,
   onPause,
+  held,
   busy,
 }: {
   c: ConnectorDetail;
@@ -563,6 +577,8 @@ function PollMiddle({
   onWindow: (days: number) => void;
   onSync: () => void;
   onPause: () => void;
+  /** Paused until the person answers the same-account question (ADR 0043 §4). */
+  held: boolean;
   busy: boolean;
 }): JSX.Element {
   const eff = effectiveIntervalSec(c);
@@ -614,6 +630,7 @@ function PollMiddle({
           broken={broken}
           disconnected={disconnected}
           paused={c.status === "paused"}
+          held={held}
           onSync={onSync}
           onPause={onPause}
           busy={busy}
@@ -844,6 +861,7 @@ function StateControls({
   broken,
   disconnected,
   paused,
+  held = false,
   onSync,
   onPause,
   busy,
@@ -853,6 +871,9 @@ function StateControls({
    *  and pausing a revoked connector is a no-op — so both claims have to change (#96 §6). */
   disconnected: boolean;
   paused: boolean;
+  /** Paused until the same-account question is answered: the gateway refuses a manual sync, and
+   *  Resume is the answer "another account" (ADR 0043 §4). */
+  held?: boolean;
   onSync: () => void;
   onPause: () => void;
   busy: boolean;
@@ -865,8 +886,8 @@ function StateControls({
           type="button"
           className={styles.btnPrimary}
           onClick={onSync}
-          disabled={busy || broken}
-          aria-disabled={broken || undefined}
+          disabled={busy || broken || held}
+          aria-disabled={broken || held || undefined}
         >
           Sync now
         </button>
@@ -879,7 +900,7 @@ function StateControls({
           disabled={busy || disconnected}
           aria-disabled={disconnected || undefined}
         >
-          {paused ? "Resume" : "Pause syncing"}
+          {paused ? (held ? "Resume as another account" : "Resume") : "Pause syncing"}
         </button>
       </div>
       {disconnected ? (
@@ -891,6 +912,10 @@ function StateControls({
         <div className={styles.disabledReason}>
           Syncing is held until the connection is restored — there is nothing to poll for. It resumes
           on its own once the source answers again.
+        </div>
+      ) : held ? (
+        <div className={styles.disabledReason}>
+          Sync now waits for your answer above: resume as another account, or disconnect one of the two.
         </div>
       ) : null}
     </div>

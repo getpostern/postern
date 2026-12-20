@@ -103,13 +103,16 @@ export const DEVICE_PUSH_SENTINEL =
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
- * A Google app password as Google shows it (four groups of four letters), with every space gone, or
- * null when it is not shaped like one. The same rule as the gateway's `appPasswordOf`, so what is
- * sent is exactly what the gateway would keep: the spaces never travel.
+ * A Google app password as Google issues it (16 lowercase letters, shown as four groups of four), with
+ * the spaces between the groups gone, or null when it is not shaped like one. The same rule as the
+ * gateway's `appPasswordOf` (src/rest/google-onboard.ts), so the Console refuses before a request
+ * what the gateway would refuse after one, and the spaces never travel. A capital letter, a digit, a
+ * space inside a group, or a seventeenth letter is not something Google issues: it is most likely the
+ * account password, which is never sent.
  */
 export function compactAppPassword(raw: string | undefined): string | null {
-  const compact = (raw ?? "").replace(/\s+/g, "");
-  return /^[A-Za-z]{16}$/.test(compact) ? compact : null;
+  const m = /^\s*([a-z]{4})\s*([a-z]{4})\s*([a-z]{4})\s*([a-z]{4})\s*$/.exec(raw ?? "");
+  return m ? m.slice(1).join("") : null;
 }
 const URL_RE = /^https?:\/\//i;
 
@@ -155,7 +158,7 @@ export function validateShape(def: ProviderDef, v: ConnectValues): ShapeError | 
         return {
           field: "secret",
           message:
-            "That is not a Google app password. An app password is 16 letters, shown as four groups of four; spaces are fine. Never enter your normal Google password here.",
+            "That is not a Google app password. An app password is 16 lowercase letters, shown as four groups of four; the spaces are fine. Make one at myaccount.google.com/apppasswords (2-Step Verification must be on). Never enter your normal Google password here.",
         };
       }
       return null;

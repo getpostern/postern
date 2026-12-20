@@ -337,7 +337,10 @@ export interface RestClient {
   confirmDedupMerge(a: FinanceDedupRef, b: FinanceDedupRef): Promise<FinanceDedupConfirmation>;
   getConnector(id: string): Promise<ConnectorDetail>;
   pause(id: string): Promise<PauseResult>;
-  resume(id: string): Promise<ResumeResult>;
+  /** Resume a paused connection. `anotherAccount: true` is the person's answer to the same-account
+   *  question (ADR 0043 §4): a paused Google connection whose sector the other Google path also reads
+   *  resumes only with it, and the gateway refuses (409 `read_by_both_paths`) without it. */
+  resume(id: string, answer?: { anotherAccount: true }): Promise<ResumeResult>;
   syncNow(id: string): Promise<SyncNowResult>;
   /** Set a mail connection's recency window in days (7…36500), or null for all history. */
   setSyncWindow(connectionId: string, days: number | null): Promise<SetSyncWindowResult>;
@@ -531,8 +534,8 @@ export const api: RestClient = {
   pause(id) {
     return request<PauseResult>("POST", `/api/connectors/${seg(id)}/pause`);
   },
-  resume(id) {
-    return request<ResumeResult>("POST", `/api/connectors/${seg(id)}/resume`);
+  resume(id, answer) {
+    return request<ResumeResult>("POST", `/api/connectors/${seg(id)}/resume`, answer);
   },
   syncNow(id) {
     return request<SyncNowResult>("POST", `/api/connectors/${seg(id)}/sync`);

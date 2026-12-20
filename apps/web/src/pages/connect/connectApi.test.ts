@@ -69,27 +69,40 @@ describe("validateShape (the ours-failure kind)", () => {
   });
 
   it("Gmail — an app password that isn't 16 chars is rejected (spaces ignored)", () => {
-    expect(validateShape(def("gmail"), { username: "me@gmail.com", secret: "short" })?.field).toBe("secret");
-    expect(validateShape(def("gmail"), { username: "me@gmail.com", secret: "abcd efgh ijkl mnop" })).toBeNull();
+    expect(validateShape(def("gmail"), { username: "pat.quill@example.com", secret: "short" })?.field).toBe("secret");
+    expect(validateShape(def("gmail"), { username: "pat.quill@example.com", secret: "abcd efgh ijkl mnop" })).toBeNull();
   });
 
-  // The gateway's own rule (src/rest/google-onboard.ts `appPasswordOf`): sixteen LETTERS. Sixteen of
-  // anything else is most likely the normal Google password, which must never be sent.
-  // MUTATION: loosen compactAppPassword to /^\S{16}$/ → red.
-  it("Gmail — sixteen characters that are not all letters are not an app password", () => {
-    for (const secret of ["abcd efgh ijkl mno1", "abcd-efgh-ijkl-mnop", "Correct-Horse-9!x", "abcdefghijklmnopq"]) {
-      const err = validateShape(def("gmail"), { username: "me@gmail.com", secret });
+  // The gateway's own rule (src/rest/google-onboard.ts `appPasswordOf`): exactly what Google issues,
+  // 16 LOWERCASE letters. Anything else is most likely the normal Google password, which is never sent.
+  // MUTATION: loosen compactAppPassword to any 16 letters, to 16 or more, or to any 16 characters → red.
+  it("Gmail — anything Google does not issue is not an app password, and the refusal says where to make one", () => {
+    for (const secret of [
+      "abcd efgh ijkl mno1",
+      "abcd-efgh-ijkl-mnop",
+      "Correct-Horse-9!x",
+      "abcdefghijklmnopq",
+      "abcd efgh ijkl mnopq",
+      "Abcd efgh ijkl mnop",
+      "ABCDEFGHIJKLMNOP",
+      "ab cdefgh ijkl mnop",
+    ]) {
+      const err = validateShape(def("gmail"), { username: "pat.quill@example.com", secret });
       expect(err?.field, secret).toBe("secret");
       expect(err?.message).toMatch(/Never enter your normal Google password here/);
+      expect(err?.message).toMatch(/16 lowercase letters, shown as four groups of four/);
+      expect(err?.message).toMatch(/myaccount\.google\.com\/apppasswords/);
     }
   });
 });
 
 describe("the Google app password on the wire", () => {
-  it("compactAppPassword removes every space, tab and newline, and refuses anything but 16 letters", () => {
+  it("compactAppPassword removes the spaces between the groups, and refuses anything but 16 lowercase letters", () => {
     expect(compactAppPassword("abcd efgh ijkl mnop")).toBe("abcdefghijklmnop");
     expect(compactAppPassword(" abcd\tefgh\nijkl  mnop ")).toBe("abcdefghijklmnop");
-    expect(compactAppPassword("ABCDefghIJKLmnop")).toBe("ABCDefghIJKLmnop");
+    expect(compactAppPassword("abcdefghijklmnop")).toBe("abcdefghijklmnop");
+    expect(compactAppPassword("ABCDefghIJKLmnop")).toBeNull();
+    expect(compactAppPassword("abcd efgh ijkl mnopq")).toBeNull();
     expect(compactAppPassword("abcd efgh ijkl")).toBeNull();
     expect(compactAppPassword(undefined)).toBeNull();
   });
@@ -113,7 +126,7 @@ describe("the Google app password on the wire", () => {
   it("runPaste refuses Gmail rather than make a mail-only connection around the Google checks", async () => {
     const add = vi.spyOn(api, "addCredential");
     const create = vi.spyOn(api, "createConnector");
-    await expect(runPaste(def("gmail"), { username: "me@gmail.com", secret: "abcd efgh ijkl mnop" })).rejects.toThrow(
+    await expect(runPaste(def("gmail"), { username: "pat.quill@example.com", secret: "abcd efgh ijkl mnop" })).rejects.toThrow(
       /Google onboarding/,
     );
     expect(add).not.toHaveBeenCalled();
