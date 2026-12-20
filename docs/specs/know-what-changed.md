@@ -122,6 +122,8 @@ A review blocked the first build on two points. Both were gaps in this plan and 
 - **A claim covers one write of one record, on every path.** There is no way to claim for a whole transaction, and no exported way to claim without the declaration check. A review showed a repair helper that silenced another user's new event in another table. A path with no user yet is removed, not left for the next author to find.
 - **Repeating events from Microsoft are not verified.** Whether an occurrence carries the series' "last changed" time is not known. Either answer only reports more; neither hides a change. It stays a stated limit until someone checks it on a real account.
 
+- **As built, and what it changes for the next parts.** The 7-day history rule sits on a REGISTRY object that several connectors share, so it is switched off per writer that claims, not per object. Mail needs the same switch. Calendar rows already hold the source's own "last changed" time, so the rule "unchanged since before watching began" could be applied to every calendar by the record itself, with no claim from the connector. That is the first thing to weigh when the iCloud and Google calendars are done.
+
 ### Mail (pull request 3c)
 
 - A folder whose ids were reset is not a folder of new mail. Use the id that survives the reset where the source gives one. Where a mail has none, say what the agent sees.
