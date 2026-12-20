@@ -1487,6 +1487,22 @@ describe.skipIf(!HAS_DB)("finance publish: the upgrade", () => {
   it("migration 0022 drops what an older build staged, first loads included: the first reconcile tells nothing", async () => {
     const { readFile } = await import("node:fs/promises");
     const sql = await readFile(new URL("../../db/migrations/0022_finance_publish.sql", import.meta.url), "utf8");
+    const { quietThisTransaction } = await import("./quiet.js");
+    const migrate = async () => {
+      const client = await pool.connect();
+      try {
+        await client.query("begin");
+        await quietThisTransaction(client);
+        await client.query(sql);
+        await client.query("commit");
+      } finally {
+        client.release();
+      }
+    };
+    // A fresh start: nothing staged for this user, and no horizon moves.
+    await pool.query(`delete from change_log_horizon where user_id = $1`, [USER]);
+    await migrate();
+    expect(await horizonOf()).toBeNull();
     // A first load that ran on a build with staging only: its trigger staged every insert, and it ended
     // the load.
     const conn = await makeConn("plaid", { loaded: false, createdDaysAgo: 3 });
@@ -1503,17 +1519,10 @@ describe.skipIf(!HAS_DB)("finance publish: the upgrade", () => {
     );
     await pool.query(`update change_log_load set loaded = true where connection_id = $1`, [conn]);
     expect(await stagedCount()).toBe(21);
-    const { quietThisTransaction } = await import("./quiet.js");
-    const client = await pool.connect();
-    try {
-      await client.query("begin");
-      await quietThisTransaction(client);
-      await client.query(sql);
-      await client.query("commit");
-    } finally {
-      client.release();
-    }
+    await migrate();
     expect(await stagedCount()).toBe(0);
+    // It held some real news too, which is lost: a reader from before is told "too old" for finance.
+    expect(await horizonOf()).not.toBeNull();
     await reconcile(); // the first finance sync after the upgrade
     expect(await told()).toEqual([]);
     expect(await told("account")).toEqual([]);
