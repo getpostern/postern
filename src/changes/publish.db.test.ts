@@ -11,10 +11,16 @@
 // Each property was run against the mutation named above it, and went red (the design note records it).
 // All data is invented.
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import pg from "pg";
 import type { Connector, RawRecord, SyncContext, SyncPolicy } from "../connectors/types.js";
 import type { PlaidSyncPage } from "../connectors/plaid.js";
+
+// The erase's last step, made able to fail once (one test); otherwise it is the real one.
+vi.mock("./forget.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./forget.js")>();
+  return { ...actual, forgetChanges: vi.fn(actual.forgetChanges) };
+});
 
 const HAS_DB = !!process.env.DATABASE_URL;
 const USER = "00000000-0000-0000-0000-0000000fe7c1";
@@ -640,7 +646,7 @@ describe.skipIf(!HAS_DB)("finance publish: balances, holdings, erase, bridges", 
     expect((e[1].fields as Record<string, unknown[]>).market_value).toEqual([500, 520]);
   });
 
-  // Mutations: the erase's wipe without the quiet switch; its reconcile without { quiet: true }.
+  // Mutations: the erase's wipe without the quiet switch; skip forgetChanges in eraseData.
   it("erasing one provider of a merged charge: nothing is told, then or at the next reconcile", async () => {
     const { eraseData } = await import("../core/erase.js");
     const t = await twoProviders("0403", { plaid: true, simplefin: true });
@@ -660,6 +666,32 @@ describe.skipIf(!HAS_DB)("finance publish: balances, holdings, erase, bridges", 
       [USER],
     );
     expect(served.rows.map((r) => r.source_object_id)).toEqual(["s-403"]);
+  });
+
+  // Mutation: the erase's reconcile without { quiet: true }. The forget after it deletes what that
+  // reconcile would tell, so only an erase whose last step fails shows it (the entry is also visible to
+  // a reader between the two steps).
+  it("an erase whose last step fails has told nothing about the erase; running it again finishes", async () => {
+    const { eraseData } = await import("../core/erase.js");
+    const { forgetChanges } = await import("./forget.js");
+    const t = await twoProviders("0408", { plaid: true, simplefin: true });
+    await txn(t.sfin, "s-408", t.sAcct, "-74.00", 5);
+    await txn(t.plaid, "p-408", t.pAcct, "-74.00", 5);
+    await reconcile();
+    await remember();
+    const u = await pool.query<{ connection_id: string }>(
+      `select connection_id from finance_transactions where user_id = $1 and source_object_id = $2`,
+      [USER, union("p-408", "s-408")],
+    );
+    // The connection that does not anchor the merged charge: its wipe leaves the merged row, and the
+    // reconcile after the wipe is what drops it.
+    const other = u.rows[0].connection_id === t.plaid ? t.sfin : t.plaid;
+    const ctx = { userId: USER, agentId: "finance-publish-test", grantedSectors: new Set(["finance"]) };
+    vi.mocked(forgetChanges).mockRejectedValueOnce(new Error("test: the last step fails"));
+    await expect(eraseData(ctx, { scope: "connection", connectionId: other })).rejects.toThrow("test: the last step fails");
+    expect(await told()).toEqual([`appeared ${union("p-408", "s-408")}`]); // nothing new
+    await eraseData(ctx, { scope: "connection", connectionId: other });
+    expect(await told()).toEqual([]);
   });
 
   // Mutation: forgetMerged keeps the `replaced` entries whose old id was a merged row.

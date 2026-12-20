@@ -846,7 +846,9 @@ describe.skipIf(!HAS_DB)("change record: erase and disconnect", () => {
     await silentAfter(other); // the survivor's un-hiding is not news, now or at the next reconcile
   });
 
-  // Mutation: the erase's finance reconcile without { quiet: true }.
+  // Mutation: skip forgetChanges in eraseData. (The erase's reconcile without { quiet: true } stays green
+  // here: the forget after it deletes what it would tell. publish.db.test.ts holds that one, with an erase
+  // whose last step fails.)
   it("erasing the other finance connection: the reconcile that dissolves the merged row records nothing", async () => {
     const { eraseData } = await import("../core/erase.js");
     const { anchor, other } = await mergedPair("0078");
@@ -856,10 +858,16 @@ describe.skipIf(!HAS_DB)("change record: erase and disconnect", () => {
   });
 
   // Mutation: skip forgetChanges in disconnectConnection. (Entries in change_log would go anyway with
-  // the connector's cascade; staged finance rows have no foreign key, so only forgetChanges removes them.)
+  // the connector's cascade; staged finance rows have no foreign key, so only forgetChanges removes them.
+  // The reconcile publishes the stage, so the test leaves one change unpublished first.)
   it("disconnect leaves no entry and no staged change, and running it again finds nothing", async () => {
     const { disconnectConnection } = await import("../core/lifecycle.js");
     const { anchor, other } = await mergedPair("0079");
+    await pool.query(
+      `update finance_accounts set current_balance = '310.00' where connection_id = $1 and source_object_id not like 'union:%'`,
+      [anchor],
+    ); // a change no reconcile has published yet
+    expect(await staged(anchor)).toHaveLength(1);
     await disconnectConnection(ctx(), anchor, { confirmToken: anchor });
     expect(await staged(anchor)).toEqual([]);
     expect(await entries(anchor)).toEqual([]);
