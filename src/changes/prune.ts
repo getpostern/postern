@@ -115,7 +115,7 @@ async function deleteBefore(
     await client.query("begin");
     let n = 0;
     try {
-      const r = await client.query<{ n: number; txid: string | null; seq: string | null }>(
+      const r = await client.query<{ n: number; txid: string | null; seq: string | null; seen_at: Date | null }>(
         `with doomed as (
            select ctid from change_log
             where user_id = $1 and sector = $2
@@ -123,22 +123,27 @@ async function deleteBefore(
               and txid < pg_snapshot_xmin(pg_current_snapshot())
             order by txid, seq
             limit $5),
-         gone as (delete from change_log where ctid in (select ctid from doomed) returning txid, seq),
+         gone as (delete from change_log where ctid in (select ctid from doomed) returning txid, seq, seen_at),
          newest as (select txid, seq from gone order by txid desc, seq desc limit 1)
          select (select count(*)::int from gone) as n,
                 (select txid::text from newest) as txid,
-                (select seq::text from newest) as seq`,
+                (select seq::text from newest) as seq,
+                (select max(seen_at) from gone) as seen_at`,
         [userId, sector, keep?.txid ?? null, keep?.seq ?? null, CHANGE_BOUNDS.pruneBatchRows],
       );
       n = r.rows[0].n;
       if (n > 0) {
         await client.query(
-          `insert into change_log_horizon (user_id, sector, txid, seq, pruned_at)
-           values ($1, $2, $3::xid8, $4::bigint, now())
+          // seen_at: the newest time anything pruned here was seen (seen_at is the writer's transaction
+          // start, so it is not ordered like positions — hence max over the batch, and greatest() over
+          // batches). A read that starts from a time at or before it is told that sector is too old.
+          `insert into change_log_horizon (user_id, sector, txid, seq, pruned_at, seen_at)
+           values ($1, $2, $3::xid8, $4::bigint, now(), $5)
            on conflict (user_id, sector) do update
-             set txid = excluded.txid, seq = excluded.seq, pruned_at = excluded.pruned_at
+             set txid = excluded.txid, seq = excluded.seq, pruned_at = excluded.pruned_at,
+                 seen_at = greatest(change_log_horizon.seen_at, excluded.seen_at)
              where (change_log_horizon.txid, change_log_horizon.seq) < (excluded.txid, excluded.seq)`,
-          [userId, sector, r.rows[0].txid, r.rows[0].seq],
+          [userId, sector, r.rows[0].txid, r.rows[0].seq, r.rows[0].seen_at],
         );
       }
       await client.query("commit");

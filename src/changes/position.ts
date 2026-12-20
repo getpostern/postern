@@ -1,15 +1,15 @@
 // Positions in the record of changes, and the gated page read (ADR 0042).
 //
-// STORAGE LAYER, NOT A CORE PRIMITIVE. Nothing here takes an AuthContext and no adapter calls it. The read
-// primitive (a later pull request) wraps these with AuthContext, assertSector and the current grants. Until
-// then only the tests read the record, and they read it through here so that the gate they prove is the
-// gate the product ships.
+// STORAGE LAYER, NOT A CORE PRIMITIVE. Nothing here takes an AuthContext. The read primitive,
+// `getChanges` in src/core/changes.ts, wraps these with AuthContext, assertSector and the current grants;
+// adapters call that, never this. Every function here takes the user id and the sectors as VALUES (bound
+// parameters) and scopes every statement to them.
 //
 // THE LATE-COMMIT TRAP. A sequence gives its number at insert, not at commit: a transaction that inserted
 // first and commits last would be skipped for ever by a reader that already passed its numbers. So an entry
 // carries the id of the transaction that wrote it, and a read returns only entries whose transaction id is
-// below the snapshot's xmin. Every transaction below xmin has finished, and every transaction that starts
-// later gets a higher id, so nothing can still appear below the line. Order is (txid, seq).
+// below the snapshot's xmin (the GATE). Every transaction below xmin has finished, and every transaction
+// that starts later gets a higher id, so nothing can still appear below the line. Order is (txid, seq).
 //
 // THE COST. A write transaction that stays open holds every reader at its id. The read then says so with
 // `heldBack` — a separate signal from "there is more", because "there is more" means "ask again now" and
@@ -36,13 +36,23 @@ export function encodePosition(p: ChangePosition): string {
   return `${PREFIX}.${p.generation}.${p.txid}.${p.seq}`;
 }
 
-/** null for anything that is not a well-formed position (the caller answers that like "too old"). */
+/** null for anything that is not a well-formed position (the caller answers that like a reset). */
 export function decodePosition(s: string): ChangePosition | null {
   const parts = s.split(".");
   if (parts.length !== 4 || parts[0] !== PREFIX) return null;
   const [, generation, txid, seq] = parts;
   if (!UUID.test(generation) || !DIGITS.test(txid) || !DIGITS.test(seq)) return null;
   return { generation, txid, seq };
+}
+
+/** Compare two positions of ONE generation: negative, zero or positive. */
+export function comparePositions(a: ChangePosition, b: ChangePosition): number {
+  const ta = BigInt(a.txid);
+  const tb = BigInt(b.txid);
+  if (ta !== tb) return ta < tb ? -1 : 1;
+  const sa = BigInt(a.seq);
+  const sb = BigInt(b.seq);
+  return sa === sb ? 0 : sa < sb ? -1 : 1;
 }
 
 /** The record's current generation (null only before the first start ran the boot check). */
@@ -65,34 +75,102 @@ export type PositionCheck =
   | { ok: true }
   | { ok: false; reason: "generation" | "ahead-of-cluster" | "ahead-of-sequence" | "pruned" };
 
+/** Why a position cannot be continued at all: it belongs to no record this database holds. */
+export type ResetReason = "generation" | "ahead-of-cluster" | "ahead-of-sequence";
+
 /**
- * Can a read continue from `pos` without skipping anything? Refuses (too old) a position from another
- * generation (a restore), one that is ahead of what this database ever handed out (an in-place restore of
- * an older dump: the transaction id or the entry sequence is behind it), and one behind a sector's prune
- * horizon.
+ * Can a read continue from `pos`? `reset` (the whole position is refused): a position from another
+ * generation (a restore), or one ahead of what this database ever handed out (an in-place restore of an
+ * older dump: the transaction id or the entry sequence is behind it). `tooOld`: the sectors whose record
+ * was pruned past the position, so some of their changes after it are gone.
  */
+export async function examinePosition(
+  q: Queryable,
+  userId: string,
+  sectors: string[],
+  pos: ChangePosition,
+): Promise<{ reset: ResetReason | null; tooOld: string[] }> {
+  const generation = await currentGeneration(q);
+  if (generation !== pos.generation) return { reset: "generation", tooOld: [] };
+  const res = await q.query<{ ahead_cluster: boolean; ahead_seq: boolean; pruned: string[] | null }>(
+    // Ahead of the cluster: past xmax. A "now" position IS the gate (xmin), and on an idle database xmin
+    // equals xmax, so `>=` here would refuse every fresh cursor that is used before the next write.
+    `select $2::xid8 > pg_snapshot_xmax(pg_current_snapshot()) as ahead_cluster,
+            $3::bigint > coalesce(pg_sequence_last_value(pg_get_serial_sequence('change_log', 'seq')::regclass), 0)
+              as ahead_seq,
+            (select array_agg(h.sector order by h.sector) from change_log_horizon h
+              where h.user_id = $1 and h.sector = any($4::text[])
+                and ($2::xid8, $3::bigint) < (h.txid, h.seq)) as pruned`,
+    [userId, pos.txid, pos.seq, sectors],
+  );
+  const r = res.rows[0];
+  if (r.ahead_cluster) return { reset: "ahead-of-cluster", tooOld: [] };
+  if (r.ahead_seq) return { reset: "ahead-of-sequence", tooOld: [] };
+  return { reset: null, tooOld: r.pruned ?? [] };
+}
+
+/** The PR 1 form of `examinePosition`: the first reason only. */
 export async function checkPosition(
   q: Queryable,
   userId: string,
   sectors: string[],
   pos: ChangePosition,
 ): Promise<PositionCheck> {
+  const x = await examinePosition(q, userId, sectors, pos);
+  if (x.reset) return { ok: false, reason: x.reset };
+  if (x.tooOld.length > 0) return { ok: false, reason: "pruned" };
+  return { ok: true };
+}
+
+/**
+ * Where a read that starts from a TIME begins, and which sectors that time is not covered for.
+ *
+ * The start is just before the first entry, in position order, that was seen at or after `since`, over the
+ * given sectors, and never after the gate, because an entry that is still uncommitted gets an id at or
+ * above it. So every entry seen at or after `since` is at or after the start. A few seen just before it may
+ * come too: seen_at is the writer's transaction start, which is not ordered exactly like positions.
+ *
+ * Not covered (too old): every sector, when `since` is before the record's current generation began
+ * (nothing was recorded then); a sector whose pruning removed an entry seen at or after `since`.
+ */
+export async function positionAtTime(
+  q: Queryable,
+  userId: string,
+  sectors: string[],
+  since: Date,
+): Promise<{ position: ChangePosition; tooOld: string[] }> {
   const generation = await currentGeneration(q);
-  if (generation !== pos.generation) return { ok: false, reason: "generation" };
-  const res = await q.query<{ ahead_cluster: boolean; ahead_seq: boolean; pruned: boolean }>(
-    `select $2::xid8 >= pg_snapshot_xmax(pg_current_snapshot()) as ahead_cluster,
-            $3::bigint > coalesce(pg_sequence_last_value(pg_get_serial_sequence('change_log', 'seq')::regclass), 0)
-              as ahead_seq,
-            exists (select 1 from change_log_horizon h
-                     where h.user_id = $1 and h.sector = any($4::text[])
-                       and ($2::xid8, $3::bigint) < (h.txid, h.seq)) as pruned`,
-    [userId, pos.txid, pos.seq, sectors],
+  if (!generation) throw new Error("change record: no generation yet (the start-up check has not run)");
+  const params: unknown[] = [userId, since];
+  const firsts = sectors.map((sector) => {
+    params.push(sector);
+    return `(select l.txid, l.seq from change_log l
+              where l.user_id = $1 and l.sector = $${params.length} and l.seen_at >= $2
+              order by l.txid, l.seq limit 1)`;
+  });
+  params.push(sectors);
+  const firstsSql = firsts.length > 0 ? firsts.join(" union all ") : "select null::xid8 as txid, null::bigint as seq where false";
+  const res = await q.query<{ txid: string | null; seq: string | null; xmin: string; started: boolean | null; pruned: string[] | null }>(
+    `with firsts as (${firstsSql}),
+          first as (select txid, seq from firsts order by txid, seq limit 1)
+     select (select txid::text from first) as txid,
+            (select seq::text from first) as seq,
+            pg_snapshot_xmin(pg_current_snapshot())::text as xmin,
+            (select started_at <= $2 from change_log_meta where id = 1) as started,
+            (select array_agg(h.sector order by h.sector) from change_log_horizon h
+              where h.user_id = $1 and h.sector = any($${params.length}::text[]) and h.seen_at >= $2) as pruned`,
+    params,
   );
   const r = res.rows[0];
-  if (r.ahead_cluster) return { ok: false, reason: "ahead-of-cluster" };
-  if (r.ahead_seq) return { ok: false, reason: "ahead-of-sequence" };
-  if (r.pruned) return { ok: false, reason: "pruned" };
-  return { ok: true };
+  const gate: ChangePosition = { generation, txid: r.xmin, seq: "0" };
+  let position = gate;
+  if (r.txid !== null && r.seq !== null) {
+    // Exclusive start: just before the first entry. seq is an identity starting at 1, so seq - 1 >= 0.
+    const before: ChangePosition = { generation, txid: r.txid, seq: (BigInt(r.seq) - 1n).toString() };
+    if (comparePositions(before, gate) < 0) position = before;
+  }
+  const tooOld = r.started === true ? (r.pruned ?? []) : [...sectors].sort();
+  return { position, tooOld };
 }
 
 export interface ChangeEntry {
@@ -124,7 +202,10 @@ interface RawEntry {
 
 export interface ChangePage {
   entries: ChangeEntry[];
-  /** Continue from here (the last entry returned, or `from` when none was). */
+  /**
+   * Continue from here. A full page: the last entry returned. Otherwise the gate (or `from`, if that is
+   * later): every entry below the gate was looked at, so a read with nothing new does not rescan it.
+   */
   next: ChangePosition;
   /** A full page came back: ask again now. */
   more: boolean;
@@ -133,8 +214,8 @@ export interface ChangePage {
 }
 
 /**
- * One page of entries after `from`, in (txid, seq) order, for one user and the given sectors — never past
- * the gate. Sectors are values (parameters); one index branch per sector, merged in order.
+ * One page of entries after `from`, in (txid, seq) order, for one user and the given sectors, never past
+ * the gate. Sectors and kinds are values (parameters); one index branch per sector, merged in order.
  */
 export async function readChangesAfter(
   q: Queryable,
@@ -142,9 +223,11 @@ export async function readChangesAfter(
   sectors: string[],
   from: ChangePosition,
   limit: number,
+  opts: { kinds?: readonly string[] } = {},
 ): Promise<ChangePage> {
   if (sectors.length === 0) return { entries: [], next: from, more: false, heldBack: false };
-  const params: unknown[] = [userId, from.txid, from.seq, limit];
+  const params: unknown[] = [userId, from.txid, from.seq, limit, opts.kinds ? [...opts.kinds] : null];
+  const kindClause = `and ($5::text[] is null or l.kind = any($5::text[]))`;
   const branches = sectors.map((sector) => {
     params.push(sector);
     return `(select l.seq, l.txid, l.change_id, l.connection_id, l.sector, l.object, l.row_id,
@@ -153,18 +236,20 @@ export async function readChangesAfter(
               where l.user_id = $1 and l.sector = $${params.length}
                 and (l.txid, l.seq) > ($2::xid8, $3::bigint)
                 and l.txid < (select xmin from gate)
+                ${kindClause}
               order by l.txid, l.seq
               limit $4)`;
   });
   const held = sectors
     .map(
       (_s, i) => `exists (select 1 from change_log l
-                     where l.user_id = $1 and l.sector = $${5 + i}
+                     where l.user_id = $1 and l.sector = $${6 + i}
                        and (l.txid, l.seq) > ($2::xid8, $3::bigint)
-                       and l.txid >= (select xmin from gate))`,
+                       and l.txid >= (select xmin from gate)
+                       ${kindClause})`,
     )
     .join(" or ");
-  const res = await q.query<{ entries: RawEntry[]; held_back: boolean }>(
+  const res = await q.query<{ entries: RawEntry[]; held_back: boolean; gate: string }>(
     `with gate as materialized (select pg_snapshot_xmin(pg_current_snapshot()) as xmin),
           page as (select u.* from (${branches.join(" union all ")}) u order by u.txid, u.seq limit $4)
      select coalesce(
@@ -176,7 +261,8 @@ export async function readChangesAfter(
                       order by p.txid, p.seq)
                  from page p),
               '[]'::json) as entries,
-            (${held}) as held_back`,
+            (${held}) as held_back,
+            (select xmin::text from gate) as gate`,
     params,
   );
   const rows = res.rows[0].entries;
@@ -193,11 +279,16 @@ export async function readChangesAfter(
     fields: r.fields,
     seenAt: new Date(r.seen_at),
   }));
-  const last = rows[rows.length - 1];
-  return {
-    entries,
-    next: last ? { generation: from.generation, txid: last.txid, seq: last.seq } : from,
-    more: rows.length === limit,
-    heldBack,
-  };
+  const more = rows.length === limit;
+  let next: ChangePosition;
+  if (more) {
+    const last = rows[rows.length - 1];
+    next = { generation: from.generation, txid: last.txid, seq: last.seq };
+  } else {
+    // Nothing more below the gate: the gate itself is a safe place to continue from. (txid, seq) >
+    // (gate, 0) is every entry whose transaction id is at or above the gate, and nothing below it is left.
+    const gate: ChangePosition = { generation: from.generation, txid: res.rows[0].gate, seq: "0" };
+    next = comparePositions(gate, from) > 0 ? gate : from;
+  }
+  return { entries, next, more, heldBack };
 }

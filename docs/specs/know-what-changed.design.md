@@ -19,7 +19,7 @@ Evidence: `file:line` on `1cde6b5`, or a probe on the throwaway Postgres 16.14 (
 8. **Disconnect and erase are not transactions** (`lifecycle.ts:730-740`, `src/core/erase.ts:16-17`). Deleting entries must therefore be safe to repeat. Unions hold both providers' values, so erasing one provider also removes those union entries.
 9. **To state.**
    - Gmail syncs INBOX and Sent only (`gmail.ts:74`), so an archived mail arrives as a removal. The text must say "no longer synced", not "deleted".
-   - Stars and labels exist only in `raw` (`gmail.ts:344,789`), so they are not changes.
+   - Gmail labels are stored in the `labels` column (`gmail.ts:344`, `db/schema.sql:372`) and `get_record` serves them, but they are not in the REGISTRY (`src/core/schema.ts:354`), so they are not compared: a label change, starring included, is not recorded. The tool text must not promise it. Whether to record it is a gap to decide.
    - Apple Health keys a sample `metric:window_start` (`src/connectors/apple-health.ts:181`). Two devices at one instant collide, and the last writer wins (`runner.ts:391`). A reordered re-export would record a false change (unverified).
 
 Checked and true: the sweep counts are dropped (`runner.ts:207-214`), the offset cap (`query.ts:107`), and grant edits end sessions (`src/rest/admin.ts:597`).

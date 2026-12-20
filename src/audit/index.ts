@@ -17,7 +17,7 @@ export { redactArgs } from "./redact.js";
 export { buildInsert } from "./insert.js";
 
 /**
- * The audit-line vocabulary: the seven core primitives + the wave-10 operator admin verbs
+ * The audit-line vocabulary: the eight core primitives + the wave-10 operator admin verbs
  * (loopback-only data-control plane) + the mcp-auth-bridge events (`oauth_token` = bridge token
  * issue/refresh; `initialize` = MCP session-init denials, previously entirely silent). The audit_log
  * `tool` column is free text; this union keeps the recorded vocabulary honest so callers don't have
@@ -28,6 +28,7 @@ export type AuditTool =
   | "get_schema"
   | "query"
   | "get_record"
+  | "get_changes"
   | "fetch_live"
   | "list_actions"
   | "invoke_action"

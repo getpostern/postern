@@ -129,7 +129,7 @@ create table if not exists audit_log (
   id           bigserial primary key,
   user_id      uuid references users(id),
   agent_id     text,
-  tool         text not null,                         -- describe_context|get_schema|query|get_record|fetch_live|list_actions|invoke_action
+  tool         text not null,                         -- describe_context|get_schema|query|get_record|get_changes|fetch_live|list_actions|invoke_action
   sector       text,
   decision     text not null,                         -- allow | deny (domain-level grant check)
   deny_reason  text,
@@ -662,6 +662,7 @@ create table if not exists change_log_horizon (
   txid      xid8 not null,
   seq       bigint not null,
   pruned_at timestamptz not null default now(),
+  seen_at   timestamptz,           -- the newest seen_at pruned (migration 0019): a start from a time at or before it is too old
   primary key (user_id, sector)
 );
 
@@ -677,7 +678,8 @@ create table if not exists change_log_quiet (
 create table if not exists change_log_meta (
   id         smallint primary key check (id in (1, 2)),
   generation uuid,
-  witness    text
+  witness    text,
+  started_at timestamptz not null default now()  -- when this generation began (migration 0019)
 );
 
 -- ── Self-host seed: one local user so single-tenant works out of the box ─────

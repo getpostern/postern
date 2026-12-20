@@ -4,6 +4,8 @@ import { getSchema } from "../core/schema.js";
 import { query } from "../core/query.js";
 import { describeContext, getRecord, fetchLive } from "../core/context.js";
 import { listActions, invokeAction, ACTION_DISPATCH_WAIT_MS } from "../core/actions.js";
+import { getChanges, changesAuditSector, CHANGE_KINDS } from "../core/changes.js";
+import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { AccessDenied, sectorOf, type AuthContext } from "../auth/index.js";
 
 /**
@@ -23,6 +25,7 @@ export type EdgeAudit = (e: {
     | "get_schema"
     | "query"
     | "get_record"
+    | "get_changes"
     | "fetch_live"
     | "list_actions"
     | "invoke_action"
@@ -57,7 +60,7 @@ interface ToolExtra {
 }
 
 /**
- * Wrap a tool result as the MCP text block every one of the seven tools returns.
+ * Wrap a tool result as the MCP text block every tool returns.
  *
  * Serialized COMPACT, deliberately. The reader is a model that parses JSON, so indentation buys it
  * nothing and costs twice over: the whitespace is re-escaped into the JSON-RPC envelope, so every
@@ -173,8 +176,30 @@ export const POSTERN_INSTRUCTIONS =
   "granted, and each connection's freshness), then `get_schema` for the object you want — read its `notes` and " +
   "`fieldDocs` before composing any filter or aggregate; they carry sign conventions and unit traps that the types " +
   "do not. `query` reads ONE sector: there are no cross-sector joins, so fan out and correlate yourself. Responses " +
-  "are capped — `has_more: true` means you are looking at a page, not an answer. `list_actions` / `invoke_action` " +
+  "are capped — `has_more: true` means you are looking at a page, not an answer. `get_changes` answers \"what changed " +
+  "since I last looked\": keep its `cursor` between calls. `list_actions` / `invoke_action` " +
   "act on a source; a granted sector covers both reading and acting. Never assume a field's meaning from its name.";
+
+/**
+ * get_changes' description: what makes an agent use the read well. Exported ONLY so a test can assert it.
+ * The numbers come from CHANGE_BOUNDS, never restated.
+ */
+export const GET_CHANGES_DESCRIPTION =
+  "What changed in the data Postern holds, since a position you keep. A change is one record that `appeared`, " +
+  "`changed` (`fields` holds {field: [before, after]}), was `removed` at the source, `returned` after a removal, or " +
+  "was `replaced` (now served under another id). Each carries a `change_id` that never changes and is never reused, " +
+  "and `object` + `record_id` to use with get_record. Postern keeps no state for you: call with no cursor to start " +
+  "from now (no changes yet, and a `cursor`), or with `since` (an ISO time) to start from a time; then pass the " +
+  "`cursor` of each answer to the next call. `has_more: true` = a full page, call again now. `held_back: true` = " +
+  "newer changes wait behind a write that is still running: wait some seconds, do not call again at once. " +
+  "`status: too_old` = for the sectors in `too_old` some changes after your cursor are no longer held (the record " +
+  `keeps ${CHANGE_BOUNDS.maxAgeDays} days and at most ${CHANGE_BOUNDS.maxEntriesPerSector} changes per sector): ` +
+  "read their current state with query, then keep following the cursor. `status: reset` = the cursor is not from " +
+  "this store's record (it was restored from a backup): read the current state, then continue from the new cursor. " +
+  "`appeared` and `removed` carry identity only; `includeCurrent: true` adds each record's current values as query " +
+  "serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: " +
+  "archived and deleted look the same. Postern sees a change when it syncs, so a change undone between two syncs is " +
+  "never seen.";
 
 /**
  * Tool inputs are published to agents as JSON Schema, and that document is part of the product: it is
@@ -290,6 +315,26 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
       withEdge(deps, "get_record", extra, { sector, args: { sector, id } }, async (ctx) => {
         const result = await getRecord(ctx, sector, id);
         return { result: text(result), sector, resultCount: result == null ? 0 : 1 };
+      }),
+  );
+
+  server.registerTool(
+    "get_changes",
+    {
+      description: GET_CHANGES_DESCRIPTION,
+      inputSchema: closed({
+        cursor: z.string().nullable().optional(),
+        since: z.string().optional(),
+        sectors: z.array(z.string()).optional(),
+        kinds: z.array(z.enum(CHANGE_KINDS)).optional(),
+        limit: z.number().int().positive().optional(),
+        includeCurrent: z.boolean().optional(),
+      }),
+    },
+    async (args, extra) =>
+      withEdge(deps, "get_changes", extra, { sector: changesAuditSector(args), args }, async (ctx) => {
+        const result = await getChanges(ctx, args);
+        return { result: text(result), sector: changesAuditSector(args), resultCount: result.count };
       }),
   );
 
