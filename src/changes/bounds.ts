@@ -27,6 +27,20 @@ export const CHANGE_BOUNDS = {
   pruneBatchRows: 5_000,
   /** How often one process tries to prune. Several processes may share a database; one prune runs at a time. */
   pruneEveryMs: 10 * 60_000,
+  /**
+   * THE READ'S COST BOUND. One call of the read examines at most this many entries past its start, over
+   * all its sectors together, whatever its filters: a `kinds` filter that matches little, or a `since`
+   * start, returns a short page with a cursor that moved past what it examined, never a scan of the
+   * record. It is above the largest page (500), so a page with no filter is never cut short by it.
+   * Measured with the read (design note, section 14): a full window costs about what a page of 100 does.
+   */
+  readScanEntries: 2_000,
+  /**
+   * A hold on the read gate older than this is not a sync: the answer tells the agent that a database
+   * session is holding changes back and that the person must look. Postern's own write transactions
+   * last milliseconds to seconds; nothing in Postern holds one open for minutes.
+   */
+  heldWarnAfterMs: 5 * 60_000,
 } as const;
 
 /** The bounds an agent is told (the read publishes this object; the internals above it are not part of it). */

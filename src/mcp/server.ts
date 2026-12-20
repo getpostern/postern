@@ -189,17 +189,24 @@ export const GET_CHANGES_DESCRIPTION =
   "`changed` (`fields` holds {field: [before, after]}), was `removed` at the source, `returned` after a removal, or " +
   "was `replaced` (now served under another id). Each carries a `change_id` that never changes and is never reused, " +
   "and `object` + `record_id` to use with get_record. Postern keeps no state for you: call with no cursor to start " +
-  "from now (no changes yet, and a `cursor`), or with `since` (an ISO time) to start from a time; then pass the " +
-  "`cursor` of each answer to the next call (a start can repeat changes from just before it). `has_more: true` = a full page, call again now. `held_back: true` = " +
-  "newer changes wait behind a write that is still running: wait some seconds, do not call again at once. " +
+  "from now (no changes yet, and a `cursor`), or with `since` (an ISO time with a zone, in the past) to start from a " +
+  "time; then pass the `cursor` of each answer to the next call (a start can repeat changes from just before it). " +
+  "A cursor follows the `sectors` and `kinds` it was made with: keep them the same for that cursor (other ones are " +
+  "refused, because they would skip changes), and start another cursor for another question. " +
+  "`has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches was looked at " +
+  "and the cursor moved past it. `held_back: true` = newer changes wait behind a write that is still running: wait " +
+  "some seconds, do not call again at once; `held_since` says since when, and a `message` says when that is too long " +
+  "to be a sync. While changes are held back, a start from now begins before the open write, so it can repeat " +
+  "changes from before the start. " +
   "`status: too_old` = for the sectors in `too_old` some changes after your cursor are no longer held (the record " +
   `keeps ${CHANGE_BOUNDS.maxAgeDays} days and at most ${CHANGE_BOUNDS.maxEntriesPerSector} changes per sector): ` +
-  "read their current state with query, then keep following the cursor. `status: reset` = the cursor is not from " +
+  "read their current state with query, then keep following the cursor (it is said once per cursor). " +
+  "`status: reset` = the cursor is not from " +
   "this store's record (it was restored from a backup): read the current state, then continue from the new cursor. " +
   "`appeared` and `removed` carry identity only; `includeCurrent: true` adds each record's current values as query " +
   "serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: " +
-  "archived and deleted look the same. Postern sees a change when it syncs, so a change undone between two syncs is " +
-  "never seen.";
+  "archived and deleted look the same. Changes to Gmail labels and stars are not recorded. Postern sees a change " +
+  "when it syncs, so a change undone between two syncs is never seen.";
 
 /**
  * Tool inputs are published to agents as JSON Schema, and that document is part of the product: it is

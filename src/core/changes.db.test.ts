@@ -53,7 +53,11 @@ const ctxFor = (userId: string, sectors: string[], agentId = "changes-test-agent
   grantedSectors: new Set(sectors),
 });
 
-/** A connection that has completed a sync, so its writes are news (rule R1 of the record). */
+/**
+ * A connection whose first load is over, so its writes are news. Stated as the FACT the record reads
+ * (`change_log_load`, src/changes/first-load.ts): a connection with no row there records nothing, so a test
+ * that left it out would pass on an empty record for the wrong reason.
+ */
 async function conn(userId: string, sector: string): Promise<string> {
   const cred = await pool.query(
     `insert into provider_credentials (user_id, provider, custody, external_item_id)
@@ -61,11 +65,20 @@ async function conn(userId: string, sector: string): Promise<string> {
     [userId, randomUUID()],
   );
   const k = await pool.query(
-    `insert into connectors (user_id, credential_id, sector, provider, status, last_synced_at)
-     values ($1, $2, $3, 'chg_read_test', 'active', now() - interval '1 minute') returning id`,
+    `insert into connectors (user_id, credential_id, sector, provider, status)
+     values ($1, $2, $3, 'chg_read_test', 'active') returning id`,
     [userId, cred.rows[0].id, sector],
   );
-  return k.rows[0].id as string;
+  const id = k.rows[0].id as string;
+  await pool.query(`insert into change_log_load (connection_id, loaded) values ($1, true)`, [id]);
+  return id;
+}
+
+/** A cursor at an exact position, following `filter` (default: every granted sector, every kind). */
+async function cursorAt(txid: string, seq: string, filter = { sectors: "*", kinds: "*" }, told = "0"): Promise<string> {
+  const { currentGeneration } = await import("../changes/position.js");
+  const { encodeCursor } = await import("./changes.js");
+  return encodeCursor({ position: { generation: (await currentGeneration(pool))!, txid, seq }, told, filter });
 }
 
 /** A contact, written through the capture trigger (one `appeared` entry). Returns its row id. */
@@ -128,13 +141,13 @@ async function settled(read: () => Promise<ChangesResult>, ms = 30_000): Promise
  * that began before those writes is still open anywhere on the cluster, a "now" cursor is behind them and
  * they come again (at least once around the start). Wait, as long as that lasts, for "now" to pass them.
  */
-async function startNow(ctx: AuthContext, userId: string, ms = 10_000): Promise<string> {
-  const { decodePosition } = await import("../changes/position.js");
+async function startNow(ctx: AuthContext, userId: string, params: Record<string, unknown> = {}, ms = 10_000): Promise<string> {
+  const { decodeCursor } = await import("./changes.js");
   const last = (await pool.query(`select max(txid)::text as t from change_log where user_id = $1`, [userId])).rows[0].t as string | null;
   const end = Date.now() + ms;
   for (;;) {
-    const cursor = (await getChanges(ctx, {})).cursor;
-    if (last === null || BigInt(decodePosition(cursor)!.txid) > BigInt(last) || Date.now() > end) return cursor;
+    const cursor = (await getChanges(ctx, params)).cursor;
+    if (last === null || BigInt(decodeCursor(cursor)!.position.txid) > BigInt(last) || Date.now() > end) return cursor;
     await sleep(100);
   }
 }
@@ -221,7 +234,6 @@ describe.skipIf(!HAS_DB)("get_changes: positions are numbers, never text", () =>
   // comparePositions (an unfilled page then keeps `from` when the gate has one digit more: the next read
   // hands the same entries out again).
   it("pages in numeric order across a power of ten in the transaction id and in the sequence", async () => {
-    const { encodePosition, currentGeneration } = await import("../changes/position.js");
     const u = await newUser();
     const c = await conn(u, "contacts");
     // Place the entries just under the largest power of ten below the gate, so this holds on a fresh CI
@@ -241,7 +253,7 @@ describe.skipIf(!HAS_DB)("get_changes: positions are numbers, never text", () =>
     const want: string[] = [];
     for (const [x, q] of at) want.push(await plantAt(u, c, x, q));
     const ctx = ctxFor(u, ["contacts"]);
-    let cursor = encodePosition({ generation: (await currentGeneration(pool))!, txid: "0", seq: "0" });
+    let cursor = await cursorAt("0", "0");
     const seen: string[] = [];
     // Pages of 3: [t-1,9 t-1,10 t,99] [t,100 P-1,999 P-1,10000] then an unfilled page from (P-1, 10000).
     for (let i = 0; i < 5; i++) {
@@ -279,33 +291,36 @@ describe.skipIf(!HAS_DB)("get_changes: where a read starts", () => {
   it("since: what was seen at or after the time; too old before the record began, or past a prune", async () => {
     const u = await newUser();
     const c = await conn(u, "contacts");
-    // Times are anchored to when this record began (its generation's start), so the test holds on a
-    // database made a second ago and on one that is a year old. Planted entries may carry later times.
-    const started = (await pool.query(`select started_at from change_log_meta where id = 1`)).rows[0].started_at as Date;
-    const at = (minutes: number) => new Date(started.getTime() + minutes * 60_000);
-    const early = await plant(u, c, "contacts", at(10));
-    const late = await plant(u, c, "contacts", at(30));
+    // Times lie between when this record began (its generation's start) and now, so the test holds on a
+    // database made a second ago and on one that is a year old. Every planted time is in the PAST: a
+    // writer stamps seen_at no later than its transaction takes its id, and the start from a time relies
+    // on that (src/changes/position.ts, positionAtTime).
+    const { started, now } = (await pool.query(`select started_at as started, now() as now from change_log_meta where id = 1`)).rows[0] as { started: Date; now: Date };
+    const span = now.getTime() - started.getTime();
+    const at = (fraction: number) => new Date(started.getTime() + Math.floor(span * fraction));
+    const early = await plant(u, c, "contacts", at(0.2));
+    const late = await plant(u, c, "contacts", at(0.6));
     const ctx = ctxFor(u, ["contacts", "calendar"]);
 
-    const a = await settled(() => getChanges(ctx, { since: at(20).toISOString() }));
+    const a = await settled(() => getChanges(ctx, { since: at(0.4).toISOString() }));
     expect(a.status).toBe("ok");
     expect(a.changes.map((x) => x.change_id)).toEqual([late]);
     expect(a.changes.map((x) => x.change_id)).not.toContain(early);
 
-    const before = await settled(() => getChanges(ctx, { since: at(-1).toISOString() }));
+    const before = await settled(() => getChanges(ctx, { since: new Date(started.getTime() - 60_000).toISOString() }));
     expect(before).toMatchObject({ status: "too_old", truncated: true, too_old: ["calendar", "contacts"] });
     expect(before.message).toMatch(/Read the current state of calendar, contacts with query/);
     expect(before.changes.map((x) => x.change_id)).toEqual([early, late]); // what is held still comes
 
-    // Pruning removed something seen at minute 25 in contacts (not in calendar).
+    // Pruning removed something seen at 0.5 in contacts (not in calendar).
     await pool.query(
       `insert into change_log_horizon (user_id, sector, txid, seq, seen_at) values ($1, 'contacts', '1', 1, $2)`,
-      [u, at(25)],
+      [u, at(0.5)],
     );
-    const pruned = await settled(() => getChanges(ctx, { since: at(20).toISOString() }));
+    const pruned = await settled(() => getChanges(ctx, { since: at(0.4).toISOString() }));
     expect(pruned).toMatchObject({ status: "too_old", too_old: ["contacts"] });
     expect(pruned.changes.map((x) => x.change_id)).toEqual([late]);
-    expect((await getChanges(ctx, { since: at(26).toISOString() })).status).toBe("ok");
+    expect((await getChanges(ctx, { since: at(0.55).toISOString() })).status).toBe("ok");
   });
 });
 
@@ -395,7 +410,7 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
     const c = await conn(u, "contacts");
     await addContact(u, c, "Gale");
     const ctx = ctxFor(u, ["contacts"]);
-    for (const cursor of [`c1.${randomUUID()}.1.0`, "not-a-cursor"]) {
+    for (const cursor of [`c1.${randomUUID()}.1.0.0.*.*`, "not-a-cursor"]) {
       const a = await getChanges(ctx, { cursor });
       expect(a).toMatchObject({ status: "reset", truncated: true, count: 0, changes: [] });
       expect(a.message).toMatch(/restored from a backup/);
@@ -490,23 +505,31 @@ describe.skipIf(!HAS_DB)("get_changes: filters and current values", () => {
     const contacts = await conn(u, "contacts");
     const calendar = await conn(u, "calendar");
     const ctx = ctxFor(u, ["contacts", "calendar"]);
-    const cursor = (await getChanges(ctx, {})).cursor;
+    // One cursor per question: a cursor follows the sectors and kinds it was made with.
+    const questions: Record<string, { kinds?: string[]; sectors?: string[] }> = {
+      removed: { kinds: ["removed"] },
+      calendar: { sectors: ["calendar"] },
+      all: {},
+      replaced: { kinds: ["replaced"] },
+    };
+    const cursors: Record<string, string> = {};
+    for (const [name, q] of Object.entries(questions)) cursors[name] = (await getChanges(ctx, { ...q })).cursor;
     const id = await addContact(u, contacts, "Mo");
     await renameContact(id, "Mo Renamed");
     await pool.query(`update contacts set deleted_at = now() where id = $1`, [id]);
     await addEvent(u, calendar, "Standup");
 
-    const removed = await settled(() => getChanges(ctx, { cursor, kinds: ["removed"] }));
+    const removed = await settled(() => getChanges(ctx, { cursor: cursors.removed, ...questions.removed }));
     expect(removed.changes.map((x) => [x.kind, x.sector])).toEqual([["removed", "contacts"]]);
     expect(removed.changes[0]).not.toHaveProperty("fields"); // identity only
-    const cal = await settled(() => getChanges(ctx, { cursor, sectors: ["calendar"] }));
+    const cal = await settled(() => getChanges(ctx, { cursor: cursors.calendar, ...questions.calendar }));
     expect(cal.changes.map((x) => [x.kind, x.sector, x.object])).toEqual([["appeared", "calendar", "calendar"]]);
-    const all = await settled(() => getChanges(ctx, { cursor }));
+    const all = await settled(() => getChanges(ctx, { cursor: cursors.all }));
     expect(all.changes.map((x) => x.kind)).toEqual(["appeared", "changed", "removed", "appeared"]);
     // Nothing matched: the cursor still moves past what was looked at.
-    const none = await settled(() => getChanges(ctx, { cursor, kinds: ["replaced"] }));
+    const none = await settled(() => getChanges(ctx, { cursor: cursors.replaced, ...questions.replaced }));
     expect(none.changes).toEqual([]);
-    expect(none.cursor).not.toBe(cursor);
+    expect(none.cursor).not.toBe(cursors.replaced);
   });
 
   // Mutations: fetch current values with `select *` instead of query()'s buildSelect; drop the live-row rule.
@@ -558,11 +581,12 @@ describe.skipIf(!HAS_DB)("get_changes: the MCP tool and the REST mirror", () => 
       `insert into agent_grants (user_id, agent_id, key_hash, sectors) values ($1, 'changes-edge-agent', $2, '{contacts}')`,
       [u, createHash("sha256").update(key).digest("hex")],
     );
-    const start = (await getChanges(await resolveBearer(key), {})).cursor;
+    const kinds = ["appeared", "changed"];
+    const start = (await getChanges(await resolveBearer(key), { kinds })).cursor;
     const id = await addContact(u, c, "Pia");
     await renameContact(id, "Pia Q");
     // A full page (limit 1) so the cursor is the last entry, not the moving gate.
-    const args = { cursor: start, limit: 1, includeCurrent: true, kinds: ["appeared", "changed"] };
+    const args = { cursor: start, limit: 1, includeCurrent: true, kinds };
 
     const server = buildServer({ resolveCtx: () => resolveBearer(key), audit: () => {} });
     const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -612,7 +636,6 @@ describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
   // Mutation: write the held-back check as two bounds (`> from` and `txid >= gate`): the planner then walks
   // the whole record (a sequential scan, or the index from the cursor up to the gate) on every read.
   it("a page of 100 reads a few pages of the index, not the record: buffers do not grow with its size", async () => {
-    const { encodePosition, currentGeneration } = await import("../changes/position.js");
     const u = await newUser();
     const c = await conn(u, "contacts");
     await pool.query(
@@ -622,7 +645,7 @@ describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
     );
     await pool.query("analyze change_log");
     const first = (await pool.query(`select txid::text t, seq::text s from change_log where user_id = $1 order by txid, seq limit 1`, [u])).rows[0];
-    const cursor = encodePosition({ generation: (await currentGeneration(pool))!, txid: first.t, seq: first.s });
+    const cursor = await cursorAt(first.t, first.s, { sectors: "contacts", kinds: "*" });
 
     // Capture the page statement exactly as get_changes sends it, then explain it.
     const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
@@ -654,5 +677,598 @@ describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
     const blocks = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
     // 30,000 entries span well over 100 index pages and several hundred heap pages; a bounded read is ~10.
     expect(blocks).toBeLessThan(60);
+  });
+});
+
+// ── 8. The fix round: inputs, cost, holds, cursors (design note, section 14) ───────────────────────────
+
+/** Run `call` while recording every statement get_changes sends that `pick` accepts. */
+async function capturing<T>(call: () => Promise<T>, pick: (sql: string) => boolean): Promise<{ out: T; sent: Array<[string, unknown[]]> }> {
+  const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
+  const sent: Array<[string, unknown[]]> = [];
+  const spy = vi.spyOn(pool, "connect").mockImplementation((async () => {
+    const client = await realConnect();
+    const realQuery = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
+    (client as unknown as { query: unknown }).query = async (...a: unknown[]) => {
+      if (typeof a[0] === "string" && pick(a[0])) sent.push([a[0], (a[1] as unknown[]) ?? []]);
+      return realQuery(...a);
+    };
+    const realRelease = client.release.bind(client);
+    client.release = (e?: Error | boolean) => {
+      (client as unknown as { query: unknown }).query = realQuery;
+      return realRelease(e);
+    };
+    return client;
+  }) as unknown as typeof pool.connect);
+  try {
+    return { out: await call(), sent };
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+/** The shared buffers one statement reads, by EXPLAIN (ANALYZE, BUFFERS): what it touches, not how long it takes. */
+async function buffersOf(sql: string, values: unknown[]): Promise<number> {
+  const plan = (await pool.query(`explain (analyze, buffers, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan;
+  return (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+}
+
+/**
+ * When this record began and the database's now. A time before the start is too old for every sector, and a
+ * planted seen_at must be in the past, so tests that need "before" and "after" a time place both in between.
+ */
+async function recordSpan(): Promise<{ started: Date; now: Date }> {
+  return (await pool.query(`select started_at as started, now() as now from change_log_meta where id = 1`)).rows[0];
+}
+
+/** The database's clock now, a few milliseconds after the last write (so "after it" is strictly after). */
+async function dbNow(): Promise<Date> {
+  await sleep(5);
+  return (await pool.query(`select clock_timestamp() as t`)).rows[0].t as Date;
+}
+
+describe.skipIf(!HAS_DB)("get_changes: every input is checked at the edge", () => {
+  // Mutations: decodeCursor takes any 20 digits (isXid8Text / isSeqText reduced to the digit test); parseSince
+  // replaced by the old `Date.parse` check. Either makes a hostile input reach Postgres: a 500 over REST and raw
+  // Postgres text over MCP.
+  it("no cursor, since, sectors, kinds, limit or includeCurrent reaches a database error, in core, over REST, or over MCP", async () => {
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const { buildServer } = await import("../mcp/server.js");
+    const { mirrorChanges } = await import("../rest/mirror.js");
+    const { errorToStatus } = await import("../rest/router.js");
+    const { QueryValidationError } = await import("./query.js");
+    const { AccessDenied } = await import("../auth/index.js");
+    const { currentGeneration } = await import("../changes/position.js");
+    const u = await newUser();
+    await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts", "calendar"]);
+    const gen = (await currentGeneration(pool))!;
+    const server = buildServer({ resolveCtx: async () => ctx, audit: () => {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "t", version: "0" });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    const hourAhead = new Date(Date.now() + 3_600_000).toISOString();
+    // [label, arguments, what core must answer: a status, or the start of the refusal, and "schema" when the
+    // adapters' input schemas refuse it before core (core itself takes only `includeCurrent: true`)]
+    const cases: Array<[string, Record<string, unknown>, string, "schema"?]> = [
+      ["seq 2^63", { cursor: `c1.${gen}.1.9223372036854775808.0.*.*` }, "reset"],
+      ["seq twenty nines", { cursor: `c1.${gen}.1.99999999999999999999.0.*.*` }, "reset"],
+      ["txid twenty nines", { cursor: `c1.${gen}.99999999999999999999.0.0.*.*` }, "reset"],
+      ["txid xid8 max", { cursor: `c1.${gen}.18446744073709551615.0.0.*.*` }, "reset"],
+      ["told twenty nines", { cursor: `c1.${gen}.1.0.99999999999999999999.*.*` }, "reset"],
+      ["told xid8 max", { cursor: `c1.${gen}.1.0.18446744073709551615.*.*` }, "reset"],
+      ["negative", { cursor: `c1.${gen}.-1.0.0.*.*` }, "reset"],
+      ["empty", { cursor: "" }, "reset"],
+      ["huge", { cursor: `c1.${gen}.${"1".repeat(600)}` }, "reset"],
+      ["unknown kind in cursor", { cursor: `c1.${gen}.1.0.0.*.nope` }, "reset"],
+      ["year -10000", { since: "-010000-01-01T00:00:00Z" }, "since must be an ISO-8601 time"],
+      ["year 275760", { since: "+275760-09-13T00:00:00.000Z" }, "since must be an ISO-8601 time"],
+      ["a bare number", { since: "1" }, "since must be an ISO-8601 time"],
+      ["no zone", { since: "2026-12-01T09:00:00" }, "since must be an ISO-8601 time"],
+      ["date only", { since: "2026-12-01" }, "since must be an ISO-8601 time"],
+      ["30 February", { since: "2026-02-30T00:00:00Z" }, "since names a time that does not exist"],
+      ["hour 25", { since: "2026-12-01T25:00:00Z" }, "since names a time that does not exist"],
+      ["second 60", { since: "2026-12-01T23:59:60Z" }, "since names a time that does not exist"],
+      ["zone +24:00", { since: "2026-12-01T10:00:00+24:00" }, "since names a time that does not exist"],
+      ["year 0000", { since: "0000-01-01T00:00:00Z" }, "since must be on or after 1970"],
+      ["1969", { since: "1969-12-31T23:59:59Z" }, "since must be on or after 1970"],
+      ["in an hour", { since: hourAhead }, "since is in the future"],
+      ["year 2999", { since: "2999-01-01T00:00:00Z" }, "since is in the future"],
+      ["29 February of a leap year", { since: "2024-02-29T12:00:00.123456789+05:30" }, "too_old"],
+      ["the epoch", { since: "1970-01-01T00:00:00Z" }, "too_old"],
+      ["sector __proto__", { sectors: ["__proto__"] }, "access denied"],
+      ["sector empty", { sectors: [""] }, "access denied"],
+      ["sector dotted", { sectors: ["contacts.x"] }, "sectors takes bare sector names"],
+      ["kind __proto__", { kinds: ["__proto__"] }, "unknown kind"],
+      ["limit 0", { limit: 0 }, "limit must be"],
+      ["limit 1.5", { limit: 1.5 }, "limit must be"],
+      ["limit 501", { limit: 501 }, "ok"], // capped at 500
+      ["limit 1e308", { limit: 1e308 }, "ok", "schema"], // core caps it at 500; zod's int() refuses an unsafe integer
+      ["cursor and since", { cursor: `c1.${gen}.1.0.0.*.*`, since: "2026-01-01T00:00:00Z" }, "give cursor or since"],
+      ["includeCurrent on a reset", { includeCurrent: true, cursor: "x" }, "reset"],
+      ["includeCurrent false", { includeCurrent: false }, "ok"],
+      ["includeCurrent a string", { includeCurrent: "yes" }, "ok", "schema"],
+      ["includeCurrent a number", { includeCurrent: 1 }, "ok", "schema"],
+    ];
+    for (const [label, args, want, schema] of cases) {
+      // Core: a status, or one of the two refusals, never anything else.
+      let core: string;
+      let restWant = 200;
+      try {
+        core = (await getChanges(ctx, args as never)).status;
+      } catch (e) {
+        expect(e instanceof QueryValidationError || e instanceof AccessDenied, `${label}: ${String(e)}`).toBe(true);
+        core = (e as Error).message;
+        restWant = e instanceof AccessDenied ? 403 : 400;
+      }
+      expect(core.startsWith(want), `${label}: core said ${core}`).toBe(true);
+      if (schema) restWant = 400;
+
+      // REST: the handler, with the bearer already resolved to this ctx. Never a 500.
+      const auth = await import("../auth/index.js");
+      const rb = vi.spyOn(auth, "resolveBearer").mockResolvedValue(ctx);
+      let status = 0;
+      try {
+        const res = {
+          headersSent: false,
+          writeHead(s: number) { status = s; return this; },
+          setHeader() {},
+          end() {},
+        } as unknown as ServerResponse;
+        const req = new EventEmitter() as unknown as IncomingMessage;
+        req.headers = { authorization: "Bearer test" };
+        await mirrorChanges({ req, res, params: {}, query: new URLSearchParams() }, args);
+      } catch (e) {
+        status = errorToStatus(e).status;
+      } finally {
+        rb.mockRestore();
+      }
+      expect(status, `${label}: REST`).toBe(restWant);
+
+      // MCP: an answer, or an error whose text is ours (core's refusal, or the input schema's), never Postgres's.
+      const r = await client.callTool({ name: "get_changes", arguments: args });
+      const text = (r.content as Array<{ text: string }>)[0].text;
+      const stamp = (t: string) => t.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, "<time>"); // the server's time moves on
+      if (r.isError) expect(stamp(text) === stamp(core) || text.includes("Input validation error"), `${label}: MCP ${text}`).toBe(true);
+      else expect(JSON.parse(text).status, `${label}: MCP`).toBe(core);
+      if (schema) expect(r.isError, `${label}: MCP takes it`).toBe(true);
+    }
+    await client.close();
+  }, 120_000);
+});
+
+describe.skipIf(!HAS_DB)("get_changes: one call costs about a page, whatever the inputs and the record", () => {
+  // Mutations: the `since` start searches each sector for its first entry seen at or after the time, with no
+  // window (the old `order by txid, seq limit 1` over `seen_at >= since`); the kinds filter goes back into each
+  // sector's branch with no window (the old page). Each then reads the whole sector: over 1,500 buffers here.
+  it("since and a kinds filter that matches nothing read a bounded part of a 60,000-entry sector", async () => {
+    const { markChangeClock } = await import("../changes/clock.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const { started } = await recordSpan();
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind, row_id, fields, seen_at)
+       select $1, $2, 'contacts', 'contact', 'changed', gen_random_uuid(),
+              '{"display_name": ["Old Name", "New Name"]}'::jsonb, $3::timestamptz + interval '1 millisecond'
+         from generate_series(1, 60000)`,
+      [u, c, started],
+    );
+    await pool.query("analyze change_log");
+    await markChangeClock(); // the clock row the server writes every minute
+    const ctx = ctxFor(u, ["contacts"]);
+
+    // since now: every entry was seen before it. Exact: no change, status ok.
+    const since = (await dbNow()).toISOString();
+    const s = await capturing(() => settled(() => getChanges(ctx, { since })), (q) => q.includes("change_log_clock"));
+    expect(s.out).toMatchObject({ status: "ok", count: 0 });
+    expect(s.sent).toHaveLength(1);
+    const sinceBuffers = await buffersOf(...s.sent[0]);
+
+    // since three hours ago: every entry is after it. The first page comes at once.
+    const early = await settled(() => getChanges(ctx, { since: started.toISOString(), limit: 100 }));
+    expect(early).toMatchObject({ count: 100, has_more: true });
+
+    // kinds [replaced] from the start of the record: nothing matches. A short page whose cursor moved.
+    const zero = await cursorAt("0", "0", { sectors: "*", kinds: "replaced" });
+    const k = await capturing(
+      () => settled(() => getChanges(ctx, { cursor: zero, kinds: ["replaced"] })),
+      (q) => q.includes("with gate as materialized") && !q.includes("change_log_clock"),
+    );
+    expect(k.out).toMatchObject({ count: 0, has_more: true });
+    expect(k.out.cursor).not.toBe(zero);
+    const kindsBuffers = await buffersOf(...k.sent[0]);
+
+    // A page of 100 with no filter, for the scale of "about a page".
+    const page = await capturing(
+      () => settled(() => getChanges(ctx, { cursor: zero.replace(/\.replaced$/, ".*"), limit: 100 })),
+      (q) => q.includes("with gate as materialized"),
+    );
+    expect(page.out.count).toBe(100);
+    const pageBuffers = await buffersOf(...page.sent[0]);
+
+    // 60,000 entries fill about 1,500 heap pages and 250 index pages; the old forms read all of them. Measured
+    // here: a page of 100 about 12, the since start about 9 (the clock row puts its window after the entries),
+    // the kinds window about 90 (a full window of 2,000 entries, the most one call ever examines).
+    expect(pageBuffers).toBeLessThan(60);
+    expect(sinceBuffers).toBeLessThan(60);
+    expect(kindsBuffers).toBeLessThan(150);
+  }, 120_000);
+
+  // Mutation: the page reads its window with no limit (the merged `limit $7` and the branch limits dropped) —
+  // a kinds walk then reads the whole record in one call. And: `has_more` without a moved cursor.
+  it("a kinds walk over more than one window finds every match once, in order, and every call moves the cursor", async () => {
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    // 5,000 changes with a removal every 1,250: more than two windows of plain changes between matches.
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
+       select $1, $2, 'contacts', 'contact', case when g % 1250 = 0 then 'removed' else 'changed' end, now() - interval '1 hour'
+         from generate_series(1, 5000) g`,
+      [u, c],
+    );
+    const want = (await pool.query(
+      `select change_id from change_log where user_id = $1 and kind = 'removed' order by txid, seq`, [u],
+    )).rows.map((r) => r.change_id as string);
+    expect(want).toHaveLength(4);
+    const ctx = ctxFor(u, ["contacts"]);
+    let cursor = await cursorAt("0", "0", { sectors: "*", kinds: "removed" });
+    const got: string[] = [];
+    let calls = 0;
+    for (;;) {
+      const a = await getChanges(ctx, { cursor, kinds: ["removed"], limit: 3 });
+      calls++;
+      got.push(...a.changes.map((x) => x.change_id));
+      if (a.has_more) expect(a.cursor, `call ${calls}`).not.toBe(cursor); // progress, always
+      cursor = a.cursor;
+      if (!a.has_more && !a.held_back) break;
+      if (a.held_back) await sleep(100);
+      if (calls > 200) throw new Error("did not converge");
+    }
+    expect(got).toEqual(want);
+    expect(calls).toBeGreaterThanOrEqual(3); // 5,000 entries do not fit one window of 2,000
+  }, 60_000);
+});
+
+describe.skipIf(!HAS_DB)("get_changes: since, the clock and the gate", () => {
+  // Mutation: the since window looks past the gate (`and l.txid < (select xmin from gate)` dropped): it then
+  // finds the committed change above the open write, starts just before it, and the held change is never given.
+  it("since while a lower write is open: the held change still comes, after it commits", async () => {
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const x = await addContact(u, c, "X");
+    const y = await addContact(u, c, "Y");
+    const ctx = ctxFor(u, ["contacts"]);
+    await sleep(50);
+    const t0 = (await pool.query(`select now() as t`)).rows[0].t as Date;
+    await sleep(20);
+    const h = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await h.connect();
+    let first: ChangesResult;
+    try {
+      await h.query("begin");
+      await renameContact(x, "X held", h); // the lower transaction id, committed last
+      await renameContact(y, "Y committed");
+      first = await getChanges(ctx, { since: t0.toISOString() });
+      await h.query("commit");
+    } finally {
+      await h.end();
+    }
+    const got = first.changes.map((e) => (e.fields as Record<string, unknown[]>).display_name[1]);
+    const rest = await drain(ctx, first.cursor);
+    const all = (await pool.query(`select change_id, fields from change_log where change_id = any($1)`, [rest.ids])).rows;
+    const byId = new Map(all.map((r) => [r.change_id as string, (r.fields as Record<string, unknown[]>).display_name[1]]));
+    got.push(...rest.ids.map((id) => byId.get(id)));
+    expect(first.held_back).toBe(true);
+    expect(got).toEqual(["X held", "Y committed"]);
+  }, 60_000);
+
+  // Mutation: the start takes the newest clock row whatever its time (`c.at <= since` dropped): a row written
+  // after the change seen at `since` is above it, and the change is skipped.
+  it("since starts from the newest clock row at or before it: nothing seen after it is skipped, nothing before it comes", async () => {
+    const { markChangeClock } = await import("../changes/clock.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const a = await addContact(u, c, "Before");
+    await markChangeClock();
+    await sleep(20);
+    const t = (await pool.query(`select now() as t`)).rows[0].t as Date;
+    await sleep(20);
+    const b = await addContact(u, c, "After");
+    await sleep(20);
+    await markChangeClock();
+    const answer = await settled(() => getChanges(ctxFor(u, ["contacts"]), { since: t.toISOString() }));
+    expect(answer.status).toBe("ok");
+    expect(answer.changes.map((x) => x.record_id)).toEqual([b]);
+    expect(answer.changes.map((x) => x.record_id)).not.toContain(a);
+  });
+
+  // Mutation: ignore the clock (start the window from the oldest entry): the window of 2,000 then ends inside
+  // the 3,000 entries seen before `since`, and the answer is full of them.
+  it("without scanning the record, since a recent time gives none of a large sector's older changes", async () => {
+    const { markChangeClock } = await import("../changes/clock.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const { started } = await recordSpan();
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
+       select $1, $2, 'contacts', 'contact', 'changed', $3::timestamptz + interval '1 millisecond' from generate_series(1, 3000)`,
+      [u, c, started],
+    );
+    await markChangeClock();
+    const since = (await dbNow()).toISOString();
+    const answer = await settled(() => getChanges(ctxFor(u, ["contacts"]), { since }));
+    expect(answer).toMatchObject({ status: "ok", count: 0, has_more: false });
+  });
+
+  // Mutation: `h.seen_at >= $2` becomes `>` in positionAtTime: a time equal to the newest pruned one reads ok.
+  it("a time equal to the newest pruned one is too old; a moment later is covered", async () => {
+    const u = await newUser();
+    await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const { started, now } = await recordSpan();
+    // Whole milliseconds, like the since an agent sends; after the record began, so only the horizon decides.
+    const prunedAt = new Date(started.getTime() + Math.ceil((now.getTime() - started.getTime()) / 2) + 1);
+    await pool.query(`insert into change_log_horizon (user_id, sector, txid, seq, seen_at) values ($1, 'contacts', '1', 1, $2)`, [u, prunedAt]);
+    expect((await getChanges(ctx, { since: prunedAt.toISOString() })).too_old).toEqual(["contacts"]);
+    const later = new Date(prunedAt.getTime() + 1).toISOString();
+    expect((await getChanges(ctx, { since: later })).status).toBe("ok");
+  });
+
+  // Mutation: the prune keeps clock rows past the age bound, or of another generation.
+  it("the prune removes clock rows past the age bound and of another generation", async () => {
+    const { pruneChangeLog } = await import("../changes/prune.js");
+    const { currentGeneration } = await import("../changes/position.js");
+    const gen = (await currentGeneration(pool))!;
+    const other = randomUUID();
+    await pool.query(
+      `insert into change_log_clock (generation, at, txid) values ($1, now() - interval '40 days', '3'), ($2, now(), '3'), ($1, now(), '3')`,
+      [gen, other],
+    );
+    let r = await pruneChangeLog();
+    for (let i = 0; i < 50 && !r.ran; i++) { await sleep(100); r = await pruneChangeLog(); } // one prune at a time
+    expect(r.ran).toBe(true);
+    const left = (await pool.query(
+      `select count(*) filter (where generation = $1 and at < now() - interval '30 days')::int as old,
+              count(*) filter (where generation = $2)::int as other,
+              count(*) filter (where generation = $1 and at > now() - interval '1 minute')::int as fresh
+         from change_log_clock`, [gen, other],
+    )).rows[0];
+    expect(left).toMatchObject({ old: 0, other: 0 });
+    expect(left.fresh).toBeGreaterThanOrEqual(1);
+  });
+
+  // Mutation: the clock row stores a later id than the snapshot's xmax (for instance its own transaction id + 1).
+  it("a clock row is a lower bound: a transaction that starts after it takes an id at or above it", async () => {
+    const { markChangeClock } = await import("../changes/clock.js");
+    await markChangeClock();
+    const row = (await pool.query(`select txid::text as txid, at from change_log_clock order by at desc limit 1`)).rows[0];
+    const h = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await h.connect();
+    try {
+      await h.query("begin");
+      const own = (await h.query(`select pg_current_xact_id()::text as id, now() as started`)).rows[0];
+      expect(BigInt(own.id) >= BigInt(row.txid)).toBe(true);
+      expect((own.started as Date).getTime()).toBeGreaterThanOrEqual((row.at as Date).getTime() - 1);
+    } finally {
+      await h.query("rollback").catch(() => {});
+      await h.end();
+    }
+  });
+});
+
+describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk", () => {
+  // Mutation: the kinds filter dropped from the held-back check (`exists (select 1 from held h)`): a filtered
+  // read then says held back for a change it will never give.
+  it("held back counts only the changes the read would give", async () => {
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const [x, y] = [await addContact(u, c, "Hal"), await addContact(u, c, "Ivy")];
+    const ctx = ctxFor(u, ["contacts"]);
+    const plain = await startNow(ctx, u);
+    const removals = await startNow(ctx, u, { kinds: ["removed"] });
+    const held = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await held.connect();
+    try {
+      await held.query("begin");
+      await renameContact(x, "Hal (held)", held);
+      await renameContact(y, "Ivy (committed)"); // a `changed` entry above the gate
+      expect((await getChanges(ctx, { cursor: plain })).held_back).toBe(true);
+      expect((await getChanges(ctx, { cursor: removals, kinds: ["removed"] })).held_back).toBe(false);
+    } finally {
+      await held.query("rollback").catch(() => {});
+      await held.end();
+    }
+  });
+
+  // Mutations: no held_since; held_since from the oldest waiting entry even when the holder is visible; no
+  // message past CHANGE_BOUNDS.heldWarnAfterMs.
+  it("a hold says since when, and past the threshold tells the agent that a session must be ended", async () => {
+    const { CHANGE_BOUNDS } = await import("../changes/bounds.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const x = await addContact(u, c, "Lee");
+    const ctx = ctxFor(u, ["contacts"]);
+    const cursor = await startNow(ctx, u);
+    const holder = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await holder.connect();
+    try {
+      await holder.query("begin");
+      const mine = (await holder.query(`select pg_current_xact_id()::text as id, now() as started`)).rows[0];
+      await sleep(30);
+      await renameContact(x, "Lee (waiting)");
+      const a = await getChanges(ctx, { cursor });
+      expect(a.held_back).toBe(true);
+      const since = new Date(a.held_since!);
+      // The holder's start (or an older holder's, if another session on the server holds an older id).
+      expect(since.getTime()).toBeLessThanOrEqual((mine.started as Date).getTime());
+      const gate = (await pool.query(`select pg_snapshot_xmin(pg_current_snapshot())::text as g`)).rows[0].g as string;
+      if (gate === mine.id) expect(a.message).toBeUndefined(); // a fresh hold is not yet worth a message
+      const now = vi.spyOn(Date, "now").mockReturnValue(since.getTime() + CHANGE_BOUNDS.heldWarnAfterMs + 60_000);
+      let late: ChangesResult;
+      try {
+        late = await getChanges(ctx, { cursor });
+      } finally {
+        now.mockRestore();
+      }
+      expect(late.held_back).toBe(true);
+      expect(late.message).toMatch(/held back since .*idle in a transaction.*pg_stat_activity.*keep your cursor/s);
+    } finally {
+      await holder.query("rollback").catch(() => {});
+      await holder.end();
+    }
+  });
+
+  // Mutation: the filter check in resolveRequest removed: the wider question then reads from where the narrow
+  // one stopped, and skips the change the narrow one never looked at.
+  it("a cursor follows the sectors and kinds it was made with; another question under it is refused", async () => {
+    const { QueryValidationError } = await import("./query.js");
+    const u = await newUser();
+    const contacts = await conn(u, "contacts");
+    const calendar = await conn(u, "calendar");
+    const ctx = ctxFor(u, ["contacts", "calendar"]);
+    const narrow = await startNow(ctx, u, { sectors: ["contacts"] });
+    await addEvent(u, calendar, "Not looked at by the narrow question");
+    await addContact(u, contacts, "Nia");
+    const read = await settled(() => getChanges(ctx, { cursor: narrow, sectors: ["contacts"] }));
+    expect(read.changes.map((x) => x.sector)).toEqual(["contacts"]);
+    for (const other of [{ sectors: ["calendar", "contacts"] }, {}, { sectors: ["contacts"], kinds: ["removed"] }]) {
+      const e = await getChanges(ctx, { cursor: read.cursor, ...other }).catch((err: unknown) => err);
+      expect(e).toBeInstanceOf(QueryValidationError);
+      expect((e as Error).message).toMatch(/this cursor follows sectors: contacts; kinds: every kind.*would skip changes/);
+    }
+    // Every kind named is the question with no kinds: the same cursor.
+    const all = await getChanges(ctx, { cursor: read.cursor, sectors: ["contacts"], kinds: ["replaced", "appeared", "changed", "removed", "returned"] });
+    expect(all.status).toBe("ok");
+  });
+
+  // A walk past the horizon is not told again whatever `told` says: its position is above the horizon. The
+  // test below covers the case where `told` decides.
+  it("too old is said once per cursor walk, and again only when the record is pruned again", async () => {
+    const { pruneChangeLog } = await import("../changes/prune.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const cursor = (await getChanges(ctx, {})).cursor;
+    for (let i = 0; i < 3; i++) await plant(u, c, "contacts", new Date(Date.now() - 40 * 86_400_000));
+    const young: string[] = [];
+    for (let i = 0; i < 4; i++) young.push(await plant(u, c, "contacts", new Date()));
+    let r = await pruneChangeLog();
+    for (let i = 0; i < 50 && !r.ran; i++) { await sleep(100); r = await pruneChangeLog(); }
+
+    const first = await settled(() => getChanges(ctx, { cursor, limit: 1 }));
+    expect(first).toMatchObject({ status: "too_old", too_old: ["contacts"] });
+    const second = await settled(() => getChanges(ctx, { cursor: first.cursor, limit: 1 }));
+    expect(second.status).toBe("ok"); // the walk continues below the horizon: not said again
+    expect(second.message).toBeUndefined();
+    const rest = await drain(ctx, second.cursor);
+    expect([...first.changes, ...second.changes].map((x) => x.change_id).concat(rest.ids)).toEqual(young);
+
+    // A later prune moves the horizon past the second cursor: that is new loss, and it is said again.
+    const last = (await pool.query(`select txid::text as t, seq::text as s from change_log where change_id = $1`, [young[3]])).rows[0];
+    await pool.query(
+      `update change_log_horizon set txid = $2::xid8, seq = $3::bigint, moved_by = pg_current_xact_id() where user_id = $1 and sector = 'contacts'`,
+      [u, last.t, last.s],
+    );
+    expect((await getChanges(ctx, { cursor: second.cursor, limit: 1 })).too_old).toEqual(["contacts"]);
+  });
+
+  // Mutations: `told` ignored (`h.moved_by > $5` dropped); `told` not carried into the next cursor. One
+  // cursor over two sectors: its pages of calendar entries end below the contacts horizon, so without `told`
+  // every page says too old again for the same prune. (A prune deletes only below the gate, so a cursor that
+  // reads a sector is above that sector's horizon after one call; it is the OTHER sectors' pages that stay
+  // below it.)
+  it("a cursor over several sectors is told of one prune once, while its pages are still below the horizon", async () => {
+    const { pruneChangeLog } = await import("../changes/prune.js");
+    const u = await newUser();
+    const calendar = await conn(u, "calendar");
+    const contacts = await conn(u, "contacts");
+    const ctx = ctxFor(u, ["calendar", "contacts"]);
+    const cursor = (await getChanges(ctx, {})).cursor;
+    const cal: string[] = [];
+    for (let i = 0; i < 3; i++) cal.push(await plant(u, calendar, "calendar", new Date()));
+    for (let i = 0; i < 2; i++) await plant(u, contacts, "contacts", new Date(Date.now() - 40 * 86_400_000));
+    const kept = await plant(u, contacts, "contacts", new Date());
+    let r = await pruneChangeLog();
+    for (let i = 0; i < 50 && !r.ran; i++) { await sleep(100); r = await pruneChangeLog(); } // one prune at a time
+    expect(r.ran).toBe(true);
+
+    const pages: ChangesResult[] = [];
+    let next = cursor;
+    for (let i = 0; i < 4; i++) {
+      const a = await settled(() => getChanges(ctx, { cursor: next, limit: 1 }));
+      pages.push(a);
+      next = a.cursor;
+    }
+    expect(pages.map((a) => a.status)).toEqual(["too_old", "ok", "ok", "ok"]);
+    expect(pages[0].too_old).toEqual(["contacts"]);
+    expect(pages.flatMap((a) => a.changes.map((x) => x.change_id))).toEqual([...cal, kept]);
+  });
+
+  // Mutation: the prune's upsert leaves moved_by alone when it moves a horizon again: the second prune then
+  // looks already told, and the walk loses changes without a word.
+  it("a later prune of the same sector is reported to a cursor that was told of the first", async () => {
+    const { pruneChangeLog } = await import("../changes/prune.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const prune = async () => {
+      let r = await pruneChangeLog();
+      for (let i = 0; i < 50 && !r.ran; i++) { await sleep(100); r = await pruneChangeLog(); } // one prune at a time
+      expect(r.ran).toBe(true);
+    };
+    const cursor = (await getChanges(ctx, {})).cursor;
+    await plant(u, c, "contacts", new Date(Date.now() - 40 * 86_400_000));
+    await prune();
+    const first = await settled(() => getChanges(ctx, { cursor }));
+    expect(first.too_old).toEqual(["contacts"]);
+    await plant(u, c, "contacts", new Date(Date.now() - 40 * 86_400_000));
+    await prune();
+    const second = await settled(() => getChanges(ctx, { cursor: first.cursor }));
+    expect(second.too_old).toEqual(["contacts"]);
+    expect((await settled(() => getChanges(ctx, { cursor: second.cursor }))).status).toBe("ok");
+  });
+
+  // Mutation: the since answer's cursor carries told = 0 instead of the newest move: the walk after it then
+  // reports a horizon that since already weighed (it only removed changes seen before since), on every page.
+  it("after a start from a time, a horizon that only removed older changes is not reported on the walk", async () => {
+    const u = await newUser();
+    const contacts = await conn(u, "contacts");
+    const calendar = await conn(u, "calendar");
+    const ctx = ctxFor(u, ["calendar", "contacts"]);
+    const { started, now } = await recordSpan();
+    const t = (f: number) => new Date(started.getTime() + Math.floor((now.getTime() - started.getTime()) * f));
+    const x = await plant(u, calendar, "calendar", t(0.6));
+    const xp = (await pool.query(`select txid::text as t, seq::text as s from change_log where change_id = $1`, [x])).rows[0];
+    // Contacts was pruned up to just after x, and what went was seen before `since`.
+    await pool.query(
+      `insert into change_log_horizon (user_id, sector, txid, seq, seen_at, moved_by)
+       values ($1, 'contacts', $2::xid8, $3::bigint + 1, $4, pg_current_xact_id())`,
+      [u, xp.t, xp.s, t(0.3)],
+    );
+    const y = await plant(u, contacts, "contacts", t(0.7));
+    const first = await settled(() => getChanges(ctx, { since: t(0.5).toISOString(), limit: 1 }));
+    expect(first).toMatchObject({ status: "ok", count: 1 });
+    expect(first.changes[0].change_id).toBe(x);
+    const second = await settled(() => getChanges(ctx, { cursor: first.cursor, limit: 1 }));
+    expect(second.status).toBe("ok");
+    expect(second.changes.map((e) => e.change_id)).toEqual([y]);
+  });
+
+  // Mutation: has_more = a page of exactly `limit` rows (no extra row read): the last page then says more, and
+  // costs one empty call.
+  it("an exactly full last page says has_more false", async () => {
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const cursor = await startNow(ctx, u);
+    for (const n of ["Oli", "Pat", "Quin"]) await addContact(u, c, n);
+    const a = await settled(() => getChanges(ctx, { cursor, limit: 3 }));
+    expect(a).toMatchObject({ count: 3, has_more: false });
+    const b = await settled(() => getChanges(ctx, { cursor, limit: 2 }));
+    expect(b).toMatchObject({ count: 2, has_more: true });
+    const c2 = await settled(() => getChanges(ctx, { cursor: b.cursor, limit: 2 }));
+    expect(c2).toMatchObject({ count: 1, has_more: false });
   });
 });

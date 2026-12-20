@@ -96,6 +96,14 @@ async function pruneLocked(client: PoolClient, now: Date): Promise<PruneResult> 
     staged += r.rowCount ?? 0;
     if ((r.rowCount ?? 0) < CHANGE_BOUNDS.pruneBatchRows) break;
   }
+
+  // The clock (src/changes/clock.ts): one row a minute, so this is small. A row older than the age bound
+  // serves no start the record still covers; a row of another generation (a restore) must never be used.
+  await client.query(
+    `delete from change_log_clock
+      where at < $1 or generation is distinct from (select generation from change_log_meta where id = 1)`,
+    [cutoff],
+  );
   return { ran: true, deleted, staged };
 }
 
@@ -137,11 +145,15 @@ async function deleteBefore(
           // seen_at: the newest time anything pruned here was seen (seen_at is the writer's transaction
           // start, so it is not ordered like positions — hence max over the batch, and greatest() over
           // batches). A read that starts from a time at or before it is told that sector is too old.
-          `insert into change_log_horizon (user_id, sector, txid, seq, pruned_at, seen_at)
-           values ($1, $2, $3::xid8, $4::bigint, now(), $5)
+          // moved_by: this batch's transaction id. Batches commit one after another (one prune at a time,
+          // each batch commits before the next begins), so a later move always has a higher id: a cursor
+          // that carries the newest move it was told about is told again only about a later one.
+          `insert into change_log_horizon (user_id, sector, txid, seq, pruned_at, seen_at, moved_by)
+           values ($1, $2, $3::xid8, $4::bigint, now(), $5, pg_current_xact_id())
            on conflict (user_id, sector) do update
              set txid = excluded.txid, seq = excluded.seq, pruned_at = excluded.pruned_at,
-                 seen_at = greatest(change_log_horizon.seen_at, excluded.seen_at)
+                 seen_at = greatest(change_log_horizon.seen_at, excluded.seen_at),
+                 moved_by = excluded.moved_by
              where (change_log_horizon.txid, change_log_horizon.seq) < (excluded.txid, excluded.seq)`,
           [userId, sector, r.rows[0].txid, r.rows[0].seq, r.rows[0].seen_at],
         );

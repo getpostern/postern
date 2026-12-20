@@ -555,7 +555,8 @@ describe("get_changes at the MCP edge", () => {
   const ANSWER = { status: "ok", truncated: false, count: 0, changes: [], cursor: "c1.x", has_more: false, held_back: false };
 
   // Mutation: delete any one of the description's sentences (the held-back one, the too-old one, the mail
-  // one, the kinds) — the matching expectation goes red. The numbers must come from CHANGE_BOUNDS.
+  // one, the kinds, the cursor's question, labels and stars, a start under a hold) — the matching
+  // expectation goes red. The numbers must come from CHANGE_BOUNDS.
   it("the description teaches the kinds, the cursor, now, too old, reset, held back and mail removals", async () => {
     const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
     const { tools } = await client.listTools();
@@ -564,7 +565,12 @@ describe("get_changes at the MCP edge", () => {
     expect(d).toMatch(/keeps no state for you/);
     expect(d).toMatch(/no cursor to start from now/);
     expect(d).toMatch(/held_back: true` = .*wait some seconds, do not call again at once/);
-    expect(d).toMatch(/has_more: true` = a full page, call again now/);
+    expect(d).toMatch(/has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches/);
+    // A cursor belongs to its question; labels and stars are not recorded; a start under a hold can repeat.
+    expect(d).toMatch(/A cursor follows the `sectors` and `kinds` it was made with: keep them the same for that cursor/);
+    expect(d).toMatch(/Changes to Gmail labels and stars are not recorded/);
+    expect(d).toMatch(/While changes are held back, a start from now begins before the open write, so it can repeat changes/);
+    expect(d).toMatch(/`held_since` says since when, and a `message` says when that is too long to be a sync/);
     expect(d).toMatch(/status: too_old` = .*read their current state with query, then keep following the cursor/);
     expect(d).toMatch(/status: reset`/);
     expect(d).toContain(`keeps ${CHANGE_BOUNDS.maxAgeDays} days and at most ${CHANGE_BOUNDS.maxEntriesPerSector} changes per sector`);
