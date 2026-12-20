@@ -2,7 +2,15 @@
 -- Neutral gateway: a faithful read cache + lossless action passthrough (commands go OUT to the
 -- source, then a targeted re-sync reflects the result). NO cross-domain correlation; per-domain
 -- stores only. The store is never written with DERIVED data (agent-authored facts = chapter 2/3).
--- (No source_events / entity resolution / derived_facts — chapter 2/3, not the beta.)
+-- (No entity resolution / derived_facts — chapter 2/3, not the beta.)
+--
+-- The record of changes (ADR 0042): every REGISTRY table carries one capture trigger,
+-- `postern_capture`, and its function `postern_capture_<table>`. They are NOT in this file and no
+-- migration holds them: src/changes/capture.ts GENERATES them from the REGISTRY at every start, inside
+-- the migrator's advisory lock, and replaces any that differ (a start where they match runs no DDL).
+-- Never edit them by hand — the next start overwrites the edit. A new sector gets its trigger from its
+-- REGISTRY entry alone. The record is bounded, written in the writer's own transaction, and is a log of
+-- what the SOURCE changed, not derived data: see the record-of-changes tables at the end of this file.
 --
 -- The gateway IS the cache: connectors sync each source into the local store on a
 -- cadence; agents read the store, never the provider API on the hot path. The only
@@ -601,6 +609,76 @@ create index if not exists oauth_bridge_tokens_grant on oauth_bridge_tokens (age
 create index if not exists oauth_bridge_tokens_refresh on oauth_bridge_tokens (refresh_hash) where refresh_hash is not null;
 create index if not exists oauth_bridge_tokens_rotated_from on oauth_bridge_tokens (rotated_from) where rotated_from is not null;
 create index if not exists oauth_bridge_tokens_client on oauth_bridge_tokens (client_id);
+
+-- ════════════════════════════════════════════════════════════════════════════
+-- RECORD OF CHANGES (migration 0018, ADR 0042). The triggers that fill it are generated, see the header.
+-- ════════════════════════════════════════════════════════════════════════════
+
+-- One row per recorded change. The position is (txid, seq): txid is the id of the transaction that wrote
+-- the entry, and a read returns only entries below the snapshot's xmin (src/changes/position.ts) — a
+-- plain sequence would let a transaction that inserted first and committed last be skipped for ever.
+-- No foreign key on user_id: deleting a user cascades its connectors, which cascades this table.
+create table if not exists change_log (
+  seq              bigint generated always as identity,
+  txid             xid8 not null default pg_current_xact_id(),
+  change_id        uuid not null default gen_random_uuid(),  -- never reused, also across a restore
+  user_id          uuid not null,
+  connection_id    uuid not null references connectors(id) on delete cascade,
+  sector           text not null,
+  object           text,            -- null is reserved for a later entry about a connection, not a row
+  row_id           uuid,
+  source_object_id text,
+  kind             text not null check (kind in ('appeared', 'changed', 'removed', 'returned', 'replaced')),
+  fields           jsonb,           -- {field: [before, after]}; a jsonb column diffs by top-level key
+  seen_at          timestamptz not null default now()
+);
+create index if not exists change_log_position_idx on change_log (user_id, sector, txid, seq);
+
+-- Finance writes are STAGED here: the agent hears about the served (deduplicated) view, which only the
+-- finance dedup decides, after the rows are written. Nothing reads this table in this migration's
+-- release; the publish step comes with the next change. No foreign key on connection_id on purpose: a
+-- connector cascade that deletes a merged row fires a staging insert naming that same connector, and a
+-- foreign key would fail that delete. Orphans are swept by the prune.
+create table if not exists change_log_stage (
+  seq              bigint generated always as identity,
+  txid             xid8 not null default pg_current_xact_id(),
+  user_id          uuid not null,
+  connection_id    uuid not null,
+  object           text not null,
+  row_id           uuid not null,
+  source_object_id text not null,
+  op               text not null check (op in ('insert', 'update', 'delete')),
+  served_before    boolean,          -- null for an insert
+  served_after     boolean not null,
+  fields           jsonb,
+  seen_at          timestamptz not null default now()
+);
+create index if not exists change_log_stage_position_idx on change_log_stage (user_id, txid, seq);
+
+-- The newest pruned position per (user, sector): a reader behind it is told "too old".
+create table if not exists change_log_horizon (
+  user_id   uuid not null,
+  sector    text not null,
+  txid      xid8 not null,
+  seq       bigint not null,
+  pruned_at timestamptz not null default now(),
+  primary key (user_id, sector)
+);
+
+-- A connection erased at erased_at records nothing until it completes a sync that started after it: that
+-- reload is history, not news.
+create table if not exists change_log_quiet (
+  connection_id uuid primary key references connectors(id) on delete cascade,
+  erased_at     timestamptz not null
+);
+
+-- The record's generation (row 1) and the restore witness (row 2 holds row 1's system xmin, which a
+-- restore cannot keep). Written only by the start-up check in src/changes/capture.ts.
+create table if not exists change_log_meta (
+  id         smallint primary key check (id in (1, 2)),
+  generation uuid,
+  witness    text
+);
 
 -- ── Self-host seed: one local user so single-tenant works out of the box ─────
 insert into users (id, label)

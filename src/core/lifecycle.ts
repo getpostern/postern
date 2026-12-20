@@ -18,6 +18,8 @@ import { QueryValidationError } from "./query.js";
 import { tablesForSector, allDomainTables, type DomainTableRef } from "./schema.js";
 import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
 import { reconcileFinance } from "./finance-dedup.js";
+import { forgetChanges } from "../changes/forget.js";
+import { withQuietTransaction } from "../changes/quiet.js";
 import {
   getConnector,
   syncConnection,
@@ -726,15 +728,20 @@ export async function disconnectConnection(
   // Delete every domain row for THIS connection (live + tombstoned), counted per backing table. Only
   // frozen REGISTRY table names ever reach SQL; all values are parameterized. The connectors → domain
   // FK is ON DELETE CASCADE, but we delete explicitly first for an accurate count.
+  //
+  // The record of changes (ADR 0042): each delete runs in its own short transaction with the record
+  // silenced, so neither the delete nor the `shadowed_by_id … on delete set null` it fires on merged
+  // finance rows records anything; the entries about this connection go right after (and the connector
+  // delete below cascades whatever a racing sync wrote since).
   const deleted: Record<string, number> = {};
   for (const t of allDomainTables()) {
-    const res = await pool.query(`delete from "${t.table}" where connection_id = $1 and user_id = $2`, [
-      connectionId,
-      ctx.userId,
-    ]);
+    const res = await withQuietTransaction(pool, (c) =>
+      c.query(`delete from "${t.table}" where connection_id = $1 and user_id = $2`, [connectionId, ctx.userId]),
+    );
     const n = res.rowCount ?? 0;
     if (n > 0) deleted[t.table] = n;
   }
+  await forgetChanges(pool, ctx.userId, { kind: "connection", connectionId, sector });
 
   // Delete the connector row itself (user-scoped).
   await pool.query(`delete from connectors where id = $1 and user_id = $2`, [connectionId, ctx.userId]);
@@ -788,7 +795,7 @@ export async function disconnectConnection(
   // also auto-un-shadows via the shadowed_by_id FK if the dropped synthetic lived on this connection).
   if (sector === "finance") {
     try {
-      await reconcileFinance(ctx.userId);
+      await reconcileFinance(ctx.userId, { quiet: true });
     } catch {
       // best-effort — never fail the disconnect over a reconcile hiccup.
     }
