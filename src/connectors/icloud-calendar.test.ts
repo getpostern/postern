@@ -17,7 +17,7 @@ import {
   ics,
   type CalRound,
 } from "./icloud-calendar.fixtures.js";
-import type { DavObject } from "./dav-core.js";
+import { davHrefKey, type DavObject } from "./dav-core.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -988,6 +988,8 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
   const quiet = (n: number, ctag = "a", nextToken = "t1"): Array<Record<string, CalRound>> =>
     Array.from({ length: n }, () => ({ [URL]: { nextToken, ctag } }));
   const colOf = (cursor: string | undefined) => JSON.parse(cursor as string).collections[URL];
+  /** The cursor names an event by its href's key (davHrefKey), whatever form the server wrote. */
+  const key = (o: DavObject | string) => davHrefKey(typeof o === "string" ? o : o.href, URL);
 
   /** The runner's contract in miniature: rows land and the cursor is saved only when a run yields records. */
   class Runner {
@@ -1088,7 +1090,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     const cur1 = colOf(lastCursor(r1));
     expect(cur1.syncToken).toBe("tok-old");
     // Due dates now exist: the open-ended series are due again in a week or two; the rest never.
-    expect(Object.keys(cur1.rereadAt).sort()).toEqual([BDAY.href, REVIEW.href].sort());
+    expect(Object.keys(cur1.rereadAt).sort()).toEqual([key(BDAY), key(REVIEW)].sort());
     for (const at of Object.values(cur1.rereadAt) as number[]) {
       expect(at).toBeGreaterThan(TODAY + 7 * DAY);
       expect(at).toBeLessThan(TODAY + 380 * DAY);
@@ -1115,7 +1117,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     const r1 = await run.poll();
     expect(ups(r1).length).toBe(5_000);
     const reach1 = Math.max(...run.live("EVERY2H").map((r) => Date.parse(r.starts_at as string)));
-    expect(colOf(run.cursor).rereadAt[EVERY2H.href]).toBe(TODAY + 7 * DAY);
+    expect(colOf(run.cursor).rereadAt[key(EVERY2H)]).toBe(TODAY + 7 * DAY);
     transport.takeCalls();
 
     c.set(TODAY + 3600e3); // an hour later: nothing is due
@@ -1129,7 +1131,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     expect(ups(r3).length).toBe(7 * 12);
     const reach3 = Math.max(...run.live("EVERY2H").map((r) => Date.parse(r.starts_at as string)));
     expect(reach3 - reach1).toBe(7 * DAY);
-    expect(colOf(run.cursor).rereadAt[EVERY2H.href]).toBe(TODAY + 14 * DAY);
+    expect(colOf(run.cursor).rereadAt[key(EVERY2H)]).toBe(TODAY + 14 * DAY);
 
     c.set(TODAY + 7 * DAY + 3600e3);
     expect(await run.poll()).toEqual([]);
@@ -1240,7 +1242,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     const c = clock(TODAY);
     const run = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
     await run.poll(); // a one-off lands, so this cursor (which tracks BROKEN with no rows) is saved
-    expect(colOf(run.cursor).hrefSoids[BROKEN.href]).toEqual([]);
+    expect(colOf(run.cursor).hrefSoids[key(BROKEN)]).toEqual([]);
     c.set(TODAY + 3600e3);
     expect(await run.poll()).toEqual([]); // the removal writes nothing: the cursor is not saved
     transport.takeCalls();
@@ -1349,7 +1351,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     const conn = new IcloudCalendarConnector(factory, { now: c.now });
     const r0 = await drain(conn.sync(ctx()));
     const first = new Set(ups(r0).map((r) => r.externalId));
-    const due = colOf(lastCursor(r0)).rereadAt[REVIEW.href] as number;
+    const due = colOf(lastCursor(r0)).rereadAt[key(REVIEW)] as number;
     transport.takeCalls();
 
     c.set(due);
@@ -1385,7 +1387,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     const c = clock(TODAY);
     const runner = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
     await runner.poll();
-    expect(Object.keys(colOf(runner.cursor).rereadAt)).toEqual([REVIEW.href]);
+    expect(Object.keys(colOf(runner.cursor).rereadAt)).toEqual([key(REVIEW)]);
     transport.takeCalls();
     const asked = new Set<string>();
     for (let w = 1; w <= WEEKS; w++) {
@@ -1418,7 +1420,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       expect(dels(recs)).toEqual([]);
       // A row that already exists is never rewritten.
       for (const r of ups(recs)) expect(firstRaw.has(r.externalId)).toBe(false);
-      maxTracked = Math.max(maxTracked, colOf(runner.cursor).hrefSoids[REVIEW.href].length);
+      maxTracked = Math.max(maxTracked, colOf(runner.cursor).hrefSoids[key(REVIEW)].length);
     }
     expect(maxTracked).toBeLessThanOrEqual(73); // the window holds 71–72 Wednesdays; history is not kept
     // The first rows are three years behind now: still live, exactly as written.
@@ -1427,7 +1429,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       expect(JSON.stringify(runner.rows.get(id)?.raw)).toBe(firstRaw.get(id));
     }
     // The series is deleted on the server: its tracked rows are marked deleted, history stays.
-    const tracked = colOf(runner.cursor).hrefSoids[REVIEW.href] as string[];
+    const tracked = colOf(runner.cursor).hrefSoids[key(REVIEW)] as string[];
     c.set(TODAY + (WEEKS + 1) * 7 * DAY);
     const gone = await runner.poll();
     expect(new Set(dels(gone))).toEqual(new Set(tracked));
@@ -1481,7 +1483,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
         await runner.poll();
         const rows = runner.live("FLAKY-1").length;
         expect(rows).toBeGreaterThan(70);
-        const tracked = colOf(runner.cursor).hrefSoids[obj("flaky", good).href];
+        const tracked = colOf(runner.cursor).hrefSoids[key(obj("flaky", good))];
 
         c.set(TODAY + 60 * 1000);
         const r1 = await runner.poll();
@@ -1552,13 +1554,13 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       const c = clock(TODAY);
       const runner = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
       await runner.poll();
-      const tracked = colOf(runner.cursor).hrefSoids[flaky.href] as string[];
+      const tracked = colOf(runner.cursor).hrefSoids[key(flaky)] as string[];
       expect(tracked.length).toBeGreaterThan(70);
       c.set(TODAY + 60 * 1000);
       const r1 = await runner.poll();
       expect(dels(r1)).toEqual([]);
       expect(ups(r1).map((r) => r.externalId)).toEqual(["ONE-1"]);
-      expect(colOf(runner.cursor).hrefSoids[flaky.href]).toEqual(tracked);
+      expect(colOf(runner.cursor).hrefSoids[key(flaky)]).toEqual(tracked);
       // A restart: a new connector instance, so only the saved cursor speaks.
       const restarted = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
       restarted.cursor = runner.cursor;
@@ -1608,7 +1610,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       const c = clock(TODAY);
       const runner = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
       await runner.poll();
-      const due = colOf(runner.cursor).rereadAt[REVIEW.href] as number;
+      const due = colOf(runner.cursor).rereadAt[key(REVIEW)] as number;
       transport.takeCalls();
       return { transport, c, runner, due };
     };
@@ -1631,8 +1633,8 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       // The gate's tag is the one stored (read before the report), so no tag is read after it.
       expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "syncCollection", "multiget"]);
       expect(ups(r1).map((r) => r.externalId)).toEqual(["ONE-1"]); // the run wrote, so its cursor was saved …
-      expect(colOf(runner.cursor).rereadAt[REVIEW.href]).toBe(due); // … says the event is still due …
-      expect(colOf(runner.cursor).retryAt[REVIEW.href]).toBe(due + DAY); // … and is asked for in a day
+      expect(colOf(runner.cursor).rereadAt[key(REVIEW)]).toBe(due); // … says the event is still due …
+      expect(colOf(runner.cursor).retryAt[key(REVIEW)]).toBe(due + DAY); // … and is asked for in a day
       expect(runner.live("REVIEW-1").length).toBe(before);
 
       c.set(due + 15 * 60 * 1000); // the next poll does not ask again
@@ -1682,7 +1684,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
         const r1 = await runner.poll();
         expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
         expect(ups(r1).length).toBeGreaterThanOrEqual(1);
-        expect(colOf(runner.cursor).rereadAt[REVIEW.href]).toBeGreaterThan(due + 7 * DAY);
+        expect(colOf(runner.cursor).rereadAt[key(REVIEW)]).toBeGreaterThan(due + 7 * DAY);
       });
     }
 
@@ -1779,7 +1781,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       const c = clock(TODAY);
       const runner = new Runner(new IcloudCalendarConnector(factory, { now: c.now }));
       await runner.poll();
-      const due = colOf(runner.cursor).rereadAt[REVIEW.href] as number;
+      const due = colOf(runner.cursor).rereadAt[key(REVIEW)] as number;
       transport.takeCalls();
 
       c.set(due);
@@ -1898,7 +1900,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     );
     const r0 = await drain(new IcloudCalendarConnector(f1, { now: () => TODAY }).sync(ctx()));
     const cur = JSON.parse(lastCursor(r0) as string);
-    cur.collections[URL].rereadAt[REVIEW.href] = "soon";
+    cur.collections[URL].rereadAt[key(REVIEW)] = "soon";
     const { factory, transport } = makeFakeCalFactory([CAL_COLLECTION], quiet(1));
     await drain(
       new IcloudCalendarConnector(factory, { now: () => TODAY + DAY }).sync(ctx(JSON.stringify(cur))),
@@ -1913,7 +1915,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     );
     const r0 = await drain(new IcloudCalendarConnector(f1, { now: () => TODAY }).sync(ctx()));
     const cur = JSON.parse(lastCursor(r0) as string);
-    cur.collections[URL].rereadAt[REVIEW.href] = TODAY;
+    cur.collections[URL].rereadAt[key(REVIEW)] = TODAY;
     cur.collections[URL].retryAt = { [REVIEW.href]: TODAY + 1_000 * DAY };
     const { factory, transport } = makeFakeCalFactory([CAL_COLLECTION], quiet(1));
     await drain(

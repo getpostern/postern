@@ -28,12 +28,20 @@ import {
 } from "../sync/index.js";
 import { removePlaidItem } from "../connectors/plaid.js";
 import { deleteSecret } from "../secrets/store.js";
+import { lockGoogleAccounts, otherGooglePath, readByBothPaths, sectorsReadBy } from "./google-accounts.js";
 import { audit, type AuditTool } from "../audit/index.js";
 import type { AuthContext } from "../auth/index.js";
 
 /** A lifecycle op was rejected because the connector is in the wrong state (REST: 409). */
 export class ConflictError extends Error {
   override name = "ConflictError";
+  /** A stable machine code for a refusal a client answers (e.g. `read_by_both_paths`), when there is one. */
+  constructor(
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
 }
 
 /** uuid syntax guard — a malformed id is a typed NotFoundError, never a bare pg cast error (22P02). */
@@ -448,26 +456,56 @@ export async function pauseConnection(
 /**
  * Resume a connection — ONLY from paused (a revoked connection requires re-onboarding). The re-scan
  * picks it up within ~60s (poll + push); no proactive start. Not-paused → 409; unknown → 404.
+ *
+ * A Google connection whose sector the OTHER Google path also reads (one app password and Google
+ * sign-in, core/google-accounts.ts) resumes only with the person's answer that they are different
+ * Google accounts (`anotherAccount: true`); without it → 409 `read_by_both_paths`, nothing changed.
  */
 export async function resumeConnection(
   ctx: AuthContext,
   connectionId: string,
+  opts: { anotherAccount?: boolean } = {},
 ): Promise<{ connectionId: string; status: "active" }> {
   if (!UUID_RE.test(connectionId)) throw new NotFoundError(`no connection with id '${connectionId}'`);
-  const res = await pool.query(
-    `update connectors set status = 'active'
-       where id = $1 and user_id = $2 and status = 'paused'
-       returning id`,
-    [connectionId, ctx.userId],
-  );
-  if (!res.rows[0]) {
-    const existing = await pool.query(
-      `select status from connectors where id = $1 and user_id = $2`,
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const cur = await client.query(`select provider, sector from connectors where id = $1 and user_id = $2`, [
+      connectionId,
+      ctx.userId,
+    ]);
+    if (!cur.rows[0]) throw new NotFoundError(`no connection with id '${connectionId}'`);
+    const provider = cur.rows[0].provider as string;
+    const sector = cur.rows[0].sector as string;
+    const other = otherGooglePath(provider);
+    if (other != null && opts.anotherAccount !== true) {
+      await lockGoogleAccounts(client, ctx.userId);
+      if ((await sectorsReadBy(client, ctx.userId, other, [sector])).length > 0) {
+        const st = await client.query(`select status from connectors where id = $1`, [connectionId]);
+        if (st.rows[0]?.status === "paused") {
+          throw new ConflictError(readByBothPaths(provider as "gmail" | "google", sector), "read_by_both_paths");
+        }
+      }
+    }
+    const res = await client.query(
+      `update connectors set status = 'active'
+         where id = $1 and user_id = $2 and status = 'paused'
+         returning id`,
       [connectionId, ctx.userId],
     );
-    const row = existing.rows[0];
-    if (!row) throw new NotFoundError(`no connection with id '${connectionId}'`);
-    throw new ConflictError(`cannot resume a ${row.status} connection (resume only from paused)`);
+    if (!res.rows[0]) {
+      const existing = await client.query(`select status from connectors where id = $1 and user_id = $2`, [
+        connectionId,
+        ctx.userId,
+      ]);
+      throw new ConflictError(`cannot resume a ${existing.rows[0]?.status} connection (resume only from paused)`);
+    }
+    await client.query("commit");
+  } catch (e) {
+    await client.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
   }
   auditAdmin(ctx.userId, "resume", { connectionId }, "ok");
   return { connectionId, status: "active" };
@@ -591,7 +629,7 @@ export interface SyncNowResult {
 export async function syncNowConnection(ctx: AuthContext, connectionId: string): Promise<SyncNowResult> {
   if (!UUID_RE.test(connectionId)) throw new NotFoundError(`no connection with id '${connectionId}'`);
   const res = await pool.query(
-    `select provider, status, stream_state, stream_error, stream_changed_at
+    `select provider, sector, status, stream_state, stream_error, stream_changed_at
        from connectors where id = $1 and user_id = $2`,
     [connectionId, ctx.userId],
   );
@@ -599,6 +637,15 @@ export async function syncNowConnection(ctx: AuthContext, connectionId: string):
   if (!row) throw new NotFoundError(`no connection with id '${connectionId}'`);
   const provider = row.provider as string;
   if (row.status === "revoked") throw new ConflictError("cannot sync a revoked connection");
+  // A paused Google connection held because the other Google path reads its sector: a manual pull
+  // would read that sector twice, which only the person's answer on resume allows.
+  const other = otherGooglePath(provider);
+  if (other != null && row.status === "paused") {
+    const sector = row.sector as string;
+    if ((await sectorsReadBy(pool, ctx.userId, other, [sector])).length > 0) {
+      throw new ConflictError(readByBothPaths(provider as "gmail" | "google", sector), "read_by_both_paths");
+    }
+  }
 
   const connector = getConnector(provider);
   const mode = connector?.policy.mode ?? "poll";

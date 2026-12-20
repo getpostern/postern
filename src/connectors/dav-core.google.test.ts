@@ -241,6 +241,35 @@ describe("hosts: the app password goes to listed hosts only", () => {
     expect(server.requests.some((r) => r.host === CARDDAV_HOST && new URL(r.url).pathname === "/")).toBe(true);
   });
 
+  it("contacts: a current-user-principal that names another host is refused before anything is sent there", async () => {
+    // tsdav fetches the principal it is told about BEFORE any of our own URL checks see it, so the
+    // per-request host check in the guarded fetch is the only thing between that href and the password.
+    server.answer((r) => {
+      const path = new URL(r.url).pathname;
+      if (r.host === CARDDAV_HOST && r.method === "PROPFIND" && r.body.includes("current-user-principal") && path !== "/carddav/v1/principals/evil/") {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>${path}</D:href>` +
+            `<D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:current-user-principal><D:href>https://evil.example/carddav/v1/principals/evil/</D:href>` +
+            `</D:current-user-principal></D:prop></D:propstat></D:response></D:multistatus>`,
+          { status: 207, headers: { "content-type": "text/xml; charset=UTF-8" } },
+        );
+      }
+      return undefined;
+    });
+    const err = await failureOf(t.discover("carddav"));
+    expect(err.message).toMatch(/^gmail: contacts stopped — /);
+    expectOnlyListedHosts();
+    expect(server.requests.some((r) => r.host === "evil.example")).toBe(false);
+  });
+
+  it("a redirect is never left to fetch to follow: the guard reads every hop itself", async () => {
+    // The fake honours the redirect mode, as fetch does. If the guard asked fetch to follow, fetch
+    // would send the next hop before the guard could check it.
+    server.answer((r) => (r.url === ACCOUNT_URL ? googleRedirect("https://evil.example/collect", 301) : undefined));
+    await failureOf(t.discover("caldav"));
+    expect(server.requests.map((r) => r.host)).toEqual([CALDAV_HOST]);
+  });
+
   it("an absolute href in a change report goes only into the multiget body, never into a request URL", async () => {
     server.put(CAL_MAIN, "a.ics", googleOnceUtc("a", 3));
     server.answer((r) =>

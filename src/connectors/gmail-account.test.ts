@@ -355,6 +355,44 @@ describe("GmailConnector.checkSignIn (the real mail code over a fake IMAP server
     expect(await new GmailConnector(imap.factory).checkSignIn(GOOGLE_ADDRESS, GOOGLE_APP_PASSWORD)).toBe("refused");
   });
 
+  it("the WHOLE check is bounded: a server that stalls at LOGIN, or at LOGOUT, holds it no longer than the deadline", async () => {
+    const { SIGN_IN_CHECK_TIMEOUT_MS } = await import("./gmail.js");
+    // A hand-made client: the stall is in connect() (where imapflow sends LOGIN) or in logout().
+    function stalling(where: "login" | "logout") {
+      const seen = { closes: 0 };
+      const never = new Promise<void>(() => {});
+      const client = {
+        connect: () => (where === "login" ? never : Promise.resolve()),
+        logout: () => (where === "logout" ? never : Promise.resolve()),
+        close: () => {
+          seen.closes++;
+        },
+      } as unknown as import("./gmail.js").ImapClient;
+      return { seen, factory: () => client };
+    }
+    vi.useFakeTimers();
+    try {
+      for (const [where, want] of [
+        ["login", "failed"],
+        ["logout", "ok"],
+      ] as const) {
+        const s = stalling(where);
+        let settled: string | null = null;
+        const p = new GmailConnector(s.factory).checkSignIn(GOOGLE_ADDRESS, GOOGLE_APP_PASSWORD).then((v) => {
+          settled = v;
+          return v;
+        });
+        await vi.advanceTimersByTimeAsync(SIGN_IN_CHECK_TIMEOUT_MS - 1);
+        expect(settled, where).toBeNull();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await p, where).toBe(want);
+        expect(s.seen.closes, where).toBe(1); // the socket is cut, not left open
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("anything else is a failure, never a refusal (a login that is turned off, a network error)", async () => {
     const off = makeFakeImap({ rounds: [{ folders: [] }], failConnectAuthClassOnly: true });
     expect(await new GmailConnector(off.factory).checkSignIn(GOOGLE_ADDRESS, GOOGLE_APP_PASSWORD)).toBe("failed");

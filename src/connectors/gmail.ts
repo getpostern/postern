@@ -70,8 +70,12 @@ import type {
 // ── IMAP constants ───────────────────────────────────────────────────────────────
 const IMAP_HOST = "imap.gmail.com";
 const IMAP_PORT = 993;
-/** The connect-time sign-in check gives up after this long (connect, then the server's greeting). */
-const SIGN_IN_CHECK_TIMEOUT_MS = 20_000;
+/**
+ * The connect-time sign-in check gives up after this long, counted ONCE over the whole check: the
+ * connection, the greeting, the LOGIN and the LOGOUT. A server that stalls at any step cannot hold the
+ * person's request longer than this.
+ */
+export const SIGN_IN_CHECK_TIMEOUT_MS = 20_000;
 
 // Fixed synced set this wave (operator-decided: INBOX + Sent only, matching the Outlook connector).
 // INBOX is the well-known root path; the Sent path is DISCOVERED via the RFC-6154 SPECIAL-USE flag
@@ -390,6 +394,15 @@ function isImapAuthRefusal(err: unknown): boolean {
 }
 
 /** Best-effort logout; never lets a teardown failure escape (and never logs a secret). */
+/** Cut the socket at once (no round trip); best effort, for a check that ran out of time. */
+function closeHard(client: ImapClient): void {
+  try {
+    client.close?.();
+  } catch {
+    // the connection is being thrown away
+  }
+}
+
 async function safeLogout(client: ImapClient): Promise<void> {
   try {
     await client.logout();
@@ -915,14 +928,29 @@ export class GmailConnector implements Connector<MailMessageRow> {
     } catch {
       return "failed";
     }
+    // One deadline for the whole check (the library's own timeouts end at the greeting).
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), SIGN_IN_CHECK_TIMEOUT_MS);
+    });
     try {
-      await client.connect();
-    } catch (err) {
-      await safeLogout(client);
-      return isImapAuthRefusal(err) ? "refused" : "failed";
+      const signedIn = client.connect().then(
+        () => "ok" as const,
+        (err: unknown) => (isImapAuthRefusal(err) ? ("refused" as const) : ("failed" as const)),
+      );
+      const outcome = await Promise.race([signedIn, deadline]);
+      if (outcome === "timeout") {
+        closeHard(client);
+        return "failed";
+      }
+      // The answer is known; the goodbye gets what is left of the deadline, then the socket is cut.
+      if ((await Promise.race([safeLogout(client).then(() => "done" as const), deadline])) === "timeout") {
+        closeHard(client);
+      }
+      return outcome;
+    } finally {
+      clearTimeout(timer);
     }
-    await safeLogout(client);
-    return "ok";
   }
 
   /** Read-only: no actions on the source side (ADR 0002 — IMAP read path only). */
