@@ -81,6 +81,17 @@ The design check for windows and repairs is in `know-what-changed.windows.design
 - When one provider is erased or disconnected and the other provider's row becomes the served row, decide whether the agent is told that the id changed. The entry must hold nothing from the erased data.
 - A bridge that gives old transactions new ids cannot be told apart from removals and new transactions. Do not guess. Say it in the pull request and in the read's text.
 
+#### After the review of the first finance build
+
+A review blocked the first build on six defects. Four of them were gaps in this plan. These lines close them.
+
+- **A change to what is served is a change.** When the two providers hold one account, holding or transaction, the served values come from one of them, and the dedup can switch to the other (ADR 0040 does this on purpose when one provider's price is newer). If a value that `query` serves is different after a reconcile, there is an entry, whichever provider row moved. A review showed a holding served at 1000 and then at 1500 with no entry.
+- **Plaid's history is judged by date, and it has an end.** While Plaid says that history is still arriving, a transaction dated before the connection was made is history. Everything else is news: a purchase made today, a balance, a holding, a removal. The first build silenced every row until Plaid's signal came, so an Item that never sends it would stay silent for ever. The open state ends after a stated number of days whatever Plaid says, and the connection says that its history is still loading.
+- **Pending to posted is one entry that also says what changed.** When the posted transaction names its pending one, the agent gets one `replaced` entry that links the two ids and carries the fields that differ (a tip changes the amount). When the two arrive in different runs, say exactly what the agent sees, and never two `appeared` for one purchase.
+- **An erase never leaves a gap that looks complete.** Erase and disconnect remove the entries that hold the removed connection's data. If entries about data that stays must go with them, the agent is told, in the same way as when the record is pruned ("too old" for that sector). A review showed one bank's erase removing another bank's three entries with no sign. An erase also must not make a later reconcile report a purchase that the agent already knows as new.
+- **The upgrade is quiet.** A database that ran the build with staging only holds staged rows that were never judged, first loads included. They are dropped at the upgrade, not published. A review showed 301 entries at the first reconcile, 291 of them history.
+- **A second provider that joins a loaded one changes ids, and the agent is told.** Each joined record gives one `replaced` entry. For a year of transactions that is about a thousand entries, once. This is kept on purpose: without them the agent holds ids that are no longer served and nothing tells it. The entries are not bank news, and the read's text says so: a `replaced` entry with no changed fields is a change of id only. One entry for the whole event belongs to the next plan (entries about a connection).
+
 ### Home Assistant (pull request 3a)
 
 The over-report in Home Assistant is not a window. It is a race between writers, and it also leaves stale values in the cache today.
