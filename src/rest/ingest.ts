@@ -13,9 +13,9 @@
 //      buffers), never a string ==.
 //   4. connection_id/user_id/table are taken from the connectors ROW (via ingestRecords), NEVER from
 //      the pushed body — a pusher cannot choose its owner, table, or target.
-// The route is registered WITHOUT the Host-allowlist (it is intentionally external; the per-connection
-// secret is its gate, mirroring how the bearer mirror routes are bare). Secrets/bodies are NEVER
-// logged or echoed.
+// The route is registered WITHOUT the Host-allowlist and WITHOUT the cross-site guard (it is
+// intentionally external; the per-connection secret is its gate, mirroring how the bearer mirror routes
+// are bare). Secrets/bodies are NEVER logged or echoed.
 //
 // DESIGNED-FOR (deferred): a future provider whose webhook is a NOTIFICATION (Plaid
 // SYNC_UPDATES_AVAILABLE) needs (a) signature verification rather than a shared secret and (b)
@@ -136,7 +136,9 @@ export async function ingestPush(ctx: RouteContext, audit?: AuditHook): Promise<
   const sector = row.sector as string;
 
   // ── 2. Only AFTER auth: read + parse the body (1MB cap), decode → records, ingest. ──
-  const body = await readJson(ctx.req, MAX_INGEST_BODY_BYTES); // larger cap — device exports (Apple Health) are multi-MB; PayloadTooLargeError / ValidationError -> 400
+  // Any declared type is parsed, as before: the secret above is what keeps a page out (it cannot be
+  // attached without a preflight), and a phone exporter is not known to declare JSON (ADR 0044).
+  const body = await readJson(ctx.req, MAX_INGEST_BODY_BYTES, { anyDeclaredType: true }); // larger cap — device exports (Apple Health) are multi-MB; PayloadTooLargeError / ValidationError -> 400
 
   // ── Debug capture (#29): OFF by default. When PCI_INGEST_DEBUG_DIR is set, dump each AUTHENTICATED
   //    body to a file there so a device's real payload shape can be diffed offline (deliberately before

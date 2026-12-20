@@ -13,6 +13,16 @@ import { envProviderConfig, type OAuthProvider, type ProviderConfig } from "./pr
 /** How long a pending authorization may sit before the user must re-initiate. */
 const PENDING_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
+/**
+ * The most authorizations that may be pending at once; past it the OLDEST is dropped. Every start
+ * adds one entry, and a navigation the browser marks as "no site" (a bookmark, a link opened from
+ * another app) reaches the start route, so without a bound the map grows with every such navigation
+ * for ten minutes. A person has one or two consents open at a time; 100 leaves room for many tabs
+ * and retries and bounds the map at a few tens of kilobytes. Dropping the oldest keeps the consent
+ * the person opened last, which is the one they are finishing.
+ */
+export const MAX_PENDING = 100;
+
 interface Pending {
   provider: OAuthProvider;
   verifier: string;
@@ -62,6 +72,11 @@ export function startPkce(
   const state = base64url(randomBytes(32)); // CSRF token, one-shot
   const challenge = challengeOf(verifier);
 
+  // A Map iterates in insertion order, so its first key is the oldest pending authorization.
+  while (pending.size >= MAX_PENDING) {
+    const oldest = pending.keys().next().value as string;
+    pending.delete(oldest);
+  }
   pending.set(state, {
     provider,
     verifier,
