@@ -32,7 +32,7 @@
 -- Idempotent DDL, an idempotent backfill, and a delete of a table nothing else reads.
 
 -- Every move of a horizon is serialized (src/changes/horizon.ts): the read tells a cursor of each move once.
-select pg_advisory_xact_lock(hashtext('postern change horizon')::bigint);
+select pg_advisory_xact_lock(hashtext('postern'), hashtext('change horizon'));
 
 alter table change_log_stage add column if not exists shadowed_before uuid;  -- OLD.shadowed_by_id (null for an insert)
 alter table change_log_stage add column if not exists shadowed_after  uuid;  -- NEW.shadowed_by_id (null for a delete)

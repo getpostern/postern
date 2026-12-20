@@ -187,7 +187,8 @@ export const POSTERN_INSTRUCTIONS =
 export const GET_CHANGES_DESCRIPTION =
   "What changed in the data Postern holds, since a position you keep. A change is one record that `appeared`, " +
   "`changed` (`fields` holds {field: [before, after]}), was `removed` at the source, `returned` after a removal, or " +
-  "was `replaced` (now served under another id). Each carries a `change_id` that never changes and is never reused, " +
+  "was `replaced` (now served under another id; `fields.id` is [old, new]). A `replaced` whose `fields` hold only " +
+  "`id` is a change of id only (two banks' copies of one charge were joined), not news from the bank. Each carries a `change_id` that never changes and is never reused, " +
   "and `object` + `record_id` to use with get_record. Postern keeps no state for you: call with no cursor to start " +
   "from now (no changes yet, and a `cursor`), or with `since` (an ISO time with a zone, in the past) to start from a " +
   "time; then pass the `cursor` of each answer to the next call (a start can repeat changes from just before it). " +
@@ -208,7 +209,8 @@ export const GET_CHANGES_DESCRIPTION =
   "this store's record (it was restored from a backup): read the current state, then continue from the new cursor. " +
   "`appeared` and `removed` carry identity only; `includeCurrent: true` adds each record's current values as query " +
   "serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: " +
-  "archived and deleted look the same. Changes to Gmail labels and stars are not recorded. Postern sees a change " +
+  "archived and deleted look the same. In finance, a bank that gives old transactions new ids looks like removals " +
+  "and appearances. Changes to Gmail labels and stars are not recorded. Postern sees a change " +
   "when it syncs, so a change undone between two syncs is never seen.";
 
 /**

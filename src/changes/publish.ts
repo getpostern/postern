@@ -740,7 +740,8 @@ export async function publishStaged(
  * because the data it was about may be gone and the entries about merged rows were forgotten. When
  * anything was dropped, a change the agent was owed may be lost, so the user's finance horizon moves to
  * the present and every earlier position is told "too old". Normally nothing is staged at that moment:
- * every reconcile publishes what it staged.
+ * every reconcile publishes what it staged. The caller's transaction took `lockHorizons` before its
+ * first write (src/changes/horizon.ts).
  */
 export async function discardStaged(client: PoolClient, userId: string): Promise<number> {
   const r = await client.query<{ object: string }>(

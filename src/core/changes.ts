@@ -100,7 +100,11 @@ export interface ChangeOut {
   source_object_id?: string;
   connection_id: string;
   seen_at: string;
-  /** changed / returned: {field: [before, after]}. Absent for appeared and removed (identity only). */
+  /**
+   * changed / returned: {field: [before, after]}. replaced (finance): `id` [old, new] and each served field
+   * that differs between the two records; only `id` means a change of id only. Absent for appeared and
+   * removed (identity only).
+   */
   fields?: Record<string, unknown>;
   /** With includeCurrent: the record as query serves it NOW, or null when query would not serve it. */
   current?: Record<string, unknown> | null;

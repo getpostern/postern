@@ -25,7 +25,7 @@ import type { PoolClient } from "pg";
 import { pool } from "../db.js";
 import { REGISTRY, allDomainTables } from "../core/schema.js";
 import { CHANGE_BOUNDS } from "./bounds.js";
-import { moveHorizonToNow } from "./horizon.js";
+import { lockHorizons, moveHorizonToNow } from "./horizon.js";
 
 // hashtext('postern change record prune'), fixed; distinct from the migrator's key.
 const PRUNE_LOCK_NAME = "postern change record prune";
@@ -156,6 +156,7 @@ async function dropStaged(client: PoolClient, where: string, values: unknown[]):
     await client.query("begin");
     let n = 0;
     try {
+      await lockHorizons(client); // before the first write (src/changes/horizon.ts)
       const r = await client.query<{ user_id: string; object: string }>(
         `with gone as (
            delete from change_log_stage where ctid = any(array(
@@ -203,6 +204,9 @@ async function deleteBefore(
     await client.query("begin");
     let n = 0;
     try {
+      // Before the first write: every move of a horizon is serialized (src/changes/horizon.ts), the
+      // prune's with erase's and the finance reconcile's.
+      await lockHorizons(client);
       const r = await client.query<{ n: number; txid: string | null; seq: string | null; seen_at: Date | null }>(
         `with doomed as (
            select l.ctid from change_log l

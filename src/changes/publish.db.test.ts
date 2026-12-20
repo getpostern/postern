@@ -1457,7 +1457,6 @@ describe.skipIf(!HAS_DB)("finance publish: the upgrade", () => {
     await plant(sfin, "s-shaped", { pending_transaction_id: "s-was-pending" });
     // As the migrator runs it: one quiet transaction.
     const { quietThisTransaction } = await import("./quiet.js");
-    const stagedBefore = await stagedCount();
     const client = await pool.connect();
     try {
       await client.query("begin");
@@ -1479,7 +1478,9 @@ describe.skipIf(!HAS_DB)("finance publish: the upgrade", () => {
       "s-shaped": null,
       "union:p-x+s-x": null,
     });
-    expect(await stagedCount()).toBe(stagedBefore); // the upgrade itself is not news
+    // The upgrade itself is not news: nothing recorded, and what was staged before it is dropped.
+    expect(await stagedCount()).toBe(0);
+    expect(await entriesOf("transaction")).toEqual([]);
   });
 
   // Mutations: 0022 without its delete; without its horizon move.

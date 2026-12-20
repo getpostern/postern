@@ -75,7 +75,7 @@ Eight primitives, not a tool per question. The MCP adapter maps 1:1 onto them; t
 | `list_actions(sector?)` | the cache-served action catalog (connectors that support acting) |
 | `invoke_action(...)` | dispatch one action to the source (deterministic target resolution) |
 
-`query`, `get_record` and `get_changes` are always cache-only. `get_changes` is new: an agent keeps the cursor from each answer and asks again later. Finance changes are not in the record yet. `query` reads **one** sector — there are no cross-sector joins, by design; an agent fans out and correlates on its own side.
+`query`, `get_record` and `get_changes` are always cache-only. `get_changes` is new: an agent keeps the cursor from each answer and asks again later. `query` reads **one** sector — there are no cross-sector joins, by design; an agent fans out and correlates on its own side.
 
 From the agent's side it looks like this — one gate, three agents each holding its own key, every read landing in the owner's ledger:
 

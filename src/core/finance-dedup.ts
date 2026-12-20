@@ -37,6 +37,7 @@ import { QueryValidationError } from "./query.js";
 import { NotFoundError } from "./context.js";
 import { quietThisTransaction } from "../changes/quiet.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
+import { lockHorizons } from "../changes/horizon.js";
 import { discardStaged, publishStaged, snapshotForPublish } from "../changes/publish.js";
 
 // ── Single-source-of-truth policy constants (the comparator's only knobs) ─────────────────────────
@@ -470,6 +471,9 @@ async function reconcileOnce(
     // can overlap; the lock serializes them per-user (the second runs against the first's committed state
     // and converges). Never blocks other users or non-finance work.
     await client.query("select pg_advisory_xact_lock(hashtext($1)::bigint)", [userId]);
+    // A quiet reconcile may move the finance horizon (`discardStaged`): the horizon lock comes before its
+    // first write, which the quiet switch below is (src/changes/horizon.ts).
+    if (opts?.quiet) await lockHorizons(client);
     if (opts?.quiet) await quietThisTransaction(client);
     // The record of changes: what every pass below can see. Taken before the first pass reads a row, so
     // the publish never takes a staged row that the passes could not have joined (src/changes/publish.ts).

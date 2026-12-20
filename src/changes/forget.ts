@@ -22,9 +22,28 @@
 // disconnect run (`discardStaged`, which moves the horizon too if it dropped anything).
 
 import type { Pool, PoolClient } from "pg";
-import { HORIZON_FORWARD_ONLY } from "./horizon.js";
+import { HORIZON_FORWARD_ONLY, lockHorizons } from "./horizon.js";
 
 type Queryable = Pool | PoolClient;
+
+/**
+ * Run `fn` in a transaction of its own. Given the pool, it takes a client and its own transaction; given
+ * a client, it is the caller's transaction, which must not have written yet (the horizon lock comes first).
+ */
+async function inOneTransaction(q: Queryable, fn: (c: PoolClient) => Promise<void>): Promise<void> {
+  if ("release" in q) return fn(q);
+  const c = await q.connect();
+  try {
+    await c.query("begin");
+    await fn(c);
+    await c.query("commit");
+  } catch (e) {
+    await c.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
+}
 
 export type ForgetScope =
   | { kind: "connection"; connectionId: string; sector: string }
@@ -37,22 +56,28 @@ export async function forgetChanges(q: Queryable, userId: string, scope: ForgetS
     case "connection": {
       // One statement: the entries go and, when one of them was about a merged record, the horizon
       // moves, together. An erase that stopped between the two and ran again would find nothing left to
-      // delete, and the gap would have no sign.
-      await q.query(
-        `with gone as (
-           delete from change_log
-            where user_id = $1 and (connection_id = $2 or $2::uuid = any(members))
-           returning members is not null as about_merged)
-         insert into change_log_horizon (user_id, sector, txid, seq, pruned_at)
-         select $1, $3, pg_current_xact_id(), 1, now()
-          where exists (select 1 from gone where about_merged)
-         ${HORIZON_FORWARD_ONLY}`,
-        [userId, scope.connectionId, scope.sector],
-      );
-      await q.query(`delete from change_log_stage where user_id = $1 and connection_id = $2`, [
-        userId,
-        scope.connectionId,
-      ]);
+      // delete, and the gap would have no sign. `seen_at` is the newest of those entries: a read that
+      // starts from a time at or before it is told "too old" too. The horizon lock comes first, before
+      // anything gives the transaction an id (src/changes/horizon.ts).
+      await inOneTransaction(q, async (c) => {
+        await lockHorizons(c);
+        await c.query(
+          `with gone as (
+             delete from change_log
+              where user_id = $1 and (connection_id = $2 or $2::uuid = any(members))
+             returning members is not null as about_merged, seen_at)
+           insert into change_log_horizon (user_id, sector, txid, seq, pruned_at, seen_at, moved_by)
+           select $1, $3, pg_current_xact_id(), 1, now(),
+                  (select max(g.seen_at) from gone g where g.about_merged), pg_current_xact_id()
+            where exists (select 1 from gone where about_merged)
+           ${HORIZON_FORWARD_ONLY}`,
+          [userId, scope.connectionId, scope.sector],
+        );
+        await c.query(`delete from change_log_stage where user_id = $1 and connection_id = $2`, [
+          userId,
+          scope.connectionId,
+        ]);
+      });
       return;
     }
     case "sector":
