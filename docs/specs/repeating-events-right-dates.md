@@ -74,6 +74,8 @@ The second build then refused any event with more rows in the window than the ro
 
 So the requirement in the first version of this plan, bounded time and memory for any rule inside the gateway process, was wrong for this change: it cannot be met by a limit placed around a library call. It needs the parsing to run outside the gateway process, with real limits. That is its own change (see below). This plan now asks only for bounds by count, and for the rule that an unreadable event never costs rows.
 
+The decisions that came out of the three builds, the options that were rejected and the limits that are known and not fixed are in ADR 0041.
+
 ## What this change will not do
 
 - It does not protect the gateway from a hostile invitation. On the code before this change, a rule that the library cannot finish (daily, only on 30 February) or a time-zone block with a runaway rule stalls or crashes the process, and a very large body is slow to parse. This change must not make any of that worse, and it does not fix it. The fix is to parse and open calendar bodies in a separate worker with a time and a memory limit; that change comes next and has its own plan. With it come: a way to tell the person and the agent that an event could not be read, a cap on what one invitation can store, and one bad record no longer failing the whole connection.
