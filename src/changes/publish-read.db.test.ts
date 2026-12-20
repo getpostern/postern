@@ -203,12 +203,20 @@ describe.skipIf(!HAS_DB)("finance publish through the read", () => {
     const { pruneChangeLog } = await import("./prune.js");
     const { HORIZON_LOCK_SQL } = await import("./horizon.js");
     const conn = await makeConn("simplefin");
+    // An entry past the age bound: the prune's first batch would delete it.
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, row_id, source_object_id, kind, seen_at)
+       values ($1, $2, 'finance', 'transaction', gen_random_uuid(), 'old-entry', 'appeared', now() - interval '40 days')`,
+      [USER, conn],
+    );
+    const oldEntry = async () =>
+      (await pool.query(`select 1 from change_log where user_id = $1 and source_object_id = 'old-entry'`, [USER])).rows.length;
     const holder = await pool.connect();
     try {
-      for (const [name, run] of [
-        ["forget", () => forgetChanges(pool, USER, { kind: "connection", connectionId: conn, sector: "finance" })],
-        ["prune", () => pruneChangeLog()],
-        ["quiet reconcile", () => reconcileFinance(USER, { quiet: true })],
+      for (const [name, run, untouched] of [
+        ["prune", () => pruneChangeLog(), async () => (await oldEntry()) === 1],
+        ["forget", () => forgetChanges(pool, USER, { kind: "connection", connectionId: conn, sector: "finance" }), async () => true],
+        ["quiet reconcile", () => reconcileFinance(USER, { quiet: true }), async () => true],
       ] as const) {
         await holder.query("begin");
         await holder.query(`select pg_advisory_xact_lock(${HORIZON_LOCK_SQL})`);
@@ -216,10 +224,12 @@ describe.skipIf(!HAS_DB)("finance publish through the read", () => {
         const p = (run as () => Promise<unknown>)().then(() => (done = true));
         await new Promise((r) => setTimeout(r, 300));
         expect(done, `${name} ran while another move held the lock`).toBe(false);
+        expect(await untouched(), `${name} wrote while another move held the lock`).toBe(true);
         await holder.query("commit");
         await p;
         expect(done).toBe(true);
       }
+      expect(await oldEntry()).toBe(0); // the prune did its work once the lock was free
     } finally {
       await holder.query("rollback").catch(() => {});
       holder.release();
