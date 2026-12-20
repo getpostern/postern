@@ -7,6 +7,8 @@ import { pool } from "../db.js";
 import { getConnector } from "./registry.js";
 import { syncConnection } from "./runner.js";
 import type { SyncPolicy } from "../connectors/types.js";
+import { pruneChangeLog } from "../changes/prune.js";
+import { CHANGE_BOUNDS } from "../changes/bounds.js";
 
 /** Re-scan cadence: connections onboarded AFTER boot get scheduled without a restart. */
 const RESCAN_INTERVAL_MS = 60_000;
@@ -214,8 +216,17 @@ export async function startScheduler(): Promise<() => void> {
     });
   }, RESCAN_INTERVAL_MS);
 
+  // Keep the record of changes inside its bounds (ADR 0042). Best-effort like the re-scan; one prune at
+  // a time across every process sharing the database (the prune takes a try-lock and skips when busy).
+  const prune = setInterval(() => {
+    void pruneChangeLog().catch(() => {
+      // best-effort: the next tick retries; the bounds are a ceiling, not a deadline
+    });
+  }, CHANGE_BOUNDS.pruneEveryMs);
+
   return () => {
     clearInterval(rescan);
+    clearInterval(prune);
     for (const handles of scheduled.values()) clearHandles(handles);
     scheduled.clear();
   };

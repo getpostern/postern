@@ -25,7 +25,7 @@ The things that are expensive to learn the hard way. Most were.
 - **Relative imports need `.js` extensions** (ESM + NodeNext). `npm run typecheck` enforces it.
 - **`amount` is signed, negative = money out** — so `spending = amount < 0` is the provider-agnostic predicate. Plaid is positive-out and gets **negated on write**; SimpleFIN passes through. Account balances follow the same rule (a liability owed is negative everywhere). `available_balance` is left as each provider reports it.
 - **`union:%` is a reserved `source_object_id` namespace** for dedup synthetics. `applyRecords` fail-closed rejects any provider record that plants or tombstones one.
-- **The loopback `Host` allowlist is the only authz on the admin/OAuth/Plaid routes.** It is a same-origin/DNS-rebinding guard, not per-request auth. The `erase` confirm token is a fat-finger guard, not auth either. The bearer-gated read mirror is intentionally separate. [`SECURITY.md`](SECURITY.md) states the whole boundary.
+- **The loopback `Host` allowlist, with the cross-site gate beside it (ADR 0044), is the only authz on the admin/OAuth/Plaid routes.** It is a same-origin/DNS-rebinding guard, not per-request auth. The `erase` confirm token is a fat-finger guard, not auth either. The bearer-gated read mirror is intentionally separate. [`SECURITY.md`](SECURITY.md) states the whole boundary.
 - **This project is Apache-2.0, so a GPL/AGPL/SSPL dependency poisons the distribution.** Adding one is a licence violation, not a preference — check before you add a dep, and never resolve an audit finding by pulling in copyleft. One MPL-2.0 dependency (`ical.js`) is fine and already recorded in `THIRD-PARTY-NOTICES.md`.
 - **Cloud MCP clients egress on port 443 only.** A tunnel on any other port silently TCP-resets — the client will simply never connect and tell you nothing.
 - **A test that cannot fail is this repo's signature defect.** Correct code behind a vacuous guard accounts for most of the blocking review findings in its history. The only reliable check is to run the mutation: break what the test guards and confirm it goes red.
@@ -36,7 +36,7 @@ Violating these is how a *helpful* agent breaks the product. They change only by
 
 - **Lossless gateway.** Expose whatever the credential supports — reads AND actions. Never exceed the source grant. Actions go OUT to the source, then a targeted re-sync reflects the result; they never fabricate rows.
 - **Never write derived data into the store.** Annotations and derived facts are later chapters, not V0.
-- **No `source_events`, no cross-*domain* semantic entity resolution, no `derived_facts`.** Deterministic *within-sector* cross-provider dedup (finance) IS in V0 — that is normalization, not the deferred kind.
+- **No unbounded `source_events`, no cross-*domain* semantic entity resolution, no `derived_facts`.** A bounded record of observed changes IS in (ADR 0042), and so is deterministic *within-sector* finance dedup — normalization, not the deferred kind.
 - **No LLM on our side.** The agent composes queries and actions; we validate and execute deterministically.
 - **`AuthContext` is the mandatory first argument** of every data-returning core function and `invokeAction`; `assertSector` denies before any SQL runs. Every read is user-scoped.
 - **Only REGISTRY table and column names ever reach SQL; all values are parameterized.** Never build SQL from raw agent input. The REGISTRY is both the read contract and the ingest write allow-list.
