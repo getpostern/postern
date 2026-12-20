@@ -289,3 +289,72 @@ Added after the build (commits `a195b53` to `a1b777a`). Where it disagrees with 
    | MIG1 to MIG4 | backfill without the provider, merged-row, empty-string or string-type test | migration 0020 (in memory) |
 
 8. **Cost.** One sync of 500 transactions with 200 joins, on the shared throwaway database, statistics taken on an empty stage, 10 runs each, interleaved: the reconcile's median is 805 ms without the publish and 838 ms with it. The publish's own statements take 15 to 30 ms; the rest is noise, and the dedup's own update of the transactions table takes most of the time either way. The single-statement version took 1.2 to 1.7 s more under the same statistics.
+
+## 15. What the review of PR 2 changed
+
+Added after the review of the first finance build (commits `c8f0979`, `a0c03f9`; plan, "After the review of the first finance build"). Where it disagrees with sections 13 and 14, this section is correct.
+
+1. **The upgrade is quiet.** Migration 0021 deletes every staged row. A build with staging and no publish staged first loads too, so they are history, not news. No horizon moves: no reader ever got a finance entry from such a build.
+2. **A change to what is served is a change.** A merged row that is served before and after a publish is told `changed` when a compared field differs, whichever member moved it. Section 14 item 5 is withdrawn. A consequence: a change to the dedup's own rules, at an upgrade, is told as `changed` for each merged record whose values it moves.
+3. **A `replaced` entry carries what differs.** Its fields are `id` and every compared field whose value differs between the old record, as the agent last knew it (the first before-value staged for it), and the new record. Date-only fields travel only with a real one. Two kinds of field are left out: the `changes.replaces` field itself, and the fields of a new REGISTRY rule, `changes.sourceRefs` (a field that names a record by its source id within its own connection: a transaction's or a position's account). Between two connections those differ by construction, as the ids do. So a join or an unjoin whose values do not change is `{id}` only. For the read's tool text (PR 4): "A `replaced` entry whose fields hold only `id` is a change of id only (for example, two banks' copies of one charge were joined), not news from the bank; any other field in it is a served value that differs between the old record and the new one."
+4. **Pending to posted, in every order.** One `replaced` from the pending id, with the fields that differ, in the first publish that holds the posted one:
+
+   | Order | The agent sees |
+   |---|---|
+   | posted and the pending one's removal in one run | `replaced posted from pending` |
+   | posted first, pending still served | `replaced posted from pending`; at the pending one's removal, nothing |
+   | pending removed first | `removed pending`; then `replaced posted from pending` |
+   | pending arrives after the posted one | nothing; at its removal, `replaced posted from pending` |
+   | both in a first load, pending removed later | `replaced posted from pending` |
+
+   The record of changes is the memory for the second and fourth rows: the publish looks for an earlier `replaced` from the pending id (an index, 0022). In the second row the pending row is still served after the `replaced`, until the bank removes it.
+5. **Erase by members.** An entry that names a merged row lists, in `change_log.members` (0021), every connection whose data it may hold: the merged row's members now, the members its staged rows named, and its anchor. Forgetting a connection deletes its own entries and every entry that lists it, and never another bank's. When one of the deleted entries had members, the sector's horizon moves in the same statement, so a reader from before is told "too old". The first build's two rules (every merged entry; every `replaced` from a row that is no longer a provider's) are gone.
+6. **The quiet reconcile drops what is staged.** Erase and disconnect run it. It deletes the user's staged rows and, if there were any, moves the finance horizon. Before, the rows waited and the next reconcile published a survivor's change as `appeared` for a purchase the agent knew under the merged id (the review's probe I). Normally nothing is staged then: every reconcile publishes what it staged.
+7. **Plaid's loading state has a date rule and an end.** The first successful run ends the first load whatever Plaid says. While Plaid says history is still arriving, `change_log_load.history_before` is the start of the UTC day before the first load started, and `history_loading_until` is the first load's start plus `historyLoadingDays` (7). The trigger treats an appearance dated before `history_before` as history only until `history_loading_until`. The first run after that instant, or after Plaid says the history is complete, clears both. `describe_context` says `history_loading` per connection.
+   - Not the plan's exact words: the line is the first load, not the connection's creation. They are the same for a new connection. After an erase (the reload) and for a connection made before the upgrade, the first load is the right line.
+   - The day before: a bank dates a purchase by its own calendar day (Plaid sends a date, read as 00:00 UTC), and "today" in a time zone west of UTC is yesterday in UTC. So up to two days of purchases from before the connection are told as news.
+   - What it wrongly hides: a charge dated two or more days before the first load that the bank sends late, while the history is still arriving.
+   - Not changed: the first successful run is the first load, quiet as for every source. A purchase made today that arrives in that run is not told.
+8. **A failing publish keeps the dedup.** That `reconcileFinanceBestEffort` swallows a reconcile's error is older than PR 2. The first PR 2 build added a new failure: the publish ran inside the dedup's transaction, so its failure rolled the dedup back, and both providers' copies stayed served for as long as it failed. Now the publish runs in a savepoint. Its failure is logged, its rows wait, and the dedup commits. If it keeps failing, the stage's age and size bounds hold, with the horizon.
+9. **One publish is bounded.** It takes the oldest eligible staged rows, at most `publishBatchRecords` (5,000), and their records, then the records joined to them (at most six rounds). Migration 0022 indexes the stage by (user, seq), by record, and by the merged row a staged row names, so each step reads what the batch needs, not the whole stage. When eligible rows are left, the reconcile runs again in a new transaction, with its own dedup pass, until the stage is published. The lock is held for one batch at a time. A round re-runs the whole dedup pass; at the stage's size bound that is 100 rounds, once.
+10. **Tests and mutations.** Each mutation below made its test red; without it the test is green. The harness edits exact, once-only strings, restores each file byte for byte and checks `git status` before and after. The migrations were mutated in memory, because the migrator refuses an edited applied file.
+
+   | # | Mutation | Red test (`publish.db` unless named) |
+   |---|---|---|
+   | M01 | the reconcile never publishes | one provider; re-id at SimpleFIN |
+   | M02b | a hidden provider row served under its own id (M02, on `servedNow`, is now equivalent: it only sees merged ids, whose pointer is always null) | the second provider |
+   | M03 / M04 | a new merged row never told / told with no member in the publish | both in one publish / two first loads |
+   | M05 | one `replaced` per merged successor only | a join |
+   | M06 / M07 / M08 | an ended merged row told `removed` with successors / merged never told / provider never told | an unjoin / both remove / re-id at Plaid |
+   | M09 | a quiet reconcile publishes | quiet reconcile |
+   | M10 / M11 / M12 | `replaces` ignored / the successor's merged id not followed / the link followed across connections | linked, posted earlier, pending removed first / linked and joined / not linked |
+   | M13 | a successor outside this publish never linked | posted earlier; first-load link; late pending |
+   | M14 / M14b | the runner says Plaid's history is complete / the first build's rule | Plaid / Plaid; deadline |
+   | M15 to M18, X7 | Plaid: no status, no link, every status loading, first page's status; INITIAL counts as complete | Plaid; `plaid.test` |
+   | M19 / X5 | the stage trigger skips rule 4 / applies it to inserts only | SimpleFIN, second load, two first loads, Plaid / second load, two first loads |
+   | M20 / M35 | `as_of` / `balance_at` no longer dates-only | holding / `capture.db` balance |
+   | M21 / X6 | a merged row never told `changed` / only when a member changed a value | merged holding and both switch tests / both switch tests |
+   | M22 / M23 | erase: reconcile not quiet / wipe not quiet | erase whose last step fails / erase that no entry names |
+   | M24 / N02 / N03 | the forget ignores members / no members written / the forget takes every merged entry | unjoin then erase / unjoin then erase / another bank |
+   | N04 / N05 | every erase moves the horizon / the forget never does | another bank / erase; unjoin then erase |
+   | M25 / M26 / M27 | disconnect not quiet / disconnect skips the forget / erase skips it | disconnect, `capture.db` other / disconnect after an unjoin / erase, `capture.db` anchor and other |
+   | M28 / M29 / X1 | no snapshot test / no members clause / own rows not eligible | snapshot / members / both in one publish |
+   | M37 / M38 | the batch drops the record that names / is named by a taken one | posted after the snapshot / removal after it |
+   | M30 / M31 / M32 / M33 / M34 | the prune: no horizon, `(xmin, 0)`, orphans move it, text order, size pass skipped | age / age / orphan / size / size |
+   | M36 | a merged row's delete not staged | `capture.db` merged account |
+   | X2 / X3 / X4 | a removed row as successor / no live-connection check / a hidden row comes back `returned` | named by a removed and a live one / connection deleted outside erase / three-way account |
+   | X8 / X9 | the fold keeps the last before-value / served-before from the last row | two changes before one publish / removed and back |
+   | N06 / N07 / N08 | the date line is the instant / its own day / ignored by the trigger | Plaid |
+   | N09 / N10 / N11 / N12 | the trigger, the finish, `describe_context` ignore the deadline / never says loading | deadline / deadline / deadline / Plaid |
+   | N13 / N14 | a `replaced` carries no fields / `sourceRefs` ignored | linked, posted earlier, Plaid / the second provider |
+   | N15 / N16 / N17 | no predecessor edge / only in the same publish / no suppression | posted earlier, pending removed first / same / late pending |
+   | N18 / N19 | the record check always links / never links | posted earlier, named by a removed and a live one / first-load link, late pending |
+   | N20 / N21 / N22 | the quiet reconcile keeps the stage / moves no horizon / moves it with nothing staged | quiet / quiet / quiet with nothing staged |
+   | N23 | no savepoint | a publish that fails |
+   | N24 / N25 / N26 | no batch bound / one batch only / no group expansion | the bound / the bound / never splits |
+   | N01, MIG1 to MIG4 | 0021 without its delete; 0020's backfill without each of its four tests | migrations 0021 and 0020 (in memory) |
+
+11. **Cost.** On the shared throwaway database, statistics taken on an empty stage.
+    - One sync of 500 transactions with 200 joins, 10 runs each, interleaved: the reconcile's median is 644 ms with the publish and 551 ms without it. The publish alone takes 71 ms (median, every statement and the decision).
+    - One publish of a full batch (5,000 records) takes 232 ms with 10,000 records staged and 267 ms (median of 21) with 100,000. The process heap grows by at most 9 MB during one. Draining 100,000 takes 21 transactions and 6.2 s, each with its dedup pass.
+    - The one step that grows with the stage is the pick of the oldest rows when the planner does not take the (user, seq) index: a top-N sort under 1 MB, 3.7 ms at 10,000 and 19.9 ms at 100,000. With the index it is 0.9 to 2.7 ms at both sizes.
