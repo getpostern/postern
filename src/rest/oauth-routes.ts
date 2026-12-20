@@ -28,6 +28,7 @@ import { startPkce, takePending } from "../oauth/pkce.js";
 import { exchangeCode, TokenEndpointError, type TokenSet } from "../oauth/exchange.js";
 import { readJson, sendJson, ValidationError, type RouteContext } from "./router.js";
 import { lockGoogleAccounts, sectorsReadBy } from "../core/google-accounts.js";
+import { lockCredential } from "../core/credential-lock.js";
 
 // ── Scope → sector mapping (declarative; keyed on the EXACT strings providers.ts requests) ──────
 //
@@ -389,6 +390,9 @@ export async function oauthCallback(ctx: RouteContext): Promise<void> {
     // commit the vault holds exactly what the credential row points to.
     await client.query("begin");
     if (provider === "google") await lockGoogleAccounts(client, LOCAL_USER_ID);
+    // Two first consents at once wait for each other here (core/credential-lock.ts); the row lock below
+    // makes a token refresh's write-back and this callback wait for each other.
+    await lockCredential(client, LOCAL_USER_ID, provider);
     const prior = await client.query(
       `select secret_ref, refresh_ref from provider_credentials
         where user_id = $1 and provider = $2 and external_item_id is null for update`,

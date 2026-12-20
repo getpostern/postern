@@ -418,6 +418,44 @@ describe.skipIf(!HAS_DB)("POST /api/onboard/google (DB)", () => {
     expect(imap.clientOptions[0]?.auth).toMatchObject({ user: GOOGLE_ADDRESS, pass: GOOGLE_APP_PASSWORD });
   });
 
+  // Connecting adds what it names and leaves the rest as it is (the plan, "After the reviews").
+  // MUTATION: ask for both sectors again on the stored path, or upsert `status = 'active'` → red.
+  it("'Add contacts' from the stored password leaves a paused calendar paused, and never checks it", async () => {
+    const { pool } = await import("../db.js");
+    expect((await onboard(fresh())).status).toBe(201);
+    const before = await connectorsOf("gmail");
+    const cal = before.find((c) => c.sector === "calendar")!;
+    const con = before.find((c) => c.sector === "contacts")!;
+    await pool.query(`update connectors set status = 'paused' where id = $1`, [cal.id]);
+    await pool.query(`delete from connectors where id = $1`, [con.id]);
+    const davBefore = server.requests.length;
+
+    const r = await onboard({ useStoredPassword: true });
+    expect(r.status).toBe(201);
+    expect(r.json.connectors.map((x: { sector: string }) => x.sector)).toEqual(["contacts"]);
+    const after = await connectorsOf("gmail");
+    expect(after.find((c) => c.sector === "calendar")?.status).toBe("paused");
+    expect(after.find((c) => c.sector === "contacts")?.status).toBe("active");
+    // Only contacts was checked with Google: no calendar request went out.
+    expect(server.requests.slice(davBefore).some((q) => q.host === CALDAV_HOST)).toBe(false);
+  });
+
+  it("a new password heals a connection in an error state, and leaves a paused one paused", async () => {
+    const { pool } = await import("../db.js");
+    expect((await onboard(fresh())).status).toBe(201);
+    const rows = await connectorsOf("gmail");
+    const byS = (s: string) => rows.find((c) => c.sector === s)!.id;
+    await pool.query(`update connectors set status = 'error', last_error = 'invented failure' where id = $1`, [byS("mail")]);
+    await pool.query(`update connectors set status = 'paused' where id = $1`, [byS("calendar")]);
+
+    const r = await onboard(fresh());
+    expect(r.status).toBe(201);
+    const served = Object.fromEntries(r.json.connectors.map((x: { sector: string; status: string }) => [x.sector, x.status]));
+    expect(served).toEqual({ mail: "active", calendar: "paused", contacts: "active" });
+    const after = Object.fromEntries((await connectorsOf("gmail")).map((c) => [c.sector, c.status]));
+    expect(after).toEqual({ calendar: "paused", contacts: "active", mail: "active" });
+  });
+
   it("useStoredPassword with no stored password: 409, nothing sent", async () => {
     const r = await onboard({ useStoredPassword: true });
     expect(r.status).toBe(409);
@@ -1119,6 +1157,163 @@ describe.skipIf(!HAS_DB)("one Google account, one rule, an exact vault (DB)", ()
       await pool.query(`drop function if exists test_refuse_gmail_connector()`);
     }
   });
+
+  // ── Second review of the gateway: B3 and the guards X1, X2, X3 ──────────────────────────────────
+
+  // B3: `select … for update` locks nothing when there is no row yet, so two FIRST writes at once both
+  // read "no prior secret" and the second upsert overwrites the first one's reference. Every credential
+  // write takes the per-provider lock (core/credential-lock.ts). MUTATION: drop it from postCredential →
+  // red (the reviewer saw an orphan in 9 of 10 pairs without it).
+  it("B3: two first POST /api/credentials at once leave exactly the secret the row points to", async () => {
+    const { pool } = await import("../db.js");
+    const { postCredential } = await import("./admin.js");
+    const HA = ["%|homeassistant|%"];
+    const clean = async () => {
+      await pool.query(`delete from provider_credentials where provider = 'homeassistant' and user_id = $1`, [LOCAL_USER]);
+      await pool.query(`delete from secrets where user_id = $1 and aad like any($2)`, [LOCAL_USER, HA]);
+    };
+    const post = (secret: string) =>
+      callRoute((ctx) => postCredential(ctx, { provider: "homeassistant", secret, instanceUrl: "http://ha.example.test:8123" }));
+    try {
+      // The second write waits for the first: it takes the lock the first holds.
+      await clean();
+      const waited = await whileHeld(
+        (c) => lockOf(c, "homeassistant"),
+        () => post("invented-held"),
+      );
+      expect(waited.status).toBe(201);
+      for (let i = 0; i < 10; i++) {
+        await clean();
+        const [a, b] = await Promise.all([post(`invented-a-${i}`), post(`invented-b-${i}`)]);
+        expect([a.status, b.status]).toEqual([201, 201]);
+        expect(await strandedSecrets(HA)).toBe(0);
+      }
+    } finally {
+      await clean();
+    }
+  });
+
+  // B3, the OAuth callback: two first consents at once for a provider other than Google (Google's
+  // consents also take the Google lock). MUTATION: drop lockCredential from the callback → red.
+  it("B3: two first sign-ins at once (Microsoft) leave exactly the tokens the row points to", async () => {
+    const { pool } = await import("../db.js");
+    const { startPkce } = await import("../oauth/pkce.js");
+    const { oauthCallback } = await import("./oauth-routes.js");
+    const MS = ["%|microsoft|%"];
+    process.env.MICROSOFT_OAUTH_CLIENT_ID = "invented-microsoft-client";
+    const inner = globalThis.fetch;
+    let n = 0;
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
+      if (url === "https://login.microsoftonline.com/common/oauth2/v2.0/token") {
+        n++;
+        return new Response(
+          JSON.stringify({ access_token: `invented-ms-access-${n}`, refresh_token: `invented-ms-refresh-${n}`, expires_in: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return inner(input, init);
+    }) as typeof fetch;
+    const clean = async () => {
+      await pool.query(`delete from provider_credentials where provider = 'microsoft' and user_id = $1`, [LOCAL_USER]);
+      await pool.query(`delete from secrets where user_id = $1 and aad like any($2)`, [LOCAL_USER, MS]);
+    };
+    const consent = async () => {
+      const { state } = startPkce("microsoft", "http://127.0.0.1:8787/api/oauth/microsoft/callback");
+      const { ctx, r } = ctxFor({ params: { provider: "microsoft" }, query: `code=auth-code&state=${encodeURIComponent(state)}` });
+      await oauthCallback(ctx);
+      return r.status;
+    };
+    try {
+      for (let i = 0; i < 10; i++) {
+        await clean();
+        expect(await Promise.all([consent(), consent()])).toEqual([302, 302]);
+        expect(await strandedSecrets(MS)).toBe(0);
+      }
+    } finally {
+      globalThis.fetch = inner;
+      await clean();
+      delete process.env.MICROSOFT_OAUTH_CLIENT_ID;
+    }
+  });
+
+  // X1: the callback reads the row it replaces under a row lock, so a token refresh's write-back (which
+  // locks the row, src/oauth/refresh.ts) and a re-consent wait for each other. Here the "refresh"
+  // holds the row, seals a new access token and points the row at it while the re-consent waits; the
+  // re-consent must then delete THAT secret, not the one it read before. MUTATION: drop `for update`
+  // from the callback's read → red (the refreshed secret is left with no row).
+  it("X1: a re-consent waits for a refresh's write-back and replaces what it wrote", async () => {
+    const { pool } = await import("../db.js");
+    const { seal } = await import("../secrets/index.js");
+    expect((await signInCallback([CAL_SCOPE, CON_SCOPE])).status).toBe(302);
+    const cred = (await pool.query(`select id, secret_ref from provider_credentials where user_id = $1 and provider = 'google'`, [LOCAL_USER])).rows[0];
+    const holder = await pool.connect();
+    try {
+      await holder.query("begin");
+      await holder.query(`select 1 from provider_credentials where id = $1 for update`, [cred.id]);
+      let done = false;
+      const p = signInCallback([CAL_SCOPE, CON_SCOPE]).finally(() => {
+        done = true;
+      });
+      await waitingOnALock();
+      expect(done).toBe(false);
+      // The refresh's write-back, in the holder's transaction.
+      const refreshed = await seal({ userId: LOCAL_USER, provider: "google", purpose: "access" }, "invented-refreshed", holder);
+      await holder.query(`update provider_credentials set secret_ref = $1 where id = $2`, [refreshed, cred.id]);
+      await holder.query(`delete from secrets where ref = $1`, [cred.secret_ref]);
+      await holder.query("commit");
+      expect((await p).status).toBe(302);
+    } finally {
+      holder.release();
+    }
+    expect(await strandedSecrets()).toBe(0);
+  });
+
+  // X2: the callback seals the tokens inside its transaction. MUTATION: seal outside it → red (a
+  // callback that fails after the seal leaves the tokens in the vault).
+  it("X2: a sign-in callback that fails after the seal leaves nothing in the vault", async () => {
+    const { pool } = await import("../db.js");
+    await pool.query(
+      `create or replace function test_refuse_google_connector() returns trigger language plpgsql as $$
+       begin if new.provider = 'google' then raise exception 'test: refused'; end if; return new; end $$`,
+    );
+    await pool.query(
+      `create trigger test_refuse_google_connector before insert on connectors for each row execute function test_refuse_google_connector()`,
+    );
+    try {
+      await expect(signInCallback([CAL_SCOPE, CON_SCOPE])).rejects.toThrow();
+      expect(await secretCount()).toBe(0);
+      expect((await pool.query(`select 1 from provider_credentials where user_id = $1 and provider = 'google'`, [LOCAL_USER])).rows).toEqual([]);
+    } finally {
+      await pool.query(`drop trigger if exists test_refuse_google_connector on connectors`);
+      await pool.query(`drop function if exists test_refuse_google_connector()`);
+    }
+  });
+
+  // X3: POST /api/connectors takes the Google lock before it reads what the other path reads. While the
+  // lock is held, an app password starts calendar; the sign-in connector must then see it and start
+  // paused. MUTATION: drop lockGoogleAccounts from postConnector → red (it does not wait, and starts
+  // the sector active while the app password reads it too).
+  it("X3: POST /api/connectors waits for the Google lock, then sees the app password's sector", async () => {
+    const { pool } = await import("../db.js");
+    const { postConnector } = await import("./admin.js");
+    const g = await seedSignIn([]);
+    const r = await whileLockHeldOutside(
+      () => callRoute((ctx) => postConnector(ctx, { credentialId: g, sector: "calendar" })),
+      async () => {
+        const c = await pool.query(
+          `insert into provider_credentials (user_id, provider, custody, username, status)
+           values ($1, 'gmail', 'static_token', $2, 'active') returning id`,
+          [LOCAL_USER, GOOGLE_ADDRESS],
+        );
+        await pool.query(
+          `insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, 'calendar', 'gmail', 'active')`,
+          [LOCAL_USER, c.rows[0].id],
+        );
+      },
+    );
+    expect(r.json).toMatchObject({ sector: "calendar", status: "paused", held: true });
+  });
 });
 
 /** Hold the Google-accounts lock from outside while `run` starts, then let go (B1 serialization). */
@@ -1141,6 +1336,48 @@ async function whileLockHeldOutside<T>(run: () => Promise<T>, meanwhile: () => P
     // The write must be waiting on the lock: it takes the same one as the connect.
     expect(done).toBe(false);
     await meanwhile();
+    await holder.query("commit");
+    return await p;
+  } catch (e) {
+    await holder.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    holder.release();
+  }
+}
+
+/** Until some statement of THIS database waits on a lock (or two seconds pass). */
+async function waitingOnALock(): Promise<void> {
+  const { pool } = await import("../db.js");
+  for (let i = 0; i < 100; i++) {
+    const w = await pool.query(
+      `select count(*)::int as n from pg_locks l
+        where not l.granted and l.database = (select oid from pg_database where datname = current_database())`,
+    );
+    if (w.rows[0].n > 0) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** The per-provider credential lock (core/credential-lock.ts), taken by a holder from outside. */
+async function lockOf(client: import("pg").PoolClient, provider: string): Promise<void> {
+  const { lockCredential } = await import("../core/credential-lock.js");
+  await lockCredential(client, LOCAL_USER, provider);
+}
+
+/** Run `run` while a holder takes `lock`: it must wait for the holder, then complete. */
+async function whileHeld<T>(lock: (c: import("pg").PoolClient) => Promise<void>, run: () => Promise<T>): Promise<T> {
+  const { pool } = await import("../db.js");
+  const holder = await pool.connect();
+  try {
+    await holder.query("begin");
+    await lock(holder);
+    let done = false;
+    const p = run().finally(() => {
+      done = true;
+    });
+    await waitingOnALock();
+    expect(done).toBe(false);
     await holder.query("commit");
     return await p;
   } catch (e) {

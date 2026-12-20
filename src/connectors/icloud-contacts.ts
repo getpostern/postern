@@ -11,6 +11,16 @@
 // One CardDAV resource (one href) = one vCard = one contact (soid = UID), so href ↔ soid is 1:1 and
 // the persisted etag map (href → {etag, soid}) is the cursor. Deletions yielded before upserts.
 //
+// A CARD NOT READ (src/connectors/dav-unread.ts, the rule shared with calendars). A card asked for and
+// not returned (left out, or its own entry failed), a card that is not vCard data, and a card the
+// listing names without an etag are not removed and not skipped: each has an `unread` record (with the
+// etag it failed at), is asked again on the next polls, then once a day, and is given up a week after
+// its first failure, until its etag moves (a new version). The book's gate lets a run through while one
+// is due. The run is a success all the same, and reports the count (ctx.unreadable). A run in which the
+// server drops a large share of the cards it was asked for is a failed run (isBrokenRun). What a run
+// that wrote nothing decided about those records is remembered in this process until a saved cursor
+// carries it (the runner saves a cursor only from a record), as the calendar connector does.
+//
 // SECURITY (S1): ctx.secret is the ASP, ctx.username the Apple ID — credentials, never logged; every
 // failure is a clean `apple: …` message.
 
@@ -34,6 +44,16 @@ import {
   getDavTransportFactory,
   ICLOUD_NAMES,
 } from "./dav-core.js";
+import {
+  type Unread,
+  clampUnread,
+  failedAgain,
+  isBrokenRun,
+  mayAsk,
+  mergeUnread,
+  parseUnread,
+} from "./dav-unread.js";
+import { RetryableError } from "../sync/errors.js";
 
 // ── Normalized row (the REGISTRY `contacts` scalars minus `id`; never `raw`) ──────────
 export interface ContactRow {
@@ -54,9 +74,28 @@ interface AppleContactRaw extends ContactRow {
   vcard: string;
 }
 
+/** A card not read: the rule's record, and the etag of the version that failed (dav-unread.ts). */
+type UnreadCard = Unread & { etag: string };
+
+/** One address book in the cursor. */
+interface BookState {
+  ctag: string | null;
+  hrefEtags: Record<string, { etag: string; soid: string }>;
+  /** key → a card that could not be read. */
+  unread?: Record<string, UnreadCard>;
+}
+
 /** Per-connection cursor (JSON): per-book ctag + the href → {etag, soid} map (the etag-diff cursor). */
 interface ContactsCursor {
-  books: Record<string, { ctag: string | null; hrefEtags: Record<string, { etag: string; soid: string }> }>;
+  books: Record<string, BookState>;
+}
+
+/** What this process decided about cards not read, until a saved cursor carries it (see the head note). */
+interface ContactsMemory {
+  /** The cursor the last run that yielded records carried; seen again in ctx.cursor ⇒ it was saved. */
+  emitted: string | null;
+  /** book key → its cards not read, as the last run left them. */
+  unread: Map<string, Record<string, UnreadCard>>;
 }
 
 // ── vCard field extraction (module-private, pure) ────────────────────────────────────
@@ -254,7 +293,17 @@ function parseCursor(cursor: string | undefined): ContactsCursor {
           const had = hrefEtags[key];
           hrefEtags[key] = had == null ? e : { etag: "", soid: had.soid };
         }
-        out.books[url] = { ctag: typeof o.ctag === "string" ? o.ctag : null, hrefEtags };
+        const unread: Record<string, UnreadCard> = {};
+        const rawUnread = o.unread != null && typeof o.unread === "object" && !Array.isArray(o.unread) ? o.unread : {};
+        for (const [href, v] of Object.entries(rawUnread as Record<string, unknown>)) {
+          const u = parseUnread(v);
+          const etag = (v as { etag?: unknown }).etag;
+          if (u == null || typeof etag !== "string") continue;
+          const key = davHrefKey(href, url);
+          const had = unread[key];
+          unread[key] = had == null ? { ...u, etag } : { ...mergeUnread(had, u), etag: had.since <= u.since ? had.etag : etag };
+        }
+        out.books[url] = { ctag: typeof o.ctag === "string" ? o.ctag : null, hrefEtags, unread };
       }
       return out;
     }
@@ -297,12 +346,18 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
 
   private readonly factoryOverride: DavTransportFactory | null;
   private readonly names: DavConnectorNames;
+  private readonly now: () => number;
+  private readonly memory = new Map<string, ContactsMemory>();
 
-  /** `opts.names`: how another provider that reads CardDAV with this class names itself (iCloud's by default). */
-  constructor(factory?: DavTransportFactory, opts: { names?: DavConnectorNames } = {}) {
+  /**
+   * `opts.names`: how another provider that reads CardDAV with this class names itself (iCloud's by
+   * default). `opts.now`: the clock (tests).
+   */
+  constructor(factory?: DavTransportFactory, opts: { names?: DavConnectorNames; now?: () => number } = {}) {
     this.factoryOverride = factory ?? null;
     this.names = opts.names ?? ICLOUD_NAMES;
     this.provider = this.names.provider;
+    this.now = opts.now ?? Date.now;
   }
 
   private transport(cred: DavCredential): DavTransport {
@@ -320,31 +375,59 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
     const cred: DavCredential = { username, appPassword };
 
     const transport = this.transport(cred);
+    const now = this.now();
     const prior = parseCursor(ctx.cursor);
     const nextCursor: ContactsCursor = { books: {} };
+    // What this process decided after the cursor it was given was written (see the head note).
+    // It is dropped once the cursor it led to is seen saved, or when a saved cursor was cleared since (an
+    // erase starts the connection over). Runs that saved nothing leave `emitted` null: their memory holds.
+    let remembered = this.memory.get(ctx.connectionId);
+    if (
+      remembered != null &&
+      remembered.emitted != null &&
+      (remembered.emitted === ctx.cursor || Object.keys(prior.books).length === 0)
+    ) {
+      this.memory.delete(ctx.connectionId);
+      remembered = undefined;
+    }
+    const unreadOut = new Map<string, Record<string, UnreadCard>>();
 
     const books = await transport.discover("carddav");
     const deletions: RawRecord[] = [];
     const upserts: RawRecord[] = [];
-    let unread = 0;
+    let unreadCount = 0;
+    // The broken-run line (dav-unread.ts): cards asked for, and not back, among cards not failing before.
+    let freshAsked = 0;
+    let freshNotBack = 0;
 
     for (const book of books) {
       // A book is found in the cursor by its key too (another form of its URL is the same book).
       const bookKey = davHrefKey(book.url, book.url);
       const storedAs =
         book.url in prior.books ? book.url : Object.keys(prior.books).find((u) => davHrefKey(u, u) === bookKey);
-      const stored = (storedAs != null ? prior.books[storedAs] : undefined) ?? { ctag: null, hrefEtags: {} };
+      const stored: BookState = (storedAs != null ? prior.books[storedAs] : undefined) ?? { ctag: null, hrefEtags: {} };
       const hrefEtags: Record<string, { etag: string; soid: string }> = { ...stored.hrefEtags };
+      const unread: Record<string, UnreadCard> = {};
+      for (const [key, u] of Object.entries(remembered?.unread.get(bookKey) ?? stored.unread ?? {})) {
+        unread[key] = { ...clampUnread(u, now), etag: u.etag };
+      }
+      const failingAtStart = new Set(Object.keys(unread));
+      unreadOut.set(bookKey, unread);
+      const fail = (key: string, etag: string) => {
+        unread[key] = { ...failedAgain(unread[key], now), etag };
+      };
 
-      // ctag gate (Depth:0).
+      // ctag gate (Depth:0). A card not read that is due again lets the run through.
       let liveCtag: string | null = null;
       try {
         liveCtag = await transport.fetchCtag(book.url, "carddav");
       } catch {
         liveCtag = null;
       }
-      if (stored.ctag != null && liveCtag != null && liveCtag === stored.ctag) {
-        nextCursor.books[book.url] = { ctag: stored.ctag, hrefEtags };
+      const due = Object.values(unread).some((u) => mayAsk(u, now));
+      if (stored.ctag != null && liveCtag != null && liveCtag === stored.ctag && !due) {
+        nextCursor.books[book.url] = { ctag: stored.ctag, hrefEtags, ...(failingAtStart.size > 0 ? { unread } : {}) };
+        unreadCount += failingAtStart.size;
         continue;
       }
 
@@ -352,6 +435,7 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
       for (const [href, e] of Object.entries(stored.hrefEtags)) priorEtags[href] = e.etag;
 
       const diff = await runCtagEtagDiff(transport, book.url, priorEtags, liveCtag ?? undefined, "carddav");
+      const liveEtags = diff.etags ?? {};
 
       // Vanished hrefs (keys) → tombstone their stored soids.
       for (const key of diff.removedHrefs) {
@@ -359,42 +443,78 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
         if (soid != null) deletions.push({ object: "contact", deleted: true, externalId: soid, raw: null });
         delete hrefEtags[key];
       }
+      // A card the listing names and has no etag for is there and not readable now: kept, counted.
+      const listed = new Set<string>(Object.keys(liveEtags));
+      for (const href of diff.unreadableHrefs ?? []) {
+        const key = davHrefKey(href, book.url);
+        listed.add(key);
+        if (mayAsk(unread[key], now)) fail(key, "");
+      }
+      // A card not read that the listing no longer names is gone with it.
+      for (const key of Object.keys(unread)) if (!listed.has(key)) delete unread[key];
 
-      // Changed/new hrefs → multiget + parse. Every lookup is by key (davHrefKey).
-      let notBack = 0;
-      if (diff.changed.length > 0) {
-        const objs = (await transport.multiget("carddav", book.url, diff.changed)) as DavObject[];
+      // Changed/new hrefs → multiget + parse. Every lookup is by key (davHrefKey). A card that failed at
+      // this etag is asked for only when the rule says so; a new etag is a new version, asked at once.
+      const ask: string[] = [];
+      for (const href of diff.changed) {
+        const key = davHrefKey(href, book.url);
+        const u = unread[key];
+        if (u != null && u.etag !== liveEtags[key]) delete unread[key];
+        else if (!mayAsk(u, now)) continue;
+        ask.push(href);
+        if (!failingAtStart.has(key)) freshAsked++;
+      }
+      if (ask.length > 0) {
+        const objs = (await transport.multiget("carddav", book.url, ask)) as DavObject[];
         const byKey = new Map<string, DavObject>();
         for (const o of objs) byKey.set(davHrefKey(o.href, book.url), o);
-        for (const href of diff.changed) {
+        for (const href of ask) {
           const key = davHrefKey(href, book.url);
           const obj = byKey.get(key);
           if (obj == null) {
             // Asked for and not returned (left out, or its own entry failed): not read, and not
-            // removed. The stored etag stays, and so that the next poll asks again the stored ctag
-            // is not moved (an unchanged ctag would skip the book).
-            notBack++;
+            // removed. The stored etag stays; the rule decides when it is asked again.
+            if (!failingAtStart.has(key)) freshNotBack++;
+            fail(key, liveEtags[key] ?? "");
             continue;
           }
           // A card with no UID is named after its href; one already tracked keeps the id it has, so
           // another form of its href never makes it a second row.
           const raw = parseVCard(obj.body, hrefEtags[key]?.soid ?? hrefBasename(href));
-          if (raw == null) continue; // unusable card — skip (etag not advanced → retried next run)
+          if (raw == null) {
+            // Not vCard data: kept as it was (its etag is not advanced), and read again by the rule.
+            fail(key, liveEtags[key] ?? obj.etag);
+            continue;
+          }
           upserts.push({ object: "contact", externalId: raw.source_object_id, raw });
           hrefEtags[key] = { etag: obj.etag, soid: raw.source_object_id };
+          delete unread[key];
         }
       }
-      unread += notBack;
+      unreadCount += Object.keys(unread).length;
 
-      nextCursor.books[book.url] = { ctag: notBack > 0 ? null : diff.ctag || liveCtag, hrefEtags };
+      nextCursor.books[book.url] = {
+        ctag: diff.ctag || liveCtag,
+        hrefEtags,
+        ...(Object.keys(unread).length > 0 ? { unread } : {}),
+      };
     }
-    if (unread > 0) {
-      // Not a plain success: what was read is written, and the run says what is still to read.
-      ctx.unfinished = `${unread} changed contact(s) could not be read; they are asked for again on the next poll`;
+
+    // A server that dropped a large share of what it was asked for failed this run: nothing is written,
+    // nothing is remembered, and the run is tried again (dav-unread.ts, isBrokenRun).
+    if (isBrokenRun(freshAsked, freshNotBack)) {
+      throw new RetryableError(
+        `${this.names.provider} contacts: the server did not return ${freshNotBack} of the ${freshAsked} ` +
+          "cards it was asked for; nothing was written, and the sync is tried again",
+      );
     }
+    // The cards this connection holds and could not read: the connection shows the count, and the run
+    // is a success for everything else.
+    ctx.unreadable = unreadCount;
 
     const cursorStr = JSON.stringify(nextCursor);
     const ordered = [...deletions, ...upserts];
+    this.memory.set(ctx.connectionId, { emitted: ordered.length > 0 ? cursorStr : null, unread: unreadOut });
     for (let i = 0; i < ordered.length; i++) {
       if (i === ordered.length - 1) ordered[i].cursor = cursorStr;
       yield ordered[i];

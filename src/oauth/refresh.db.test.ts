@@ -104,4 +104,65 @@ describe.skipIf(!HAS_DB)("resolveAccessToken DB round-trip (real vault + pool, m
       SecretNotFound,
     );
   });
+
+  // Also-fix 2 of the second review: a re-consent (the OAuth callback) that commits while the token is
+  // traded replaces the row and deletes the refs it replaced. The refresh must not write its refs over
+  // it: that pointed the row at a deleted refresh secret (a foreign-key failure, one failed sync) and
+  // left the refresh's own access secret with no row. MUTATION: write back without comparing the refs
+  // the row holds → red.
+  for (const rotates of [false, true]) {
+    it(`a re-consent during the trade wins (${rotates ? "a rotated" : "the same"} refresh token): no failure, the vault exact`, async () => {
+      const { pool } = await import("../db.js");
+      const { seal, open } = await import("../secrets/index.js");
+      const { resolveAccessToken } = await import("./refresh.js");
+      await pool.query(`delete from provider_credentials where provider = $1 and user_id = $2`, [PROVIDER, SEED_USER]);
+      await pool.query(`delete from secrets where user_id = $1 and aad like $2`, [SEED_USER, `%|${PROVIDER}|%`]);
+      const oldAccessRef = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "access" }, "stale-access-token");
+      const oldRefreshRef = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "refresh" }, "the-stored-refresh");
+      const expiringAt = new Date(Date.now() + 60_000);
+      const credentialId = (
+        await pool.query(
+          `insert into provider_credentials (user_id, provider, custody, secret_ref, refresh_ref, expires_at, status)
+             values ($1, $2, 'first_party', $3, $4, $5, 'active') returning id`,
+          [SEED_USER, PROVIDER, oldAccessRef, oldRefreshRef, expiringAt],
+        )
+      ).rows[0].id as string;
+
+      // The token endpoint answers after a re-consent committed (what the callback writes).
+      globalThis.fetch = (async () => {
+        const a = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "access" }, "consent-access");
+        const r = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "refresh" }, "consent-refresh");
+        await pool.query(
+          `update provider_credentials set secret_ref = $1, refresh_ref = $2, expires_at = $3 where id = $4`,
+          [a, r, new Date(Date.now() + 3600_000), credentialId],
+        );
+        await pool.query(`delete from secrets where ref = any($1)`, [[oldAccessRef, oldRefreshRef]]);
+        return new Response(
+          JSON.stringify({ access_token: "refresh-access", ...(rotates ? { refresh_token: "refresh-rotated" } : {}), expires_in: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof globalThis.fetch;
+
+      const resolved = await resolveAccessToken({
+        credentialId,
+        userId: SEED_USER,
+        provider: PROVIDER,
+        secretRef: oldAccessRef,
+        refreshRef: oldRefreshRef,
+        expiresAt: expiringAt,
+      });
+      // The consent's token is the one in use, and the row still points at the consent's secrets.
+      expect(resolved.token).toBe("consent-access");
+      const row = (await pool.query(`select secret_ref, refresh_ref from provider_credentials where id = $1`, [credentialId])).rows[0];
+      expect(resolved.secretRef).toBe(row.secret_ref);
+      expect((await open(row.refresh_ref, { userId: SEED_USER, provider: PROVIDER, purpose: "refresh" })).toString("utf8")).toBe(
+        "consent-refresh",
+      );
+      // Exactly what the row points to is in the vault: nothing of the refresh was kept.
+      const refs = (await pool.query(`select ref from secrets where user_id = $1 and aad like $2`, [SEED_USER, `%|${PROVIDER}|%`])).rows.map(
+        (x) => x.ref as string,
+      );
+      expect(refs.sort()).toEqual([row.secret_ref, row.refresh_ref].sort());
+    });
+  }
 });

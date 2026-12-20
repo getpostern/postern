@@ -393,7 +393,6 @@ function isImapAuthRefusal(err: unknown): boolean {
   return typeof response === "string" && response.length > 0;
 }
 
-/** Best-effort logout; never lets a teardown failure escape (and never logs a secret). */
 /** Cut the socket at once (no round trip); best effort, for a check that ran out of time. */
 function closeHard(client: ImapClient): void {
   try {
@@ -403,6 +402,7 @@ function closeHard(client: ImapClient): void {
   }
 }
 
+/** Best-effort logout; never lets a teardown failure escape (and never logs a secret). */
 async function safeLogout(client: ImapClient): Promise<void> {
   try {
     await client.logout();

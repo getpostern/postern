@@ -18,7 +18,7 @@
 //      build before this one has no such dates: every repeating event in it is re-read once, which is
 //      how an install repairs the rows that build got wrong. Between re-reads an unchanged collection
 //      still costs only step 1. An event asked for and not received (a failed request, a body left out
-//      of the answer) is not done: it stays due and is asked for again a day later, not every poll.
+//      of the answer) is not done: it stays due and is asked for by the rule for an entry not read.
 //      What a run decided that its cursor cannot carry (the runner saves a cursor only from a record,
 //      and only when the whole run succeeds) is remembered in this process — see the memory note.
 //
@@ -41,7 +41,7 @@
 // (ical.js cannot walk it), a library error while walking the dates, or a walk bound reached before
 // the window is done: the resource is "unreadable", nothing it held is marked deleted, nothing
 // replaces it, and its tracking stays as it was so a later good read can diff against it; it is
-// read again a week later (a change on the server is read when it is reported). One bad
+// read again by the rule for an entry not read (a change on the server is read when it is reported). One bad
 // value that does not decide the dates (LAST-MODIFIED, DTEND, an EXDATE/RDATE value that cannot be
 // read) costs only that value, and one occurrence whose details cannot be read costs only that
 // occurrence (a row it already has is left as it is).
@@ -84,14 +84,17 @@
 // nowhere else); what is sent is the form the server last wrote (`sendAs`, kept only where it is not
 // the key). A cursor that stored hrefs as the server wrote them is read by key, so it works as it is.
 //
-// A CHANGE NOT READ. A member the change report lists as changed whose body was asked for and did not
-// come back (left out of the multiget, a 5xx or other non-404 status on its own entry, a 403 on its
-// report entry) is not removed and not skipped: it is OWED a read, in the same cursor as the position
-// that moved past it. The next poll asks for it; one that fails again is asked once a day, for as
-// long as it fails, and every run until it is read reports `ctx.unfinished` (the runner then leaves the
-// connection "syncing" with that reason, never plain success). A 404 on its own multiget entry is its
-// removal. Its read writes every row it holds, as a changed body would.
-//
+// AN ENTRY NOT READ (src/connectors/dav-unread.ts, the rule shared with contacts). A member the change
+// report lists as changed whose body was asked for and did not come back (left out of the multiget, a
+// 5xx or other non-404 status on its own entry, a 403 on its report entry) is not removed and not
+// skipped: it is OWED a read, in the same cursor as the position that moved past it. A body that came
+// back and cannot be read is the same case. Either way the entry has an `unread` record: it is asked
+// again on the next polls, then once a day, and given up a week after its first failure (until the
+// server reports a new version). The run is a success all the same: the connection stays healthy, its
+// first load ends, and the count of entries not read (ctx.unreadable) is what the connection shows. A
+// 404 on its own multiget entry is its removal. Its read writes every row it holds, as a changed body
+// would. A run in which the server drops a large share of the bodies is a failed run (isBrokenRun).
+
 // SECURITY (S1): ctx.secret is the ASP and ctx.username the Apple ID — both credentials, never
 // logged. Every failure throws a clean `apple: …` message (dav-core masks upstream detail). The one
 // log line a run may emit carries counts only (never a URL, UID, account or event text).
@@ -109,6 +112,16 @@ import {
   getDavTransportFactory,
   ICLOUD_NAMES,
 } from "./dav-core.js";
+import {
+  type Unread,
+  clampUnread,
+  failedAgain,
+  isBrokenRun,
+  mayAsk,
+  mergeUnread,
+  parseUnread,
+} from "./dav-unread.js";
+import { RetryableError } from "../sync/errors.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -126,9 +139,12 @@ const REREAD_BATCH_DAYS = 7;
  * so every event a re-read takes gains at least one row.
  */
 const EXPAND_FUTURE_DAYS = FORWARD_DAYS + REREAD_SLACK_DAYS + REREAD_BATCH_DAYS;
-/** An event a re-read asked for and did not get back (request failed, body missing) is asked again after this. */
+/**
+ * An event whose read wrote rows in a run that may then have failed is not read again before this (the
+ * memory note). An event that could not be read follows the rule in dav-unread.ts instead.
+ */
 const REREAD_RETRY_MS = DAY_MS;
-/** An event whose body could not be read in full is read again after this (its rows are kept meanwhile). */
+/** No stored "not before" time is honoured further ahead than this (a clock that was ahead, a damaged value). */
 const UNREADABLE_RETRY_MS = REREAD_BATCH_DAYS * DAY_MS;
 /** hrefs per re-read multiget — bounds the size of one response for a very large calendar. */
 const REREAD_MULTIGET_CHUNK = 500;
@@ -221,6 +237,8 @@ interface CalCollectionState {
    * now be shown for an id whose shown copy went. Each is due now; its read writes every row it holds.
    */
   owed?: string[];
+  /** Keys that could not be read, and when each may be asked again (dav-unread.ts). */
+  unread?: Record<string, Unread>;
 }
 interface CalCursor {
   collections: Record<string, CalCollectionState>;
@@ -1016,6 +1034,13 @@ function parseCollection(url: string, o: Record<string, unknown>): CalCollection
     return out;
   };
   const owed = Array.isArray(o.owed) ? o.owed.filter((x): x is string => typeof x === "string") : [];
+  const unread: Record<string, Unread> = {};
+  for (const [href, v] of Object.entries(isPlainObject(o.unread) ? o.unread : {})) {
+    const u = parseUnread(v);
+    if (u == null) continue;
+    const key = keyOf(href);
+    unread[key] = mergeUnread(unread[key], u);
+  }
   return {
     syncToken: typeof o.syncToken === "string" ? o.syncToken : null,
     ctag: typeof o.ctag === "string" ? o.ctag : null,
@@ -1026,6 +1051,7 @@ function parseCollection(url: string, o: Record<string, unknown>): CalCollection
     readAt: typeof o.readAt === "number" && Number.isFinite(o.readAt) ? o.readAt : null,
     sendAs,
     owed: [...new Set(owed.map(keyOf))],
+    unread,
   };
 }
 
@@ -1102,7 +1128,14 @@ function addTo<K, V>(m: Map<K, Set<V>>, k: K, v: V): void {
 // After a restart this memory is empty and the cursor alone decides: at most one repeat.
 
 type Remembered =
-  | { kind: "state"; soids: string[]; rereadAt: number | null; retryAt: number | null; owed: boolean }
+  | {
+      kind: "state";
+      soids: string[];
+      rereadAt: number | null;
+      retryAt: number | null;
+      owed: boolean;
+      unread: Unread | null;
+    }
   | { kind: "retry"; notBefore: number }
   /** The href is gone, and its removal wrote nothing. */
   | { kind: "removed" };
@@ -1138,8 +1171,14 @@ interface CollectionRun {
   /** The collection's key (davHrefKey of its URL): what a copy and this process's memory name it by. */
   colKey: string;
   stored: CalCollectionState;
-  state: CalCollectionState & { rereadAt: Record<string, number>; sendAs: Record<string, string> };
+  state: CalCollectionState & {
+    rereadAt: Record<string, number>;
+    sendAs: Record<string, string>;
+    unread: Record<string, Unread>;
+  };
   owed: Set<string>;
+  /** Keys that were failing when this run began (they never count towards a broken run). */
+  failingAtStart: Set<string>;
   /** Keys this run read, or tried to read (not tried again in this run). */
   read: Set<string>;
   /** Copies the change report touched (null: the gate skipped the report). */
@@ -1236,6 +1275,11 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
     let unreadableCount = 0;
     let notBackCount = 0;
     let failedRequests = 0;
+    // The broken-run line (dav-unread.ts): the changed bodies a change report asked for, and those not
+    // back, among entries not failing before. Only changes count: a re-read of unchanged events that
+    // fails never holds back the changes of the same run (its entries follow the rule instead).
+    let freshAsked = 0;
+    let freshNotBack = 0;
     const unfinished: string[] = []; // why this run is not a plain success (no data in the words)
 
     const owners = new Map(Object.entries(prior.owners ?? {}));
@@ -1270,7 +1314,9 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       const retryAt: Record<string, number> = { ...stored.retryAt };
       const sendAs: Record<string, string> = { ...(stored.sendAs ?? {}) };
       const owed = new Set(stored.owed ?? []);
-      const state = { ...stored, hrefSoids, rereadAt, retryAt, sendAs, readAt: now };
+      const unread: Record<string, Unread> = {};
+      for (const [key, u] of Object.entries(stored.unread ?? {})) unread[key] = clampUnread(u, now);
+      const state = { ...stored, hrefSoids, rereadAt, retryAt, sendAs, unread, readAt: now };
       const movedOn = remembered.cols.get(colKey);
       if (movedOn != null && movedOn.from === stored.syncToken) {
         state.syncToken = movedOn.syncToken;
@@ -1298,11 +1344,14 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           else retryAt[key] = r.retryAt;
           if (r.owed) owed.add(key);
           else owed.delete(key);
+          if (r.unread != null) unread[key] = r.unread;
+          else delete unread[key];
         } else if (r.kind === "removed") {
           delete hrefSoids[key];
           delete rereadAt[key];
           delete retryAt[key];
           delete sendAs[key];
+          delete unread[key];
           owed.delete(key);
         } else if (key in hrefSoids) {
           retryAt[key] = Math.max(retryAt[key] ?? 0, r.notBefore);
@@ -1313,7 +1362,8 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         if (key in hrefSoids) rereadAt[key] = Math.min(rereadAt[key] ?? now, now);
         else owed.delete(key);
       }
-      return { col, colKey, stored, state, owed, read: new Set<string>(), reportCopies: null };
+      const failingAtStart = new Set(Object.keys(unread));
+      return { col, colKey, stored, state, owed, failingAtStart, read: new Set<string>(), reportCopies: null };
     });
     const runByUrl = new Map(runs.map((r) => [r.colKey, r]));
 
@@ -1342,6 +1392,24 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       return key;
     };
     const sendForm = (run: CollectionRun, key: string) => run.state.sendAs[key] ?? key;
+    /** May this key be asked for now? Not while it waits out a retry, and not once it is given up. */
+    const askable = (run: CollectionRun, key: string) =>
+      (run.state.retryAt[key] ?? 0) <= now && mayAsk(run.state.unread[key], now);
+    /** One more failed try for this key (dav-unread.ts). */
+    const failed = (run: CollectionRun, key: string): Unread => {
+      const u = failedAgain(run.state.unread[key], now);
+      run.state.unread[key] = u;
+      return u;
+    };
+    /** What a copy's state is now, for this process's memory. */
+    const stateOf = (run: CollectionRun, key: string, owed = run.owed.has(key)): Remembered => ({
+      kind: "state",
+      soids: run.state.hrefSoids[key] ?? [],
+      rereadAt: run.state.rereadAt[key] ?? null,
+      retryAt: run.state.retryAt[key] ?? null,
+      owed,
+      unread: run.state.unread[key] ?? null,
+    });
 
     /** Opens one body and records what it makes; which copy is written is decided later. */
     const apply = (run: CollectionRun, key: string, body: string, changed: boolean): void => {
@@ -1354,19 +1422,14 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         limits: this.limits,
       });
       if (!x.readable) {
-        // "We could not read it" is not "the source has none": nothing it holds is touched, and
-        // it is read again later (an event with no rows yet is tracked with none).
+        // "We could not read it" is not "the source has none": nothing it holds is touched, and it
+        // is read again by the rule for an entry not read (an event with no rows yet is tracked with
+        // none). Owed before or not, it is the same case.
         unreadableCount++;
         state.hrefSoids[key] = held;
         state.rereadAt[key] = Math.min(state.rereadAt[key] ?? now, now);
-        state.retryAt[key] = now + UNREADABLE_RETRY_MS;
-        decided.set(copy, {
-          kind: "state",
-          soids: held,
-          rereadAt: state.rereadAt[key],
-          retryAt: state.retryAt[key],
-          owed: owed.has(key),
-        });
+        failed(run, key);
+        decided.set(copy, stateOf(run, key));
         return;
       }
       // A changed body, or one owed a full read, rewrites every row; an unchanged body re-read writes
@@ -1382,6 +1445,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       }
       state.hrefSoids[key] = x.track;
       delete state.retryAt[key];
+      delete state.unread[key];
       owed.delete(key);
       // Due when its first occurrence without a row is FORWARD + SLACK days away. An event the row
       // bound shortened has such an occurrence inside the window already: it is due a week later, so
@@ -1398,18 +1462,13 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       else state.rereadAt[key] = due;
       readOutcomes.set(copy, { soids: x.track, rereadAt: due });
     };
-    // Asked for and not received: still due (its due date stands), but not asked again for a day.
+    // Asked for and not received: still due (its due date stands), and asked again by the rule for an
+    // entry not read (the next polls first).
     const notBack = (run: CollectionRun, key: string) => {
       notBackCount++;
       run.read.add(key);
-      run.state.retryAt[key] = now + REREAD_RETRY_MS;
-      decided.set(memKey(run.colKey, key), {
-        kind: "state",
-        soids: run.state.hrefSoids[key] ?? [],
-        rereadAt: run.state.rereadAt[key] ?? null,
-        retryAt: run.state.retryAt[key],
-        owed: run.owed.has(key),
-      });
+      failed(run, key);
+      decided.set(memKey(run.colKey, key), stateOf(run, key));
     };
     /** The source removed the href: every id it tracks is lost by this copy. */
     const dropHref = (run: CollectionRun, key: string) => {
@@ -1419,6 +1478,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       delete run.state.rereadAt[key];
       delete run.state.retryAt[key];
       delete run.state.sendAs[key];
+      delete run.state.unread[key];
       run.owed.delete(key);
       removals.add(copy);
       run.reportCopies?.add(copy);
@@ -1508,18 +1568,31 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         // Removed hrefs (404-in-report) → every id that href tracks is lost by this copy.
         for (const href of res.deletions) dropHref(run, keyOf(run, href));
 
+        // A change report lists a new version of an entry: one that was failing starts its tries
+        // afresh (a read from the start lists every member, so it is no new version).
+        const newVersion = (key: string) => {
+          if (res.fullRead !== true) delete state.unread[key];
+        };
+        for (const obj of res.changed as DavObject[]) {
+          if (!run.failingAtStart.has(keyOf(run, obj.href))) freshAsked++;
+        }
+        for (const href of res.unread ?? []) {
+          if (!run.failingAtStart.has(keyOf(run, href))) freshAsked++;
+        }
+
         // Changed objects → expand + diff against the ids that href tracks.
         for (const obj of res.changed as DavObject[]) {
           const key = keyOf(run, obj.href);
+          newVersion(key);
           apply(run, key, obj.body, true);
           run.reportCopies.add(memKey(run.colKey, key));
           await breathe();
         }
 
         // Changed members whose body did not come back (or whose entry was refused): not removed, not
-        // read. They are owed a full read: the next poll asks for them, then once a day, and every run
-        // says so until they are read (ctx.unfinished). The position moves with that list in the
-        // same cursor, so the change is never skipped.
+        // read. They are owed a full read, asked for by the rule for an entry not read (dav-unread.ts),
+        // and counted until they are read. The position moves with that list in the same cursor, so
+        // the change is never skipped.
         for (const href of res.unread ?? []) {
           const key = keyOf(run, href);
           if (run.read.has(key)) continue;
@@ -1528,13 +1601,10 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           run.owed.add(key);
           state.rereadAt[key] = Math.min(state.rereadAt[key] ?? now, now);
           delete state.retryAt[key];
-          decided.set(memKey(run.colKey, key), {
-            kind: "state",
-            soids: state.hrefSoids[key],
-            rereadAt: state.rereadAt[key],
-            retryAt: null,
-            owed: true,
-          });
+          newVersion(key);
+          if (!run.failingAtStart.has(key)) freshNotBack++;
+          failed(run, key);
+          decided.set(memKey(run.colKey, key), stateOf(run, key, true));
         }
 
         // A position the server refused is never stored back: a full read with no new token starts
@@ -1547,7 +1617,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       // When one is, take every event due within the batch span, most urgent first — except one
       // still waiting out a retry.
       const pending = Object.keys(state.rereadAt).filter(
-        (k) => k in state.hrefSoids && !run.read.has(k) && (state.retryAt[k] ?? 0) <= now,
+        (k) => k in state.hrefSoids && !run.read.has(k) && askable(run, k),
       );
       if (pending.some((k) => state.rereadAt[k] <= now)) {
         const batch = pending
@@ -1625,7 +1695,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       for (const copy of out.needBody) {
         const [url, key] = splitMemKey(copy);
         const run = runByUrl.get(url);
-        if (run == null || run.read.has(key) || (run.state.retryAt[key] ?? 0) > now) continue;
+        if (run == null || run.read.has(key) || !askable(run, key)) continue;
         byRun.set(run, [...(byRun.get(run) ?? []), key]);
       }
       for (const [run, keys] of byRun) await fetchBodies(run, keys);
@@ -1639,19 +1709,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       if (run == null || !(key in run.state.hrefSoids)) continue;
       run.owed.add(key);
       run.state.rereadAt[key] = Math.min(run.state.rereadAt[key] ?? now, now);
-      const d = decided.get(copy);
-      decided.set(
-        copy,
-        d?.kind === "state"
-          ? { ...d, rereadAt: run.state.rereadAt[key], owed: true }
-          : {
-              kind: "state",
-              soids: run.state.hrefSoids[key],
-              rereadAt: run.state.rereadAt[key],
-              retryAt: run.state.retryAt[key] ?? null,
-              owed: true,
-            },
-      );
+      decided.set(copy, stateOf(run, key, true));
     }
 
     // 4. What each copy decided, now that it is known whether it wrote (see the memory note).
@@ -1661,7 +1719,14 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         copy,
         out.wroteBy.has(copy)
           ? { kind: "retry", notBefore: now + REREAD_RETRY_MS }
-          : { kind: "state", soids: r.soids, rereadAt: r.rereadAt, retryAt: null, owed: runByUrl.get(url)?.owed.has(key) ?? false },
+          : {
+              kind: "state",
+              soids: r.soids,
+              rereadAt: r.rereadAt,
+              retryAt: null,
+              owed: runByUrl.get(url)?.owed.has(key) ?? false,
+              unread: null,
+            },
       );
     }
     for (const copy of removals) {
@@ -1677,14 +1742,15 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
     // 5. The next cursor.
     const holders = holdersOf();
     const nextCursor: CalCursor = { collections: {} };
-    let owedCount = 0;
+    let unreadCount = 0;
     for (const run of runs) {
       const s = run.state;
       for (const k of Object.keys(s.rereadAt)) if (!(k in s.hrefSoids)) delete s.rereadAt[k];
       for (const [k, at] of Object.entries(s.retryAt)) if (!(k in s.hrefSoids) || at <= now) delete s.retryAt[k];
       for (const k of Object.keys(s.sendAs)) if (!(k in s.hrefSoids)) delete s.sendAs[k];
+      for (const k of Object.keys(s.unread)) if (!(k in s.hrefSoids)) delete s.unread[k];
       for (const k of run.owed) if (!(k in s.hrefSoids)) run.owed.delete(k);
-      owedCount += run.owed.size;
+      unreadCount += Object.keys(s.unread).length;
       const entry: CalCollectionState = {
         syncToken: s.syncToken,
         ctag: s.ctag,
@@ -1695,6 +1761,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       };
       if (Object.keys(s.sendAs).length > 0) entry.sendAs = s.sendAs;
       if (run.owed.size > 0) entry.owed = [...run.owed];
+      if (Object.keys(s.unread).length > 0) entry.unread = s.unread;
       nextCursor.collections[run.col.url] = entry;
     }
     // A record is kept while it decides something: the id has more than one copy, or its shown copy
@@ -1716,12 +1783,17 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           "and will be asked for again later",
       );
     }
-    if (owedCount > 0) {
-      unfinished.push(
-        `${owedCount} calendar event(s) changed and could not be read yet; their rows keep what was ` +
-          "read before, and they are asked for again later",
+    // A server that dropped a large share of what it was asked for failed this run: nothing is written,
+    // nothing is remembered, and the run is tried again (dav-unread.ts, isBrokenRun).
+    if (isBrokenRun(freshAsked, freshNotBack)) {
+      throw new RetryableError(
+        `${this.names.provider} calendar: the server did not return ${freshNotBack} of the ${freshAsked} ` +
+          "events it was asked for; nothing was written, and the sync is tried again",
       );
     }
+    // The entries this connection holds and could not read: the connection shows the count, and the
+    // run is a success for everything else.
+    ctx.unreadable = unreadCount;
     // Not a plain success: what was read is written, and the run says what is still to read.
     if (unfinished.length > 0) ctx.unfinished = unfinished.join("; ");
 

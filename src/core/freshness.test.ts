@@ -395,6 +395,34 @@ describe("deriveFreshness — on_demand / unregistered provider", () => {
   });
 });
 
+// Entries a connection could not read (migration 0019, src/connectors/dav-unread.ts): the count rides
+// every tuple and never changes the state word, so a connection with one bad entry is not "syncing" or
+// "error", and the count is said where every surface already reads health.
+describe("deriveFreshness — entries that could not be read", () => {
+  // MUTATION: drop `unreadable` from the tuple, or derive it from anything but the stored count → red.
+  it("a count is carried with its sentence, and the state stays what the row says", () => {
+    const f = deriveFreshness(input({ lastSyncedAt: minsAgo(1), intervalSec: 900, unreadableCount: 1 }), NOW);
+    expect(f.state).toBe("ok");
+    expect(f.error).toBeNull();
+    expect(f.unreadable).toEqual({
+      count: 1,
+      message: "1 entry could not be read; it keeps what was read before, or is missing if it was never read",
+    });
+    expect(deriveFreshness(input({ lastSyncedAt: minsAgo(1), unreadableCount: 3 }), NOW).unreadable?.message).toMatch(
+      /^3 entries could not be read/,
+    );
+  });
+
+  it("every state carries it, and none, zero or garbage is null", () => {
+    for (const status of ["paused", "error", "syncing", "revoked"]) {
+      expect(deriveFreshness(input({ status, unreadableCount: 2 }), NOW).unreadable?.count).toBe(2);
+    }
+    for (const unreadableCount of [null, undefined, 0, -1, Number.NaN]) {
+      expect(deriveFreshness(input({ lastSyncedAt: minsAgo(1), unreadableCount }), NOW).unreadable).toBeNull();
+    }
+  });
+});
+
 describe("severity rollup (ADR 0023)", () => {
   it("FRESHNESS_SEVERITY is worst-first: error > unreachable > stale > syncing > never_synced > paused > … > ok", () => {
     expect(FRESHNESS_SEVERITY.slice(0, 6)).toEqual([
