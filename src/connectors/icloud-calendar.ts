@@ -67,11 +67,13 @@
 import ICAL from "ical.js";
 import type { Connector, RawRecord, SyncContext, SyncPolicy, ActionSpec, ActionResult } from "./types.js";
 import {
+  type DavConnectorNames,
   type DavCredential,
   type DavObject,
   type DavTransport,
   type DavTransportFactory,
   getDavTransportFactory,
+  ICLOUD_NAMES,
 } from "./dav-core.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1061,7 +1063,7 @@ const memKey = (collectionUrl: string, href: string) => `${collectionUrl}\n${hre
 // ── Connector ────────────────────────────────────────────────────────────────────────
 
 export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
-  readonly provider = "apple";
+  readonly provider: string;
   readonly sector = "calendar";
   readonly objectType = "calendar_event";
 
@@ -1080,16 +1082,23 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
   private readonly factoryOverride: DavTransportFactory | null;
   private readonly now: () => number;
   private readonly limits: Partial<ExpansionLimits> | undefined;
+  private readonly names: DavConnectorNames;
   private readonly memory = new Map<string, ConnectionMemory>();
 
-  /** `opts.now` is the clock and `opts.limits` the expansion bounds (test seams; production omits both). */
+  /**
+   * `opts.now` is the clock and `opts.limits` the expansion bounds (test seams; production omits
+   * both). `opts.names` is how a provider other than iCloud that reads CalDAV with this class (the
+   * Google composite) names itself; iCloud's names are the default.
+   */
   constructor(
     factory?: DavTransportFactory,
-    opts: { now?: () => number; limits?: Partial<ExpansionLimits> } = {},
+    opts: { now?: () => number; limits?: Partial<ExpansionLimits>; names?: DavConnectorNames } = {},
   ) {
     this.factoryOverride = factory ?? null;
     this.now = opts.now ?? Date.now;
     this.limits = opts.limits;
+    this.names = opts.names ?? ICLOUD_NAMES;
+    this.provider = this.names.provider;
   }
 
   private transport(cred: DavCredential): DavTransport {
@@ -1117,7 +1126,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
   async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
     const username = ctx.username;
     const appPassword = ctx.secret;
-    if (!username || !appPassword) throw new Error("apple: missing app-specific password or Apple ID");
+    if (!username || !appPassword) throw new Error(this.names.missingCredential);
     const cred: DavCredential = { username, appPassword };
     const selfEmail = username;
 
@@ -1264,10 +1273,10 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
       // ctag gate: an unchanged ctag with an existing sync-token means nothing changed.
       let changed = true;
+      let liveCtag: string | null = null;
       if (state.syncToken != null && state.ctag != null) {
-        let liveCtag: string | null = null;
         try {
-          liveCtag = await transport.fetchCtag(col.url);
+          liveCtag = await transport.fetchCtag(col.url, "caldav");
         } catch {
           liveCtag = null; // a failed probe: fall through and sync (never silently skip forever)
         }
@@ -1276,8 +1285,38 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
       if (changed) {
         const from = state.syncToken;
-        const res = await transport.syncCollection(col.url, from);
+        // The tag stored for the next poll's gate is one read BEFORE the report. A tag read after it
+        // would also cover a change made while the bodies were fetched, which the report's position
+        // does not cover: the next poll's gate would then skip that change until some other change
+        // moved the tag again. (The gate's own read is used when there was one.)
+        let ctagBefore = liveCtag;
+        if (ctagBefore == null) {
+          try {
+            ctagBefore = await transport.fetchCtag(col.url, "caldav");
+          } catch {
+            ctagBefore = null;
+          }
+        }
+        const res = await transport.syncCollection(col.url, from, "caldav");
         let reportWrote = false;
+
+        // A read from the start (no token, or a token the server refused) lists every member and no
+        // removal. An event tracked here that it does not list was removed meanwhile: every id it
+        // tracks is tombstoned, as a 404 in a report would do.
+        if (res.fullRead === true && res.members != null) {
+          const listed = new Set(res.members.map((h) => hrefKey(h, col.url)));
+          for (const href of Object.keys(hrefSoids)) {
+            if (listed.has(hrefKey(href, col.url))) continue;
+            for (const soid of hrefSoids[href] ?? []) {
+              tombstone(soid);
+              reportWrote = true;
+            }
+            delete hrefSoids[href];
+            delete rereadAt[href];
+            delete retryAt[href];
+            decided.set(memKey(col.url, href), { kind: "removed" });
+          }
+        }
 
         // Removed hrefs (404-in-report) → tombstone every id that href tracks.
         for (const href of res.deletions) {
@@ -1297,15 +1336,8 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           await breathe();
         }
 
-        // A fresh ctag (best-effort) so the next poll's gate is accurate.
-        let freshCtag = col.ctag;
-        try {
-          freshCtag = (await transport.fetchCtag(col.url)) ?? col.ctag;
-        } catch {
-          freshCtag = col.ctag;
-        }
         state.syncToken = res.nextToken || from;
-        state.ctag = freshCtag;
+        state.ctag = ctagBefore ?? col.ctag;
         if (!reportWrote) {
           decidedCols.set(col.url, { from: stored.syncToken, syncToken: state.syncToken, ctag: state.ctag });
         }
@@ -1354,7 +1386,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
     if (unreadableCount > 0 || notBackCount > 0) {
       console.warn(
-        `apple calendar: ${unreadableCount} event(s) could not be read in full and kept their rows; ` +
+        `${this.names.provider} calendar: ${unreadableCount} event(s) could not be read in full and kept their rows; ` +
           `${notBackCount} event(s) due for a re-read did not come back (${failedRequests} request(s) failed) ` +
           "and will be asked for again later",
       );

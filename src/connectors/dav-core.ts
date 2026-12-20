@@ -20,9 +20,24 @@
 // in it is believed (see "Is this answer a multistatus?" below). A refusal, a server error or a web
 // page fails the call as the network failing would; it is never read as an empty list. The record
 // of what this path sends and returns is dav-core.wire.test.ts.
+//
+// TWO PROFILES. The default transport is iCloud's, unchanged: it finds the account by asking the
+// server which account is signed in. `googleDavTransportFactory` (bottom of this file) is Google's:
+// Google's CalDAV server does not answer that question, so the calendar side reads the account's own
+// address directly; its hosts are exact names; each call is told its kind; and its errors say which
+// of "refused", "try again" and "could not be read" happened (see "Google" below).
 
-import { createDAVClient, DAVNamespaceShort } from "tsdav";
+import {
+  createDAVClient,
+  DAVNamespaceShort,
+  createAccount,
+  propfind as davPropfind,
+  syncCollection as davSyncCollection,
+  calendarMultiGet as davCalendarMultiGet,
+  addressBookMultiGet as davAddressBookMultiGet,
+} from "tsdav";
 import type { DAVResponse } from "tsdav";
+import { RetryableError } from "../sync/errors.js";
 
 // ── Frozen public types (spec §Public signatures) ──────────────────────────────────
 
@@ -51,12 +66,25 @@ export interface DavObject {
 export interface DavEtag {
   readonly href: string;
   readonly etag: string;
+  /**
+   * The listing names this member but did not give its etag (a refused or failed propstat). It is
+   * there, so it is not removed, and nothing is known about it, so it is not fetched.
+   */
+  readonly unreadable?: true;
 }
 
 export interface SyncCollectionResult {
   changed: DavObject[];
   deletions: string[];
   nextToken: string;
+  /**
+   * True when this was a read from the start (no token, or a token the server refused): the report
+   * then lists every member and names no removal, so a member the caller holds that is not in
+   * `members` is gone. Absent from transports that never read from the start on their own.
+   */
+  fullRead?: boolean;
+  /** On a full read: every member href the report listed (readable or not), as the server wrote it. */
+  members?: string[];
 }
 
 export interface CtagEtagDiffResult {
@@ -69,15 +97,19 @@ export interface CtagEtagDiffResult {
 // Every network operation dav-core needs, expressed tsdav-agnostically so a test can fake it with a
 // plain object. The factory is credential-bound (mirrors gmail's ImapClientFactory taking options).
 
+// `kind` on the three URL-only calls: the caller says which kind of collection the URL is. A
+// transport that is not told falls back to guessing from the URL (iCloud's hosts make that safe);
+// the Google transport refuses to guess, because a Google calendar URL carries the account address
+// and an address with "contact" in it would read a calendar as an address book.
 export interface DavTransport {
   /** .well-known + principal + home-set discovery → the account's collections (partition host resolved live). */
   discover(kind: DavKind): Promise<DavCollection[]>;
   /** RFC 6578 sync-collection REPORT. 404-in-report hrefs → deletions; returns the next sync-token. */
-  syncCollection(collectionUrl: string, syncToken: string | null): Promise<SyncCollectionResult>;
+  syncCollection(collectionUrl: string, syncToken: string | null, kind?: DavKind): Promise<SyncCollectionResult>;
   /** Cheap Depth:0 getctag probe (the change gate). null when the collection advertises none. */
-  fetchCtag(collectionUrl: string): Promise<string | null>;
+  fetchCtag(collectionUrl: string, kind?: DavKind): Promise<string | null>;
   /** Depth:1 getetag listing (member resources only — the collection self-href is excluded). */
-  listEtags(collectionUrl: string): Promise<DavEtag[]>;
+  listEtags(collectionUrl: string, kind?: DavKind): Promise<DavEtag[]>;
   /** calendar/address-book multiget of specific hrefs → their raw bodies. */
   multiget(kind: DavKind, collectionUrl: string, hrefs: string[]): Promise<DavObject[]>;
   /** PROPFIND Depth:0 auth probe. 401 ⇒ ASP revoked/wrong (ADR 0020 re-link). */
@@ -85,6 +117,21 @@ export interface DavTransport {
 }
 
 export type DavTransportFactory = (cred: DavCredential) => DavTransport;
+
+/**
+ * How a DAV connector names itself in what it throws and logs: the provider key its messages start
+ * with, and the words for a credential with no password or no account name. iCloud's are the
+ * defaults; the Google composite passes its own.
+ */
+export interface DavConnectorNames {
+  readonly provider: string;
+  readonly missingCredential: string;
+}
+
+export const ICLOUD_NAMES: DavConnectorNames = {
+  provider: "apple",
+  missingCredential: "apple: missing app-specific password or Apple ID",
+};
 
 // ── The credential-bound default factory (settable for tests + connector injection) ─
 
@@ -113,13 +160,15 @@ export async function runCtagEtagDiff(
   collectionUrl: string,
   priorEtags: Record<string, string>,
   knownCtag?: string,
+  kind?: DavKind,
 ): Promise<CtagEtagDiffResult> {
-  const ctag = knownCtag ?? (await transport.fetchCtag(collectionUrl)) ?? "";
-  const listing = await transport.listEtags(collectionUrl);
+  const ctag = knownCtag ?? (await transport.fetchCtag(collectionUrl, kind)) ?? "";
+  const listing = await transport.listEtags(collectionUrl, kind);
   const seen = new Set<string>();
   const changed: string[] = [];
-  for (const { href, etag } of listing) {
+  for (const { href, etag, unreadable } of listing) {
     seen.add(href);
+    if (unreadable) continue; // there, but not readable now: keep what is stored, fetch nothing
     if (priorEtags[href] !== etag) changed.push(href);
   }
   const removedHrefs = Object.keys(priorEtags).filter((h) => !seen.has(h));
@@ -337,9 +386,15 @@ function multistatusEntries(responses: DAVResponse[]): DAVResponse[] | null {
  * entries" is a real result (a change report with nothing new). A listing or a Depth:0 read always
  * names at least the resource asked about, so an answer with no entries there is a failed answer.
  */
-function entriesOrThrow(responses: DAVResponse[], failure: string, allowNone: boolean): DAVResponse[] {
+function entriesOrThrow(
+  responses: DAVResponse[],
+  failure: string | ((responses: DAVResponse[]) => Error),
+  allowNone: boolean,
+): DAVResponse[] {
   const entries = multistatusEntries(responses);
-  if (entries == null || (entries.length === 0 && !allowNone)) throw new Error(failure);
+  if (entries == null || (entries.length === 0 && !allowNone)) {
+    throw typeof failure === "string" ? new Error(failure) : failure(responses);
+  }
   return entries;
 }
 
@@ -374,12 +429,23 @@ function reportToken(entries: DAVResponse[]): string | null {
 }
 
 /**
- * At most this many parts of one change report are read in one call. The bound only stops a server
- * that keeps cutting its answer with a new token each time; reaching it fails the call, so nothing is
- * stored. 200 parts of a few hundred changes each is tens of thousands of changes, more than a first
- * read of a large calendar, and it caps a looping server at 200 requests a poll.
+ * At most this many parts of one change report are read in one call. The bound stops a server that
+ * keeps cutting its answer with a new token each time; reaching it fails the call with its own words
+ * (io.tooLong), so nothing is stored. 200 parts is 50,000 changes at Google's 250 a part, more than a
+ * first read of a large calendar, and it caps a looping server at 200 requests a poll. Nothing carries
+ * over between polls, so a collection past the bound fails every poll the same way until it has fewer
+ * changes to read (see the message).
  */
 const MAX_REPORT_PARTS = 200;
+
+/** The words for a list of changes past MAX_REPORT_PARTS: what happened, and that nothing was stored. */
+function tooLongMessage(provider: string, kind: DavKind): string {
+  const what = kind === "caldav" ? "calendar" : "contacts";
+  return (
+    `${provider}: ${what} list of changes too long — one ${what} sent more than ${MAX_REPORT_PARTS} parts, ` +
+    "more than one sync reads, so nothing was stored"
+  );
+}
 
 /**
  * The form-independent key of an href: its path with percent-escapes decoded and no trailing slash
@@ -472,6 +538,150 @@ function addressBooksFrom(entries: DAVResponse[], rootUrl: string): DavCollectio
     });
 }
 
+/** What reading one change report needs from a transport (see readChangesInParts). */
+interface ChangeReportIo {
+  /** One sync-collection REPORT from `token`. Throws the call's failure when the request fails. */
+  report(token: string | null): Promise<DAVResponse[]>;
+  /** The bodies of these member hrefs (a multiget). Throws the call's failure. */
+  multiget(hrefs: string[]): Promise<DavObject[]>;
+  /** The collection's current token, or null (lenient: a failure reads as none). */
+  collectionToken(): Promise<string | null>;
+  /** The error for an answer that is not a multistatus, or for a list that cannot be read to its end. */
+  failed(responses: DAVResponse[]): Error;
+  /** The error for a list of changes with more parts than one call reads (MAX_REPORT_PARTS). */
+  tooLong(): Error;
+}
+
+/**
+ * Each entry's own status, read from its status line. tsdav reads a status line only when it has a
+ * reason phrase ("HTTP/1.1 507 Insufficient Storage"); RFC 9110 lets the phrase be empty
+ * ("HTTP/1.1 507"), and tsdav then gives the status of the whole answer (207) instead. tsdav maps the
+ * entries from the parsed answer in order, one per <response>, so entry i is response i.
+ */
+function ownStatuses(entries: DAVResponse[]): number[] {
+  const raw: unknown = entries.find((r) => r.raw != null)?.raw?.multistatus?.response;
+  const bodies: unknown[] = Array.isArray(raw) ? raw : raw != null ? [raw] : [];
+  return entries.map((r, i) => {
+    const line: unknown = bodies.length === entries.length ? (bodies[i] as { status?: unknown } | null)?.status : undefined;
+    const m = typeof line === "string" ? /^\S+\s+(\d{3})(?:\s|$)/.exec(line.trim()) : null;
+    return m ? Number(m[1]) : r.status;
+  });
+}
+
+/**
+ * RFC 6578 sync-collection, read to its end: every part, its changed bodies, then one position. The
+ * same for every profile; only the requests and the errors differ (`io`).
+ */
+async function readChangesInParts(
+  collectionUrl: string,
+  syncToken: string | null,
+  io: ChangeReportIo,
+): Promise<SyncCollectionResult> {
+  let from = syncToken;
+  let responses = await io.report(from);
+  // A token the server no longer accepts (the DAV:valid-sync-token precondition, RFC 6578 §3.2)
+  // means: read the collection again from the start, as the RFC tells a client to. Once a refusal
+  // is an error, the alternative is a connection that fails on every poll for good. (main read
+  // this answer as "nothing changed" and jumped to the newest position, skipping every change
+  // since the old token.) The full read returns every member as changed; a member removed while
+  // the token was stale is not in it, so it is not reported removed.
+  if (from != null && refusesSyncToken(responses)) {
+    from = null;
+    responses = await io.report(null);
+  }
+  // A server may cut the list of changes into parts (RFC 6578 §3.6): a part that is not the last
+  // has a 507 entry and a token to continue from. Every part is read, and its changed bodies
+  // fetched, before any position is returned; a failure in any part fails the whole call, so the
+  // caller keeps the position it had. (main read the first part only and then took the
+  // collection's newest token, skipping every later part.) A later part says the newer thing
+  // about an href, so it replaces what an earlier part said.
+  const removed = new Map<string, string>(); // key → the href the report named
+  const bodies = new Map<string, DavObject>(); // key → the changed body, as the multiget gave it
+  const present = new Map<string, string>(); // key → a member the report listed (for a full read)
+  const etagByKey = new Map<string, string>();
+  const asked = new Set<string>([from ?? ""]);
+  let partToken: string | null = null;
+  for (let part = 1; ; part++) {
+    const entries = entriesOrThrow(responses, io.failed, true);
+    partToken = reportToken(entries);
+    const statuses = ownStatuses(entries);
+    const cut = statuses.some((st) => st === 507);
+    // A member is REMOVED only when its entry says 404 (RFC 6578 §3.5.2). Any other refusal of one
+    // entry ("403 Forbidden") says the member is there but cannot be read now: it is neither removed
+    // nor fetched, and the caller keeps what it holds. An absent body never means removed either: the
+    // report carries no bodies at all.
+    const changedHrefs: string[] = [];
+    entries.forEach((r, i) => {
+      // The 507 marks the cut. It names the collection, in whatever form the server writes it.
+      if (statuses[i] === 507) return;
+      const href = r.href;
+      if (href == null || isSelfHref(href, collectionUrl)) return;
+      const key = hrefKey(href, collectionUrl);
+      if (statuses[i] === 404) {
+        removed.set(key, href);
+        bodies.delete(key);
+        present.delete(key);
+        return;
+      }
+      removed.delete(key);
+      present.set(key, href);
+      if (statuses[i] >= 300) {
+        bodies.delete(key); // what an earlier part said is no longer known to be current
+        return;
+      }
+      changedHrefs.push(href);
+      const etag = propStr(r.props, "getetag");
+      if (etag != null) etagByKey.set(key, etag);
+    });
+    // Fetch the changed bodies with a multiget (the calendar-data / address-data come back here).
+    if (changedHrefs.length > 0) {
+      for (const o of await io.multiget(changedHrefs)) {
+        bodies.set(hrefKey(o.href, collectionUrl), o);
+      }
+    }
+    if (!cut) break;
+    // A cut answer must say where to go on from, somewhere it has not already been, and the parts
+    // must end. Otherwise the list cannot be read to its end, and no position is safe to return.
+    if (partToken == null || asked.has(partToken)) throw io.failed([]);
+    if (part >= MAX_REPORT_PARTS) throw io.tooLong();
+    asked.add(partToken);
+    responses = await io.report(partToken);
+  }
+  const changed: DavObject[] = [...bodies].map(([key, o]) => ({
+    href: o.href,
+    etag: o.etag || etagByKey.get(key) || "",
+    body: o.body,
+  }));
+  const deletions = [...removed.values()];
+  // The position is the one the last part gave. An answer with no entries carries none that tsdav
+  // keeps, and then the collection's token is read afterwards, as main did for every answer.
+  const nextToken = partToken ?? (await io.collectionToken()) ?? from ?? "";
+  // A read from the start (none asked for, or the token was refused) lists every member and no
+  // removal: the caller removes what it holds that is not in `members`.
+  return from == null
+    ? { changed, deletions, nextToken, fullRead: true, members: [...present.values()] }
+    : { changed, deletions, nextToken };
+}
+
+/**
+ * The members of a Depth:1 getetag listing. A member listed without its etag (tsdav drops the props
+ * of a propstat that is not 2xx, so "403 Forbidden" on one member arrives with none) is still there:
+ * it is returned `unreadable`, so the caller neither removes it nor fetches it. A Depth:1 listing
+ * names only members that exist; a member whose own status is 404 is the one exception, and is left
+ * out.
+ */
+function etagListing(entries: DAVResponse[], collectionUrl: string): DavEtag[] {
+  const statuses = ownStatuses(entries);
+  const out: DavEtag[] = [];
+  entries.forEach((r, i) => {
+    if (r.href == null || isSelfHref(r.href, collectionUrl) || statuses[i] === 404) return;
+    const etag = statuses[i] < 300 ? propStr(r.props, "getetag") : null;
+    if (etag != null) out.push({ href: r.href, etag });
+    else out.push({ href: r.href, etag: "", unreadable: true });
+  });
+  return out;
+}
+
 type TsdavClient = Awaited<ReturnType<typeof createDAVClient>>;
 
 /** Build a tsdav client + a discovered account for the kind (partition host resolved here, never persisted). */
@@ -535,9 +745,9 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
       return raw;
     },
 
-    async syncCollection(collectionUrl, syncToken) {
+    async syncCollection(collectionUrl, syncToken, told) {
       assertIcloudHost(collectionUrl); // never attach the ASP to a non-icloud collection URL
-      const kind = kindOfUrl(collectionUrl);
+      const kind = told ?? kindOfUrl(collectionUrl);
       const { client } = await connect(kind, cred);
       const failure = "apple: sync-collection failed";
       const report = async (token: string | null): Promise<DAVResponse[]> => {
@@ -554,78 +764,13 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
           throw new Error(failure);
         }
       };
-      let from = syncToken;
-      let responses = await report(from);
-      // A token the server no longer accepts (the DAV:valid-sync-token precondition, RFC 6578 §3.2)
-      // means: read the collection again from the start, as the RFC tells a client to. Once a refusal
-      // is an error, the alternative is a connection that fails on every poll for good. (main read
-      // this answer as "nothing changed" and jumped to the newest position, skipping every change
-      // since the old token.) The full read returns every member as changed; a member removed while
-      // the token was stale is not in it, so it is not reported removed.
-      if (from != null && refusesSyncToken(responses)) {
-        from = null;
-        responses = await report(null);
-      }
-      // A server may cut the list of changes into parts (RFC 6578 §3.6): a part that is not the last
-      // has a 507 entry and a token to continue from. Every part is read, and its changed bodies
-      // fetched, before any position is returned; a failure in any part fails the whole call, so the
-      // caller keeps the position it had. (main read the first part only and then took the
-      // collection's newest token, skipping every later part.) A later part says the newer thing
-      // about an href, so it replaces what an earlier part said.
-      const removed = new Map<string, string>(); // key → the href the report named
-      const bodies = new Map<string, DavObject>(); // key → the changed body, as the multiget gave it
-      const etagByKey = new Map<string, string>();
-      const asked = new Set<string>([from ?? ""]);
-      let partToken: string | null = null;
-      for (let part = 1; ; part++) {
-        const entries = entriesOrThrow(responses, failure, true);
-        partToken = reportToken(entries);
-        const cut = entries.some((r) => r.status === 507);
-        // Partition into deletions (404 / bodyless 4xx) vs changed hrefs. A DELETION is signalled by the
-        // report's HTTP status (tsdav drops the props of a non-2xx propstat, so a 404 arrives props-empty)
-        // — NEVER by an absent body: the report carries no bodies at all, so "no body" is not a deletion.
-        const changedHrefs: string[] = [];
-        for (const r of entries) {
-          // The 507 marks the cut. It names the collection, in whatever form the server writes it.
-          if (r.status === 507) continue;
-          const href = r.href;
-          if (href == null || isSelfHref(href, collectionUrl)) continue;
-          const key = hrefKey(href, collectionUrl);
-          const status = typeof r.status === "number" ? r.status : undefined;
-          const hasProps = r.props != null && Object.keys(r.props).length > 0;
-          if (status === 404 || (status != null && status >= 400 && status < 500 && !hasProps)) {
-            removed.set(key, href);
-            bodies.delete(key);
-            continue;
-          }
-          removed.delete(key);
-          changedHrefs.push(href);
-          const etag = propStr(r.props, "getetag");
-          if (etag != null) etagByKey.set(key, etag);
-        }
-        // Fetch the changed bodies with a multiget (the calendar-data / address-data come back here).
-        if (changedHrefs.length > 0) {
-          for (const o of await this.multiget(kind, collectionUrl, changedHrefs)) {
-            bodies.set(hrefKey(o.href, collectionUrl), o);
-          }
-        }
-        if (!cut) break;
-        // A cut answer must say where to go on from, somewhere it has not already been, and the parts
-        // must end. Otherwise the list cannot be read to its end, and no position is safe to return.
-        if (partToken == null || asked.has(partToken) || part >= MAX_REPORT_PARTS) throw new Error(failure);
-        asked.add(partToken);
-        responses = await report(partToken);
-      }
-      const changed: DavObject[] = [...bodies].map(([key, o]) => ({
-        href: o.href,
-        etag: o.etag || etagByKey.get(key) || "",
-        body: o.body,
-      }));
-      const deletions = [...removed.values()];
-      // The position is the one the last part gave. An answer with no entries carries none that tsdav
-      // keeps, and then the collection's token is read afterwards, as main did for every answer.
-      const nextToken = partToken ?? (await this.fetchSyncToken(collectionUrl)) ?? from ?? "";
-      return { changed, deletions, nextToken };
+      return readChangesInParts(collectionUrl, syncToken, {
+        report,
+        multiget: (hrefs) => this.multiget(kind, collectionUrl, hrefs),
+        collectionToken: () => this.fetchSyncToken(collectionUrl),
+        failed: () => new Error(failure),
+        tooLong: () => new Error(tooLongMessage("apple", kind)),
+      });
     },
 
     // Not on the frozen DavTransport interface — an internal helper the default transport uses to
@@ -649,9 +794,9 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
       }
     },
 
-    async fetchCtag(collectionUrl) {
+    async fetchCtag(collectionUrl, told) {
       assertIcloudHost(collectionUrl);
-      const { client } = await connect(kindOfUrl(collectionUrl), cred);
+      const { client } = await connect(told ?? kindOfUrl(collectionUrl), cred);
       const failure = "apple: ctag probe failed";
       try {
         const res = await client.propfind({
@@ -665,9 +810,9 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
       }
     },
 
-    async listEtags(collectionUrl) {
+    async listEtags(collectionUrl, told) {
       assertIcloudHost(collectionUrl);
-      const { client } = await connect(kindOfUrl(collectionUrl), cred);
+      const { client } = await connect(told ?? kindOfUrl(collectionUrl), cred);
       let res: DAVResponse[];
       try {
         res = await client.propfind({
@@ -678,13 +823,7 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
       } catch {
         throw new Error("apple: etag listing failed");
       }
-      const out: DavEtag[] = [];
-      for (const r of entriesOrThrow(res, "apple: etag listing failed", false)) {
-        if (r.href == null || isSelfHref(r.href, collectionUrl)) continue;
-        const etag = propStr(r.props, "getetag");
-        if (etag != null) out.push({ href: r.href, etag });
-      }
-      return out;
+      return etagListing(entriesOrThrow(res, "apple: etag listing failed", false), collectionUrl);
     },
 
     async multiget(kind, collectionUrl, hrefs) {
@@ -757,3 +896,386 @@ function defaultDavTransportFactory(cred: DavCredential): DavTransport {
 function kindOfUrl(url: string): DavKind {
   return /contact|carddav|addressbook/i.test(url) ? "carddav" : "caldav";
 }
+
+// ── Google ────────────────────────────────────────────────────────────────────────────────
+//
+// The same three-sector shape as iCloud, with an app password made at the Google account. What is
+// different, and why:
+//
+// NO ACCOUNT NAMED. Google's CalDAV server does not answer "which account is signed in"
+// (current-user-principal), so tsdav's discovery cannot find the account and stops. The calendar side
+// therefore lists the account's own address (`googleCalendarAccountUrl`) at Depth 1 and keeps only the
+// entries that are calendars: that listing also holds an inbox, an outbox and a user entry. Google's
+// CardDAV server does answer the question, so the contacts side uses the documented discovery
+// (.well-known → principal → address-book home). No call goes through `createDAVClient`, which would
+// run discovery again on every request; each call is one request to the collection it names.
+//
+// EXACT HOSTS. The app password is sent only to the hosts in GOOGLE_DAV_HOSTS, over https on the
+// default port. A rule on the end of the name ("*.google.com") would include hosts that serve other
+// people's content. Every request is checked before it is sent, each hop of a redirect is checked
+// before the password is sent again, and a collection URL a listing names is checked before any call
+// uses it. A refused host gets no request at all, and the call fails even when tsdav would have gone on
+// to another address on its own (tsdav's discovery tries several roots).
+//
+// LOUD, AND WHICH KIND OF LOUD. A failed call says one of four things, worked out from what the call
+// saw (never from Google's words):
+//   - refused (an answer of 401 or 403): `gmail: calendar sign-in refused — …`, a DavRefusedError.
+//     It is a dead credential or a closed door, and the words say what to do.
+//   - try again (a network failure, a timeout, 408/425/429/5xx): a RetryableError.
+//   - another host: the server sent Postern somewhere that is not on the list.
+//   - could not be read (anything else that is not the multistatus asked for).
+// The words never carry the address, the password, a URL or anything Google said.
+
+/** The hosts the Google app password may go to. Exact names; nothing else. */
+export const GOOGLE_DAV_HOSTS: ReadonlySet<string> = new Set(["www.google.com", "www.googleapis.com"]);
+
+/** Google's CardDAV service root (discovery starts at its .well-known). */
+const GOOGLE_CARDDAV_ROOT = "https://www.googleapis.com/";
+
+/** One Google request may take this long, answer included, before it counts as a network failure. */
+const GOOGLE_REQUEST_TIMEOUT_MS = 60_000;
+
+/** The account's CalDAV address: the user's own collection, which lists the user's calendars. */
+export function googleCalendarAccountUrl(address: string): string {
+  return `https://www.google.com/calendar/dav/${encodeURIComponent(address)}/`;
+}
+
+/** A call refused by Google (an answer of 401 or 403). The message says what to do. */
+export class DavRefusedError extends Error {
+  override name = "DavRefusedError";
+}
+
+/** A request or a redirect that would have taken the password to a host not on the list. */
+class DavHostError extends Error {
+  override name = "DavHostError";
+}
+
+/** Is this an https URL on the default port whose host is exactly one of `hosts`? */
+function isListedHost(url: string, hosts: ReadonlySet<string>): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === "https:" &&
+    parsed.port === "" &&
+    parsed.username === "" &&
+    parsed.password === "" &&
+    hosts.has(parsed.hostname.toLowerCase())
+  );
+}
+
+/** What one Google call saw on the wire: each answer's status, and whether it failed before one. */
+interface CallRecord {
+  statuses: number[];
+  network: boolean;
+  offHost: boolean;
+}
+
+function newRecord(): CallRecord {
+  return { statuses: [], network: false, offHost: false };
+}
+
+/**
+ * A fetch for ONE call: every request and every redirect hop goes to a listed host or is not sent;
+ * each hop is recorded. A caller that asks for `redirect: "manual"` (tsdav's own discovery reads the
+ * redirect itself) gets the 3xx back once its target has been checked; any other caller has the
+ * redirect followed here, hop by hop. A request that takes longer than the timeout is aborted.
+ */
+function makeGoogleFetch(record: CallRecord, base?: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const realFetch = base ?? globalThis.fetch;
+    let url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
+    const callerReadsRedirect = init?.redirect === "manual";
+    const hopInit: RequestInit = {
+      ...(init ?? {}),
+      redirect: "manual",
+      signal: init?.signal ?? AbortSignal.timeout(GOOGLE_REQUEST_TIMEOUT_MS),
+    };
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (!isListedHost(url, GOOGLE_DAV_HOSTS)) {
+        record.offHost = true;
+        throw new DavHostError("gmail: refusing to send the app password to a host that is not listed");
+      }
+      let resp: Response;
+      try {
+        resp = await realFetch(url, hopInit);
+      } catch (err) {
+        record.network = true;
+        throw err;
+      }
+      record.statuses.push(resp.status);
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get("location");
+        if (loc == null || loc === "") return resp;
+        let next: string;
+        try {
+          next = new URL(loc, url).href;
+        } catch {
+          next = "";
+        }
+        if (!isListedHost(next, GOOGLE_DAV_HOSTS)) {
+          record.offHost = true;
+          throw new DavHostError("gmail: refusing to send the app password to a host that is not listed");
+        }
+        if (callerReadsRedirect) return resp;
+        url = next;
+        continue;
+      }
+      return resp;
+    }
+    throw new Error("gmail: too many redirects");
+  };
+}
+
+function serviceOf(kind: DavKind): "calendar" | "contacts" {
+  return kind === "caldav" ? "calendar" : "contacts";
+}
+
+/** The refusal text for one sector: what happened, then what to do. */
+export function googleRefusalMessage(kind: DavKind): string {
+  const s = serviceOf(kind);
+  return (
+    `gmail: ${s} sign-in refused — Google did not accept the app password for ${s}. ` +
+    `If mail still works, connect ${s} with Google sign-in instead. ` +
+    "If mail fails too, make a new app password and reconnect with it."
+  );
+}
+
+/** Errors already worked out by googleFailure: a call passes them through unchanged. */
+const CLASSIFIED = new WeakSet<Error>();
+
+/**
+ * The error for a failed Google call, from what the call saw. `answer` is the failed answer when
+ * the call got one back (tsdav returns an answer that is not a multistatus as one entry with no
+ * props, carrying the HTTP status): it counts by its own status. An empty `answer` is a multistatus
+ * that did not hold what was asked for. With no `answer` (the call threw), every status the call
+ * recorded counts: a refusal first, then a network failure, then a status worth trying again.
+ */
+function googleFailure(kind: DavKind, record: CallRecord, answer?: DAVResponse[]): Error {
+  const s = serviceOf(kind);
+  let e: Error;
+  if (record.offHost) {
+    e = new Error(
+      `gmail: ${s} stopped — a Google server pointed Postern at a host that is not on its list, ` +
+        "and the app password was not sent there",
+    );
+  } else if (answer != null) {
+    const only = answer.length === 1 && answer[0].props === undefined ? answer[0] : undefined;
+    const status = typeof only?.status === "number" ? only.status : 0;
+    if (status === 401 || status === 403) e = new DavRefusedError(googleRefusalMessage(kind));
+    else if (isTransientStatus(status)) e = new RetryableError(`gmail: ${s} server returned ${status}`);
+    else e = new Error(`gmail: ${s} answer could not be read`);
+  } else if (record.statuses.some((st) => st === 401 || st === 403)) {
+    e = new DavRefusedError(googleRefusalMessage(kind));
+  } else if (record.network) {
+    e = new RetryableError(`gmail: ${s} server unreachable`);
+  } else {
+    const transient = record.statuses.find((st) => isTransientStatus(st));
+    e =
+      transient != null
+        ? new RetryableError(`gmail: ${s} server returned ${transient}`)
+        : new Error(`gmail: ${s} answer could not be read`);
+  }
+  CLASSIFIED.add(e);
+  return e;
+}
+
+/** 408, 425, 429 and every 5xx (the runner's own rule, src/sync/retryability.ts). */
+function isTransientStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
+}
+
+/** The HTTP Basic header, built here so tsdav's debug line that names the account is never reached. */
+function basicAuth(cred: DavCredential): Record<string, string> {
+  return {
+    authorization: "Basic " + Buffer.from(`${cred.username}:${cred.appPassword}`, "utf8").toString("base64"),
+  };
+}
+
+/** The Google transport, one per credential. Every method is one call with its own record. */
+export const googleDavTransportFactory: DavTransportFactory = (cred) => {
+  const headers = basicAuth(cred);
+
+  /** Run one call: its own fetch and record, any error turned into one of the four failures. */
+  async function call<T>(kind: DavKind, run: (f: typeof fetch, record: CallRecord) => Promise<T>): Promise<T> {
+    const record = newRecord();
+    let out: T;
+    try {
+      out = await run(makeGoogleFetch(record), record);
+    } catch (err) {
+      if (err instanceof Error && CLASSIFIED.has(err)) throw err;
+      throw googleFailure(kind, record);
+    }
+    // tsdav's discovery goes on to another root by itself when a request fails. A refused host
+    // anywhere in the call fails the call, so a redirect off the list is never quietly survived.
+    if (record.offHost) throw googleFailure(kind, record);
+    return out;
+  }
+
+  /** A failed answer inside a call, classified by its own status. */
+  const failAnswer = (kind: DavKind, record: CallRecord) => (responses: DAVResponse[]) =>
+    googleFailure(kind, record, responses);
+
+  const told = (kind: DavKind | undefined): DavKind => {
+    if (kind == null) throw new Error("gmail: a DAV call was not told whether it is calendar or contacts");
+    return kind;
+  };
+
+  const checkUrl = (kind: DavKind, url: string) => {
+    if (!isListedHost(url, GOOGLE_DAV_HOSTS)) throw googleFailure(kind, { ...newRecord(), offHost: true });
+  };
+
+  const transport: DavTransport & { fetchSyncToken(url: string): Promise<string | null> } = {
+    async discover(kind) {
+      return call(kind, async (f, record) => {
+        const fail = failAnswer(kind, record);
+        let listUrl: string;
+        let base: string;
+        if (kind === "caldav") {
+          listUrl = googleCalendarAccountUrl(cred.username);
+          base = listUrl;
+        } else {
+          const account = await createAccount({
+            account: { serverUrl: GOOGLE_CARDDAV_ROOT, accountType: "carddav" },
+            headers,
+            fetch: f,
+          });
+          if (!account.homeUrl) throw fail([]);
+          listUrl = account.homeUrl;
+          base = account.rootUrl ?? listUrl;
+        }
+        checkUrl(kind, listUrl);
+        const res = await davPropfind({
+          url: listUrl,
+          props: kind === "caldav" ? CALENDAR_LIST_PROPS : BOOK_LIST_PROPS,
+          depth: "1",
+          headers,
+          fetch: f,
+        });
+        const entries = entriesOrThrow(res, fail, false);
+        const found = kind === "caldav" ? calendarsFrom(entries, base) : addressBooksFrom(entries, base);
+        // A Google account always has its main calendar and its main address book. A listing that
+        // names none is not "an empty account": it is an answer Postern did not understand.
+        if (found.length === 0) throw fail([]);
+        for (const c of found) checkUrl(kind, c.url);
+        return found;
+      });
+    },
+
+    async syncCollection(collectionUrl, syncToken, kindArg) {
+      const kind = told(kindArg);
+      checkUrl(kind, collectionUrl);
+      return call(kind, async (f, record) =>
+        readChangesInParts(collectionUrl, syncToken, {
+          report: (token) =>
+            davSyncCollection({
+              url: collectionUrl,
+              props: ETAG_ONLY_PROPS,
+              syncLevel: 1,
+              syncToken: token ?? undefined,
+              headers,
+              fetch: f,
+            }),
+          multiget: (hrefs) => transport.multiget(kind, collectionUrl, hrefs),
+          collectionToken: () => transport.fetchSyncToken(collectionUrl),
+          failed: failAnswer(kind, record),
+          tooLong: () => {
+            const e = new Error(tooLongMessage("gmail", kind));
+            CLASSIFIED.add(e);
+            return e;
+          },
+        }),
+      );
+    },
+
+    // Lenient, as the iCloud one: a failed read is "no token", and the caller keeps its position.
+    async fetchSyncToken(collectionUrl) {
+      if (!isListedHost(collectionUrl, GOOGLE_DAV_HOSTS)) return null;
+      try {
+        const res = await davPropfind({
+          url: collectionUrl,
+          props: { [`${S.DAV}:sync-token`]: {} },
+          depth: "0",
+          headers,
+          fetch: makeGoogleFetch(newRecord()),
+        });
+        const entries = multistatusEntries(res);
+        return entries == null ? null : propStr(entries[0]?.props, "syncToken");
+      } catch {
+        return null;
+      }
+    },
+
+    async fetchCtag(collectionUrl, kindArg) {
+      const kind = told(kindArg);
+      checkUrl(kind, collectionUrl);
+      return call(kind, async (f, record) => {
+        const res = await davPropfind({
+          url: collectionUrl,
+          props: { [`${S.CALENDAR_SERVER}:getctag`]: {} },
+          depth: "0",
+          headers,
+          fetch: f,
+        });
+        return propStr(entriesOrThrow(res, failAnswer(kind, record), false)[0]?.props, "getctag");
+      });
+    },
+
+    async listEtags(collectionUrl, kindArg) {
+      const kind = told(kindArg);
+      checkUrl(kind, collectionUrl);
+      return call(kind, async (f, record) => {
+        const res = await davPropfind({
+          url: collectionUrl,
+          props: { [`${S.DAV}:getetag`]: {} },
+          depth: "1",
+          headers,
+          fetch: f,
+        });
+        return etagListing(entriesOrThrow(res, failAnswer(kind, record), false), collectionUrl);
+      });
+    },
+
+    async multiget(kind, collectionUrl, hrefs) {
+      if (hrefs.length === 0) return [];
+      checkUrl(kind, collectionUrl);
+      return call(kind, async (f, record) => {
+        const res =
+          kind === "caldav"
+            ? await davCalendarMultiGet({ url: collectionUrl, props: CAL_PROPS, objectUrls: hrefs, depth: "1", headers, fetch: f })
+            : await davAddressBookMultiGet({ url: collectionUrl, props: CARD_PROPS, objectUrls: hrefs, depth: "1", headers, fetch: f });
+        const dataKey = DATA_KEY[kind];
+        const out: DavObject[] = [];
+        for (const r of entriesOrThrow(res, failAnswer(kind, record), false)) {
+          if (r.href == null || isSelfHref(r.href, collectionUrl)) continue;
+          const body = propStr(r.props, dataKey);
+          if (body == null) continue;
+          out.push({ href: r.href, etag: propStr(r.props, "getetag") ?? "", body });
+        }
+        return out;
+      });
+    },
+
+    async healthProbe(kind) {
+      const url = kind === "caldav" ? googleCalendarAccountUrl(cred.username) : GOOGLE_CARDDAV_ROOT;
+      const record = newRecord();
+      try {
+        const res = await davPropfind({
+          url,
+          props: { [`${S.DAV}:resourcetype`]: {} },
+          depth: "0",
+          headers,
+          fetch: makeGoogleFetch(record),
+        });
+        const status = res[0]?.status ?? 0;
+        return { ok: status > 0 && status < 400, status };
+      } catch {
+        return { ok: false, status: 0 };
+      }
+    },
+  };
+  return transport;
+};

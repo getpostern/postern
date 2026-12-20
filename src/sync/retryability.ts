@@ -112,22 +112,40 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   {
     provider: "gmail",
     transient: [],
-    terminal: [/^gmail: sign-in refused\b/],
+    terminal: [
+      /^gmail: sign-in refused\b/,
+      /^gmail: (calendar|contacts) sign-in refused\b/,
+      /^gmail: (calendar|contacts) stopped\b/,
+      /^gmail: (calendar|contacts) answer could not be read$/,
+      /^gmail: (calendar|contacts) list of changes too long\b/,
+    ],
     note:
-      "An IMAP auth refusal now names itself (`gmail: sign-in refused — …`, gmail.ts " +
+      "MAIL: an IMAP auth refusal names itself (`gmail: sign-in refused — …`, gmail.ts " +
       "AUTH_REFUSED_MESSAGE, #121) and is DECLARED terminal: a rejected app password needs a human. " +
       "Everything else still collapses to `gmail: sync failed` at both the search-failure site and " +
       "the catch-all — ambiguous between a blip and some other credential death ⇒ stays terminal " +
-      "by the unknown default. Residual: the connector should throw RetryableError for its own " +
-      "transients (SDK follow-up).",
+      "by the unknown default. Residual: the mail connector should throw RetryableError for its own " +
+      "transients (SDK follow-up). CALENDAR + CONTACTS (one app password, ADR 0043; dav-core.ts " +
+      "googleFailure): the Google DAV transport works out each failure from what the call saw and " +
+      "throws its own transients as RetryableError (a network failure, a timeout, 408/425/429/5xx), " +
+      "so no transient vocabulary is needed. A 401/403 is `gmail: <sector> sign-in refused — …` " +
+      "(a dead or closed credential), a redirect off Google's listed hosts is `gmail: <sector> " +
+      "stopped — …`, and any other answer that is not the multistatus asked for is `gmail: <sector> " +
+      "answer could not be read`: all three DECLARED terminal, because a human must act. So is " +
+      "`gmail: <sector> list of changes too long — …` (more parts than one sync reads; nothing " +
+      "carries over between polls, so it fails the same way every poll until a human acts).",
   },
   {
     provider: "apple",
     transient: [],
     note:
-      "The composite iCloud connector's DAV errors (dav-core.ts:325,335,367,390,454,469,501) each " +
-      "collapse a network failure and a 401 into ONE string, so no message can separate a blip from " +
-      "a dead app-specific password. Ambiguous ⇒ stays terminal. Residual: SDK follow-up.",
+      "The composite iCloud connector's DAV errors (dav-core.ts defaultDavTransportFactory: `apple: DAV " +
+      "connect failed`, `… account discovery failed`, `… collection discovery failed`, `… sync-collection " +
+      "failed`, `… ctag probe failed`, `… etag listing failed`, `… multiget failed`) each collapse a " +
+      "network failure and a 401 into ONE string, so no message can separate a blip from a dead " +
+      "app-specific password. Ambiguous ⇒ stays terminal. So is `apple: <calendar|contacts> list of " +
+      "changes too long — …` (more parts than one sync reads; it fails the same way every poll until " +
+      "the collection has fewer changes to read). Residual: SDK follow-up.",
   },
   {
     provider: "home_assistant",

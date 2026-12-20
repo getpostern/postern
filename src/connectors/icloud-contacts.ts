@@ -25,11 +25,13 @@ import type {
 } from "./types.js";
 import {
   runCtagEtagDiff,
+  type DavConnectorNames,
   type DavCredential,
   type DavObject,
   type DavTransport,
   type DavTransportFactory,
   getDavTransportFactory,
+  ICLOUD_NAMES,
 } from "./dav-core.js";
 
 // ── Normalized row (the REGISTRY `contacts` scalars minus `id`; never `raw`) ──────────
@@ -270,7 +272,7 @@ function sanitizeHrefEtags(m: Record<string, unknown>): Record<string, { etag: s
 // ── Connector ────────────────────────────────────────────────────────────────────────
 
 export class IcloudContactsConnector implements Connector<ContactRow> {
-  readonly provider = "apple";
+  readonly provider: string;
   readonly sector = "contacts";
   readonly objectType = "contact";
 
@@ -286,9 +288,13 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
   readonly actions: ActionSpec[] = [];
 
   private readonly factoryOverride: DavTransportFactory | null;
+  private readonly names: DavConnectorNames;
 
-  constructor(factory?: DavTransportFactory) {
+  /** `opts.names`: how another provider that reads CardDAV with this class names itself (iCloud's by default). */
+  constructor(factory?: DavTransportFactory, opts: { names?: DavConnectorNames } = {}) {
     this.factoryOverride = factory ?? null;
+    this.names = opts.names ?? ICLOUD_NAMES;
+    this.provider = this.names.provider;
   }
 
   private transport(cred: DavCredential): DavTransport {
@@ -302,7 +308,7 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
   async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
     const username = ctx.username;
     const appPassword = ctx.secret;
-    if (!username || !appPassword) throw new Error("apple: missing app-specific password or Apple ID");
+    if (!username || !appPassword) throw new Error(this.names.missingCredential);
     const cred: DavCredential = { username, appPassword };
 
     const transport = this.transport(cred);
@@ -320,7 +326,7 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
       // ctag gate (Depth:0).
       let liveCtag: string | null = null;
       try {
-        liveCtag = await transport.fetchCtag(book.url);
+        liveCtag = await transport.fetchCtag(book.url, "carddav");
       } catch {
         liveCtag = null;
       }
@@ -332,7 +338,7 @@ export class IcloudContactsConnector implements Connector<ContactRow> {
       const priorEtags: Record<string, string> = {};
       for (const [href, e] of Object.entries(stored.hrefEtags)) priorEtags[href] = e.etag;
 
-      const diff = await runCtagEtagDiff(transport, book.url, priorEtags, liveCtag ?? undefined);
+      const diff = await runCtagEtagDiff(transport, book.url, priorEtags, liveCtag ?? undefined, "carddav");
 
       // Vanished hrefs → tombstone their stored soids.
       for (const href of diff.removedHrefs) {

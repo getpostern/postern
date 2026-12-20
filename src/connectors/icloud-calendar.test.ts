@@ -1628,13 +1628,8 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       const before = runner.live("REVIEW-1").length;
       c.set(due);
       const r1 = await runner.poll();
-      expect(ops(transport.takeCalls())).toEqual([
-        "discover",
-        "fetchCtag",
-        "syncCollection",
-        "fetchCtag",
-        "multiget",
-      ]);
+      // The gate's tag is the one stored (read before the report), so no tag is read after it.
+      expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "syncCollection", "multiget"]);
       expect(ups(r1).map((r) => r.externalId)).toEqual(["ONE-1"]); // the run wrote, so its cursor was saved …
       expect(colOf(runner.cursor).rereadAt[REVIEW.href]).toBe(due); // … says the event is still due …
       expect(colOf(runner.cursor).retryAt[REVIEW.href]).toBe(due + DAY); // … and is asked for in a day
