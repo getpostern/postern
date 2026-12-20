@@ -84,8 +84,13 @@ jobs:
       - name: Migrate (forward-only migrator against the service database)
         run: npm run migrate
 
-      - name: Test (full suite — the DB-gated suites run because DATABASE_URL is set)
-        run: npm test
+      # One file at a time, like the local gate (`npm run test:db`, scripts/test-db.sh). The DB-backed
+      # files share one database, and some of them count rows in a shared table (`secrets`,
+      # `change_log`) before and after a step. Run side by side, another file's insert lands in that
+      # count: three pull requests in a row (#38, #40, and a test merged in #39) went red on a rerun-able
+      # failure of that kind. A gate that answers differently on each run is worse than a slower one.
+      - name: Test (full suite, one file at a time — the DB-gated suites run because DATABASE_URL is set)
+        run: npx vitest run --no-file-parallelism
 
       - name: Lint
         run: npm run lint
