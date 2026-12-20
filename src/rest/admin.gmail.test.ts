@@ -120,6 +120,24 @@ describe("postCredential — Gmail paste-path fixes", () => {
     expect(queryMock).not.toHaveBeenCalled();
   });
 
+  it("refuses a password not shaped like an app password, before it is sealed or stored", async () => {
+    const { postCredential } = await import("./admin.js");
+    const { ValidationError } = await import("./router.js");
+    const { NOT_AN_APP_PASSWORD } = await import("./google-onboard.js");
+    // Without 2-Step Verification there is no app password, so what arrives is the normal one.
+    for (const secret of ["my-normal-Password-1", "abcd1234efgh5678", "abcd efgh ijkl mno"]) {
+      const { ctx } = ctxFor();
+      const err = await postCredential(ctx, { provider: "gmail", secret, username: "operator@example.com" }).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(ValidationError);
+      expect((err as Error).message).toBe(NOT_AN_APP_PASSWORD);
+      expect((err as Error).message).not.toContain(secret);
+    }
+    expect(sealMock).not.toHaveBeenCalled();
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
   it("rejects a Gmail credential whose username is whitespace-only", async () => {
     const { postCredential } = await import("./admin.js");
     const { ValidationError } = await import("./router.js");

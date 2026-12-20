@@ -27,6 +27,7 @@ import { getProviderApp, setProviderApp } from "../oauth/provider-apps.js";
 import { startPkce, takePending } from "../oauth/pkce.js";
 import { exchangeCode, TokenEndpointError, type TokenSet } from "../oauth/exchange.js";
 import { readJson, sendJson, ValidationError, type RouteContext } from "./router.js";
+import { lockGoogleAccounts, sectorsReadBy } from "./google-accounts.js";
 
 // ── Scope → sector mapping (declarative; keyed on the EXACT strings providers.ts requests) ──────
 //
@@ -226,10 +227,12 @@ function consoleLocation(base: string, params: Record<string, string>): string {
 
 /** The configured success location (PCI_CONSOLE_SUCCESS_URL, read at call time so tests/deploys can
  *  override) or the Console's connections ledger. */
-function successLocation(credentialId: string, provider: OAuthProvider): string {
+function successLocation(credentialId: string, provider: OAuthProvider, held: string[] = []): string {
   return consoleLocation(process.env.PCI_CONSOLE_SUCCESS_URL ?? CONSOLE_REDIRECT_TARGETS.success, {
     credential_id: credentialId,
     provider,
+    // Sectors started paused because a Google app password already reads them (see oauthCallback).
+    ...(held.length > 0 ? { held: held.join(",") } : {}),
   });
 }
 
@@ -406,24 +409,51 @@ export async function oauthCallback(ctx: RouteContext): Promise<void> {
   // Verbatim duplicate of the create-connector route's SQL (deliberate — this unit doesn't own
   // admin.ts). Re-consent reactivating a paused/error/revoked connector is intended: a fresh
   // consent supersedes revocation, same as the token re-paste precedent.
+  //
+  // THE SAME GOOGLE ACCOUNT BY BOTH PATHS (ADR 0043 §4). Postern cannot tell whether this sign-in is
+  // the account a stored Google app password belongs to, so it does not guess: a sector the app
+  // password already reads is created PAUSED here (and a paused or revoked one stays paused) until the
+  // person says it is another account (resume it) or the same one (disconnect one of the two). The
+  // redirect names those sectors in `held`. A sector that was already running is left running: the
+  // person answered before. The app-password side takes the same lock, so the two cannot cross.
   const sectors = sectorsForScopes(provider, granted);
-  for (const sector of sectors) {
-    await pool.query(
-      `insert into connectors (user_id, credential_id, sector, provider, status)
-       values ($1, $2, $3, $4, 'active')
-       on conflict (credential_id, sector) do update set status = 'active'`,
-      [LOCAL_USER_ID, credentialId, sector, provider],
+  const held: string[] = [];
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    let overlap: string[] = [];
+    if (provider === "google") {
+      await lockGoogleAccounts(client, LOCAL_USER_ID);
+      overlap = await sectorsReadBy(client, LOCAL_USER_ID, "gmail", sectors);
+    }
+    for (const sector of sectors) {
+      const hold = overlap.includes(sector);
+      const r = await client.query(
+        `insert into connectors (user_id, credential_id, sector, provider, status)
+         values ($1, $2, $3, $4, case when $5::boolean then 'paused' else 'active' end)
+         on conflict (credential_id, sector) do update set status =
+           case when $5::boolean and connectors.status in ('paused', 'revoked') then 'paused' else 'active' end
+         returning status`,
+        [LOCAL_USER_ID, credentialId, sector, provider, hold],
+      );
+      if (hold && r.rows[0]?.status === "paused") held.push(sector);
+    }
+    // Pause uncovered siblings — a scope-reduced re-consent must not leave the gateway advertising
+    // more than the source grant.
+    await client.query(
+      `update connectors set status = 'paused' where credential_id = $1 and not (sector = any($2))`,
+      [credentialId, sectors],
     );
+    await client.query("commit");
+  } catch (e) {
+    await client.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
   }
-  // Pause uncovered siblings — a scope-reduced re-consent must not leave the gateway advertising
-  // more than the source grant.
-  await pool.query(
-    `update connectors set status = 'paused' where credential_id = $1 and not (sector = any($2))`,
-    [credentialId, sectors],
-  );
 
   // Redirect to the Console success page (+ credential_id & provider) — tokens never in the response.
-  ctx.res.writeHead(302, { location: successLocation(credentialId, provider) });
+  ctx.res.writeHead(302, { location: successLocation(credentialId, provider, held) });
   ctx.res.end();
 }
 

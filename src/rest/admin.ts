@@ -16,6 +16,13 @@ import { claimSetupToken } from "../connectors/simplefin.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
 import { killBridgeRowsForGrant } from "../mcp/oauth-bridge.js";
 import { endAgentSessions } from "../mcp/bearer.js";
+import {
+  ANOTHER_ADDRESS,
+  NOT_AN_APP_PASSWORD,
+  USE_GOOGLE_ONBOARD,
+  appPasswordOf,
+  isAnotherAccount,
+} from "./google-onboard.js";
 
 /** A pre-claimed SimpleFIN access URL: https with embedded basic-auth (user:pass@host). */
 function isSimplefinAccessUrl(s: string): boolean {
@@ -167,17 +174,60 @@ export async function postCredential(ctx: RouteContext, body: unknown): Promise<
   // whitespace before sealing. The username (the full Gmail address) is the IMAP login and is
   // mandatory — reject the request when it's missing rather than persist an unusable credential.
   // (Other providers are untouched: this branch only runs for provider === 'gmail'.)
+  //
+  // The password must be SHAPED like an app password (16 letters once the spaces go): without 2-Step
+  // Verification there is no app password, so what arrives is the normal Google password, and it is
+  // refused here, before it is stored or sent anywhere. And one Google account at a time: a stored
+  // credential for ANOTHER address is never replaced, because the old account's cursor would carry
+  // over to the new one (the same rule as POST /api/onboard/google).
+  let gmailBefore: string | null = null;
   if (provider === "gmail") {
     if (!username || username.trim().length === 0) {
       throw new ValidationError("gmail credential requires a username (the full Gmail address)");
     }
-    toSeal = secret.replace(/\s+/g, "");
+    const compact = appPasswordOf(secret);
+    if (compact == null) throw new ValidationError(NOT_AN_APP_PASSWORD);
+    toSeal = compact;
+    const prior = await pool.query(
+      `select username from provider_credentials
+        where user_id = $1 and provider = 'gmail' and external_item_id is null`,
+      [LOCAL_USER_ID],
+    );
+    gmailBefore = (prior.rows[0]?.username as string | null | undefined) ?? null;
+    if (isAnotherAccount(gmailBefore, username)) {
+      sendJson(ctx.res, 409, { error: ANOTHER_ADDRESS, code: "another_address" });
+      return;
+    }
   }
 
   const secretRef = await seal(
     { userId: LOCAL_USER_ID, provider, purpose: sealPurpose },
     toSeal,
   );
+
+  if (provider === "gmail") {
+    // Replace only the row that was checked: if another address was stored in the meantime, the
+    // update does not happen and nothing is returned.
+    const res = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody, secret_ref, username, status)
+       values ($1, 'gmail', 'static_token', $2, $3, 'active')
+       on conflict (user_id, provider) where external_item_id is null do update set
+         secret_ref = excluded.secret_ref,
+         username   = excluded.username,
+         custody    = 'static_token',
+         status     = 'active'
+       where provider_credentials.username is not distinct from $4
+       returning id, provider, status`,
+      [LOCAL_USER_ID, secretRef, username, gmailBefore],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      sendJson(ctx.res, 409, { error: ANOTHER_ADDRESS, code: "another_address" });
+      return;
+    }
+    sendJson(ctx.res, 201, { credentialId: row.id, provider: row.provider, status: row.status });
+    return;
+  }
 
   const res = await pool.query(
     // `where external_item_id is null` infers the (user_id, provider) PARTIAL unique index that
@@ -211,6 +261,9 @@ export async function postConnector(ctx: RouteContext, body: unknown): Promise<v
   );
   if (!cred.rows[0]) throw new ValidationError("unknown credentialId");
   const provider = cred.rows[0].provider as string;
+  // A Google app password reaches calendar and contacts only through POST /api/onboard/google, which
+  // checks the password with Google and asks before a sector is read twice. Here it connects mail.
+  if (provider === "gmail" && sector !== "mail") throw new ValidationError(USE_GOOGLE_ONBOARD);
 
   const res = await pool.query(
     `insert into connectors (user_id, credential_id, sector, provider, status)
