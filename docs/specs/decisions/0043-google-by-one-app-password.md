@@ -19,8 +19,8 @@ Postern has no shared Google app that people could sign in to, and will not have
 1. **The first path for a Google account is one app password** for mail (IMAP), calendar (CalDAV) and contacts (CardDAV).
 2. **OAuth stays as the second path.** It is the only path that Google documents for calendar and contacts, and some accounts cannot make app passwords. It is kept working and tested, not left to decay.
 3. **Nothing widens by itself.** A Gmail app password that is already stored is used for calendar and contacts only after the person asks for them.
-4. **One account, one path for each sector.** Postern does not serve the same calendar or address book through both paths at the same time without the person knowing. There is no cross-provider dedup for calendar or contacts, and this decision does not add one.
-5. **The app password goes to Google's hosts only**, also under a redirect. This is the same guard that keeps an iCloud password on Apple's hosts.
+4. **One account, one path for each sector.** Postern does not serve the same calendar or address book through both paths at the same time without the person knowing. It cannot know from what it stores that two connections are the same account, so it does not guess: it asks the person before the second path starts a sector that the first already reads. There is no cross-provider dedup for calendar or contacts, and this decision does not add one.
+5. **The app password goes to named Google hosts only**, also under a redirect. The hosts are exact names, not a rule on the end of a name.
 6. **A refusal is loud.** If Google stops accepting an app password for calendar or contacts, those connections show an error that names the OAuth path. Mail is not affected.
 
 ## Rejected
