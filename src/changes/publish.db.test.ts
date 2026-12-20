@@ -839,6 +839,54 @@ describe.skipIf(!HAS_DB)("finance publish: what one reconcile takes", () => {
     expect(e[1].fields).toEqual({ description: ["Example Cafe", "Example Cafe Downtown"] });
     expect(await stagedCount()).toBe(0);
   });
+
+  // Mutation: drop the record that names a seeded one from the seed.
+  it("a posted record that commits after the snapshot, naming a pending one the publish takes, is taken with it", async () => {
+    const { snapshotForPublish, publishStaged } = await import("./publish.js");
+    const { plaid, pAcct } = await twoProviders("0503", { plaid: true, simplefin: true });
+    await txn(plaid, "p-pend-503", pAcct, "-11.00", 1, { pending: true });
+    await reconcile();
+    await remember();
+    await tombstone("finance_transactions", plaid, "p-pend-503"); // commits before the snapshot
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      const snap = await snapshotForPublish(client);
+      await txn(plaid, "p-post-503", pAcct, "-11.00", 0, { pendingSourceId: "p-pend-503" }); // after it
+      await publishStaged(client, USER, snap);
+      await client.query("commit");
+    } finally {
+      client.release();
+    }
+    expect(await told()).toEqual(["appeared p-pend-503", "replaced p-post-503 from p-pend-503"]);
+    expect(await stagedCount()).toBe(0);
+    await reconcile();
+    expect(await told()).toHaveLength(2); // never a later "appeared p-post-503"
+  });
+
+  // Mutation: drop the record a seeded one names from the seed.
+  it("a pending record's removal that commits after the snapshot, named by a posted one the publish takes, is taken with it", async () => {
+    const { snapshotForPublish, publishStaged } = await import("./publish.js");
+    const { plaid, pAcct } = await twoProviders("0504", { plaid: true, simplefin: true });
+    await txn(plaid, "p-pend-504", pAcct, "-12.00", 1, { pending: true });
+    await reconcile();
+    await remember();
+    await txn(plaid, "p-post-504", pAcct, "-12.00", 0, { pendingSourceId: "p-pend-504" }); // before the snapshot
+    const client = await pool.connect();
+    try {
+      await client.query("begin");
+      const snap = await snapshotForPublish(client);
+      await tombstone("finance_transactions", plaid, "p-pend-504"); // after it
+      await publishStaged(client, USER, snap);
+      await client.query("commit");
+    } finally {
+      client.release();
+    }
+    expect(await told()).toEqual(["appeared p-pend-504", "replaced p-post-504 from p-pend-504"]);
+    expect(await stagedCount()).toBe(0);
+    await reconcile();
+    expect(await told()).toHaveLength(2);
+  });
 });
 
 // ── 6. The stage's bounds ──────────────────────────────────────────────────────────────────────────
