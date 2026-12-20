@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 vi.mock("./provider-apps.js", () => ({ loadProviderApp: vi.fn(async () => null) }));
 
 import { ConfigError, providerConfig } from "./providers.js";
-import { startPkce, takePending } from "./pkce.js";
+import { MAX_PENDING, startPkce, takePending } from "./pkce.js";
 
 const GOOGLE_ID = "test-google-client-id.apps.googleusercontent.com";
 const GOOGLE_SECRET = "test-google-secret";
@@ -135,5 +135,16 @@ describe("takePending (one-shot / CSRF-safe)", () => {
 
   it("an unknown state -> null (the callback then 400s)", () => {
     expect(takePending("never-issued-state")).toBeNull();
+  });
+});
+
+describe("the pending map is bounded (a start per navigation cannot grow it without end)", () => {
+  it(`holds at most ${MAX_PENDING}: past that the OLDEST is dropped and the newest are all kept`, () => {
+    expect(MAX_PENDING).toBe(100);
+    const states = Array.from({ length: MAX_PENDING + 5 }, () => startPkce("google", LOOPBACK).state);
+    const dropped = states.slice(0, 5);
+    const kept = states.slice(5);
+    for (const s of dropped) expect(takePending(s)).toBeNull();
+    for (const s of kept) expect(takePending(s)).not.toBeNull();
   });
 });

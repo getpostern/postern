@@ -178,7 +178,7 @@ Everything above works with the single `POSTGRES_PASSWORD` line you already wrot
 | `POSTGRES_PASSWORD` | required; no default |
 | `REST_PORT` / `MCP_HTTP_PORT` | something else holds 8787 / 8788 — and see the redirect-URI trap |
 | `PCI_MASTER_KEY` | you want to hold the vault key yourself instead of letting it autogenerate. Base64 of exactly 32 bytes, and it must be set **before** first boot |
-| `REST_ALLOWED_HOSTS` | you reach the Console through a hostname the gateway would otherwise reject. This widens what is *accepted*; it adds no identity check |
+| `REST_ALLOWED_HOSTS` | you reach the Console through a hostname the gateway would otherwise reject. This widens what is *accepted*; it adds no identity check. A proxy in front must pass on the original `Host` header with its port (nginx: `proxy_set_header Host $http_host;`, not `$host`), or the Console's changes are refused as cross-site |
 | `MCP_PUBLIC_URL` | the headless equivalent of publishing from the Console |
 | `HA_URL` | headless Home Assistant address; the per-connection field in the Console is the better path |
 
