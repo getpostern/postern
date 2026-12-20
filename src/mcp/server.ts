@@ -194,7 +194,8 @@ export const GET_CHANGES_DESCRIPTION =
   "A cursor follows the `sectors` and `kinds` it was made with: keep them the same for that cursor (other ones are " +
   "refused, because they would skip changes), and start another cursor for another question. " +
   "`has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches was looked at " +
-  "and the cursor moved past it. `held_back: true` = newer changes wait behind a write that is still running: wait " +
+  "and the cursor moved past it. Under a filter, an empty page with `has_more: true` is normal: call again with " +
+  "the new cursor. `held_back: true` = newer changes wait behind a write that is still running: wait " +
   "some seconds, do not call again at once; `held_since` says since when, and a `message` says when that is too long " +
   "to be a sync. While changes are held back, a start from now begins before the open write, so it can repeat " +
   "changes from before the start. " +

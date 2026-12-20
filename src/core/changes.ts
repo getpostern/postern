@@ -400,7 +400,8 @@ export async function getChanges(ctx: AuthContext, params: ChangesParams = {}): 
   return timed("get_changes", meta, async () => {
     const q = await pool.connect();
     try {
-      await q.query("begin isolation level repeatable read read only");
+      // One snapshot, and the walks' plan (WALK_PLAN): one round trip.
+      await q.query(`begin isolation level repeatable read read only; ${WALK_PLAN}`);
       const result = await readInOneSnapshot(q, ctx, params, req);
       await q.query("commit");
       meta.changes = result.count;
@@ -413,6 +414,21 @@ export async function getChanges(ctx: AuthContext, params: ChangesParams = {}): 
     }
   });
 }
+
+/**
+ * THE WALKS' PLAN. The read's bound holds only while each walk is an ordered index walk that stops early
+ * (src/changes/position.ts). With a window of readScanEntries rows, the planner weighs that walk against
+ * reading the whole table and sorting it, and on a record shared by several people (the index's order then
+ * does not follow the table's) it chose the second: a parallel scan of the table, sorted on disk, about 10,000
+ * buffers where the walk reads under 60. So the read's transaction turns table and bitmap scans off for its
+ * walks; the ordered index walk is then the only way in. JIT goes off too: a walk with a large window can
+ * cost enough on paper to be compiled first, about 50 ms for a statement that runs in a fraction of one.
+ * SET LOCAL ends with the transaction; the defaults come back before the current values are read
+ * (`query`'s own statement, which keeps its own plan).
+ */
+const WALK_PLAN = "set local enable_seqscan = off; set local enable_bitmapscan = off; set local jit = off";
+const QUERY_PLAN =
+  "set local enable_seqscan to default; set local enable_bitmapscan to default; set local jit to default";
 
 async function readInOneSnapshot(
   q: PoolClient,
@@ -435,9 +451,11 @@ async function readInOneSnapshot(
   let from: ChangePosition;
   let tooOld: string[] = [];
   let told = "0";
+  let gate: string | null = null; // this snapshot's gate, read with the position: the page need not read it again
   if (start.from === "since") {
     const at = await positionAtTime(q, ctx.userId, sectors, start.at);
     from = at.position;
+    gate = at.gate;
     tooOld = at.tooOld;
     told = at.newestMove ?? "0"; // every horizon was weighed against `since`, so all count as told
   } else if (start.from === "now") {
@@ -449,12 +467,17 @@ async function readInOneSnapshot(
       return { ...empty(await fresh()), status: "reset", truncated: true, message: RESET_MESSAGE, bounds: bounds() };
     }
     from = cursor.position;
+    gate = examined.gate;
     tooOld = examined.tooOld;
     told = tooOld.length > 0 ? maxXid8Text(cursor.told, examined.newestMove) : cursor.told;
   }
 
-  const page = await readChangesAfter(q, ctx.userId, sectors, from, limit, { kinds });
-  const current = params.includeCurrent === true ? await currentValues(q, ctx, page.entries) : null;
+  const page = await readChangesAfter(q, ctx.userId, sectors, from, limit, { kinds, gate });
+  let current = null;
+  if (params.includeCurrent === true) {
+    await q.query(QUERY_PLAN);
+    current = await currentValues(q, ctx, page.entries);
+  }
   const changes = page.entries.map((e) => toOut(e, current));
   // has_more and held_back never both: while there is more to read now, the hold is not the next step.
   const heldBack = page.heldBack && !page.more;

@@ -168,6 +168,28 @@ async function drain(ctx: AuthContext, cursor: string, opts: Record<string, unkn
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Prune until `sector` of user `u` holds no entry past the age bound. A prune deletes only below the read
+ * gate, and the gate is the whole Postgres server's: while another session on the shared test server holds
+ * a write open, a prune runs and has nothing it may delete. So wait for the deletion, never for the run.
+ */
+async function pruneOld(u: string, sector: string, ms = 20_000): Promise<void> {
+  const { pruneChangeLog } = await import("../changes/prune.js");
+  const { CHANGE_BOUNDS } = await import("../changes/bounds.js");
+  const end = Date.now() + ms;
+  for (;;) {
+    await pruneChangeLog();
+    const left = (await pool.query(
+      `select count(*)::int as n from change_log
+        where user_id = $1 and sector = $2 and seen_at < now() - make_interval(days => $3)`,
+      [u, sector, CHANGE_BOUNDS.maxAgeDays],
+    )).rows[0].n as number;
+    if (left === 0) return;
+    if (Date.now() > end) throw new Error(`the prune left ${left} old ${sector} entries for ${ms} ms (a write held open elsewhere?)`);
+    await sleep(100);
+  }
+}
+
 // ── 1. Every entry once, while writers commit ───────────────────────────────────────────────────────
 
 describe.skipIf(!HAS_DB)("get_changes: every entry once", () => {
@@ -329,7 +351,6 @@ describe.skipIf(!HAS_DB)("get_changes: where a read starts", () => {
 describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
   // Mutations: report every asked sector as too old; skip the per-sector horizon check (status ok).
   it("too old is per sector: the pruned sector is named, the others continue, nothing is withheld", async () => {
-    const { pruneChangeLog } = await import("../changes/prune.js");
     const u = await newUser();
     const contacts = await conn(u, "contacts");
     const calendar = await conn(u, "calendar");
@@ -338,7 +359,7 @@ describe.skipIf(!HAS_DB)("get_changes: too old, reset, held back", () => {
     for (let i = 0; i < 3; i++) await plant(u, contacts, "contacts", new Date(Date.now() - 40 * 86_400_000));
     const keptContact = await plant(u, contacts, "contacts", new Date());
     const event = await addEvent(u, calendar, "Planning");
-    await pruneChangeLog(); // the 40-day-old contacts entries go, and the contacts horizon moves past the cursor
+    await pruneOld(u, "contacts"); // the 40-day-old contacts entries go, and the contacts horizon moves past the cursor
 
     const a = await settled(() => getChanges(ctx, { cursor }));
     expect(a).toMatchObject({ status: "too_old", truncated: true, too_old: ["contacts"] });
@@ -647,34 +668,15 @@ describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
     const first = (await pool.query(`select txid::text t, seq::text s from change_log where user_id = $1 order by txid, seq limit 1`, [u])).rows[0];
     const cursor = await cursorAt(first.t, first.s, { sectors: "contacts", kinds: "*" });
 
-    // Capture the page statement exactly as get_changes sends it, then explain it.
-    const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
-    let captured: [string, unknown[]] | null = null;
-    const spy = vi.spyOn(pool, "connect").mockImplementation((async () => {
-      const client = await realConnect();
-      const realQuery = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
-      (client as unknown as { query: unknown }).query = async (...a: unknown[]) => {
-        if (typeof a[0] === "string" && a[0].includes("with gate as materialized")) captured = [a[0], a[1] as unknown[]];
-        return realQuery(...a);
-      };
-      const realRelease = client.release.bind(client);
-      client.release = (e?: Error | boolean) => {
-        (client as unknown as { query: unknown }).query = realQuery;
-        return realRelease(e);
-      };
-      return client;
-    }) as unknown as typeof pool.connect);
-    let a;
-    try {
-      a = await settled(() => getChanges(ctxFor(u, ["contacts"]), { cursor, limit: 100, sectors: ["contacts"] }));
-    } finally {
-      spy.mockRestore();
-    }
+    // Capture every statement the call sends to the record, exactly as sent, then explain each.
+    const { out: a, sent } = await capturing(
+      () => settled(() => getChanges(ctxFor(u, ["contacts"]), { cursor, limit: 100, sectors: ["contacts"] })),
+      (q) => q.includes("change_log l"),
+    );
     expect(a.count).toBe(100);
-    expect(captured).not.toBeNull();
-    const [sql, values] = captured!;
-    const plan = (await pool.query(`explain (analyze, buffers, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan;
-    const blocks = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+    expect(sent.length).toBeGreaterThan(0);
+    let blocks = 0;
+    for (const [sql, values, prelude] of sent) blocks += await buffersOf(sql, values, prelude);
     // 30,000 entries span well over 100 index pages and several hundred heap pages; a bounded read is ~10.
     expect(blocks).toBeLessThan(60);
   });
@@ -682,15 +684,29 @@ describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
 
 // ── 8. The fix round: inputs, cost, holds, cursors (design note, section 14) ───────────────────────────
 
-/** Run `call` while recording every statement get_changes sends that `pick` accepts. */
-async function capturing<T>(call: () => Promise<T>, pick: (sql: string) => boolean): Promise<{ out: T; sent: Array<[string, unknown[]]> }> {
+/** A statement as get_changes sent it, with the session statements it sent before it on that connection. */
+type Sent = [sql: string, values: unknown[], prelude: string[]];
+
+/**
+ * Run `call` while recording every statement get_changes sends that `pick` accepts — of its LAST read only:
+ * each read takes one connection, and `settled` may read again while another session on the shared test
+ * server holds the gate, so the statements of an earlier try are dropped, not summed. With each statement
+ * come the `begin` and `set local` statements the read sent before it, so `buffersOf` explains it under
+ * the same settings the read ran it with, and under no others.
+ */
+async function capturing<T>(call: () => Promise<T>, pick: (sql: string) => boolean): Promise<{ out: T; sent: Sent[] }> {
   const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
-  const sent: Array<[string, unknown[]]> = [];
+  const sent: Sent[] = [];
   const spy = vi.spyOn(pool, "connect").mockImplementation((async () => {
+    sent.length = 0;
+    const prelude: string[] = [];
     const client = await realConnect();
     const realQuery = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
     (client as unknown as { query: unknown }).query = async (...a: unknown[]) => {
-      if (typeof a[0] === "string" && pick(a[0])) sent.push([a[0], (a[1] as unknown[]) ?? []]);
+      if (typeof a[0] === "string") {
+        if (/^\s*begin\b|\bset local\b/i.test(a[0])) prelude.push(a[0]);
+        else if (pick(a[0])) sent.push([a[0], (a[1] as unknown[]) ?? [], [...prelude]]);
+      }
       return realQuery(...a);
     };
     const realRelease = client.release.bind(client);
@@ -707,10 +723,38 @@ async function capturing<T>(call: () => Promise<T>, pick: (sql: string) => boole
   }
 }
 
-/** The shared buffers one statement reads, by EXPLAIN (ANALYZE, BUFFERS): what it touches, not how long it takes. */
-async function buffersOf(sql: string, values: unknown[]): Promise<number> {
-  const plan = (await pool.query(`explain (analyze, buffers, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan;
-  return (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+/**
+ * Run `f` with a smaller scan bound: for the tests of how a walk crosses windows and where a start lands,
+ * not of what a window costs (that test uses the real bound).
+ */
+async function withScanBound<T>(n: number, f: () => Promise<T>): Promise<T> {
+  const { CHANGE_BOUNDS } = await import("../changes/bounds.js");
+  const b = CHANGE_BOUNDS as { readScanEntries: number };
+  const was = b.readScanEntries;
+  b.readScanEntries = n;
+  try {
+    return await f();
+  } finally {
+    b.readScanEntries = was;
+  }
+}
+
+/**
+ * The shared buffers one statement reads, by EXPLAIN (ANALYZE, BUFFERS): what it touches, not how long it
+ * takes. With a prelude (the read's own `begin` and `set local` statements), inside a transaction that
+ * replays exactly those, then rolls back.
+ */
+async function buffersOf(sql: string, values: unknown[], prelude: string[] = []): Promise<number> {
+  const client = await pool.connect();
+  try {
+    if (prelude.length === 0) await client.query("begin");
+    for (const p of prelude) await client.query(p);
+    const plan = (await client.query(`explain (analyze, buffers, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan;
+    return (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
+  } finally {
+    await client.query("rollback").catch(() => {});
+    client.release();
+  }
 }
 
 /**
@@ -840,64 +884,80 @@ describe.skipIf(!HAS_DB)("get_changes: every input is checked at the edge", () =
 });
 
 describe.skipIf(!HAS_DB)("get_changes: one call costs about a page, whatever the inputs and the record", () => {
-  // Mutations: the `since` start searches each sector for its first entry seen at or after the time, with no
-  // window (the old `order by txid, seq limit 1` over `seen_at >= since`); the kinds filter goes back into each
-  // sector's branch with no window (the old page). Each then reads the whole sector: over 1,500 buffers here.
-  it("since and a kinds filter that matches nothing read a bounded part of a 60,000-entry sector", async () => {
+  // Mutations: the walk unbounded (its `limit` dropped); the kinds window unbounded; the since window
+  // unbounded with the clock ignored (the first build's start); the read's walk plan not set (WALK_PLAN in
+  // src/core/changes.ts: the planner then scans and sorts the whole table, here because another user's
+  // entries are interleaved). Each then reads more than the bound allows. The sector is sized from the REAL
+  // bound, so the test follows it.
+  it("since and a kinds filter that matches nothing read at most the bound's share of a sector larger than it", async () => {
     const { markChangeClock } = await import("../changes/clock.js");
+    const { CHANGE_BOUNDS } = await import("../changes/bounds.js");
+    const n = 2 * CHANGE_BOUNDS.readScanEntries + 10_000; // more than two windows
     const u = await newUser();
     const c = await conn(u, "contacts");
+    // Another user's entries interleaved with this one's, as on any record shared by several people: the
+    // index's order then does not follow the table's, and a planner left to its estimates prefers reading
+    // the whole table and sorting it to an ordered walk of 70,000 rows.
+    const v = await newUser();
+    const cv = await conn(v, "contacts");
     const { started } = await recordSpan();
     await pool.query(
-      `insert into change_log (user_id, connection_id, sector, object, kind, row_id, fields, seen_at)
-       select $1, $2, 'contacts', 'contact', 'changed', gen_random_uuid(),
-              '{"display_name": ["Old Name", "New Name"]}'::jsonb, $3::timestamptz + interval '1 millisecond'
-         from generate_series(1, 60000)`,
-      [u, c, started],
+      `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
+       select case when g % 2 = 0 then $1::uuid else $5::uuid end, case when g % 2 = 0 then $2::uuid else $6::uuid end,
+              'contacts', 'contact', 'changed', $3::timestamptz + interval '1 millisecond'
+         from generate_series(1, 2 * $4) g`,
+      [u, c, started, n, v, cv],
     );
     await pool.query("analyze change_log");
     await markChangeClock(); // the clock row the server writes every minute
     const ctx = ctxFor(u, ["contacts"]);
-
+    const reads = (q: string) => q.includes("change_log l");
+    const cost = async (sent: Sent[]) => {
+      let b = 0;
+      for (const [sql, values, prelude] of sent) b += await buffersOf(sql, values, prelude);
+      return b;
+    };
     // since now: every entry was seen before it. Exact: no change, status ok.
     const since = (await dbNow()).toISOString();
-    const s = await capturing(() => settled(() => getChanges(ctx, { since })), (q) => q.includes("change_log_clock"));
+    const s = await capturing(() => settled(() => getChanges(ctx, { since })), reads);
     expect(s.out).toMatchObject({ status: "ok", count: 0 });
-    expect(s.sent).toHaveLength(1);
-    const sinceBuffers = await buffersOf(...s.sent[0]);
+    const sinceBuffers = await cost(s.sent);
 
-    // since three hours ago: every entry is after it. The first page comes at once.
-    const early = await settled(() => getChanges(ctx, { since: started.toISOString(), limit: 100 }));
-    expect(early).toMatchObject({ count: 100, has_more: true });
+    // since before every entry: the first page comes at once, and the start stops at its first match.
+    const e = await capturing(() => settled(() => getChanges(ctx, { since: started.toISOString(), limit: 100 })), reads);
+    expect(e.out).toMatchObject({ count: 100, has_more: true });
+    const earlyBuffers = await cost(e.sent);
 
     // kinds [replaced] from the start of the record: nothing matches. A short page whose cursor moved.
     const zero = await cursorAt("0", "0", { sectors: "*", kinds: "replaced" });
-    const k = await capturing(
-      () => settled(() => getChanges(ctx, { cursor: zero, kinds: ["replaced"] })),
-      (q) => q.includes("with gate as materialized") && !q.includes("change_log_clock"),
-    );
+    const k = await capturing(() => settled(() => getChanges(ctx, { cursor: zero, kinds: ["replaced"] })), reads);
     expect(k.out).toMatchObject({ count: 0, has_more: true });
     expect(k.out.cursor).not.toBe(zero);
-    const kindsBuffers = await buffersOf(...k.sent[0]);
+    const kindsBuffers = await cost(k.sent);
+    // The same call with the bound past the sector: what a read with no bound costs, in the same plan shape.
+    const all = await withScanBound(n + 1, () =>
+      capturing(() => settled(() => getChanges(ctx, { cursor: zero, kinds: ["replaced"] })), reads),
+    );
+    expect(all.out).toMatchObject({ count: 0, has_more: false });
+    const wholeBuffers = await cost(all.sent);
 
     // A page of 100 with no filter, for the scale of "about a page".
-    const page = await capturing(
-      () => settled(() => getChanges(ctx, { cursor: zero.replace(/\.replaced$/, ".*"), limit: 100 })),
-      (q) => q.includes("with gate as materialized"),
-    );
-    expect(page.out.count).toBe(100);
-    const pageBuffers = await buffersOf(...page.sent[0]);
+    const p = await capturing(() => settled(() => getChanges(ctx, { cursor: zero.replace(/\.replaced$/, ".*"), limit: 100 })), reads);
+    expect(p.out.count).toBe(100);
+    const pageBuffers = await cost(p.sent);
 
-    // 60,000 entries fill about 1,500 heap pages and 250 index pages; the old forms read all of them. Measured
-    // here: a page of 100 about 12, the since start about 9 (the clock row puts its window after the entries),
-    // the kinds window about 90 (a full window of 2,000 entries, the most one call ever examines).
+    // A page, the since starts: a few pages of the index. The kinds call: one window, the bound's share of
+    // the sector (about 0.47 here; measured 1,788 buffers against 3,829 for the whole sector).
     expect(pageBuffers).toBeLessThan(60);
     expect(sinceBuffers).toBeLessThan(60);
-    expect(kindsBuffers).toBeLessThan(150);
-  }, 120_000);
+    expect(earlyBuffers).toBeLessThan(60);
+    expect(kindsBuffers).toBeLessThan(wholeBuffers * 0.6);
+    expect(kindsBuffers).toBeGreaterThan(wholeBuffers * 0.3); // the window is the real bound, not a smaller one
+  }, 180_000);
 
-  // Mutation: the page reads its window with no limit (the merged `limit $7` and the branch limits dropped) —
-  // a kinds walk then reads the whole record in one call. And: `has_more` without a moved cursor.
+  // Mutations: the walk with no limit — a kinds walk then reads the whole record in one call; the end of a
+  // full window ignored — the walk then jumps to the gate and loses the matches after the window. And:
+  // `has_more` without a moved cursor. The bound is 2,000 here, so 5,000 entries are more than two windows.
   it("a kinds walk over more than one window finds every match once, in order, and every call moves the cursor", async () => {
     const u = await newUser();
     const c = await conn(u, "contacts");
@@ -916,16 +976,18 @@ describe.skipIf(!HAS_DB)("get_changes: one call costs about a page, whatever the
     let cursor = await cursorAt("0", "0", { sectors: "*", kinds: "removed" });
     const got: string[] = [];
     let calls = 0;
-    for (;;) {
-      const a = await getChanges(ctx, { cursor, kinds: ["removed"], limit: 3 });
-      calls++;
-      got.push(...a.changes.map((x) => x.change_id));
-      if (a.has_more) expect(a.cursor, `call ${calls}`).not.toBe(cursor); // progress, always
-      cursor = a.cursor;
-      if (!a.has_more && !a.held_back) break;
-      if (a.held_back) await sleep(100);
-      if (calls > 200) throw new Error("did not converge");
-    }
+    await withScanBound(2_000, async () => {
+      for (;;) {
+        const a = await getChanges(ctx, { cursor, kinds: ["removed"], limit: 3 });
+        calls++;
+        got.push(...a.changes.map((x) => x.change_id));
+        if (a.has_more) expect(a.cursor, `call ${calls}`).not.toBe(cursor); // progress, always
+        cursor = a.cursor;
+        if (!a.has_more && !a.held_back) break;
+        if (a.held_back) await sleep(100);
+        if (calls > 200) throw new Error("did not converge");
+      }
+    });
     expect(got).toEqual(want);
     expect(calls).toBeGreaterThanOrEqual(3); // 5,000 entries do not fit one window of 2,000
   }, 60_000);
@@ -984,8 +1046,8 @@ describe.skipIf(!HAS_DB)("get_changes: since, the clock and the gate", () => {
     expect(answer.changes.map((x) => x.record_id)).not.toContain(a);
   });
 
-  // Mutation: ignore the clock (start the window from the oldest entry): the window of 2,000 then ends inside
-  // the 3,000 entries seen before `since`, and the answer is full of them.
+  // Mutation: ignore the clock (start the window from the oldest entry): the window (2,000 here) then ends
+  // inside the 3,000 entries seen before `since`, and the answer is full of them.
   it("without scanning the record, since a recent time gives none of a large sector's older changes", async () => {
     const { markChangeClock } = await import("../changes/clock.js");
     const u = await newUser();
@@ -998,7 +1060,7 @@ describe.skipIf(!HAS_DB)("get_changes: since, the clock and the gate", () => {
     );
     await markChangeClock();
     const since = (await dbNow()).toISOString();
-    const answer = await settled(() => getChanges(ctxFor(u, ["contacts"]), { since }));
+    const answer = await withScanBound(2_000, () => settled(() => getChanges(ctxFor(u, ["contacts"]), { since })));
     expect(answer).toMatchObject({ status: "ok", count: 0, has_more: false });
   });
 
@@ -1146,7 +1208,6 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
   // A walk past the horizon is not told again whatever `told` says: its position is above the horizon. The
   // test below covers the case where `told` decides.
   it("too old is said once per cursor walk, and again only when the record is pruned again", async () => {
-    const { pruneChangeLog } = await import("../changes/prune.js");
     const u = await newUser();
     const c = await conn(u, "contacts");
     const ctx = ctxFor(u, ["contacts"]);
@@ -1154,8 +1215,7 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
     for (let i = 0; i < 3; i++) await plant(u, c, "contacts", new Date(Date.now() - 40 * 86_400_000));
     const young: string[] = [];
     for (let i = 0; i < 4; i++) young.push(await plant(u, c, "contacts", new Date()));
-    let r = await pruneChangeLog();
-    for (let i = 0; i < 50 && !r.ran; i++) { await sleep(100); r = await pruneChangeLog(); }
+    await pruneOld(u, "contacts");
 
     const first = await settled(() => getChanges(ctx, { cursor, limit: 1 }));
     expect(first).toMatchObject({ status: "too_old", too_old: ["contacts"] });
@@ -1180,7 +1240,6 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
   // reads a sector is above that sector's horizon after one call; it is the OTHER sectors' pages that stay
   // below it.)
   it("a cursor over several sectors is told of one prune once, while its pages are still below the horizon", async () => {
-    const { pruneChangeLog } = await import("../changes/prune.js");
     const u = await newUser();
     const calendar = await conn(u, "calendar");
     const contacts = await conn(u, "contacts");
@@ -1190,9 +1249,7 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
     for (let i = 0; i < 3; i++) cal.push(await plant(u, calendar, "calendar", new Date()));
     for (let i = 0; i < 2; i++) await plant(u, contacts, "contacts", new Date(Date.now() - 40 * 86_400_000));
     const kept = await plant(u, contacts, "contacts", new Date());
-    let r = await pruneChangeLog();
-    for (let i = 0; i < 50 && !r.ran; i++) { await sleep(100); r = await pruneChangeLog(); } // one prune at a time
-    expect(r.ran).toBe(true);
+    await pruneOld(u, "contacts");
 
     const pages: ChangesResult[] = [];
     let next = cursor;
@@ -1209,15 +1266,10 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
   // Mutation: the prune's upsert leaves moved_by alone when it moves a horizon again: the second prune then
   // looks already told, and the walk loses changes without a word.
   it("a later prune of the same sector is reported to a cursor that was told of the first", async () => {
-    const { pruneChangeLog } = await import("../changes/prune.js");
     const u = await newUser();
     const c = await conn(u, "contacts");
     const ctx = ctxFor(u, ["contacts"]);
-    const prune = async () => {
-      let r = await pruneChangeLog();
-      for (let i = 0; i < 50 && !r.ran; i++) { await sleep(100); r = await pruneChangeLog(); } // one prune at a time
-      expect(r.ran).toBe(true);
-    };
+    const prune = () => pruneOld(u, "contacts");
     const cursor = (await getChanges(ctx, {})).cursor;
     await plant(u, c, "contacts", new Date(Date.now() - 40 * 86_400_000));
     await prune();

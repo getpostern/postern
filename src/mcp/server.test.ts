@@ -566,6 +566,7 @@ describe("get_changes at the MCP edge", () => {
     expect(d).toMatch(/no cursor to start from now/);
     expect(d).toMatch(/held_back: true` = .*wait some seconds, do not call again at once/);
     expect(d).toMatch(/has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches/);
+    expect(d).toMatch(/Under a filter, an empty page with `has_more: true` is normal: call again with the new cursor/);
     // A cursor belongs to its question; labels and stars are not recorded; a start under a hold can repeat.
     expect(d).toMatch(/A cursor follows the `sectors` and `kinds` it was made with: keep them the same for that cursor/);
     expect(d).toMatch(/Changes to Gmail labels and stars are not recorded/);

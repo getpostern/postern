@@ -286,3 +286,33 @@ This section supersedes 13.4 (`since` is exact) and the `since` rows of 13.9.
     | 10 parallel `since` calls (wall) | 580 (review) | 28 |
 
 9. **Not covered.** `describe_context` does not yet carry the hold. The recommendation is one server-level fact past the threshold, "changes held back since X", so an agent that does not poll still sees it. The migration was renumbered from 0019 to 0021, because Home Assistant takes 0019 and finance takes 0020.
+
+## 15. The bound comes from a time budget (second fix round)
+
+This section supersedes the bound of 2,000 in 14.2.
+
+1. **Why.** The caller is an LLM agent, and it pays a whole model turn per call. With 2,000 entries per call, `kinds: ["replaced"]` from an old cursor over 3 sectors of 500,000 entries took 751 calls, each one empty with `has_more: true`. No agent will make that many calls.
+2. **The budget.** The worst call (a filter that matches nothing) may cost about 25 ms. A page and a `since my last poll` start stay at about 4 ms.
+3. **What makes the budget reachable:**
+   - **Every walk is a pipeline.** Nothing is materialized. A page stops at its last row and a `since` start at its first match, so neither pays for the bound.
+   - **The walk numbers its rows**, so the last row of a full window comes back from the same walk. A second walk to find the window's end costs about 0.15 µs more per entry.
+   - **The gate and the clock row are read first and passed as values.** When they were subqueries, the planner could not see them. At a window of 100,000 it changed plans, and the poll-style `since` went from 3.4 ms to 28.8 ms.
+   - **A filtered walk carries only position, sector and kind.** The page's own entries are then fetched by key. Full rows through the merge cost about a third more per entry.
+4. **The cost.** One examined entry costs about 0.25–0.3 µs. The merge over sectors alone is about 0.15–0.2 µs of that, and a single-sector walk is about 0.11 µs. So `CHANGE_BOUNDS.readScanEntries` is **70,000**.
+5. **Measured** on local Docker, 3 sectors of 500,000 interleaved entries, median of 9 calls:
+
+    | read | ms |
+    |---|---|
+    | page of 100 | 4.7 |
+    | `since` now (after every entry) | 4.2 |
+    | `since` before every entry | 4.7 |
+    | worst call: `kinds: [replaced]`, nothing matches | 24.1 (p90 26.8) |
+    | 10 parallel worst calls on the pool of 10 (wall) | 74 |
+    | the whole walk of that filter | 22 calls, 658 ms in all |
+
+    Over 6 sectors, the worst call was 25.1 ms (measured at 60,000 entries per sector). The walk over the full record, 6 sectors at the cap (3,000,000 entries), takes 43 calls (computed). The shared test server holds its data on a 3.9 GB tmpfs and cannot hold that record: one attempt filled it.
+6. **The plan is pinned.** In the full test suite (a record shared by many users), the planner rated the ordered walk of 70,000 rows as costly. It chose a parallel scan of the whole table with a sort on disk: 11,357 buffers for a `since` start that reads under 60. Another user's interleaved entries reproduce this in one test. So the read's transaction runs its walks with `enable_seqscan` and `enable_bitmapscan` off (`SET LOCAL`, sent with its `begin`), and the ordered index walk is the only way in. `jit` goes off too: a statement that costs 10^10 on paper is compiled first, which took 56 ms for a 0.03 ms statement. The defaults come back before the current values are read, because that statement is `query`'s and keeps its own plan. Turning sorts off made that JIT case happen, so sorts stay on.
+7. **No index.** The scan bound meets the budget, so the write path and the size per entry are unchanged.
+8. **The test** sizes its sector from the real bound (two windows and more), with another user's entries interleaved. It compares the buffers of one filtered call with the same call where the bound is raised past the sector. The bounded call read 1,788 buffers and the unbounded one 3,829, a share of 0.47. Each statement is explained under the `begin` and `set local` statements the read itself sent. It is red when the walk, the `kinds` window or the `since` window is unbounded, and when the plan is not pinned. The tests of how a walk crosses windows use a bound of 2,000 at run time.
+9. **The tool text** now says that under a filter, an empty page with `has_more: true` is normal, and that the agent calls again with the new cursor.
+
