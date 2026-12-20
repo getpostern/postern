@@ -13,7 +13,7 @@ import type { ConnectorDetail, ConnectorStatus, Freshness, FreshnessState } from
 
 const h = vi.hoisted(() => ({
   detail: null as ConnectorDetail | null,
-  all: [] as ConnectorStatus[],
+  all: [] as ConnectorStatus[] | undefined,
   banks: [] as unknown[],
   // The credentialId map the detail wire proves (the list wire lacks it). Keyed by connectionId.
   creds: {} as Record<string, string | undefined>,
@@ -38,7 +38,8 @@ vi.mock("./credentials", () => ({
 }));
 
 import { ConnectionDetail, HOME_ASSISTANT_PROVIDER } from "./ConnectionDetail";
-import { api } from "../../api/client";
+import { RestError, api } from "../../api/client";
+import { ToastProvider } from "../../kit";
 
 function fresh(state: FreshnessState, over: Partial<Freshness> = {}): Freshness {
   return { state, last_heard_at: "2026-07-23T12:00:00Z", next_expected_at: null, stream_state: null, error: null, ...over };
@@ -545,6 +546,70 @@ describe("a paused Google connection that the other Google path also reads asks 
     expect(screen.getByText("Also read by Google sign-in")).toBeTruthy();
     expect(screen.getByText(/Google sign-in also reads Calendar here/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
+  });
+
+  // The person answered "another account" while connecting, then paused the app-password calendar
+  // themselves: both paths read it, so the gateway refuses a resume without the answer. The page cannot
+  // tell who paused it, and does not need to: the one Resume it offers carries the answer.
+  // MUTATION: send no answer from the app-password side (`otherPath` google-only) → red.
+  it("an app-password calendar the person paused, beside sign-in, resumes with the answer", async () => {
+    const resume = vi.spyOn(api, "resume").mockResolvedValue({ connectionId: "c1", status: "active" });
+    h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
+    h.all = [h.detail as ConnectorStatus, { ...signIn("calendar"), status: "active" }];
+    renderDetail();
+    fireEvent.click(screen.getByRole("button", { name: "Resume as another account" }));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    expect(resume).toHaveBeenCalledWith("c1", { anotherAccount: true });
+  });
+
+  // Until the list is in, whether the question applies is unknown: a plain Resume could be refused with
+  // words meant for an agent. MUTATION: never set `heldUnknown` (Resume enabled while loading) → red.
+  it("until the connection list is in, Resume waits and says why", () => {
+    const resume = vi.spyOn(api, "resume").mockResolvedValue({ connectionId: "c1", status: "active" });
+    h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
+    h.all = undefined;
+    renderDetail();
+    const button = screen.getByRole("button", { name: "Resume" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(resume).not.toHaveBeenCalled();
+    expect(screen.getByText("Checking which Google connections read this sector.")).toBeTruthy();
+    cleanup();
+
+    // Another provider never waits for it.
+    h.detail = detail({ connectionId: "c1", provider: "apple", sector: "calendar", status: "paused" });
+    h.all = undefined;
+    renderDetail();
+    expect((screen.getByRole("button", { name: "Resume" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // The list can be older than the gateway: the gateway's refusal names the field an agent sends, and a
+  // person never sees a field name. MUTATION: drop the `read_by_both_paths` branch in onError → red.
+  it("a resume refused because both paths read the sector is said in words, never the field name", async () => {
+    const agentWords =
+      'Google sign-in also reads calendar here. Send {"anotherAccount": true} to resume it (invented).';
+    vi.spyOn(api, "resume").mockRejectedValue(
+      new RestError(409, agentWords, { error: agentWords, code: "read_by_both_paths" }),
+    );
+    h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
+    h.all = [h.detail as ConnectorStatus];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={["/sources/c1"]}>
+            <Routes>
+              <Route path="/sources/:connectionId" element={<ConnectionDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(
+      await screen.findByText("Google sign-in also reads Calendar here. Answer the question on this page first."),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain("anotherAccount");
   });
 
   it("says nothing once it runs, when the other path reads another sector, or for another provider", () => {

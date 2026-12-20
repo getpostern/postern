@@ -221,9 +221,11 @@ Home is the one sector with actions, not just reads — https://docs.getpostern.
 
 Postern asks for no Gmail OAuth scope, ever, by design. One app password reads mail over IMAP, and calendar and contacts over CalDAV and CardDAV.
 
+Tell the person plainly: calendar and contacts by app password depend on something Google does not promise. Google documents only Google sign-in for them; an app password opened them on a personal Google account when this was written. If Google stops accepting it, connect calendar and contacts with Google sign-in (the next section).
+
 **HUMAN** — the person makes the app password themselves, in this order. Say each step: the form has been mistaken for a Google sign-in, and a first-time user believed Google makes the password by itself once 2-Step Verification is on. It does not.
 
-1. Turn on **2-Step Verification** for the Google account. That only makes the App passwords page appear: before it is on, the page does not exist, and account search does not find it.
+1. Turn on **2-Step Verification** in the Google Account, at https://myaccount.google.com. That only makes the App passwords page appear: before it is on, the page does not exist, and account search does not find it.
 2. Open https://myaccount.google.com/apppasswords directly (searching the Security page does not find it), name the password (for example `Postern`) and create it. Google shows it **once**, as 16 lowercase letters in four groups of four: copy it before closing that window.
 3. In the Console: **Sources** → **Add a source** → **Gmail** → the **Google address** and **App password (not your Google password)** fields → **Connect with app password**. Say the warning out loud: **the App password field takes the app password, never their normal Google password.** The form refuses anything not shaped like an app password before it is sent anywhere.
 
@@ -248,7 +250,7 @@ A `409` with `code: "signed_in_overlap"` means Google sign-in already reads the 
 
 The longest human half (about 20 minutes). Do not paraphrase it — the guide walks every screen: https://docs.getpostern.com/connect/google
 
-Take this path only when the account cannot make app passwords, or for a second Google account: the section above connects one Google account with much less work. Google sign-in reads calendar and contacts, and only the main calendar. When an app password already reads one of those sectors here, the sign-in connection for it starts paused, and its page in the Console asks whether it is the same Google account: **Resume as another account**, or disconnect one of the two. Driving on the person's answer only: `POST /api/connectors/<connectionId>/resume {"anotherAccount": true}`.
+Take this path only when the account cannot make app passwords, for a second Google account, or if Google stops accepting the app password for calendar and contacts: the section above connects one Google account with much less work. Google sign-in reads calendar and contacts, and only the main calendar. When an app password already reads one of those sectors here, the sign-in connection for it starts paused, and its page in the Console asks whether it is the same Google account: **Resume as another account**, or disconnect one of the two. Driving on the person's answer only: `POST /api/connectors/<connectionId>/resume {"anotherAccount": true}`.
 
 **AGENT, first** — read the redirect URI; never compose or edit it:
 

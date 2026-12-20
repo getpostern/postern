@@ -183,7 +183,7 @@ const GMAIL: ProviderDef = {
       // The page the next step needs DOES NOT EXIST until 2SV is on (G1 walkthrough, #121), and turning
       // 2SV on does not make a password: the person makes it, in step 2.
       before:
-        "Turn on 2-Step Verification for your Google account. It only makes the app-passwords page appear. It does not make a password.",
+        "Turn on 2-Step Verification in your Google Account, at myaccount.google.com. It only makes the app-passwords page appear. It does not make a password.",
     },
     {
       // The DIRECT URL is the working instruction (onboarding-guide §2 Gmail): the Security page's
@@ -197,7 +197,7 @@ const GMAIL: ProviderDef = {
   // "Scoped" was false: an app password has no scopes, and opens more than these three services
   // (ADR 0043). What is true is what Postern does with it.
   footnote:
-    "One app password opens your mail, calendar and contacts, and it can do more than read. Postern only reads, every calendar the account lists included, and keeps the password sealed in the local vault. Google accepts an app password for calendar and contacts today, but does not promise to keep doing so.",
+    "One app password opens your mail, calendar and contacts, and it can do more than read. Postern only reads, every calendar the account lists included, and keeps the password sealed in the local vault. An app password opened calendar and contacts on a personal Google account when this was written. Google documents only Google sign-in for calendar and contacts, and does not promise that an app password keeps working for them.",
   formHeader: "Paste it here",
   formLead: "This is not a Google sign-in. Never enter your normal Google password here, only the app password you made.",
   fields: [
@@ -212,9 +212,9 @@ const GMAIL: ProviderDef = {
     },
   ],
   cta: "Connect with app password",
-  createsLine: "from one app password. Postern only reads them.",
+  createsLine: "— from one app password. Postern only reads them.",
   otherPath: {
-    when: "Use Google sign-in instead if your account cannot make app passwords (a work or school administrator turned them off, or Advanced Protection is on), or if Google stops accepting the app password for calendar and contacts. Google sign-in reads calendar and contacts, and only your main calendar.",
+    when: "Use Google sign-in instead if your account cannot make app passwords (a work or school administrator turned them off, or Advanced Protection is on), for a second Google account, or if Google stops accepting the app password for calendar and contacts. Google sign-in reads calendar and contacts, and only your main calendar.",
     label: "Connect with Google sign-in →",
     slug: "google",
   },
@@ -388,9 +388,9 @@ const GOOGLE: ProviderDef = {
     { label: "Client secret", placeholder: "GOCSPX-…", mono: true, secret: true, wire: "clientSecret" },
   ],
   cta: "Save & sign in with Google",
-  createsLine: "from this one consent. Mail connects only by app password.",
+  createsLine: "— from this one consent. Mail connects only by app password.",
   otherPath: {
-    when: "Most Google accounts can connect mail, calendar and contacts with one app password instead, with no Google Cloud project. The app password reads every calendar the account lists; Google sign-in reads only your main calendar.",
+    when: "You can try one app password for mail, calendar and contacts instead, with no Google Cloud project. It worked on a personal Google account when this was written, but Google does not promise it for calendar and contacts, and a work or school account may not be allowed to make app passwords. The app password reads every calendar the account lists; Google sign-in reads only your main calendar.",
     label: "Connect with an app password →",
     slug: "gmail",
   },

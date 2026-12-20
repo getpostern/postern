@@ -90,7 +90,9 @@ export function GoogleAppPasswordForm({
   const [address, setAddress] = useState("");
   const [password, setPassword] = useState("");
   const [shape, setShape] = useState<{ field: "username" | "secret"; message: string } | null>(null);
-  const [answer, setAnswer] = useState<GoogleOtherSignIn | null>(null);
+  // The answer, with the sectors the question named when it was given: it covers those only. When the
+  // list grows (a background refresh, or the gateway naming more), the question is asked again.
+  const [given, setGiven] = useState<{ answer: GoogleOtherSignIn; sectors: string } | null>(null);
   // The sectors the GATEWAY said sign-in reads, when it refused for that reason. It wins over the list
   // this screen read, which was older.
   const [servedOverlap, setServedOverlap] = useState<string[] | null>(null);
@@ -109,6 +111,8 @@ export function GoogleAppPasswordForm({
   const offerStored = hasStored && missing.length > 0;
 
   const overlap = servedOverlap ?? sectorsReadBy(all, "google", DAV_SECTORS);
+  const answer = given != null && given.sectors === overlap.join(",") ? given.answer : null;
+  const setAnswer = (a: GoogleOtherSignIn | null) => setGiven(a === null ? null : { answer: a, sectors: overlap.join(",") });
   const mustAnswer = overlap.length > 0 && answer === null;
   const otherSignIn = overlap.length > 0 ? answer : null;
   const storedAdds = answer === "leave-out" ? missing.filter((s) => !overlap.includes(s)) : missing;
@@ -121,13 +125,16 @@ export function GoogleAppPasswordForm({
       const res = await api.googleOnboard(body);
       invalidateConnectors();
       setServedOverlap(null);
-      if (res.refused.length === 0 && res.leftOut.length === 0) {
+      // A sector that came back anything but running (a calendar the person paused stays paused) is
+      // shown as served, never folded into "connected".
+      const allRunning = res.connectors.every((c) => c.status === "active");
+      if (res.refused.length === 0 && res.leftOut.length === 0 && allRunning) {
         toast.show({ message: `${def.name} connected: ${labels(res.connectors.map((c) => c.sector))}.` });
         navigate("/sources");
         return;
       }
-      // Something was refused or left out: that has to be READ, so it stays on this screen rather than
-      // in a toast that is gone in seconds.
+      // Something was refused, left out or is not running: that has to be READ, so it stays on this
+      // screen rather than in a toast that is gone in seconds.
       setResult(res);
     } catch (err) {
       if (err instanceof RestError && codeOf(err) === "signed_in_overlap") {

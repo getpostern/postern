@@ -2,9 +2,11 @@
 // it red written beside it. Every address, password and message below is invented.
 
 import "../../api/test-dom";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useLocation } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { ToastProvider } from "../../kit";
 import { RestError, api } from "../../api/client";
 import type { GoogleOnboardResult } from "../../api/types";
 import { ConnectProvider } from "./ConnectProvider";
@@ -76,6 +78,40 @@ function everywhere(): string {
   const inputs = Array.from(document.querySelectorAll("input")).map((i) => i.value);
   return [document.documentElement.outerHTML, window.location.href, ...stores, ...inputs].join("\n");
 }
+
+/** renderAt, with a handle on the query client: a test can make the connection list refresh, as the
+ *  background poll does. */
+function renderWithClient(path = "/connect/gmail"): QueryClient {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <ToastProvider>
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            {routes.map((r) => (
+              <Route key={r.pattern} path={r.pattern} element={r.element} />
+            ))}
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>
+    </QueryClientProvider>,
+  );
+  return qc;
+}
+
+/** A gateway answer through the REAL client: `fetch` answers, `api.googleOnboard` is not mocked. */
+function gatewayAnswers(status: number, body: unknown): void {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.endsWith("/api/onboard/google")) {
+      return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    }
+    throw new Error(`test: unexpected request ${url}`);
+  });
+}
+
+const signInCal = conn({ connectionId: "g-cal", provider: "google", sector: "calendar", credentialId: "cred-g" });
+const signInCon = conn({ connectionId: "g-con", provider: "google", sector: "contacts", credentialId: "cred-g" });
 
 beforeEach(() => {
   vi.spyOn(api, "healthz").mockResolvedValue({ ok: true });
@@ -460,5 +496,205 @@ describe("the Google sign-in screen forewarns what it will start paused", () => 
     await screen.findByText("Register your app");
     await new Promise((r) => setTimeout(r, 0));
     expect(screen.queryByText(/already reads/)).toBeNull();
+  });
+});
+
+describe("a refusal keeps the gateway's words, whatever answered", () => {
+  // An answer with no code (the loopback guard, the cross-site guard, a crash) has only its sentence.
+  // MUTATION: in refusal() set the uncoded `their` to "" → red on every row.
+  for (const [status, words] of [
+    [403, "This route answers on loopback only (invented words H)."],
+    [415, "A request body must be declared application/json (invented words I)."],
+    [500, "Something broke inside the gateway (invented words J)."],
+  ] as const) {
+    it(`${status} with no code: the gateway's sentence is on the screen, through the real client`, async () => {
+      gatewayAnswers(status, { error: words });
+      renderAt("/connect/gmail", routes);
+      fill();
+      fireEvent.click(screen.getByRole("button", { name: CTA }));
+      expect(await screen.findByText(words)).toBeTruthy();
+      expect(screen.getByText("Postern could not connect it.")).toBeTruthy();
+    });
+  }
+
+  // MUTATION: in refusal() return `{ our: "", their: "" }` for a failure that is not a RestError → red.
+  it("a network failure says the gateway did not answer, with the cause", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("NetworkError when attempting to fetch (invented)"));
+    renderAt("/connect/gmail", routes);
+    fill();
+    fireEvent.click(screen.getByRole("button", { name: CTA }));
+    expect(await screen.findByText("Couldn’t reach the gateway.")).toBeTruthy();
+    expect(screen.getByText("NetworkError when attempting to fetch (invented)")).toBeTruthy();
+    expect(pwInput().value).toBe("");
+  });
+});
+
+describe("the shape rule takes what a paste really carries", () => {
+  // A copy from a web page can carry non-breaking spaces between the groups.
+  // MUTATION: narrow `\s` in the shape rule to `[ \t\r\n]` → red.
+  it("non-breaking spaces between the groups are accepted and sent as sixteen letters", async () => {
+    const send = vi.spyOn(api, "googleOnboard").mockResolvedValue(created());
+    renderAt("/connect/gmail", routes);
+    fill(ADDRESS, "abcd\u00a0efgh\u00a0ijkl\u00a0mnop");
+    fireEvent.click(screen.getByRole("button", { name: CTA }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send).toHaveBeenCalledWith({ address: ADDRESS, appPassword: COMPACT });
+  });
+});
+
+describe("one request at a time", () => {
+  // The button is disabled while busy, but Enter in a field submits the form whatever the button says.
+  // MUTATION: drop `busy !== null ||` from onSubmit's guard → red (two requests).
+  it("Enter pressed twice while Google is checking sends one request", async () => {
+    let settle!: (r: GoogleOnboardResult) => void;
+    const send = vi.spyOn(api, "googleOnboard").mockImplementation(
+      () => new Promise<GoogleOnboardResult>((r) => (settle = r)),
+    );
+    const { container } = renderAt("/connect/gmail", routes);
+    fill();
+    const form = container.querySelector("form")!;
+    fireEvent.submit(form);
+    await screen.findByText("Checking with Google…");
+    fireEvent.submit(form);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(send).toHaveBeenCalledTimes(1);
+    await act(async () => settle(created()));
+    await screen.findByText("Sources page");
+  });
+});
+
+describe("after a connect", () => {
+  // MUTATION: drop `invalidateConnectors()` after the answer → red (the list is not asked again).
+  it("the connection list is asked again, so the screen shows what the gateway now holds", async () => {
+    vi.spyOn(api, "googleOnboard").mockResolvedValue(
+      created({ connectors: [{ connectionId: "gm-mail", sector: "mail", status: "active" }], leftOut: ["calendar"] }),
+    );
+    vi.mocked(api.listConnectors).mockResolvedValue([signInCal]);
+    renderAt("/connect/gmail", routes);
+    await screen.findByText("Google sign-in already reads Calendar here");
+    const before = vi.mocked(api.listConnectors).mock.calls.length;
+    fill();
+    fireEvent.click(screen.getByLabelText(/Yes, the same account/));
+    fireEvent.click(screen.getByRole("button", { name: CTA }));
+    await screen.findByText("left to Google sign-in");
+    await waitFor(() => expect(vi.mocked(api.listConnectors).mock.calls.length).toBeGreaterThan(before));
+  });
+
+  // MUTATION: remove the "Go to Sources" link from ConnectResult → red.
+  it("a connect that stays on the screen still has the way on to Sources", async () => {
+    vi.spyOn(api, "googleOnboard").mockResolvedValue(
+      created({
+        connectors: [{ connectionId: "gm-mail", sector: "mail", status: "active" }],
+        refused: [{ sector: "calendar", message: "Calendar refused (invented words K)." }],
+      }),
+    );
+    renderAt("/connect/gmail", routes);
+    fill();
+    fireEvent.click(screen.getByRole("button", { name: CTA }));
+    await screen.findByText("Calendar refused (invented words K).");
+    const on = screen.getByRole("link", { name: "Go to Sources" });
+    expect(on.getAttribute("href")).toBe("/sources");
+    fireEvent.click(on);
+    expect(await screen.findByText("Sources page")).toBeTruthy();
+  });
+});
+
+describe("an answer covers only the sectors the question named when it was given", () => {
+  // MUTATION: drop `setAnswer(null)` where the gateway asks again → red: the old answer stays checked.
+  it("when the gateway asks again about the same sectors, the answer is asked again", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([signInCal]);
+    const send = vi
+      .spyOn(api, "googleOnboard")
+      .mockRejectedValueOnce(
+        refused(409, "signed_in_overlap", "Google sign-in already reads calendar here (invented).", {
+          sectors: ["calendar"],
+        }),
+      );
+    renderAt("/connect/gmail", routes);
+    await screen.findByText("Google sign-in already reads Calendar here");
+    fill();
+    fireEvent.click(screen.getByLabelText(/No, another Google account/));
+    fireEvent.click(screen.getByRole("button", { name: CTA }));
+    await screen.findByText(/Postern did not keep the app password/);
+    expect((screen.getByLabelText(/No, another Google account/) as HTMLInputElement).checked).toBe(false);
+    fill();
+    expect((screen.getByRole("button", { name: CTA }) as HTMLButtonElement).disabled).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  // The background refresh can add a sector between the answer and the send. The answer was given for
+  // Calendar; it must not travel for Contacts too.
+  // MUTATION: keep the answer whatever the sectors (`answer = given?.answer ?? null`) → red.
+  it("when the refreshed list adds a sector, the question is asked again before anything is sent", async () => {
+    const list = vi.mocked(api.listConnectors);
+    list.mockResolvedValue([signInCal]);
+    const send = vi.spyOn(api, "googleOnboard").mockResolvedValue(created());
+    const qc = renderWithClient();
+    await screen.findByText("Google sign-in already reads Calendar here");
+    fireEvent.click(screen.getByLabelText(/No, another Google account/));
+
+    list.mockResolvedValue([signInCal, signInCon]);
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    await screen.findByText("Google sign-in already reads Calendar and Contacts here");
+    expect((screen.getByLabelText(/No, another Google account/) as HTMLInputElement).checked).toBe(false);
+    fill();
+    const button = screen.getByRole("button", { name: CTA }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(send).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByLabelText(/No, another Google account/));
+    fireEvent.click(button);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send).toHaveBeenCalledWith({ address: ADDRESS, appPassword: COMPACT, otherSignIn: "another-account" });
+  });
+});
+
+// B1 (review of the Console piece): "Add contacts" must leave a calendar the person paused paused. The
+// gateway owns that (google2's second review fixes it there, with its own DB test). What the screen owes
+// is to show the gateway's answer as served: a sector that comes back paused is shown paused, and is
+// never folded into "connected". These mock the FIXED gateway's answer in both forms it may take, so
+// they run now and need no marker; each fails on the Console mutation named beside it.
+describe("B1: after 'Add contacts', a paused calendar is shown paused", () => {
+  const gmailMail = conn({ connectionId: "gm-mail", provider: "gmail", sector: "mail", credentialId: "cred-gm" });
+  const pausedCal = conn({
+    connectionId: "gm-cal",
+    provider: "gmail",
+    sector: "calendar",
+    credentialId: "cred-gm",
+    status: "paused",
+  });
+
+  // MUTATION: drop `&& allRunning` from the all-connected branch in send() → red (a "connected" toast
+  // names Calendar, and the screen moves on as if it ran).
+  it("the gateway answers with the calendar still paused: the screen stays and says paused", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([gmailMail, pausedCal]);
+    const send = vi.spyOn(api, "googleOnboard").mockResolvedValue(
+      created({
+        connectors: [
+          { connectionId: "gm-cal", sector: "calendar", status: "paused" },
+          { connectionId: "gm-con", sector: "contacts", status: "active" },
+        ],
+      }),
+    );
+    renderAt("/connect/gmail", routes);
+    fireEvent.click(await screen.findByRole("button", { name: "Add contacts" }));
+    await waitFor(() => expect(send).toHaveBeenCalledWith({ useStoredPassword: true }));
+    expect(await screen.findByText("paused")).toBeTruthy();
+    expect(screen.queryByText("Sources page")).toBeNull();
+    expect(screen.queryByText(/connected: .*Calendar/)).toBeNull();
+  });
+
+  it("the gateway answers with contacts only: the toast names contacts only", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([gmailMail, pausedCal]);
+    vi.spyOn(api, "googleOnboard").mockResolvedValue(
+      created({ connectors: [{ connectionId: "gm-con", sector: "contacts", status: "active" }] }),
+    );
+    renderAt("/connect/gmail", routes);
+    fireEvent.click(await screen.findByRole("button", { name: "Add contacts" }));
+    expect(await screen.findByText("Gmail connected: Contacts.")).toBeTruthy();
   });
 });

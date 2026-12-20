@@ -18,7 +18,7 @@ import {
   useInvalidateConnectors,
   useInvalidateData,
 } from "../../api/hooks";
-import { api } from "../../api/client";
+import { RestError, api } from "../../api/client";
 import { sectorsReadBy } from "../../api/googleAccounts";
 import { freshnessDisplay, type FreshnessDisplay, type Tone } from "../../api/freshness";
 import { ago, hence } from "../../api/format";
@@ -185,12 +185,16 @@ export function ConnectionDetail(): JSX.Element {
     otherPath != null && c.status === "paused" && sectorsReadBy(allQ.data, otherPath, [c.sector]).length > 0
       ? otherPath
       : null;
+  // Until the connection list is in, it is not known whether the question applies, so Resume waits for
+  // it rather than send a resume the gateway may refuse with words meant for an agent.
+  const heldUnknown = otherPath != null && c.status === "paused" && allQ.data === undefined && !allQ.isError;
 
   return (
     <DetailBody
       c={c}
       siblings={siblings}
       heldBy={heldBy}
+      heldUnknown={heldUnknown}
       siblingsResolved={creds.resolved}
       institution={bank?.institution ?? null}
       // AS SERVED, verbatim: `undefined` where no card matched or the gateway predates the field,
@@ -205,6 +209,7 @@ function DetailBody({
   c,
   siblings,
   heldBy,
+  heldUnknown,
   siblingsResolved,
   institution,
   orgDomain,
@@ -215,6 +220,8 @@ function DetailBody({
   /** The OTHER Google path ("gmail" app password, or "google" sign-in) when this is a paused Google
    *  connection whose sector that path also reads, so resuming needs the person's answer (ADR 0043 §4). */
   heldBy: "gmail" | "google" | null;
+  /** A paused Google connection whose answer is not known yet (the connection list is still loading). */
+  heldUnknown: boolean;
   siblingsResolved: boolean;
   institution: string | null;
   /** The matched bank card's `orgDomain` as served — the mark's stable key (institutions.ts rule 1). */
@@ -272,7 +279,17 @@ function DetailBody({
       else await api.pause(c.connectionId);
     },
     onSuccess: () => refresh(),
-    onError: (e) => toast.show({ tone: "error", message: e instanceof Error ? e.message : "Failed." }),
+    onError: (e) => {
+      // The gateway's refusal names the field an agent sends; a person answers the question on this
+      // page instead, which the refreshed list now shows.
+      if (e instanceof RestError && codeOf(e) === "read_by_both_paths") {
+        refresh();
+        const other = c.provider === "google" ? "A Google app password" : "Google sign-in";
+        toast.show({ tone: "error", message: `${other} also reads ${sectorLabel} here. Answer the question on this page first.` });
+        return;
+      }
+      toast.show({ tone: "error", message: e instanceof Error ? e.message : "Failed." });
+    },
   });
 
   const intervalMutation = useMutation({
@@ -430,6 +447,7 @@ function DetailBody({
           onSync={() => syncMutation.mutate()}
           onPause={() => pauseMutation.mutate()}
           held={heldBy != null}
+          heldUnknown={heldUnknown}
           busy={syncMutation.isPending || pauseMutation.isPending}
         />
       ) : mode === "plaid" ? (
@@ -568,6 +586,7 @@ function PollMiddle({
   onSync,
   onPause,
   held,
+  heldUnknown,
   busy,
 }: {
   c: ConnectorDetail;
@@ -579,6 +598,7 @@ function PollMiddle({
   onPause: () => void;
   /** Paused until the person answers the same-account question (ADR 0043 §4). */
   held: boolean;
+  heldUnknown: boolean;
   busy: boolean;
 }): JSX.Element {
   const eff = effectiveIntervalSec(c);
@@ -631,6 +651,7 @@ function PollMiddle({
           disconnected={disconnected}
           paused={c.status === "paused"}
           held={held}
+          heldUnknown={heldUnknown}
           onSync={onSync}
           onPause={onPause}
           busy={busy}
@@ -862,6 +883,7 @@ function StateControls({
   disconnected,
   paused,
   held = false,
+  heldUnknown = false,
   onSync,
   onPause,
   busy,
@@ -874,6 +896,8 @@ function StateControls({
   /** Paused until the same-account question is answered: the gateway refuses a manual sync, and
    *  Resume is the answer "another account" (ADR 0043 §4). */
   held?: boolean;
+  /** Paused, and whether the question applies is not known yet: Resume waits. */
+  heldUnknown?: boolean;
   onSync: () => void;
   onPause: () => void;
   busy: boolean;
@@ -897,8 +921,8 @@ function StateControls({
           type="button"
           className={styles.btnSecondary}
           onClick={onPause}
-          disabled={busy || disconnected}
-          aria-disabled={disconnected || undefined}
+          disabled={busy || disconnected || (paused && heldUnknown)}
+          aria-disabled={disconnected || (paused && heldUnknown) || undefined}
         >
           {paused ? (held ? "Resume as another account" : "Resume") : "Pause syncing"}
         </button>
@@ -913,6 +937,8 @@ function StateControls({
           Syncing is held until the connection is restored — there is nothing to poll for. It resumes
           on its own once the source answers again.
         </div>
+      ) : paused && heldUnknown ? (
+        <div className={styles.disabledReason}>Checking which Google connections read this sector.</div>
       ) : held ? (
         <div className={styles.disabledReason}>
           Sync now waits for your answer above: resume as another account, or disconnect one of the two.
@@ -920,6 +946,12 @@ function StateControls({
       ) : null}
     </div>
   );
+}
+
+/** The gateway's `code` on a refusal, when it sent one. */
+function codeOf(err: RestError): string | null {
+  const b = err.body;
+  return b && typeof b === "object" && typeof (b as { code?: unknown }).code === "string" ? (b as { code: string }).code : null;
 }
 
 // ── the provider mark in the masthead box ──

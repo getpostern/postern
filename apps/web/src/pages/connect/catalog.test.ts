@@ -1,6 +1,7 @@
 // Catalog invariants — the taxonomy honesty #55 turns on (Gmail ≠ Google, Apple ≠ Apple Health), and
 // the provider keys that must match the backend `readonly provider` exactly or a live connect 404s.
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { PROVIDERS, ADD_SOURCE_GROUPS, providerBySlug } from "./catalog";
 
@@ -285,8 +286,10 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     expect(providerBySlug("google")!.otherPath!.when).toMatch(/only your main calendar/);
   });
 
-  // The coordinator's copy rules for this unit: no em-dash in the short copy, no "real-time", no "all".
-  it("the Google copy written for ADR 0043 has no em-dash, no 'real-time' and never says 'all'", () => {
+  // The coordinator's copy rules for this unit: no em-dash in the short copy, no "real-time", no "all",
+  // and nothing the trial did not measure (one personal account, one day). The footer line is the one
+  // exception to the dash rule: every card's footer opens with it, after the sector chips.
+  it("the Google copy written for ADR 0043 has no em-dash, no 'real-time', no unmeasured claim and never says 'all'", () => {
     const gmail = providerBySlug("gmail")!;
     const google = providerBySlug("google")!;
     const lanes = [
@@ -298,20 +301,33 @@ describe("the connect cards state the live-caught traps (#121)", () => {
       gmail.formLead ?? "",
       ...gmail.fields.flatMap((f) => [f.label, f.hint ?? ""]),
       gmail.cta,
-      gmail.createsLine,
       gmail.otherPath!.when,
       gmail.otherPath!.label,
-      google.createsLine,
       google.otherPath!.when,
       google.otherPath!.label,
     ];
-    for (const line of lanes) {
-      expect(line).not.toContain("—");
-      expect(line).not.toMatch(/real-?time/i);
-      expect(line).not.toMatch(/\ball\b/i);
-    }
+    for (const line of lanes) expect(line).not.toContain("—");
+    for (const line of [...lanes, gmail.createsLine, google.createsLine]) expectNoBannedClaim(line);
   });
 
+  // Every card's footer reads "<sector chips> — <line>"; the two Google cards lost the dash once.
+  it("every card's footer line opens with the dash that follows the sector chips", () => {
+    for (const p of PROVIDERS) expect(p.createsLine, p.slug).toMatch(/^— /);
+  });
+
+  // The plan's "The texts agree": every text says the app-password path for calendar and contacts
+  // depends on something Google does not promise, and that Google sign-in is the way when it stops.
+  // The trial proved one personal account on one day, so no text claims more than that.
+  it("both Google cards say Google does not promise the app password for calendar and contacts, and what was seen", () => {
+    const gmail = providerBySlug("gmail")!;
+    const google = providerBySlug("google")!;
+    for (const t of [gmail.footnote, google.otherPath!.when]) {
+      expect(t).toMatch(/does not promise/);
+      expect(t).toMatch(/personal Google account when this was written/);
+    }
+    expect(gmail.otherPath!.when).toMatch(/if Google stops accepting the app password/);
+    expect(gmail.otherPath!.when).toMatch(/second Google account/);
+  });
   it("Apple Health: Health Auto Export leads, with the exact settings that run in production", () => {
     const steps = stepText("apple-health");
     expect(steps).toMatch(/Health Auto Export/);
@@ -357,5 +373,61 @@ describe("the Home Assistant card gets a first user to the token and to a reacha
     expect(hint).toMatch(/several addresses/);
     expect(hint).toMatch(/IPv4 address of the connected adapter/);
     expect(hint).toMatch(/\b8123\b/);
+  });
+});
+
+// The same rules for the Google-connect parts of the three documents a person or an agent reads. Each
+// part is found by its own heading or first words, and a part that is not found fails loudly (a
+// renamed heading must not turn this into a scan of nothing).
+const repoFile = (rel: string) => readFileSync(new URL(`../../../../../${rel}`, import.meta.url), "utf8");
+function between(text: string, start: string, end: string): string {
+  const i = text.indexOf(start);
+  expect(i, `start marker: ${start}`).toBeGreaterThanOrEqual(0);
+  const j = text.indexOf(end, i + start.length);
+  expect(j, `end marker: ${end}`).toBeGreaterThan(i);
+  return text.slice(i, j);
+}
+function expectNoBannedClaim(text: string): void {
+  expect(text).not.toMatch(/real-?time/i);
+  expect(text).not.toMatch(/\ball\b/i);
+  expect(text).not.toMatch(/\beverything\b/i);
+  expect(text).not.toMatch(/most (google )?accounts/i);
+}
+
+describe("the Google-connect parts of README.md, docs/SETUP.md and setup-with-your-agent.md", () => {
+  const readme = repoFile("README.md");
+  const setup = repoFile("docs/SETUP.md");
+  const agent = repoFile("setup-with-your-agent.md");
+  const parts = {
+    "README rows": readme
+      .split("\n")
+      .filter((l) => l.startsWith("| Gmail |") || l.startsWith("| Google |"))
+      .join("\n"),
+    "README note": between(readme, "Google calendar and contacts by app password", "\n\n"),
+    "SETUP app password": between(setup, "**Gmail (mail + calendar + contacts).**", "> **Gmail is IMAP on purpose"),
+    "SETUP sign-in lead": between(setup, "**Google** — Calendar and Contacts, read-only.", "Everything happens inside"),
+    "agent app password": between(agent, "### Google mail, calendar and contacts: one app password", "### Google Calendar and Contacts"),
+    "agent sign-in lead": between(agent, "Take this path only when", "Driving on the person's answer only"),
+  };
+
+  it("claim nothing that was not measured: no 'most Google accounts', 'all', 'everything' or 'real-time'", () => {
+    for (const [name, text] of Object.entries(parts)) {
+      expect(text.length, name).toBeGreaterThan(40);
+      expectNoBannedClaim(text);
+    }
+  });
+
+  // MUTATION: drop the sentence from any one of the three → red.
+  it("each document says Google does not promise the app password for calendar and contacts, and that Google sign-in is the way then", () => {
+    for (const name of ["README note", "SETUP app password", "agent app password"] as const) {
+      expect(parts[name], name).toMatch(/does not promise/);
+      expect(parts[name], name).toMatch(/personal Google account when this was written/);
+      expect(parts[name], name).toMatch(/If Google stops accepting it, connect calendar and contacts with Google sign-in/);
+    }
+    for (const name of ["README rows", "SETUP sign-in lead", "agent sign-in lead"] as const) {
+      expect(parts[name], name).toMatch(/cannot make app passwords/);
+      expect(parts[name], name).toMatch(/second Google account/);
+      expect(parts[name], name).toMatch(/if Google stops accepting the app password/);
+    }
   });
 });
