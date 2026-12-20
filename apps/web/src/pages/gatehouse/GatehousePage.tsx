@@ -2,11 +2,13 @@
 // attention variants (`3WB-0`, `48W-0`) and first-run (`36T-0`).
 //
 // It is a VERDICT, never a launchpad or a dashboard (#63): it does not analyse the user's content,
-// and nothing on it is a second interactive copy of a rail page. The test every element passed to
-// earn its place: can it FALSIFY the verdict sentence? The masthead sentence, the sector cards, and
-// the passage feed can (freshness, a refusal). A grants TABLE cannot — it restates config, identical
-// every visit — so grants are ONE masthead clause counting agents, linked to Agents & keys (#63,
-// decision 10.2). There is no grants table here.
+// and nothing on it is a second interactive copy of a rail page — with ONE exception, on purpose:
+// the masthead's "Add a source", because a first user back with a password shown only once found
+// nowhere on Home to paste it (docs/specs/console-first-user-dead-ends.md §1). The test every
+// other element passed to earn its place: can it FALSIFY the verdict sentence? The masthead
+// sentence, the sector cards, and the passage feed can (freshness, a refusal). A grants TABLE cannot
+// — it restates config, identical every visit — so grants are ONE masthead clause counting agents,
+// linked to Agents & keys (#63, decision 10.2). There is no grants table here.
 //
 // Freshness advances on screen because the hooks poll (useConnectors, #62) and relative labels tick
 // via useTick — nothing here re-derives a state word.
@@ -183,7 +185,19 @@ export function Gatehouse(): JSX.Element {
             lastHeard={lastHeard}
           />
         }
-        right={<GateAddress />}
+        right={
+          // The path to adding a source that stays here once the first-run card is gone. Without
+          // it, a person back from a provider's site with a password shown only once found no place
+          // to paste it (watched on a first-user setup), and the empty-sector "add one →" links are
+          // no answer: they live on other sectors' cards, and a gate with every sector filled has
+          // none. Same label, place and look as the Sources masthead: one control on two pages.
+          <div className={styles.mastheadRight}>
+            <Link to="/connect" className={styles.addSource}>
+              Add a source
+            </Link>
+            <GateAddress />
+          </div>
+        }
       />
 
       <AttentionBand connectors={attention} />

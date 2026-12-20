@@ -353,6 +353,85 @@ describe.skipIf(!HAS_DB)("describeContext — per-connection sync mode", () => {
     }
   });
 
+  /** A finance_accounts row with full control over the shapes the label must ignore. */
+  async function seedAccountRow(
+    connectionId: string,
+    sid: string,
+    institution: string | null,
+    opts: { tombstoned?: boolean } = {},
+  ) {
+    const { pool } = await import("../db.js");
+    await pool.query(
+      `insert into finance_accounts (connection_id, user_id, source_object_id, institution_name, balance_at, deleted_at)
+       values ($1, $2, $3, $4, now(), $5)`,
+      [connectionId, TEST_USER, sid, institution, opts.tombstoned ? new Date() : null],
+    );
+  }
+
+  it("one connection with THREE institutions is labelled with all three, count first — not the first in the alphabet", async () => {
+    const { pool } = await import("../db.js");
+    const agg = await seedConn("dc-lbl-agg", "finance", null);
+    // Several accounts per institution: the count is of INSTITUTIONS, not accounts.
+    await seedAccountRow(agg.connectionId, "agg-1", "Gamma Bank");
+    await seedAccountRow(agg.connectionId, "agg-2", "Alpha Card Co");
+    await seedAccountRow(agg.connectionId, "agg-3", "Beta Brokerage");
+    await seedAccountRow(agg.connectionId, "agg-4", "Beta Brokerage");
+    await seedAccountRow(agg.connectionId, "agg-5", "Gamma Bank ");
+    // None of these is an institution this connection reaches today:
+    await seedAccountRow(agg.connectionId, "agg-closed", "Delta Old Bank", { tombstoned: true }); // a closed account
+    await seedAccountRow(agg.connectionId, "union:acct:alpha:1234", "ALPHA CARD COMPANY"); // a dedup winner in the other provider's spelling
+    await seedAccountRow(agg.connectionId, "agg-blank", "");
+    await seedAccountRow(agg.connectionId, "agg-null", null);
+    try {
+      const byProvider = byProviderOf((await describeContext(ctx)).connections);
+      expect(byProvider["dc-lbl-agg"].label).toBe("3 institutions: Alpha Card Co; Beta Brokerage; Gamma Bank");
+    } finally {
+      await pool.query(`delete from provider_credentials where id = $1`, [agg.credentialId]);
+    }
+  });
+
+  it("the rule reads the data, not the provider: any connection spanning institutions lists them; one institution stays a plain name", async () => {
+    const { pool } = await import("../db.js");
+    // Provider names chosen AGAINST the obvious shortcut: the bank-per-connection provider carries
+    // two institutions here, and the aggregator carries one.
+    const twoInst = await seedConn("plaid", "finance", null);
+    const oneInst = await seedConn("simplefin", "finance", null);
+    await seedAccountRow(twoInst.connectionId, "p-1", "Example Savings Bank");
+    await seedAccountRow(twoInst.connectionId, "p-2", "Example Card Services");
+    await seedAccountRow(oneInst.connectionId, "s-1", "Example Brokerage");
+    await seedAccountRow(oneInst.connectionId, "s-2", "Example Brokerage");
+    try {
+      const byProvider = byProviderOf((await describeContext(ctx)).connections);
+      expect(byProvider["plaid"].label).toBe("2 institutions: Example Card Services; Example Savings Bank");
+      expect(byProvider["simplefin"].label).toBe("Example Brokerage");
+    } finally {
+      await pool.query(`delete from provider_credentials where id = any($1)`, [[twoInst.credentialId, oneInst.credentialId]]);
+    }
+  });
+
+  it("the label reads only the caller's own rows: another user's row on the same connection id never names it", async () => {
+    // describe_context passes the label query only the caller's own connection ids, so `user_id = $1`
+    // is what keeps a second user's account row out even if its connection_id lines up with ours.
+    const { pool } = await import("../db.js");
+    const OTHER_USER = "00000000-0000-0000-0000-0000000099a2";
+    await pool.query(`insert into users (id, label) values ($1, 'describe-context-db-test-other') on conflict (id) do nothing`, [OTHER_USER]);
+    const mine = await seedConn("dc-lbl-scope", "finance", null);
+    await seedInstitution(mine.connectionId, "scope-1", "Example Savings Bank");
+    await pool.query(
+      `insert into finance_accounts (connection_id, user_id, source_object_id, institution_name, balance_at)
+       values ($1, $2, 'scope-other', 'Other Person Bank', now())`,
+      [mine.connectionId, OTHER_USER],
+    );
+    try {
+      const byProvider = byProviderOf((await describeContext(ctx)).connections);
+      expect(byProvider["dc-lbl-scope"].label).toBe("Example Savings Bank");
+    } finally {
+      // Targeted: this credential (cascades its connector and both account rows), then this one user.
+      await pool.query(`delete from provider_credentials where id = $1`, [mine.credentialId]);
+      await pool.query(`delete from users where id = $1`, [OTHER_USER]);
+    }
+  });
+
   it("a connection with no institution name falls back to the credential username, then to null", async () => {
     const { pool } = await import("../db.js");
     const withInst = await seedConn("dc-lbl-inst", "finance", null);

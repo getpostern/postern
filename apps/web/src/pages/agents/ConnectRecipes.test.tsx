@@ -182,6 +182,18 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  // Catches the recipe sending a person to a project file. They type their real key into whatever
+  // file this sentence names, and Claude Code's `.mcp.json` is made to be committed.
+  it("says the config file stays on this machine, and names no project file as the destination", () => {
+    ui(<ConnectRecipes endpoint={U} />);
+    const text = screen.getByRole("region", { name: "Remote · bearer" }).textContent ?? "";
+
+    expect(text).toContain("that file must stay on this machine: never one you commit or push");
+    expect(text).toContain("For Claude Code, use claude mcp add, not a project's .mcp.json");
+    // The only mention of the project file is the one that says not to use it.
+    expect(text.split(".mcp.json").length - 1).toBe(text.split("not a project's .mcp.json").length - 1);
+  });
+
   // EX-R5 — catches a fabricated `docker compose exec …` recipe, or the dead tag coming back.
   it("the stdio column offers no command and routes to the remote recipe", () => {
     ui(<ConnectRecipes endpoint={U} />);

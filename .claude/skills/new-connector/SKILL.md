@@ -36,6 +36,14 @@ So, for any new source:
 
 Register the connector in `src/bootstrap.ts:33` — the registry is keyed by `provider`, so a credential that fans out to several sectors registers **one** composite entry whose sub-connectors branch on `ctx.sector` (`apple` → mail+calendar+contacts is the worked case; microsoft and google are the same pattern).
 
+**A new finance provider must be placed in three policy maps on purpose.** The finance dedup (`src/core/finance-dedup.ts`) reads three provider-keyed maps, and a provider missing from one gets its default silently — no test fails and no one is told:
+
+- `PROVIDER_RANK` — the tie-break order between providers. Unlisted: last.
+- `BALANCE_TIME_NATIVELY_SYNTHETIC` — whether the provider's `balance_at` is a time it stamped itself rather than the source's own balance date. Unlisted: treated as the source's own date, so it beats a synthetic one.
+- `HOLDING_AS_OF_IS_PRICE_DATE` — whether a holding's `as_of` is the date of the price or the time the values were observed. Unlisted: observed, never stretched.
+
+Add the provider to all three, with the reason beside each entry. ADR 0021 explains the first two; ADR 0040 explains the third.
+
 Onboarding is a separate seam and it is UI-first: a paste-a-token provider needs a REST route (`POST /api/onboard/apple` at `src/rest/admin.ts:218` is the fan-out exemplar) plus a Console tile; an OAuth provider goes through the BYO-app flow and needs its scope→sector mapping in `sectorsForScopes` (`src/rest/oauth-routes.ts:72`). A connector that can only be connected by editing a file or an env var is a product gap, not a shipped connector.
 
 ## Honest state of the gate

@@ -64,11 +64,15 @@ describe("catalog", () => {
     expect(field.placeholder).not.toMatch(/\.local/);
   });
 
+  // The exact pin stays exact. Its string moved with docs/specs/console-first-user-dead-ends.md §3
+  // (the hint now also says where Home Assistant lists the address and which one to take); the
+  // sentence this cell exists for is pinned on its own as well, so the rewrite cannot drop it.
   it("the Home Assistant instance-URL field explains why mDNS won't resolve", () => {
     const field = providerBySlug("home-assistant")!.fields.find((f) => f.wire === "instanceUrl")!;
     expect(field.hint).toBe(
-      "Use your Home Assistant machine's LAN IP. A .local (mDNS) address won't resolve from inside Postern's container.",
+      "Home Assistant lists several addresses under Settings → System → Network. Use the IPv4 address of the connected adapter, with its port (usually 8123). A .local (mDNS) address won't resolve from inside Postern's container.",
     );
+    expect(field.hint).toContain("A .local (mDNS) address won't resolve from inside Postern's container.");
   });
 
   /**
@@ -249,5 +253,36 @@ describe("the connect cards state the live-caught traps (#121)", () => {
       .map((s) => `${s.before} ${s.warn ?? ""}`)
       .join(" ");
     expect(firstTwo).not.toMatch(/[Ss]hortcut/);
+  });
+});
+
+/**
+ * docs/specs/console-first-user-dead-ends.md §3 — a first user stalled on the Home Assistant card
+ * twice. The steps said to scroll the profile page to Long-Lived Access Tokens, but in current Home
+ * Assistant releases those are on the profile's Security tab, and the default tab never reaches them
+ * (Home Assistant's own docs: "User profile > Security tab"). Then the instance URL: Home Assistant's
+ * network page shows several addresses, and nothing said which one Postern can reach.
+ */
+describe("the Home Assistant card gets a first user to the token and to a reachable address", () => {
+  // MUTATION: restore "Scroll to Long-Lived Access Tokens → Create Token." → RED.
+  it("the token step sends the reader to the Security tab first, then to the tokens on it", () => {
+    const steps = providerBySlug("home-assistant")!.steps;
+    const tokenStep = steps.find((s) => /Long-lived access tokens/i.test(s.before));
+    expect(tokenStep).toBeDefined();
+    // The same step, in order: open the tab, then find the section on it.
+    const text = tokenStep!.before;
+    expect(text).toMatch(/Security tab/);
+    expect(text.indexOf("Security tab")).toBeLessThan(text.search(/Long-lived access tokens/i));
+    // No step starts the reader scrolling the default tab.
+    for (const s of steps) expect(s.before).not.toMatch(/^Scroll\b/i);
+  });
+
+  // MUTATION: restore the old hint ("Use your Home Assistant machine's LAN IP. …") → RED.
+  it("the instance-URL hint says where Home Assistant lists the address, and which of several to take", () => {
+    const hint = providerBySlug("home-assistant")!.fields.find((f) => f.wire === "instanceUrl")!.hint ?? "";
+    expect(hint).toMatch(/Settings → System → Network/);
+    expect(hint).toMatch(/several addresses/);
+    expect(hint).toMatch(/IPv4 address of the connected adapter/);
+    expect(hint).toMatch(/\b8123\b/);
   });
 });

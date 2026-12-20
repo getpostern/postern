@@ -225,9 +225,12 @@ const HOME_ASSISTANT: ProviderDef = {
   cardSectorRun: "Home · can act",
   mastheadSub: "long-lived token + instance URL",
   stepsHeader: "Create a long-lived token",
+  // The tokens live on the profile's SECURITY tab in current Home Assistant releases (its own docs:
+  // "User profile > Security tab"); scrolling the default tab never reaches them, which is where a
+  // first user got stuck. The names follow Home Assistant's sentence-case labels.
   steps: [
     { before: "Open Home Assistant → your profile (bottom-left)." },
-    { before: "Scroll to Long-Lived Access Tokens → Create Token." },
+    { before: "Open the Security tab, then scroll to Long-lived access tokens → Create token." },
     { before: 'Name it "Postern" and copy the token — it’s shown once.' },
   ],
   // "HA" is this repo's shorthand, not the reader's — the person is looking at a screen headed Home
@@ -240,11 +243,14 @@ const HOME_ASSISTANT: ProviderDef = {
     // (docker-compose.yml, .env.example) — so the example a user copies has to be a LAN IP, and the
     // constraint has to be beside the input they are typing into (#96 §3). We TEACH it; we do not
     // reject `.local` in validateShape: a gateway run outside Docker CAN resolve mDNS.
+    // "Your machine's LAN IP" was not enough on its own: Home Assistant's network page lists several
+    // addresses, and a first user could not tell which one was meant. So the hint says where to look
+    // and which one to take — the same words the setup guide gives an agent.
     {
       label: "Instance URL",
       placeholder: "http://192.168.1.50:8123",
       wire: "instanceUrl",
-      hint: "Use your Home Assistant machine's LAN IP. A .local (mDNS) address won't resolve from inside Postern's container.",
+      hint: "Home Assistant lists several addresses under Settings → System → Network. Use the IPv4 address of the connected adapter, with its port (usually 8123). A .local (mDNS) address won't resolve from inside Postern's container.",
     },
     { label: "Long-lived token", placeholder: "paste the token", mono: true, secret: true, wire: "secret" },
   ],

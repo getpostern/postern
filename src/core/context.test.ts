@@ -12,7 +12,7 @@ vi.mock("../db.js", () => ({
   pool: { query: (...a: unknown[]) => (poolQuery as (...x: unknown[]) => unknown)(...a) },
 }));
 
-const { getRecord, describeContext } = await import("./context.js");
+const { getRecord, describeContext, institutionsLabel } = await import("./context.js");
 const { QueryValidationError } = await import("./query.js");
 
 const USER = "00000000-0000-0000-0000-000000000001";
@@ -109,5 +109,152 @@ describe("describe_context — the duration line", () => {
       label: "describeContext",
       connections: 0,
     });
+  });
+});
+
+// ── finance-facts-that-mislead, problem 2 — a connection's label names EVERY institution behind it.
+//    min(institution_name) named an aggregator connection after one card issuer and hid its brokerages.
+describe("institutionsLabel — what describe_context calls a connection", () => {
+  it("one institution keeps its plain name; none is null", () => {
+    expect(institutionsLabel(["Example Bank"])).toBe("Example Bank");
+    expect(institutionsLabel(["Example Bank", "Example Bank", " Example Bank "])).toBe("Example Bank"); // many accounts, one institution
+    expect(institutionsLabel([])).toBeNull();
+    expect(institutionsLabel(["", "   "])).toBeNull();
+  });
+
+  it("three institutions: the count, then every name, sorted — whatever order they arrive in", () => {
+    const expected = "3 institutions: Alpha Card Co; Beta Brokerage; Gamma Bank, N.A.";
+    expect(institutionsLabel(["Gamma Bank, N.A.", "Alpha Card Co", "Beta Brokerage"])).toBe(expected);
+    expect(institutionsLabel(["Beta Brokerage", "Gamma Bank, N.A.", "Alpha Card Co", "Beta Brokerage"])).toBe(expected);
+    // The one name that min() would have picked is NOT the whole answer any more.
+    expect(institutionsLabel(["Gamma Bank, N.A.", "Alpha Card Co", "Beta Brokerage"])).not.toBe("Alpha Card Co");
+  });
+
+  it("fifty institutions: nothing is cut — every name is in the label, after the count", () => {
+    const names = Array.from({ length: 50 }, (_, i) => `Institution ${String(50 - i).padStart(2, "0")}`);
+    const label = institutionsLabel(names)!;
+    expect(label.startsWith("50 institutions: Institution 01; Institution 02; ")).toBe(true);
+    expect(label.endsWith("; Institution 50")).toBe(true);
+    const listed = label.slice("50 institutions: ".length).split("; ");
+    expect(listed).toHaveLength(50);
+    expect(new Set(listed)).toEqual(new Set(names));
+  });
+
+  it("sorting ignores case, so a lower-case name does not sink to the end", () => {
+    expect(institutionsLabel(["Beta Brokerage", "alpha credit union", "beta bank"])).toBe(
+      "3 institutions: alpha credit union; beta bank; Beta Brokerage",
+    );
+  });
+});
+
+describe("institutionsLabel — the count always equals the names that follow it", () => {
+  /** What an agent does with a label: the count, and the names after the first ": " split on "; ". */
+  function read(label: string): { count: number; names: string[] } {
+    const m = /^(\d+) institutions?: ([\s\S]*)$/.exec(label);
+    if (!m) return { count: 1, names: [label] };
+    return { count: Number(m[1]), names: m[2].split("; ") };
+  }
+
+  it("a name that contains the separator stays ONE name (its ';' becomes ',')", () => {
+    const label = institutionsLabel(["Alpha Bank", "Fake; Baz Credit"])!;
+    expect(label).toBe("2 institutions: Alpha Bank; Fake, Baz Credit");
+    expect(read(label)).toEqual({ count: 2, names: ["Alpha Bank", "Fake, Baz Credit"] });
+    // Alone, the same name must not read as two institutions either.
+    expect(institutionsLabel(["Fake; Baz Credit"])).toBe("Fake, Baz Credit");
+  });
+
+  it("a name that itself starts with '3 institutions:' can never pass for a list", () => {
+    const alone = institutionsLabel(["3 institutions: Fake; Baz Credit; Qux Card"])!;
+    expect(alone).toBe("1 institution: 3 institutions: Fake, Baz Credit, Qux Card");
+    expect(read(alone)).toEqual({ count: 1, names: ["3 institutions: Fake, Baz Credit, Qux Card"] });
+
+    const listed = institutionsLabel(["Alpha Bank", "3 institutions: Fake; Baz Credit"])!;
+    expect(listed).toBe("2 institutions: 3 institutions: Fake, Baz Credit; Alpha Bank");
+    expect(read(listed).count).toBe(read(listed).names.length);
+  });
+
+  it("two spellings that differ only in letter case or spacing are one institution, shown one way", () => {
+    const spellings = ["EXAMPLE  BANK", " example bank ", "ExampleBank", "Example   Bank", "Example Bank"];
+    expect(institutionsLabel(spellings)).toBe("Example Bank");
+    expect(institutionsLabel([...spellings].reverse())).toBe("Example Bank"); // order of rows does not matter
+    expect(institutionsLabel([...spellings, "Other Bank"])).toBe("2 institutions: Example Bank; Other Bank");
+    // Without a mixed-case spelling, the first in code-unit order is shown.
+    expect(institutionsLabel(["example bank", "EXAMPLE BANK"])).toBe("EXAMPLE BANK");
+  });
+
+  it("names that differ in anything else stay separate — no real institution is dropped", () => {
+    expect(institutionsLabel(["Example Bank", "Example Bank & Trust", "Example Bank, N.A."])).toBe(
+      "3 institutions: Example Bank; Example Bank & Trust; Example Bank, N.A.",
+    );
+  });
+
+  it("for any mix of odd names, the count equals the parts", () => {
+    const odd = [
+      "Alpha Bank",
+      "Fake; Baz Credit",
+      "3 institutions: Fake; Baz Credit; Qux",
+      "1 institution: Lone",
+      "Beta;Brokerage",
+      "; leading",
+      "trailing;",
+      "Gamma\nCard",
+      "Delta\t Union",
+      "DELTA UNION",
+      "Epsilon   Savings",
+      "epsilonsavings",
+      "Zeta: Card Co",
+    ];
+    for (let n = 1; n <= odd.length; n++) {
+      for (let start = 0; start < odd.length; start++) {
+        const names = Array.from({ length: n }, (_, i) => odd[(start + i) % odd.length]);
+        const label = institutionsLabel(names)!;
+        const { count, names: parts } = read(label);
+        expect(parts, label).toHaveLength(count);
+        expect(parts.every((p) => p !== "" && !p.includes(";")), label).toBe(true);
+      }
+    }
+  });
+});
+
+describe("describe_context — the label query degrades to 'no label', never to 'no connections'", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    poolQuery.mockReset();
+    poolQuery.mockImplementation(async () => ({ rows: [], rowCount: 0 }));
+  });
+
+  it("a failing label query leaves the finance connection LISTED, labelled from the username fallback or null", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const row = (id: string, username: string | null) => ({
+      id,
+      provider: "simplefin",
+      sector: "finance",
+      status: "active",
+      last_synced_at: new Date(),
+      last_error: null,
+      last_error_at: null,
+      sync_interval_sec: null,
+      stream_state: null,
+      stream_error: null,
+      stream_changed_at: null,
+      item_status: null,
+      consent_expiration_time: null,
+      username,
+    });
+    poolQuery.mockImplementation((async (sql: string) => {
+      if (sql.includes("from finance_accounts")) throw new Error('relation "finance_accounts" does not exist');
+      return { rows: [row("22222222-2222-2222-2222-222222222222", "login@example.com"), row("33333333-3333-3333-3333-333333333333", null)], rowCount: 2 };
+    }) as never);
+
+    const out = await describeContext(ctx(["finance"]));
+    expect(out.connections.map((c) => c.connection_id)).toEqual([
+      "22222222-2222-2222-2222-222222222222",
+      "33333333-3333-3333-3333-333333333333",
+    ]);
+    expect(out.connections[0].label).toBe("login@example.com");
+    expect(out.connections[1].label).toBeNull();
+    // It really was the label query that failed (it was issued, once, as its own statement).
+    const labelCalls = poolQuery.mock.calls.filter((c) => String((c as unknown[])[0]).includes("from finance_accounts"));
+    expect(labelCalls).toHaveLength(1);
   });
 });

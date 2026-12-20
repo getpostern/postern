@@ -386,6 +386,16 @@ describe("the published MCP surface introduces Postern and teaches its traps", (
     expect(desc).toContain("connection_id");
   });
 
+  it("describe_context's description says a multi-institution label lists every institution, count first", async () => {
+    // An agent read a one-issuer label on an aggregator connection as "no brokerage connected". The
+    // description is where it learns the label can be a list, and that the whole list must be read.
+    const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
+    const desc = (await descriptions(client)).describe_context;
+    expect(desc).toMatch(/lists EVERY one, count first/);
+    expect(desc).toContain("'3 institutions: Alpha Bank; Beta Brokerage; Gamma Card'");
+    expect(desc).toMatch(/read the whole label before concluding an institution is not connected/);
+  });
+
   it("get_schema's description tells the agent to read fieldDocs before aggregating", async () => {
     const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
     const desc = (await descriptions(client)).get_schema;

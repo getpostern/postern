@@ -77,7 +77,7 @@ export interface HoldingRow {
   market_value: string | null; // decimal string -> numeric (exact)
   cost_basis: string | null; // as reported (SimpleFIN's junk "0.00" stored faithfully — agent interprets)
   currency: string | null; // null when empty (CASH rows)
-  as_of: string | null; // ISO timestamptz from `created` (epoch seconds)
+  as_of: string | null; // ISO timestamptz: the PARENT ACCOUNT's balance-date; null when the bridge sent none
 }
 
 // ── SimpleFIN /accounts (v1) raw shapes — the subset we read, parsed defensively ────────────────
@@ -100,7 +100,10 @@ interface SfinTransaction {
 }
 interface SfinHolding {
   id: string; // "HOL-…"
-  created?: number; // epoch seconds — the position's as-of stamp
+  // Epoch seconds. An undocumented extension field (the protocol page documents no holdings at all):
+  // the moment the BRIDGE FIRST SAW the position — the link's creation minute, or the day the
+  // position was opened. It never moves when the value does, so it is NOT the value date. Stays in raw.
+  created?: number;
   currency?: string; // "" on CASH rows -> null
   cost_basis?: string; // decimal string; often a junk "0.00" — stored as reported
   description?: string;
@@ -137,10 +140,11 @@ type TxnRaw = SfinTransaction & { __pci_parent: { account_id: string; currency: 
 
 /**
  * The holding raw we store + hand to normalize(): the SimpleFIN holding plus the parent account's id
- * under the same synthetic `__pci_parent` key (the TxnRaw precedent) — the holding's own fields stay
- * byte-faithful in `raw` and normalize() stays a pure, stateless function of a single record.
+ * and `balance-date` (exactly as the bridge sent it) under the same synthetic `__pci_parent` key (the
+ * TxnRaw precedent) — the holding's own fields stay byte-faithful in `raw` and normalize() stays a
+ * pure, stateless function of a single record.
  */
-type HoldingRaw = SfinHolding & { __pci_parent: { account_id: string } };
+type HoldingRaw = SfinHolding & { __pci_parent: { account_id: string; balance_date?: unknown } };
 
 /** epoch seconds -> ISO timestamptz; null/<=0/non-finite -> null. */
 function epochToIso(epoch: number | undefined | null): string | null {
@@ -299,7 +303,12 @@ export class SimpleFinConnector implements Connector<AccountRow | TransactionRow
           yield { object: "transaction", externalId: txn.id, raw, cursor: endCursor };
         }
         for (const h of acct.holdings ?? []) {
-          const raw: HoldingRaw = { ...h, __pci_parent: { account_id: acct.id } };
+          // The parent's balance-date rides along so normalize() can date the position by it (see
+          // normalizeHolding). `?? null` keeps the key present and JSON-stable when the bridge omits it.
+          const raw: HoldingRaw = {
+            ...h,
+            __pci_parent: { account_id: acct.id, balance_date: acct["balance-date"] ?? null },
+          };
           holdingIds.add(h.id);
           yield { object: "holding", externalId: h.id, raw, cursor: endCursor };
         }
@@ -376,9 +385,21 @@ function normalizeAccount(rec: RawRecord): AccountRow {
  * empty on CASH rows -> null (the dedup pass's fail-open guard never merges a null symbol);
  * `security_type` is a Plaid enrichment column — always null here (the agent infers);
  * `cost_basis` as reported (SimpleFIN's junk "0.00" stored faithfully); `purchase_price` stays in raw.
+ *
+ * `as_of` is the PARENT ACCOUNT's `balance-date` — the same date `balance_at` trusts. The protocol
+ * defines it as "the timestamp when the balance and available-balance became what they are", and a
+ * brokerage balance IS the sum of these positions' market values, so it is the bridge's own date for
+ * them; it moves forward when the bridge refreshes. The holding's own `created` is NOT used: it is
+ * when the bridge first saw the position and never moves (it stays in raw, untouched).
+ * When the bridge sends no balance-date, `as_of` is null — deliberately NOT the sync time: that is
+ * the transport clock, already served as describe_context's freshness (ADR 0023 never puts one clock
+ * in the other's slot); a date that is "now" on every row tells an agent nothing about the values;
+ * and in the holdings dedup (ADR 0040) it would claim the bridge saw these values just now, which
+ * the bridge never said. A null never outranks a dated member there.
  */
 function normalizeHolding(rec: RawRecord): HoldingRow {
   const h = rec.raw as HoldingRaw;
+  const balanceDate = h.__pci_parent?.balance_date;
   const symbol = typeof h.symbol === "string" ? h.symbol.trim() : "";
   return {
     source_object_id: h.id,
@@ -390,7 +411,7 @@ function normalizeHolding(rec: RawRecord): HoldingRow {
     market_value: h.market_value ?? null,
     cost_basis: h.cost_basis ?? null,
     currency: h.currency == null || h.currency === "" ? null : h.currency,
-    as_of: epochToIso(h.created),
+    as_of: typeof balanceDate === "number" ? epochToIso(balanceDate) : null,
   };
 }
 
