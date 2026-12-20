@@ -304,6 +304,43 @@ describe.skipIf(!HAS_DB)("first load: Home Assistant", () => {
   });
 });
 
+// ── The start of a read, to the microsecond ─────────────────────────────────────────────────────────
+
+describe.skipIf(!HAS_DB)("first load: the start of the read keeps its microseconds", () => {
+  // Mutation: the start carried through a JavaScript Date (milliseconds), as before the fix: then
+  // `history_before` is .xxx000 against a real start of .xxxyyy, and a sample dated one microsecond
+  // before the real start is recorded as news.
+  it("a sample dated one microsecond before the read's real start is history", async () => {
+    const { startFullRead, finishFullRead } = await import("./first-load.js");
+    let checked = 0;
+    for (let attempt = 0; attempt < 20 && checked === 0; attempt++) {
+      const conn = await makeConn("health", "fl_health_us");
+      const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      await client.connect();
+      let real = "";
+      try {
+        await client.query("begin");
+        const read = await startFullRead(client, conn);
+        real = (await client.query<{ t: string }>(`select to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as t`)).rows[0].t;
+        await finishFullRead(client, read, { historyBefore: read.startedAt });
+        await client.query("commit");
+      } finally {
+        await client.end();
+      }
+      const micros = Number(real.slice(-7, -1));
+      if (micros % 1000 < 2) continue; // a start on a whole millisecond tells nothing; try again
+      const justBefore = `${real.slice(0, -7)}${String(micros - 1).padStart(6, "0")}Z`;
+      await pool.query(
+        `insert into health_workouts (connection_id, user_id, source_object_id, sport, started_at) values ($1, $2, 'workout-us', 'running', $3)`,
+        [conn, USER, justBefore],
+      );
+      expect(await entries(conn)).toEqual([]);
+      checked++;
+    }
+    expect(checked).toBe(1);
+  });
+});
+
 // ── Push (Apple Health): the first push is the first load ───────────────────────────────────────────
 
 describe.skipIf(!HAS_DB)("first load: push", () => {

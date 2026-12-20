@@ -43,14 +43,19 @@ export interface FullRead {
   epoch: string;
   /** The first load was already over when the read started: `finishFullRead` has nothing to do. */
   loaded: boolean;
-  /** When the read started, on the database clock. */
-  startedAt: Date;
+  /**
+   * When the read started, on the database clock, as ISO 8601 text in UTC with microseconds (whatever
+   * the session's DateStyle or TimeZone), so that it reaches SQL again unchanged. A JavaScript Date keeps milliseconds: a start at .112356 came
+   * back as .112000, and a sample dated .112355 became news.
+   */
+  startedAt: string;
 }
 
 /** Call BEFORE the source is read. One indexed lookup; no write. */
 export async function startFullRead(q: Queryable, connectionId: string): Promise<FullRead> {
-  const r = await q.query<{ epoch: string; loaded: boolean; started_at: Date }>(
-    `select coalesce(l.epoch, 0)::text as epoch, coalesce(l.loaded, false) as loaded, now() as started_at
+  const r = await q.query<{ epoch: string; loaded: boolean; started_at: string }>(
+    `select coalesce(l.epoch, 0)::text as epoch, coalesce(l.loaded, false) as loaded,
+            to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as started_at
        from (select 1) one
        left join change_log_load l on l.connection_id = $1`,
     [connectionId],
@@ -89,12 +94,12 @@ export async function firstLoadDone(q: Queryable, connectionId: string): Promise
 export async function finishFullRead(
   q: Queryable,
   read: FullRead,
-  opts?: { historyBefore?: Date },
+  opts?: { historyBefore?: string },
 ): Promise<void> {
   if (read.loaded) return;
   await q.query(
     `insert into change_log_load (connection_id, epoch, loaded, history_before)
-     values ($1, $2::bigint, true, $3)
+     values ($1, $2::bigint, true, $3::timestamptz)
      on conflict (connection_id) do update
        set loaded = true, history_before = excluded.history_before
      where change_log_load.epoch = excluded.epoch and not change_log_load.loaded`,
