@@ -16,6 +16,7 @@ import {
   ValidationError,
   UnauthorizedError,
   PayloadTooLargeError,
+  UnsupportedMediaTypeError,
   COMPRESS_MIN_BYTES,
   MAX_BODY_BYTES,
   MAX_INGEST_BODY_BYTES,
@@ -71,11 +72,27 @@ describe("splitPath", () => {
   });
 });
 
-/** Build a fake IncomingMessage from a body string by streaming it through a PassThrough. */
-function fakeReq(body: string): IncomingMessage {
+/**
+ * Build a fake IncomingMessage from a body string by streaming it through a PassThrough. It carries
+ * the framing headers a real request has; by default the body is declared JSON, as a correct client
+ * declares it. Pass `headers` to declare something else (or nothing).
+ */
+function fakeReq(body: string, headers?: Record<string, string>): IncomingMessage {
   const stream = new PassThrough();
   stream.end(Buffer.from(body, "utf8"));
-  return stream as unknown as IncomingMessage;
+  const req = stream as unknown as IncomingMessage;
+  req.headers = headers ?? {
+    "content-type": "application/json",
+    "content-length": String(Buffer.byteLength(body)),
+  };
+  return req;
+}
+
+/** A body of `body` declared with `type` (undefined = no Content-Type header at all). */
+function typedReq(body: string, type: string | undefined): IncomingMessage {
+  const headers: Record<string, string> = { "content-length": String(Buffer.byteLength(body)) };
+  if (type !== undefined) headers["content-type"] = type;
+  return fakeReq(body, headers);
 }
 
 describe("readJson", () => {
@@ -99,6 +116,46 @@ describe("readJson", () => {
     );
   });
 
+  // ADR 0044 §2: a body is JSON only when the request says so. Each refused shape below is one a page
+  // on another site can send WITHOUT a preflight (or, for "no type", with a typeless Blob).
+  for (const type of [
+    "text/plain;charset=UTF-8",
+    "application/x-www-form-urlencoded",
+    "multipart/form-data; boundary=x",
+    "text/plain; x=application/json", // the substring trap: still text/plain
+    undefined, // a typeless Blob arrives with a body and no Content-Type
+  ]) {
+    it(`a JSON body declared ${type ?? "with no type"} is refused (415) before a byte is read`, async () => {
+      const req = typedReq(JSON.stringify({ a: 1 }), type);
+      await expect(readJson(req)).rejects.toBeInstanceOf(UnsupportedMediaTypeError);
+      // Nothing consumed: no reader attached, and every byte is still sitting in the stream.
+      expect((req as unknown as PassThrough).listenerCount("data")).toBe(0);
+      expect((req as unknown as PassThrough).readableLength).toBe(Buffer.byteLength(JSON.stringify({ a: 1 })));
+    });
+  }
+
+  it("a chunked body (no Content-Length) declared text/plain is refused too", async () => {
+    const req = fakeReq('{"a":1}', { "transfer-encoding": "chunked", "content-type": "text/plain" });
+    await expect(readJson(req)).rejects.toBeInstanceOf(UnsupportedMediaTypeError);
+  });
+
+  for (const type of ["application/json", "application/json; charset=utf-8", "Application/JSON"]) {
+    it(`a body declared ${type} is parsed`, async () => {
+      expect(await readJson(typedReq('{"a":1}', type))).toEqual({ a: 1 });
+    });
+  }
+
+  it("no body at all needs no type: the Console's bodyless POST still reads as {}", async () => {
+    expect(await readJson(fakeReq("", { "content-length": "0" }))).toEqual({});
+    expect(await readJson(fakeReq("", {}))).toEqual({});
+    expect(await readJson(fakeReq("", { "content-length": "0", "content-type": "text/plain" }))).toEqual({});
+  });
+
+  it("anyDeclaredType keeps today's parsing (the bearer mirror and push ingest only)", async () => {
+    expect(await readJson(typedReq('{"a":1}', "text/plain"), undefined, { anyDeclaredType: true })).toEqual({ a: 1 });
+    expect(await readJson(typedReq('{"a":1}', undefined), undefined, { anyDeclaredType: true })).toEqual({ a: 1 });
+  });
+
   it("a >1MB body is rejected by default but accepted under the larger ingest cap (#28)", async () => {
     const payload = JSON.stringify({ big: "x".repeat(MAX_BODY_BYTES + 50_000) }); // ~1.05 MB, over the default 1 MB
     // default cap -> rejected
@@ -120,6 +177,11 @@ describe("errorToStatus", () => {
   });
   it("PayloadTooLargeError -> 400", () => {
     expect(errorToStatus(new PayloadTooLargeError("big")).status).toBe(400);
+  });
+  it("UnsupportedMediaTypeError -> 415 naming the type to send", () => {
+    const { status, body } = errorToStatus(new UnsupportedMediaTypeError("x"));
+    expect(status).toBe(415);
+    expect(body.error).toMatch(/Content-Type: application\/json/);
   });
   it("UnauthorizedError -> 401", () => {
     expect(errorToStatus(new UnauthorizedError("no bearer")).status).toBe(401);

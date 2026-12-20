@@ -9,6 +9,9 @@
 //
 // The admin + OAuth + operator surfaces carry NO per-request auth — the server binds 127.0.0.1 by
 // default, so reaching them implies operator trust. The agent mirror enforces a bearer on every call.
+// Every route is registered behind the cross-site guard (cross-site.ts, ADR 0044) — a browser that
+// states another site made the request is refused before the body is read — except the few that
+// name, at registration, what binds them instead (Router.add, CrossSiteAllowance).
 // Audit is INJECTED (never imported) and fired off the response path; secrets/tokens are never
 // returned/logged.
 
@@ -16,8 +19,17 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Router, readJson, sendJson, errorToStatus, type RouteContext } from "./router.js";
+import {
+  Router,
+  readJson,
+  sendJson,
+  errorToStatus,
+  type ReadJsonOptions,
+  type RouteContext,
+  type RouteEntry,
+} from "./router.js";
 import { localOnly } from "./host-allowlist.js";
+import { assertNotCrossSite } from "./cross-site.js";
 import { serveStatic } from "./static.js";
 import { pool } from "../db.js";
 import {
@@ -209,12 +221,14 @@ function buildRouter(deps: RestDeps): Router {
   const audit = deps.audit;
   const router = new Router();
 
-  // ── Health probe (bare: no bearer, no Host-allowlist — must be probe-reachable) ──
-  router.get("/healthz", healthz);
+  // ── Health probe (bare: no bearer, no Host-allowlist — must be probe-reachable). Reads nothing and
+  //    writes nothing, so a page elsewhere gains nothing by reaching it. ──
+  router.get("/healthz", healthz, { crossSiteAllowed: "health-probe" });
 
   // ── Admin (local-trusted; no bearer) ── wrapped in localOnly: the no-bearer group enforces a
   //    loopback Host-header allowlist (DNS-rebinding guard), so a rebound evil.com page can't reach
   //    the key-minting/onboarding routes. Not auth — a same-origin guard; rejects non-loopback -> 403.
+  //    The Router adds the cross-site guard in front of every route below with no action here.
   router.post("/api/credentials", localOnly((ctx) => withBody(ctx, postCredential)));
   router.post("/api/connectors", localOnly((ctx) => withBody(ctx, postConnector)));
   // Apple / iCloud one-step fan-out (#26): one ASP credential → mail + calendar + contacts connectors.
@@ -290,7 +304,10 @@ function buildRouter(deps: RestDeps): Router {
 
   // ── OAuth (local-trusted; first-party PKCE) ── same Host-allowlist guard.
   router.get("/api/oauth/:provider/start", localOnly(oauthStart));
-  router.get("/api/oauth/:provider/callback", localOnly(oauthCallback));
+  // The callback is a top-level navigation FROM the provider's site, so it is cross-site by nature.
+  // What binds it to the person is the one-shot `state` only `/start` mints (and `/start` IS guarded),
+  // plus the PKCE verifier held here. It keeps the Host allowlist.
+  router.get("/api/oauth/:provider/callback", localOnly(oauthCallback), { crossSiteAllowed: "oauth-callback" });
   // BYO-app config (oauth-onboarding): GET status / POST client_id (+ client_secret, sealed). POST
   // accepts a secret over loopback, so both MUST stay behind localOnly (Host-allowlist).
   router.get("/api/oauth/:provider/app", localOnly(oauthAppStatus));
@@ -318,17 +335,25 @@ function buildRouter(deps: RestDeps): Router {
   router.post("/api/exposure", localOnly(setExposureRoute));
   router.delete("/api/exposure", localOnly(clearExposureRoute));
 
-  // ── Agent read-mirror (bearer-gated + audited) ──
-  router.get("/api/context", (ctx) => mirrorContext(ctx, audit));
-  router.get("/api/schema", (ctx) => mirrorSchema(ctx, audit));
-  router.post("/api/query", (ctx) => withBody(ctx, (c, body) => mirrorQuery(c, body, audit)));
-  router.get("/api/records/:sector/:id", (ctx) => mirrorGetRecord(ctx, audit));
-  router.post("/api/fetch_live", (ctx) => withBody(ctx, (c, body) => mirrorFetchLive(c, body, audit)));
+  // ── Agent read-mirror (bearer-gated + audited). The bearer is resolved before anything else, and a
+  //    page cannot attach one without a preflight that is never approved — so the bearer, not the
+  //    cross-site guard, is the gate here, and the mirror's parsing is left exactly as it was. ──
+  const bearer = { crossSiteAllowed: "bearer" } as const;
+  const anyType: ReadJsonOptions = { anyDeclaredType: true };
+  router.get("/api/context", (ctx) => mirrorContext(ctx, audit), bearer);
+  router.get("/api/schema", (ctx) => mirrorSchema(ctx, audit), bearer);
+  router.post("/api/query", (ctx) => withBody(ctx, (c, body) => mirrorQuery(c, body, audit), anyType), bearer);
+  router.get("/api/records/:sector/:id", (ctx) => mirrorGetRecord(ctx, audit), bearer);
+  router.post(
+    "/api/fetch_live",
+    (ctx) => withBody(ctx, (c, body) => mirrorFetchLive(c, body, audit), anyType),
+    bearer,
+  );
 
   // ── Push-ingest (intentionally EXTERNAL: NO Host-allowlist, NO bearer). Registered BARE — the
   //    per-connection webhook secret verified inside ingestPush is its gate (mirroring how the bearer
   //    mirror routes are bare). Exempting this does not unguard admin/OAuth/Plaid (still localOnly). ──
-  router.post("/api/ingest/:connectionId", (ctx) => ingestPush(ctx, audit));
+  router.post("/api/ingest/:connectionId", (ctx) => ingestPush(ctx, audit), { crossSiteAllowed: "webhook-secret" });
 
   return router;
 }
@@ -337,25 +362,33 @@ function buildRouter(deps: RestDeps): Router {
 async function withBody(
   ctx: RouteContext,
   handler: (ctx: RouteContext, body: unknown) => Promise<void> | void,
+  opts?: ReadJsonOptions,
 ): Promise<void> {
-  const body = await readJson(ctx.req); // PayloadTooLargeError/ValidationError -> 400
+  const body = await readJson(ctx.req, undefined, opts); // PayloadTooLarge/Validation -> 400, not JSON -> 415
   await handler(ctx, body);
 }
+
+/**
+ * The request listener, carrying the table it routes by. `routes` is the SAME router the listener
+ * dispatches through — not a second copy — so a test that walks it walks exactly what is served.
+ */
+export type RestApp = ((req: IncomingMessage, res: ServerResponse) => void) & {
+  readonly routes: readonly RouteEntry[];
+};
 
 /**
  * Build the request listener. Resolves the route (404 unknown / 405 wrong method), runs the handler,
  * and maps any thrown error to a SAFE status (errorToStatus) — internals never leak. Exported so the
  * Console/tests can mount the app without binding a socket.
  */
-export function createRestApp(
-  deps: RestDeps = {},
-): (req: IncomingMessage, res: ServerResponse) => void {
+export function createRestApp(deps: RestDeps = {}): RestApp {
   const router = buildRouter(deps);
   const staticDir = deps.staticDir ?? defaultStaticDir();
 
-  return (req, res) => {
+  const app = (req: IncomingMessage, res: ServerResponse): void => {
     void handle(router, req, res, staticDir);
   };
+  return Object.assign(app, { routes: router.table });
 }
 
 async function handle(
@@ -367,13 +400,19 @@ async function handle(
   try {
     const url = new URL(req.url ?? "/", "http://localhost");
     const matched = router.match(req.method ?? "GET", url.pathname);
+    const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
+
+    // A cross-site request to an /api path that matches no route gets the SAME refusal a guarded
+    // route gives, not a 404/405 — so the answer tells a page nothing about which routes exist. The
+    // Console's own pages are not /api and stay reachable from a link elsewhere (the OAuth success
+    // redirect lands on one).
+    if (matched.kind !== "match" && isApi) assertNotCrossSite(req);
 
     if (matched.kind === "not_found") {
       // Same-origin Console: a non-/api GET miss serves the built SPA (asset or index.html
       // fallback). /api/* misses stay JSON 404; serveStatic is path-traversal-safe and returns
       // false when nothing matched (no dist built, or a traversal attempt) → JSON 404.
       const method = (req.method ?? "GET").toUpperCase();
-      const isApi = url.pathname === "/api" || url.pathname.startsWith("/api/");
       if (method === "GET" && !isApi) {
         if (await serveStatic(req, res, staticDir)) return;
         // A browser asked for a Console page and got nothing. Only worth a log line when the whole

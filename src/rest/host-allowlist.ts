@@ -2,7 +2,9 @@
 // those routes carry no per-request auth (reachability implies operator trust), so a page on evil.com
 // that rebinds its DNS to 127.0.0.1 could otherwise reach them with `Host: evil.com`. We reject any
 // request whose Host-header hostname is not a loopback name (or an operator-allowlisted host). This is
-// a same-origin / rebinding guard, NOT per-request auth — it adds no credential check anywhere.
+// a same-origin / rebinding guard, NOT per-request auth — it adds no credential check anywhere. It does
+// NOT stop a page on another site that sends to http://127.0.0.1 directly (the browser sets a loopback
+// Host for it); the cross-site guard in cross-site.ts does that, applied by the Router (ADR 0044).
 
 import type { RouteContext, Handler } from "./router.js";
 
@@ -11,8 +13,10 @@ export class ForbiddenHostError extends Error {
   override name = "ForbiddenHostError";
 }
 
-/** Loopback hostnames always allowed (the legitimate Console/OAuth-callback shape). */
-const DEFAULT_ALLOWED_HOSTS = ["localhost", "127.0.0.1", "::1"] as const;
+/** Loopback hostnames always allowed (the legitimate Console/OAuth-callback shape). Also the set the
+ *  cross-site guard (cross-site.ts) treats as one machine when it compares `Origin` with `Host`. */
+export const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1"] as const;
+const DEFAULT_ALLOWED_HOSTS = LOOPBACK_HOSTS;
 
 /**
  * The resolved allowlist — defaults plus the optional `REST_ALLOWED_HOSTS` env list (comma-separated,

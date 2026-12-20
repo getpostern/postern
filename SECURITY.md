@@ -24,7 +24,7 @@ Every design decision below follows from that line, and the line is drawn where 
 
 Port 8787 serves the Console and the admin API together: onboarding, credential paste, the audit read, the full export, erase, and the route that **mints an agent key**. That group has no bearer, no password and no session. What sits in front of it is a `Host`-header allowlist, and the `Host` header is a string the client chooses.
 
-The allowlist is a **DNS-rebinding guard** — it stops a web page on someone else's site from reaching your gateway through your browser. It is not authentication and was never meant to be. Anyone who can reach the port can send `Host: localhost:8787` and mint a key with one request, no credentials, and the key comes back in the response.
+The allowlist is a **DNS-rebinding guard** — it stops a web page that points its own name at your machine. A second guard stops a page that sends straight to `127.0.0.1` through your browser: every route without a bearer refuses a request the browser says another site made (`Sec-Fetch-Site`, `Origin`), and a body is read only when it is declared JSON ([ADR 0044](docs/specs/decisions/0044-the-admin-api-refuses-cross-site-requests.md)). Neither is authentication, and neither was meant to be. Anyone who can reach the port can send `Host: localhost:8787` and mint a key with one request, no credentials, and the key comes back in the response.
 
 **So the whole boundary is the address the port is published on.**
 
@@ -35,7 +35,7 @@ UNSAFE    docker run -p 8787:8787 …               reachable from your whole ne
 
 The bare form is not "the default" — it means `0.0.0.0`, every interface. On Linux, Docker's publish rules sit ahead of most host firewalls, so a `ufw deny 8787` does **not** save you. The compose file in this repository publishes `127.0.0.1`-only, and that prefix is the reason it is safe to run.
 
-To reach the Console from another machine, do not move the publish address. Put something that authenticates in front of it and have that terminate on loopback: `tailscale serve`, an SSH tunnel, or a reverse proxy that authenticates before forwarding. The port stays local; the tunnel carries the identity.
+To reach the Console from another machine, do not move the publish address. Put something that authenticates in front of it and have that terminate on loopback: `tailscale serve`, an SSH tunnel, or a reverse proxy that authenticates before forwarding. The port stays local; the tunnel carries the identity. A proxy must pass on the original `Host` header: one that replaces it with `127.0.0.1` has the Console's changes refused as cross-site.
 
 `REST_ALLOWED_HOSTS` widens which `Host` values are *accepted*. It adds no identity check, so it does not make the admin surface safe to publish.
 
@@ -74,6 +74,7 @@ So: the audit log tells the owner what happened. It is **not a security control*
 ### Things that look like authorization and are not
 
 - **The `Host` allowlist** on the admin, OAuth and Plaid routes — a same-origin guard, per above.
+- **The cross-site guard** on every route without a bearer — it refuses a browser acting for another site. It identifies nobody.
 - **The `confirm` token on `POST /api/erase`** — a fat-finger guard so nobody destroys a sector by fumbling a request. It is server-resolvable, so it stops mistakes, not attackers.
 - **A tailnet hostname.** Never add one to `REST_ALLOWED_HOSTS`: that opens every no-authentication admin route to every peer on your tailnet.
 - **Hostname obscurity**, for anything published. See above.
