@@ -15,7 +15,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 // ── mock the shared pool ──────────────────────────────────────────────────────
 const query = vi.fn();
-vi.mock("../db.js", () => ({ pool: { query: (...a: unknown[]) => query(...a) } }));
+// The write-back runs on a client of the pool, in one transaction: it shares the same `query` mock.
+vi.mock("../db.js", () => ({
+  pool: {
+    query: (...a: unknown[]) => query(...a),
+    connect: async () => ({ query: (...a: unknown[]) => query(...a), release: () => undefined }),
+  },
+}));
 
 // ── mock the vault ────────────────────────────────────────────────────────────
 const open = vi.fn();
@@ -193,7 +199,7 @@ describe("resolveAccessToken — OAuth expiring / refresh", () => {
 
     // sealed the new access (only) at purpose 'access'
     expect(seal).toHaveBeenCalledTimes(1);
-    expect(seal).toHaveBeenCalledWith({ userId: USER, provider: "google", purpose: "access" }, "fresh-access");
+    expect(seal).toHaveBeenCalledWith({ userId: USER, provider: "google", purpose: "access" }, "fresh-access", expect.anything()); // sealed inside the write-back transaction
 
     // repointed the credential row: new access ref, UNCHANGED refresh ref, computed expiry
     const upd = query.mock.calls.find(
@@ -204,7 +210,7 @@ describe("resolveAccessToken — OAuth expiring / refresh", () => {
 
     // retired the old access row only (refresh not rotated → not deleted)
     expect(deleteSecret).toHaveBeenCalledTimes(1);
-    expect(deleteSecret).toHaveBeenCalledWith("sec_old_access");
+    expect(deleteSecret).toHaveBeenCalledWith("sec_old_access", expect.anything());
   });
 
   it("rotation → response carries a new refresh_token → seal+repoint+delete the refresh ref too", async () => {
@@ -230,7 +236,7 @@ describe("resolveAccessToken — OAuth expiring / refresh", () => {
 
     expect(resolved).toEqual({ token: "fresh-access", secretRef: "sec_new_access" });
     expect(seal).toHaveBeenCalledTimes(2);
-    expect(seal).toHaveBeenCalledWith({ userId: USER, provider: "whoop", purpose: "refresh" }, "rotated-refresh");
+    expect(seal).toHaveBeenCalledWith({ userId: USER, provider: "whoop", purpose: "refresh" }, "rotated-refresh", expect.anything());
 
     const upd = query.mock.calls.find(
       ([sql]) => typeof sql === "string" && sql.includes("update provider_credentials"),
@@ -238,8 +244,8 @@ describe("resolveAccessToken — OAuth expiring / refresh", () => {
     expect((upd as unknown[])[1]).toEqual(["sec_new_access", "sec_new_refresh", new Date(NOW + 3600 * 1000), CRED]);
 
     // both superseded rows retired
-    expect(deleteSecret).toHaveBeenCalledWith("sec_old_access");
-    expect(deleteSecret).toHaveBeenCalledWith("sec_old_refresh");
+    expect(deleteSecret).toHaveBeenCalledWith("sec_old_access", expect.anything());
+    expect(deleteSecret).toHaveBeenCalledWith("sec_old_refresh", expect.anything());
     expect(deleteSecret).toHaveBeenCalledTimes(2);
   });
 

@@ -26,6 +26,7 @@ import {
   writeGmailCredential,
 } from "./google-onboard.js";
 import { lockGoogleAccounts, otherGooglePath, readByBothPaths, sectorsReadBy } from "../core/google-accounts.js";
+import { lockCredential } from "../core/credential-lock.js";
 
 /** A pre-claimed SimpleFIN access URL: https with embedded basic-auth (user:pass@host). */
 function isSimplefinAccessUrl(s: string): boolean {
@@ -210,6 +211,8 @@ export async function postCredential(ctx: RouteContext, body: unknown): Promise<
       }
       row = { id, provider: "gmail", status: "active" };
     } else {
+      // Two first writes at once wait for each other here (core/credential-lock.ts).
+      await lockCredential(client, LOCAL_USER_ID, provider);
       const prior = await client.query(
         `select secret_ref from provider_credentials
           where user_id = $1 and provider = $2 and external_item_id is null for update`,

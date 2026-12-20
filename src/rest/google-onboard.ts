@@ -29,6 +29,12 @@
 //      the vault holds exactly the secret the row points to. The upsert itself refuses to change a
 //      row whose address is not the one checked.
 //
+// CONNECTING ADDS WHAT IT NAMES AND LEAVES THE REST AS IT IS. "Use the stored password" adds only the
+// sectors the stored password does not read yet (no connection, or one that was disconnected): a
+// calendar the person paused is not checked, not touched and not started by "Add contacts". A new
+// password makes a connection in an error state work again, but never undoes a pause, whether the
+// person paused it or it waits for the same-account answer (resume, with the answer, starts those).
+//
 // The address and the password never appear in a response, an error or a log line. The password is
 // sealed into the vault; the row holds only its reference.
 
@@ -300,8 +306,14 @@ export async function postGoogleOnboard(ctx: RouteContext, raw: unknown): Promis
       await open(stored.secretRef, { userId, provider: "gmail", purpose: "access" })
     ).toString("utf8");
     fresh = false;
-    // Mail is checked, never touched: this path adds calendar and contacts to what is there.
-    wanted = ["calendar", "contacts"];
+    // Mail is checked, never touched: this path adds what the stored password does not read yet, and
+    // nothing else (a paused or failing sector is left as it is).
+    const have = await pool.query(
+      `select sector from connectors where credential_id = $1 and status <> 'revoked'`,
+      [stored.id],
+    );
+    const reads = new Set((have.rows as Array<{ sector: string }>).map((r) => r.sector));
+    wanted = (["calendar", "contacts"] as GoogleSector[]).filter((s) => !reads.has(s));
   } else {
     const a = addressOf(body.address);
     if (a == null) throw new ValidationError("address must be a Google address, such as name@gmail.com");
@@ -404,9 +416,11 @@ export async function postGoogleOnboard(ctx: RouteContext, raw: unknown): Promis
     const connectors: { connectionId: string; sector: string; status: string }[] = [];
     for (const sector of accepted) {
       const r = await client.query(
+        // A new row starts; a row there already starts again unless it is paused (see the head note).
         `insert into connectors (user_id, credential_id, sector, provider, status)
          values ($1, $2, $3, 'gmail', 'active')
-         on conflict (credential_id, sector) do update set status = 'active'
+         on conflict (credential_id, sector) do update set status =
+           case when connectors.status = 'paused' then 'paused' else 'active' end
          returning id, sector, status`,
         [userId, credentialId, sector],
       );
