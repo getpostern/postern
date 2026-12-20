@@ -326,15 +326,17 @@ describe.skipIf(!HAS_DB)("first load: push", () => {
     };
 
     await push([]); // the app's connection test: an empty push
-    // The first export, too big for one request: three pushes, all of it the device's past (inside
-    // the 7-day grace, so only the first-load rules can keep it quiet).
-    await push([sample("hr:a", 61, hoursAgo(2)), sample("hr:b", 64, hoursAgo(30))]);
+    // The first export, too big for one request: three pushes. Most of it is the device's past (inside
+    // the 7-day grace, so only the first-load rules can keep it quiet); hr:g was measured after the
+    // empty test push, so only "the first push that wrote a record is the first load" keeps it quiet.
+    const afterTestPush = new Date(Date.now() + 60_000).toISOString();
+    await push([sample("hr:a", 61, hoursAgo(2)), sample("hr:b", 64, hoursAgo(30)), sample("hr:g", 67, afterTestPush)]);
     await push([sample("hr:c", 70, hoursAgo(50)), sample("hr:d", 58, hoursAgo(1))]);
     await push([sample("hr:e", 66, hoursAgo(100))]);
     expect(await entries(conn)).toEqual([]);
 
     // Later: a sample measured after the first push landed is news; so is a change to an old one.
-    await push([sample("hr:f", 72, new Date(Date.now() + 60_000).toISOString()), sample("hr:a", 62, hoursAgo(2))]);
+    await push([sample("hr:f", 72, new Date(Date.now() + 120_000).toISOString()), sample("hr:a", 62, hoursAgo(2))]);
     expect(await entries(conn)).toEqual(["appeared:hr:f", "changed:hr:a"]);
   });
 });
