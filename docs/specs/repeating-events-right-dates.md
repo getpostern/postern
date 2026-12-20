@@ -49,6 +49,8 @@ Everybody who connects an iCloud calendar. The same expansion code is the planne
 - A calendar that has not changed still costs about one cheap request on a normal poll. Whatever re-reads unchanged events must be rare and bounded, must write only rows that are new or gone, and must not repeat on every poll when it fails or when the run fails for another reason.
 - A re-read that fails, or that gets fewer events back than it asked for, is not recorded as done for the events it did not get.
 - The work per event is bounded by counts (steps and rows), on every path, so that the same event gives the same result on a fast machine and a slow one. The bound must be far above any ordinary event: a daily event that has run for a hundred years is ordinary.
+- The two bounds do different things. The bound on steps answers "can this rule be read at all": past it the event is unreadable, and the rule above applies. The bound on rows answers "how much of it do we store": an event with more occurrences in the window than the bound is still read, and it gets its nearest rows, from the back of the window forward, up to the bound. Every row it gets is a real occurrence at the right instant, and the rows beyond come as time passes. A dense but valid event, such as an hourly reminder, is never refused for being dense.
+- A row the event holds is kept only when it is shown to be a real occurrence, or when the count bounds make that impossible to check. Being dated far in the future is not a reason to keep it.
 
 An example that must still fail: put the shortcut back and at least one test goes red. Run that mutation and say so in the pull request.
 
@@ -67,6 +69,8 @@ The first build added a time limit per event (a `node:vm` timeout) and stored on
 - A time limit is not a property of the event. An ordinary daily series that has run for decades passed on an idle machine and failed on a busy one. Each failure deleted the rows the event had.
 - Stopping the calendar library in the middle of a call leaves its process-wide caches half-built, and they grow on every hostile read until the process runs out of memory. The limit traded a hang for a crash.
 - A marker row is one row for a whole series, dated at its first date. It contradicts what the schema tells agents about this table ("occurrences, not rules"), a date-range query never finds it, and its id can collide with a real event.
+
+The second build then refused any event with more rows in the window than the row bound, as "unreadable". Review showed two ordinary hourly events refused that way: on a new install they got no rows, where the code before this change gave them rows, and on an upgrade they kept the wrong rows of the old build for good. That was the same mistake a second time, a limit that refuses an ordinary event, so the requirement was wrong again: a row bound must shorten what is stored, not refuse the event. The lines above now say so.
 
 So the requirement in the first version of this plan, bounded time and memory for any rule inside the gateway process, was wrong for this change: it cannot be met by a limit placed around a library call. It needs the parsing to run outside the gateway process, with real limits. That is its own change (see below). This plan now asks only for bounds by count, and for the rule that an unreadable event never costs rows.
 
