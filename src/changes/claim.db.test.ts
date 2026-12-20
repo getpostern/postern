@@ -234,7 +234,9 @@ describe.skipIf(!HAS_DB)("claims: each silences only the one kind it names", () 
     expect(await liveNames(c)).toEqual({ a: "Ada Example", b: "Bea Example-Moved", c: "Cy Example", d: "Dee Example", e: "Eve Example-Moved" });
     src.set([gone("a"), gone("b", "removed"), gone("c"), gone("d", "removed"), gone("d")]);
     expect((await src.sync()).ok).toBe(true);
-    expect((await kinds(c)).slice(4)).toEqual(["removed a", "removed c", "removed d"]);
+    // One statement tombstones several rows, and Postgres visits them in the plan's order, not the
+    // list's: the entries of one statement are compared as a set.
+    expect((await kinds(c)).slice(4).sort()).toEqual(["removed a", "removed c", "removed d"]);
   });
 });
 
