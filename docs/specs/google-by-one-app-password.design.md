@@ -32,17 +32,23 @@ Both live in `dav-core.ts`, which the repeating branch does not touch.
 
 **Parts.** Today one REPORT is read, its 507 entry is dropped as the collection's own (`:400`), and the token comes from a new PROPFIND (`:421`). Instead, `syncCollection` asks again from each answer's token (`raw.multistatus.syncToken`, where tsdav reads it, `tsdav.js:2929`) while the answer has a 507 for the collection. It multigets each part and returns once, with every part and the last token, or throws. The connector yields only at the end, with the cursor on the last record, and the runner writes it after the stream (`src/sync/runner.ts:709-725`). So a stop between parts stores nothing. A bound on parts and a "token did not move" check stop a looping server loudly. Built (`60beec7`): the bound is 200 parts, any 507 entry is the cut whatever form it names, and a token the server refuses (`DAV:valid-sync-token`) is read again from the start once. Without that, a refusal that is now an error would fail the connection on every poll.
 
+The review of PR 1 proved four of these rules incomplete; PR 2 fixes them. A read from the start lists every member and no removal, so the caller could not mark an event removed while the token was stale: the result now says it was a full read and names every member, and the calendar removes what it holds that is not listed. A `507` status line with no reason phrase (`HTTP/1.1 507`) was not read as a cut, because tsdav reads a status line only with a phrase: entry statuses are now read by their number. A `403` on one entry was a removal: only a `404` is now, and any other refused entry is kept as stored and not fetched (contacts too). The bound failed with the generic message: it now says the list was too long and nothing was stored.
+
 When an answer has no entries, tsdav gives no token (`tsdav.js:2636`). Then the PROPFIND is read as today, so iCloud is unchanged there and `dav-core.test.ts:289` and `:329` stand. The cost is today's race, now only for empty answers.
 
 **No account named.** The transport takes a profile per provider: hosts, how collections are found, message prefix. The iCloud profile is today's path, unchanged. Google calendar lists the account address (`https://www.google.com/calendar/dav/<encoded address>/`) at Depth 1 with tsdav's standalone functions, never `createDAVClient`, which forces discovery. tsdav keeps only `calendar` types (`tsdav.js:3307`), so `/user`, `/inbox/` and `/outbox/` drop out. Each call is told its kind: `kindOfUrl` (`dav-core.ts:544`) guesses it from the URL, so an address with "contact" in it would read calendars as address books.
 
 **Proof for iCloud.** A first, test-only change records today's iCloud requests and output through a fake HTTP server under tsdav (`2f650ea`). The build proved "the record stays unchanged" wrong: besides the failed answers, two good-path lines changed, each named in its commit. Discovery reads the home listing itself, to check it, so tsdav's unread supported-report-set PROPFINDs are gone. A report with entries gives the position, so the token PROPFIND after it is gone. The iCloud suites are unchanged.
 
-**Hrefs.** PR 1 copies `hrefKey` into dav-core for the merge across parts; the calendar keeps its own copy until PR 2. In PR 2 the one key finds the collection's own entry and matches multiget answers to report hrefs, so a later 404 finds its rows. A body asked for and not returned is reported, and the calendar keeps it due for a re-read.
+**Hrefs.** PR 1 copies `hrefKey` into dav-core for the merge across parts; the calendar keeps its own copy until PR 2. In PR 2 the one key finds the collection's own entry and matches multiget answers to report hrefs, so a later 404 finds its rows. A body asked for and not returned is reported, and the calendar keeps it due for a re-read. Not built: PR 2's scope left this out. The calendar still keys tracked events by the multiget's href form and matches removals by the report's form. The fake uses one form for both, so a person compares the two at merge.
+
+The calendar stored the collection tag it read after the sync, so an event booked while bodies were fetched was skipped by the next poll's tag gate (review of PR 1). It now stores the tag read before the report.
 
 ## 4. The host guard for Google
 
 `www.google.com` (CalDAV) and `www.googleapis.com` (CardDAV): exact names, `https`, port 443, in the Google profile's own guarded fetch. Mail stays on `imap.gmail.com:993`. Every discovered URL and every `Location` is checked before the password is attached. Any other host throws a fixed message and gets no password, and the connection shows an error.
+
+Built, with one change. The check runs on every request, every `Location` and every discovered URL. The first two cover each other: either one alone removed stays green, both removed turn red. "A redirect off the list throws" was not enough: tsdav catches a refused hop and goes on to another root, which can answer. So a refused host anywhere in a call now fails the whole call at its end. Every Google request has a 60-second limit, and the IMAP sign-in check 20 seconds.
 
 ## 5. Loud failures
 
@@ -63,9 +69,13 @@ Pinning the codes: decisions use only "refused" (DAV 401/403, or an IMAP refusal
 
 Superseded by the plan (`e6cb5db`): Postern does not try to detect the same account. Before the second path starts a sector that the first already reads, it asks the person. The facts stand: the OAuth credential stores no address (`src/rest/oauth-routes.ts:390-401`) and has no email scope (`src/oauth/providers.ts:71-74`).
 
+Built. "Already reads" means a connector row in any status, because the rows of a paused or revoked connection are still served. Disconnecting deletes the row and clears it. The sign-in side starts such a sector paused and names it in the redirect (`held`). A new consent keeps it paused until the person resumes it, and leaves it running after that. One advisory lock per user serializes the two sides, and each side checks again inside its transaction. The sign-in callback's connector writes are now one transaction, for every provider.
+
 ## 7. The connect request and the Console screen
 
 `POST /api/onboard/google` with `{ address, appPassword }` or `{ useStoredPassword: true }`, plus the person's answer to a `409`. `201` lists connections made and sectors refused; `422` refused or misshapen; `409` another address or the same account; `502` unreachable. `POST /api/credentials` for `gmail` keeps working for mail.
+
+Built, with these additions. `POST /api/credentials` refuses a misshapen password too (`400`) and another address (`409`), with a guarded upsert against a change in between. For `gmail.com` and `googlemail.com`, dots and a `+tag` do not make another account. A listing with no calendar or no address book is an error, never an empty account: a Google account always has both.
 
 The screen uses `ConnectScreen`, `StepsColumn` (steps first), `PasteForm`, `FieldInput` with `hint`, `FieldError`, `AlreadyNotice`, `IntentCheckbox` and `CreatesFooter`.
 
