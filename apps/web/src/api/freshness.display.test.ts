@@ -734,10 +734,10 @@ describe("renderFreshness — the kit's entry point takes served facts only", ()
     expect(d.unreadable).toBe(message);
     expect(d.tone).toBe("ok");
     expect(d.label).toBeNull();
-    const rolled = freshnessRollup([
-      conn({ freshness: fresh("ok", { last_heard_at: iso(MIN), unreadable: { count: 1, message } }) }),
-      conn({ connectionId: "c2", freshness: fresh("ok", { last_heard_at: iso(MIN) }) }),
-    ]);
-    expect(rolled.unreadable).toBeNull();
+    const withIt = conn({ freshness: fresh("ok", { last_heard_at: iso(MIN), unreadable: { count: 1, message } }) });
+    const without = conn({ connectionId: "c2", freshness: fresh("ok", { last_heard_at: iso(MIN) }) });
+    for (const cs of [[withIt], [withIt, without], [without, withIt]]) {
+      expect(freshnessRollup(cs).unreadable).toBeNull();
+    }
   });
 });
