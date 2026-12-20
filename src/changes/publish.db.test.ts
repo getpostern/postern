@@ -221,7 +221,25 @@ describe.skipIf(!HAS_DB)("finance publish: what the agent is told", () => {
     expect(await told()).toEqual([`appeared ${union("p-103", "s-103")}`]);
   });
 
-  // Mutation: replaced only for the first ended record of a merged successor (break after one edge).
+  // Mutation: a merged row that appears with no member in the publish is told too (`explained` → true).
+  it("two first loads: the merged rows they build say nothing, and the first news after them is told", async () => {
+    // Both connections new and NOT loaded: everything is history, the merged rows included.
+    const plaid = await makeConn("plaid", { loaded: false, createdDaysAgo: 0 });
+    const sfin = await makeConn("simplefin", { loaded: false, createdDaysAgo: 0 });
+    await account(plaid, "p-acct-0108", "0108", "credit", null);
+    await account(sfin, "s-acct-0108", "0108", "credit", "examplebank.test");
+    await txn(plaid, "p-108", "p-acct-0108", "-19.00", 2); // inside the grace window: only the load fact hides it
+    await txn(sfin, "s-108", "s-acct-0108", "-19.00", 2);
+    await reconcile();
+    expect(await told("account")).toEqual([]);
+    expect(await told()).toEqual([]);
+    await pool.query(`update change_log_load set loaded = true where connection_id = any($1::uuid[])`, [[plaid, sfin]]);
+    await txn(sfin, "s-108b", "s-acct-0108", "-20.00", 0);
+    await reconcile();
+    expect(await told()).toEqual(["appeared s-108b"]);
+  });
+
+  // Mutation: one replaced per merged successor only (skip a successor already covered).
   it("a join of two records the agent already holds: a replaced for each, to the merged id", async () => {
     const { plaid, sfin, pAcct, sAcct } = await twoProviders("0104", { plaid: true, simplefin: true });
     await txn(sfin, "s-104", sAcct, "-30.00", 10);
@@ -600,7 +618,7 @@ describe.skipIf(!HAS_DB)("finance publish: balances, holdings, erase, bridges", 
     expect(await told("holding")).toEqual(["appeared s-h-401", "changed s-h-401", "removed s-h-401", "returned s-h-401"]);
   });
 
-  // Mutation: the members clause is dropped from the publish's seed (a merged row's change is never explained).
+  // Mutation: a merged row is never told `changed` (skip merged rows in the changed branch).
   it("a merged holding whose member changed value: changed, under the merged id", async () => {
     const t = await twoProviders("0402", { plaid: true, simplefin: true }, "investment");
     // Plaid dates a position by its price and is credited a few days for it (finance-dedup.ts,
