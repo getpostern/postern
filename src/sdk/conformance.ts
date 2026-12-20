@@ -212,6 +212,8 @@ export async function runContractChecks(
   //    claimRefusal the runner calls — and so is every claim a fixture record carries. ──
   {
     let detail: string | undefined;
+    // The same writer the runner checks: this provider with its declared policy (a broken fake may have none).
+    const writer = { provider: String(connector.provider), policy: connector.policy ?? ({} as Connector["policy"]) };
     const keyOf = (object: string): string | undefined => {
       for (const sector of fixtures.sectors) {
         try {
@@ -228,13 +230,13 @@ export async function runContractChecks(
         detail ??= `policy.claims names '${object}', which resolves under none of [${fixtures.sectors.join(", ")}]`;
         continue;
       }
-      for (const kind of Object.keys(kinds ?? {})) detail ??= claimRefusal(connector.policy, REGISTRY[key], kind) ?? undefined;
+      for (const kind of Object.keys(kinds ?? {})) detail ??= claimRefusal(writer, REGISTRY[key], kind) ?? undefined;
     }
     for (const rec of [...fixtures.live, ...(fixtures.deletions ?? [])]) {
       if (rec.claim == null) continue;
       const key = keyOf(rec.object ?? connector.objectType);
       if (key === undefined) continue; // H1 reports an unresolvable record
-      detail ??= claimRefusal(connector.policy, REGISTRY[key], rec.claim, rec.deleted === true) ?? undefined;
+      detail ??= claimRefusal(writer, REGISTRY[key], rec.claim, rec.deleted === true) ?? undefined;
     }
     push("H9", detail == null, detail);
   }

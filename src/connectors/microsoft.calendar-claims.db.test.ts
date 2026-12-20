@@ -1,9 +1,10 @@
-// Microsoft calendar: the window moves forward, and the record of changes stays true (the claim,
+// Microsoft calendar: the window moves, and the record of changes stays true (the claim,
 // src/changes/claim.ts). Gated on DATABASE_URL (the ADR-0015 guard forces a *_test database). Graph is
 // mocked; the writes go through the real runner and the real capture trigger. All data is invented.
 //
-// The pair the plan asks for, in ONE run: the events the moved window brings into view are not news,
-// and an event the source changed, or made, in the same run is.
+// The rule: an appearance is not news ONLY when the source says the event has not changed since before
+// Postern began to watch the connection. Everything made or changed while Postern watched is news, also
+// when the window only now reaches it.
 
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { MicrosoftConnector } from "./microsoft.js";
@@ -35,110 +36,159 @@ function event(id: string, subject: string, startInMs: number, modifiedAgoMs: nu
   };
 }
 
-describe.skipIf(!HAS_DB)("Microsoft calendar: a window move is quiet, a real change in the same run is recorded", () => {
+describe.skipIf(!HAS_DB)("Microsoft calendar: a window move is quiet, everything made or changed while Postern watched is recorded", () => {
   let pool: typeof import("../db.js").pool;
-  let connectionId: string;
-  let credentialId: string;
   let secretRef: string;
+  const credentials: string[] = [];
 
   beforeAll(async () => {
     pool = (await import("../db.js")).pool;
     const { seal } = await import("../secrets/index.js");
     await pool.query(`insert into users (id, label) values ($1, 'microsoft-calendar-claims-test') on conflict (id) do nothing`, [USER]);
     secretRef = await seal({ userId: USER, provider: "microsoft", purpose: "access" }, "dummy-graph-access-token");
-    const cred = await pool.query(
-      `insert into provider_credentials (user_id, provider, custody, secret_ref, status, expires_at)
-       values ($1, 'microsoft', 'first_party', $2, 'active', $3) returning id`,
-      [USER, secretRef, new Date(Date.now() + 3_600_000)],
-    );
-    credentialId = cred.rows[0].id as string;
-    const conn = await pool.query(
-      `insert into connectors (user_id, credential_id, sector, provider, status)
-       values ($1, $2, 'calendar', 'microsoft', 'active') returning id`,
-      [USER, credentialId],
-    );
-    connectionId = conn.rows[0].id as string;
-    // The load fact: this connection's first load is OVER, so its writes are news unless claimed.
-    await pool.query(`insert into change_log_load (connection_id, loaded) values ($1, true)`, [connectionId]);
+    const { registerConnector } = await import("../sync/index.js");
+    registerConnector(new MicrosoftConnector());
   });
 
   afterAll(async () => {
-    await pool.query(`delete from provider_credentials where id = $1`, [credentialId]);
+    for (const c of credentials) await pool.query(`delete from provider_credentials where id = $1`, [c]);
     await pool.query(`delete from secrets where ref = $1`, [secretRef]);
     await pool.end();
   });
 
-  // Mutations: Microsoft never claims (the pair's first half goes red); it claims without the modified
-  // check (the new far event goes quiet); the trigger reads the claim for `changed` too.
-  it("re-anchor: the window's new events are quiet; a moved event and a new far event are recorded", async () => {
-    const { registerConnector, syncConnection } = await import("../sync/index.js");
-    registerConnector(new MicrosoftConnector());
-    const planning = (subject: string, modifiedAgoMs: number) => event("ev-planning", subject, 10 * DAY, modifiedAgoMs);
+  /**
+   * A calendar connection made `ageDays` ago, last synced `lastSyncAgoMs` ago, with a stored window
+   * `window`. Load fact, stated: the first load is OVER, and watching began `watchedDaysAgo` ago (null: a
+   * loaded row that never stored it, read as the connection's creation).
+   */
+  async function conn(o: {
+    ageDays: number;
+    watchedDaysAgo: number | null;
+    lastSyncAgoMs: number;
+    window: { ws: string; we: string };
+    link?: string;
+  }): Promise<string> {
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody, secret_ref, status, expires_at, external_item_id)
+       values ($1, 'microsoft', 'first_party', $2, 'active', $3, $4) returning id`,
+      [USER, secretRef, new Date(Date.now() + 3_600_000), `ms-cal-claims-${process.pid}-${credentials.length}`],
+    );
+    credentials.push(cred.rows[0].id as string);
+    const c = await pool.query(
+      `insert into connectors (user_id, credential_id, sector, provider, status, created_at, last_synced_at, cursor)
+       values ($1, $2, 'calendar', 'microsoft', 'active', now() - make_interval(days => $3), $4, $5) returning id`,
+      [
+        USER,
+        cred.rows[0].id,
+        o.ageDays,
+        new Date(Date.now() - o.lastSyncAgoMs),
+        JSON.stringify({ ...o.window, link: `${GRAPH}/me/calendarView/delta?${o.link ?? "$deltatoken=CAL_OLD"}` }),
+      ],
+    );
+    const id = c.rows[0].id as string;
+    await pool.query(
+      `insert into change_log_load (connection_id, loaded, watching_since)
+       values ($1, true, case when $2::int is null then null else now() - make_interval(days => $2::int) end)`,
+      [id, o.watchedDaysAgo],
+    );
+    return id;
+  }
+  /** The stored window ends 100 days ahead, so the next run re-anchors to now ± 365 days. */
+  const reanchoring = () => ({ ws: new Date(Date.now() - 265 * DAY).toISOString(), we: new Date(Date.now() + 100 * DAY).toISOString() });
+  const far = () => ({ ws: new Date(Date.now() - 300 * DAY).toISOString(), we: new Date(Date.now() + 300 * DAY).toISOString() });
 
-    // Run 1, on a far window (no re-anchor): the planning meeting is stored. A real appearance.
-    const far = { ws: new Date(Date.now() - 300 * DAY).toISOString(), we: new Date(Date.now() + 300 * DAY).toISOString() };
-    await pool.query(`update connectors set cursor = $2 where id = $1`, [
-      connectionId,
-      JSON.stringify({ ...far, link: `${GRAPH}/me/calendarView/delta?$deltatoken=CAL_R1` }),
-    ]);
+  async function run(id: string, page: (url: string) => unknown) {
+    const { syncConnection } = await import("../sync/index.js");
     globalThis.fetch = vi.fn(async (url: string) => {
-      if (url.includes("$deltatoken=CAL_R1")) return new Response(JSON.stringify(calPageWithDelta([planning("Planning", 40 * DAY)], "CAL_R2")));
-      throw new Error(`unexpected url: ${url}`);
+      const body = page(url);
+      if (body === undefined) throw new Error(`unexpected url: ${url}`);
+      return new Response(JSON.stringify(body));
     }) as unknown as typeof globalThis.fetch;
-    const r1 = await syncConnection(connectionId, { attempts: 1 });
-    expect(r1.ok, r1.error).toBe(true);
-
-    // Now the stored window ends 100 days ahead: the next run re-anchors to now ± 365 days.
-    const oldEnd = new Date(Date.now() + 100 * DAY).toISOString();
-    await pool.query(`update connectors set cursor = $2 where id = $1`, [
-      connectionId,
-      JSON.stringify({ ws: new Date(Date.now() - 500 * DAY).toISOString(), we: oldEnd, link: `${GRAPH}/me/calendarView/delta?$deltatoken=CAL_OLD` }),
-    ]);
-    globalThis.fetch = vi.fn(async (url: string) => {
-      if (url.includes("/me/calendarView/delta") && url.includes("startDateTime=")) {
-        return new Response(
-          JSON.stringify(
-            calPageWithDelta(
-              [
-                event("ev-quarterly", "Quarterly review", 200 * DAY, 30 * DAY), // the window brought it: quiet
-                event("ev-offsite", "Team offsite", 250 * DAY, 5 * 60_000), // made at the source 5 min ago
-                planning("Planning (room 4B)", 10 * 60_000), // changed at the source 10 min ago
-              ],
-              "CAL_NEW",
-            ),
-          ),
-        );
-      }
-      throw new Error(`unexpected url: ${url}`);
-    }) as unknown as typeof globalThis.fetch;
-    const r2 = await syncConnection(connectionId, { attempts: 1 });
-    expect(r2.ok, r2.error).toBe(true);
-
+    const r = await syncConnection(id, { attempts: 1 });
+    expect(r.ok, r.error).toBe(true);
     const log = await pool.query(
       `select kind, source_object_id as soid, fields from change_log where connection_id = $1 order by txid, seq`,
-      [connectionId],
+      [id],
     );
-    expect(log.rows.map((e) => `${e.kind} ${e.soid}`)).toEqual([
-      "appeared ev-planning", // run 1
-      "appeared ev-offsite", // run 2: a real new event, though it is past the old end
-      "changed ev-planning", // run 2: a real change, in the same run as the window move
-    ]);
-    expect(Object.keys(log.rows[2].fields)).toContain("summary");
+    return log.rows as Array<{ kind: string; soid: string; fields: Record<string, unknown> | null }>;
+  }
+  const initial = (events: unknown[]) => (url: string) =>
+    url.includes("/me/calendarView/delta") && url.includes("startDateTime=") ? calPageWithDelta(events, "CAL_NEW") : undefined;
+  const stored = async (id: string) =>
+    (await pool.query(`select source_object_id from calendar_events where connection_id = $1 and deleted_at is null order by 1`, [id])).rows.map(
+      (r) => r.source_object_id as string,
+    );
 
-    // The quiet one is stored all the same: the cache stays faithful.
-    const rows = await pool.query(
-      `select source_object_id, summary, deleted_at from calendar_events where connection_id = $1 order by source_object_id`,
-      [connectionId],
-    );
-    expect(rows.rows.map((x) => [x.source_object_id, x.summary, x.deleted_at])).toEqual([
-      ["ev-offsite", "Team offsite", null],
-      ["ev-planning", "Planning (room 4B)", null],
-      ["ev-quarterly", "Quarterly review", null],
+  // Mutations: Microsoft never claims (the quiet half goes red); it claims without the modified check (the
+  // new far event goes quiet); the trigger reads the claim for `changed` too.
+  it("re-anchor: an event from before watching is quiet; a new far event and a changed event in the same run are recorded", async () => {
+    const id = await conn({ ageDays: 300, watchedDaysAgo: 300, lastSyncAgoMs: 3_600_000, window: far(), link: "$deltatoken=CAL_R1" });
+    const planning = (subject: string, modifiedAgoMs: number) => event("ev-planning", subject, 10 * DAY, modifiedAgoMs);
+    await run(id, (url) => (url.includes("$deltatoken=CAL_R1") ? calPageWithDelta([planning("Planning", 40 * DAY)], "CAL_R2") : undefined));
+
+    await pool.query(`update connectors set cursor = $2 where id = $1`, [
+      id,
+      JSON.stringify({ ...reanchoring(), link: `${GRAPH}/me/calendarView/delta?$deltatoken=CAL_OLD` }),
     ]);
-    // The chain completed, so the cursor no longer carries the old end.
-    const cur = await pool.query(`select cursor from connectors where id = $1`, [connectionId]);
-    const c = JSON.parse(cur.rows[0].cursor) as { link: string; prior?: string };
+    const log = await run(
+      id,
+      initial([
+        event("ev-quarterly", "Quarterly review", 200 * DAY, 400 * DAY), // last changed before watching began: quiet
+        event("ev-offsite", "Team offsite", 250 * DAY, 5 * 60_000), // made at the source 5 min ago
+        planning("Planning (room 4B)", 10 * 60_000), // changed at the source 10 min ago
+      ]),
+    );
+    expect(log.map((e) => `${e.kind} ${e.soid}`)).toEqual(["appeared ev-planning", "appeared ev-offsite", "changed ev-planning"]);
+    expect(Object.keys(log[2].fields ?? {})).toContain("summary");
+    expect(await stored(id)).toEqual(["ev-offsite", "ev-planning", "ev-quarterly"]); // the cache stays faithful
+    const cur = await pool.query(`select cursor from connectors where id = $1`, [id]);
+    const c = JSON.parse(cur.rows[0].cursor) as { link: string; prior?: unknown };
     expect(c.link).toContain("$deltatoken=CAL_NEW");
     expect(c.prior).toBeUndefined();
+  });
+
+  // The review's case. Mutation: anchor on `since` (the first build): synced 5 min ago, so a 3-day-old
+  // meeting counted as "already there".
+  it("watched for 300 days, synced 5 minutes ago: a meeting made 3 days ago for a date 250 days ahead is recorded", async () => {
+    const id = await conn({ ageDays: 300, watchedDaysAgo: 300, lastSyncAgoMs: 5 * 60_000, window: reanchoring() });
+    const log = await run(id, initial([event("ev-made-3d-ago", "Invented review", 250 * DAY, 3 * DAY)]));
+    expect(log.map((e) => `${e.kind} ${e.soid}`)).toEqual(["appeared ev-made-3d-ago"]);
+    expect(await stored(id)).toEqual(["ev-made-3d-ago"]);
+  });
+
+  // Mutation: anchor on `since`.
+  it("paused for 60 days: a meeting made 70 days ago, while Postern watched, is recorded", async () => {
+    const id = await conn({ ageDays: 300, watchedDaysAgo: 300, lastSyncAgoMs: 60 * DAY, window: reanchoring() });
+    const log = await run(id, initial([event("ev-made-70d-ago", "Invented sync", 250 * DAY, 70 * DAY)]));
+    expect(log.map((e) => `${e.kind} ${e.soid}`)).toEqual(["appeared ev-made-70d-ago"]);
+  });
+
+  // Mutation: startFullRead drops the fall-back to the connection's creation (no claim, so this goes red).
+  it("a row loaded before the start of watching was kept: an event changed before the connection existed is quiet", async () => {
+    const id = await conn({ ageDays: 300, watchedDaysAgo: null, lastSyncAgoMs: 5 * 60_000, window: reanchoring() });
+    const log = await run(id, initial([event("ev-old", "Invented old", 250 * DAY, 730 * DAY), event("ev-new", "Invented new", 250 * DAY, 30 * DAY)]));
+    expect(log.map((e) => `${e.kind} ${e.soid}`)).toEqual(["appeared ev-new"]);
+    expect(await stored(id)).toEqual(["ev-new", "ev-old"]);
+  });
+
+  // Control (the review's B4): no claim covers the sweep, so a real deletion inside the new window is recorded.
+  it("a real deletion inside the new window, at the old edge, is recorded by the sweep", async () => {
+    const id = await conn({ ageDays: 300, watchedDaysAgo: 300, lastSyncAgoMs: 5 * 60_000, window: reanchoring() });
+    await pool.query(
+      `insert into calendar_events (connection_id, user_id, source_object_id, summary, starts_at, raw)
+       values ($1, $2, 'ev-edge', 'Invented edge', now() + interval '99 days', '{}')`,
+      [id, USER],
+    );
+    const log = await run(id, initial([event("ev-keep", "Invented keep", 50 * DAY, 400 * DAY)]));
+    expect(log.map((e) => `${e.kind} ${e.soid}`)).toEqual(["appeared ev-edge", "appeared ev-keep", "removed ev-edge"]);
+  });
+
+  // Mutation: the runner stamps only a batch with a claimed row (the 7-day rule then hides this event).
+  it("a connection made yesterday: an event made today for a date 10 days back is recorded, not hidden by the 7-day rule", async () => {
+    const id = await conn({ ageDays: 1, watchedDaysAgo: 1, lastSyncAgoMs: 5 * 60_000, window: far(), link: "$deltatoken=CAL_Y1" });
+    const log = await run(id, (url) =>
+      url.includes("$deltatoken=CAL_Y1") ? calPageWithDelta([event("ev-10d-back", "Invented catch-up", -10 * DAY, 60_000)], "CAL_Y2") : undefined,
+    );
+    expect(log.map((e) => `${e.kind} ${e.soid}`)).toEqual(["appeared ev-10d-back"]);
   });
 });

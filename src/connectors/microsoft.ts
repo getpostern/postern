@@ -203,19 +203,25 @@ const CAL_WINDOW_FUTURE_MS = 365 * DAY_MS;
 const CAL_REANCHOR_HEADROOM_MS = 180 * DAY_MS;
 
 // ── Calendar window entries are not news (the claim, src/changes/claim.ts) ─────────────
-// When the window moves forward (a re-anchor, or a fresh chain after a 410), every event that starts
-// past the OLD window end appears, though the source did nothing: it was simply out of view. An event
-// is claimed as such an entry only on two pieces of write-time evidence, both required:
-//   1. it starts after the end of the last window Postern read completely (`prior`), so the old chain
-//      could never have delivered it; and
-//   2. the source last modified it before the last successful sync (SyncContext.since), less a margin,
-//      so it already existed, as it is now, when Postern last looked.
-// An event made or changed at the source since then, whatever its date, is recorded; so is anything a
-// claim cannot cover (a stored row that changed or came back). Missing evidence (no stored cursor, no
-// last sync, an unparseable date) means no claim: the record over-reports, it never silences.
-// The margin covers Graph's delta propagation lag and the clock skew between Graph's
-// lastModifiedDateTime and our clock. Neither is documented as a number; a day is far above both,
-// and what it costs is small: an entry modified in the day before the last sync is reported.
+// When the window moves (a re-anchor, a fresh chain after a 410, or a wider window in a new release),
+// every event outside the OLD window appears, though the source did nothing: it was out of view. Such an
+// appearance is not news ONLY when it is loaded history: the source says the event has not changed since
+// before Postern began to watch this connection. Both pieces of write-time evidence are required:
+//   1. it starts outside the last window Postern read completely (`prior`), so no chain Postern read
+//      could have delivered it; and
+//   2. the source last modified it (lastModifiedDateTime) before Postern began to watch
+//      (SyncContext.watchingSince), less CAL_SEEN_MARGIN_MS.
+// Anything made or changed at the source while Postern watched is recorded, whatever its date and however
+// late the window reaches it. NEVER compare with `since`: the last sync read another range of dates, so it
+// proves nothing about this event. Missing evidence (no stored cursor, no start of watching, no or an
+// unparseable date) means no claim: the record over-reports, it never silences.
+// The margin is toward recording: an event whose last change falls in the day before watching began is
+// recorded. It covers the clock skew between Graph's lastModifiedDateTime and the database clock that
+// timed the start of watching; a day is far above any skew, and it costs little.
+// Declaring this claim also takes the calendar's loaded history over from the 7-day history rule
+// (src/changes/claim.ts): an event made today for a date long past is news here, and recorded.
+// Not verified: whether an occurrence of a repeating event carries its series' lastModifiedDateTime.
+// Either answer only reports more (an occurrence changed later than its series is recorded).
 const CAL_SEEN_MARGIN_MS = DAY_MS;
 
 // Contact fields requested on the INITIAL contacts delta request ONLY (contacts delta supports
@@ -573,10 +579,10 @@ interface CalendarCursor {
   we: string; // window end (ISO)
   link: string; // @odata.nextLink (mid-chain) or @odata.deltaLink (incremental)
   /**
-   * The end (ISO) of the last window read COMPLETELY, while a fresh chain that replaced it is not yet
+   * The bounds (ISO) of the last window read COMPLETELY, while a fresh chain that replaced it is not yet
    * complete — the claim evidence for a re-anchor that resumes mid-chain. Dropped at the deltaLink.
    */
-  prior?: string;
+  prior?: { ws: string; we: string };
 }
 
 /** Parse the calendar cursor; a missing/garbled cursor (or unparseable bounds) → null (fresh chain). */
@@ -593,9 +599,15 @@ function parseCalendarCursor(cursor: string | undefined): CalendarCursor | null 
         Number.isFinite(Date.parse(ws)) &&
         Number.isFinite(Date.parse(we))
       ) {
-        // A prior end that does not parse is dropped: no claim evidence, so no claim (over-report).
-        const ok = typeof prior === "string" && Number.isFinite(Date.parse(prior));
-        return ok ? { ws, we, link, prior } : { ws, we, link };
+        // A prior window that does not parse is dropped: no claim evidence, so no claim (over-report).
+        const pr = prior != null && typeof prior === "object" ? (prior as Record<string, unknown>) : null;
+        const ok =
+          pr != null &&
+          typeof pr.ws === "string" &&
+          typeof pr.we === "string" &&
+          Number.isFinite(Date.parse(pr.ws)) &&
+          Number.isFinite(Date.parse(pr.we));
+        return ok ? { ws, we, link, prior: { ws: pr.ws as string, we: pr.we as string } } : { ws, we, link };
       }
     }
   } catch {
@@ -804,8 +816,8 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
     claims: {
       calendar_event: {
         appeared:
-          "the calendar window moved forward: the event starts past the end of the last window read " +
-          "completely, and the source last modified it before the last successful sync",
+          "the calendar window moved: the event starts outside the last window read completely, and the " +
+          "source last modified it before Postern began to watch this connection, less a day",
       },
     },
   };
@@ -992,8 +1004,8 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
    * soid set = mass-tombstone hazard); the next re-anchor catches up. Cursor rides the last record of
    * each page (committed-through), exactly like mail.
    *
-   * WINDOW ENTRIES: an event the moved window brings into view, unchanged at the source since the last
-   * sync, carries the `appeared` claim — not news (CAL_SEEN_MARGIN_MS has the evidence rule).
+   * WINDOW ENTRIES: an event the moved window brings into view, unchanged at the source since before
+   * Postern began to watch, carries the `appeared` claim — not news (CAL_SEEN_MARGIN_MS has the rule).
    */
   private async *syncCalendar(ctx: SyncContext): AsyncIterable<RawRecord> {
     const token = ctx.secret;
@@ -1013,14 +1025,14 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
     // Fresh chain when: no/garbled cursor, or RE-ANCHOR (the stored window's future headroom fell
     // under 180d — Graph froze the bounds into the token, so a rolling window needs a new chain).
     let freshChain: boolean;
-    // The claim evidence (CAL_SEEN_MARGIN_MS). `prior` = the end of the last window read completely,
-    // for as long as the chain that replaced it is incomplete: a fresh chain takes it from the stored
-    // one; a resumed chain only inherits what the stored cursor still carries.
-    const priorFor = (fresh: boolean): string | undefined =>
-      stored == null ? undefined : fresh ? (stored.prior ?? stored.we) : stored.prior;
-    const since = ctx.since instanceof Date ? ctx.since.getTime() : NaN;
-    const seenBefore = Number.isFinite(since) ? since - CAL_SEEN_MARGIN_MS : NaN;
-    let prior: string | undefined;
+    // The claim evidence (CAL_SEEN_MARGIN_MS). `prior` = the last window read completely, for as long
+    // as the chain that replaced it is incomplete: a fresh chain takes it from the stored one; a resumed
+    // chain only inherits what the stored cursor still carries.
+    const priorFor = (fresh: boolean): { ws: string; we: string } | undefined =>
+      stored == null ? undefined : fresh ? (stored.prior ?? { ws: stored.ws, we: stored.we }) : stored.prior;
+    const watching = ctx.watchingSince instanceof Date ? ctx.watchingSince.getTime() : NaN;
+    const seenBefore = Number.isFinite(watching) ? watching - CAL_SEEN_MARGIN_MS : NaN;
+    let prior: { ws: string; we: string } | undefined;
     if (stored != null && Date.parse(stored.we) - Date.now() >= CAL_REANCHOR_HEADROOM_MS) {
       ({ ws, we } = stored);
       url = stored.link;
@@ -1035,7 +1047,8 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
       if (prior === undefined || !Number.isFinite(seenBefore)) return false;
       const start = Date.parse(graphDtToUtcIso(ev.start) ?? "");
       const modified = Date.parse(ev.lastModifiedDateTime ?? "");
-      return Number.isFinite(start) && Number.isFinite(modified) && start > Date.parse(prior) && modified < seenBefore;
+      const outside = start > Date.parse(prior.we) || start < Date.parse(prior.ws);
+      return Number.isFinite(start) && Number.isFinite(modified) && outside && modified < seenBefore;
     };
 
     // Sweep bookkeeping: eligible ONLY when the chain's initial request was issued THIS run; the soid

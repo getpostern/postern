@@ -130,7 +130,7 @@ describe("MicrosoftConnector — declared shape", () => {
       // committed-through, so the runner may persist it mid-stream.
       cursorCommittedThrough: true,
       // The one claim (src/changes/claim.ts): a calendar window entry is not news.
-      claims: { calendar_event: { appeared: expect.stringMatching(/window moved forward/) } },
+      claims: { calendar_event: { appeared: expect.stringMatching(/before Postern began to watch/) } },
     });
   });
   it("execute() throws (mail is read-only this wave)", async () => {
@@ -1041,13 +1041,14 @@ describe("MicrosoftConnector.syncCalendar — resume, re-anchor, resync (#26a)",
 });
 
 describe("MicrosoftConnector.syncCalendar — a window entry is claimed as not news", () => {
-  // The old window ends 100 d ahead (headroom < 180 d, so this run re-anchors). The last successful
-  // sync was an hour ago. Every event below is invented.
+  // The old window ends 100 d ahead (headroom < 180 d, so this run re-anchors). Postern began to watch
+  // this connection 300 d ago; the last successful sync was 5 min ago. Every event below is invented.
   const oldWindow = () => ({
     ws: new Date(Date.now() - 500 * DAY_MS).toISOString(),
     we: new Date(Date.now() + 100 * DAY_MS).toISOString(),
   });
-  const since = () => new Date(Date.now() - 3_600_000);
+  const watched = () => new Date(Date.now() - 300 * DAY_MS);
+  const since = () => new Date(Date.now() - 300_000);
   const at = (ms: number) => new Date(Date.now() + ms).toISOString().replace("Z", "");
   const event = (id: string, startInMs: number, modifiedAgoMs: number) => ({
     id,
@@ -1061,75 +1062,120 @@ describe("MicrosoftConnector.syncCalendar — a window entry is claimed as not n
   const claimOf = (recs: RawRecord[], id: string) => recs.find((r) => r.externalId === id)?.claim;
   const storedCursor = (over: Record<string, unknown> = {}, link = "$deltatoken=CAL_OLD") =>
     JSON.stringify({ ...oldWindow(), link: `${GRAPH}/me/calendarView/delta?${link}`, ...over });
-
-  // Mutations: drop the start check; drop the modified check; drop the margin (seenBefore = since).
-  it("claims only an event past the old end AND unchanged since before the last sync, less a day", async () => {
+  const fresh = (events: unknown[]) =>
     installFetch((url) => {
-      if (isCalInitial(url)) {
-        return calPageWithDelta(
-          [
-            event("past-old-end-unchanged", 200 * DAY_MS, 30 * DAY_MS), // the window brought it: claimed
-            event("past-old-end-new", 200 * DAY_MS, 300_000), // made at the source 5 min ago: news
-            event("past-old-end-in-margin", 200 * DAY_MS, 3 * 3_600_000), // modified 2 h before the last sync: news
-            event("inside-old-window", 50 * DAY_MS, 30 * DAY_MS), // the old chain could have had it: news
-          ],
-          "CAL_FRESH",
-        );
-      }
+      if (isCalInitial(url)) return calPageWithDelta(events, "CAL_FRESH");
       throw new Error(`unexpected url: ${url}`);
     });
-    const recs = await collect(new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(), since: since() })));
-    expect(claimOf(recs, "past-old-end-unchanged")).toBe("appeared");
-    expect(claimOf(recs, "past-old-end-new")).toBeUndefined();
-    expect(claimOf(recs, "past-old-end-in-margin")).toBeUndefined();
+
+  // Mutations: drop the start check; drop the modified check; drop the margin; compare with `since`
+  // (the first build's evidence) instead of the start of watching.
+  it("claims only an event outside the old window AND unchanged since before watching began, less a day", async () => {
+    fresh([
+      event("made-before-watching", 200 * DAY_MS, 730 * DAY_MS), // loaded history: claimed
+      event("made-while-watching", 200 * DAY_MS, 3 * DAY_MS), // made 3 d ago, dated 200 d out: news
+      event("changed-while-watching", 200 * DAY_MS, 10 * DAY_MS), // last changed 10 d ago: news
+      event("in-margin", 200 * DAY_MS, 300 * DAY_MS + 2 * 3_600_000), // 2 h before watching began: news
+      event("inside-old-window", 50 * DAY_MS, 730 * DAY_MS), // a chain Postern read could have had it: news
+    ]);
+    const recs = await collect(
+      new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(), since: since(), watchingSince: watched() })),
+    );
+    expect(claimOf(recs, "made-before-watching")).toBe("appeared");
+    expect(claimOf(recs, "made-while-watching")).toBeUndefined();
+    expect(claimOf(recs, "changed-while-watching")).toBeUndefined();
+    expect(claimOf(recs, "in-margin")).toBeUndefined();
     expect(claimOf(recs, "inside-old-window")).toBeUndefined();
   });
 
-  it("claims nothing without evidence: no stored cursor, no last sync, or no modified time", async () => {
+  // Mutation: anchor on `since` (a sync 60 d ago would then claim an event made 70 d ago).
+  it("a connection paused for 60 days: an event made 70 days ago, while Postern watched, is not claimed", async () => {
+    fresh([event("made-70d-ago", 200 * DAY_MS, 70 * DAY_MS), event("made-400d-ago", 200 * DAY_MS, 400 * DAY_MS)]);
+    const recs = await collect(
+      new MicrosoftConnector().sync(
+        calCtx({ cursor: storedCursor(), since: new Date(Date.now() - 60 * DAY_MS), watchingSince: watched() }),
+      ),
+    );
+    expect(recs.map((r) => [r.externalId, r.claim])).toEqual([
+      ["made-70d-ago", undefined],
+      ["made-400d-ago", "appeared"],
+    ]);
+  });
+
+  // Mutation: only the end of the old window counts (drop `start < prior.ws`).
+  it("a wider window: an event before the old start is claimed only when unchanged since before watching", async () => {
+    const narrow = { ws: new Date(Date.now() - 100 * DAY_MS).toISOString(), we: new Date(Date.now() + 100 * DAY_MS).toISOString() };
+    fresh([event("old-and-unchanged", -200 * DAY_MS, 730 * DAY_MS), event("old-date-made-today", -200 * DAY_MS, 3_600_000)]);
+    const recs = await collect(
+      new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(narrow), since: since(), watchingSince: watched() })),
+    );
+    expect(recs.map((r) => [r.externalId, r.claim])).toEqual([
+      ["old-and-unchanged", "appeared"],
+      ["old-date-made-today", undefined],
+    ]);
+  });
+
+  it("claims nothing without evidence: no stored cursor, no start of watching, or no modified time", async () => {
     const noModified = { ...event("no-modified", 200 * DAY_MS, 0), lastModifiedDateTime: undefined };
-    const page = () => calPageWithDelta([event("e1", 200 * DAY_MS, 30 * DAY_MS), noModified], "CAL_FRESH");
-    installFetch((url) => {
-      if (isCalInitial(url)) return page();
-      throw new Error(`unexpected url: ${url}`);
-    });
-    const first = await collect(new MicrosoftConnector().sync(calCtx({ since: since() })));
-    expect(first.map((r) => r.claim)).toEqual([undefined, undefined]);
-    const neverSynced = await collect(new MicrosoftConnector().sync(calCtx({ cursor: storedCursor() })));
-    expect(neverSynced.map((r) => r.claim)).toEqual([undefined, undefined]);
-    const withBoth = await collect(new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(), since: since() })));
+    fresh([event("e1", 200 * DAY_MS, 730 * DAY_MS), noModified]);
+    const noCursor = await collect(new MicrosoftConnector().sync(calCtx({ since: since(), watchingSince: watched() })));
+    expect(noCursor.map((r) => r.claim)).toEqual([undefined, undefined]);
+    const notWatched = await collect(new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(), since: since() })));
+    expect(notWatched.map((r) => r.claim)).toEqual([undefined, undefined]);
+    const nullWatched = await collect(
+      new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(), since: since(), watchingSince: null })),
+    );
+    expect(nullWatched.map((r) => r.claim)).toEqual([undefined, undefined]);
+    const withBoth = await collect(
+      new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(), since: since(), watchingSince: watched() })),
+    );
     expect(withBoth.map((r) => r.claim)).toEqual(["appeared", undefined]);
   });
 
   // Mutation: never carry `prior` on a mid-chain checkpoint.
-  it("a re-anchor that stops mid-chain carries the old end; the resumed run keeps claiming; the deltaLink drops it", async () => {
-    const { we: oldEnd } = oldWindow();
+  it("a re-anchor that stops mid-chain carries the old window; the resumed run keeps claiming; the deltaLink drops it", async () => {
+    const old = oldWindow();
     installFetch((url) => {
-      if (isCalInitial(url)) return calPageWithNext([event("page-1", 200 * DAY_MS, 30 * DAY_MS)], "CAL_SKIP_A");
+      if (isCalInitial(url)) return calPageWithNext([event("page-1", 200 * DAY_MS, 730 * DAY_MS)], "CAL_SKIP_A");
       throw new Error("the run stops here");
     });
     const run1: RawRecord[] = [];
     await expect(
       (async () => {
-        for await (const r of new MicrosoftConnector().sync(calCtx({ cursor: storedCursor(), since: since() }))) run1.push(r);
+        for await (const r of new MicrosoftConnector().sync(
+          calCtx({ cursor: storedCursor(), since: since(), watchingSince: watched() }),
+        )) run1.push(r);
       })(),
     ).rejects.toThrow();
     expect(run1.map((r) => r.claim)).toEqual(["appeared"]);
-    const mid = JSON.parse(run1[0].cursor!) as { link: string; prior?: string; we: string };
+    const mid = JSON.parse(run1[0].cursor!) as { link: string; prior?: { ws: string; we: string }; we: string };
     expect(mid.link).toContain("$skiptoken=CAL_SKIP_A");
-    expect(mid.prior).toBe(oldEnd);
+    expect(mid.prior).toEqual(old);
 
     installFetch((url) => {
-      if (url.includes("$skiptoken=CAL_SKIP_A")) return calPageWithDelta([event("page-2", 250 * DAY_MS, 30 * DAY_MS)], "CAL_DONE");
+      if (url.includes("$skiptoken=CAL_SKIP_A")) return calPageWithDelta([event("page-2", 250 * DAY_MS, 730 * DAY_MS)], "CAL_DONE");
       throw new Error(`unexpected url: ${url}`);
     });
-    const run2 = await collect(new MicrosoftConnector().sync(calCtx({ cursor: run1[0].cursor, since: since() })));
+    const run2 = await collect(
+      new MicrosoftConnector().sync(calCtx({ cursor: run1[0].cursor, since: since(), watchingSince: watched() })),
+    );
     expect(run2.map((r) => r.claim)).toEqual(["appeared"]);
-    const done = JSON.parse(run2[0].cursor!) as { link: string; prior?: string };
+    const done = JSON.parse(run2[0].cursor!) as { link: string; prior?: unknown };
     expect(done.link).toContain("$deltatoken=CAL_DONE");
     expect(done.prior).toBeUndefined();
   });
 
-  // Mutation: a resumed chain takes the stored window end as its prior (instead of only a carried one).
+  it("a prior window that does not parse is dropped: the resumed chain claims nothing", async () => {
+    const cursor = storedCursor({ ws: new Date(Date.now() - 300 * DAY_MS).toISOString(), we: new Date(Date.now() + 300 * DAY_MS).toISOString(), prior: { ws: "garbage", we: "garbage" } }, "$skiptoken=CAL_MID");
+    installFetch((url) => {
+      if (url.includes("$skiptoken=CAL_MID")) return calPageWithDelta([event("e", 320 * DAY_MS, 730 * DAY_MS)], "CAL_END");
+      throw new Error(`unexpected url: ${url}`);
+    });
+    const recs = await collect(new MicrosoftConnector().sync(calCtx({ cursor, since: since(), watchingSince: watched() })));
+    expect(recs.map((r) => r.claim)).toEqual([undefined]);
+  });
+
+  // Mutation: a resumed chain takes the stored window as its prior (instead of only a carried one).
   it("a resumed incremental chain claims nothing, even for an event past its own end", async () => {
     const far = {
       ws: new Date(Date.now() - 300 * DAY_MS).toISOString(),
@@ -1137,27 +1183,29 @@ describe("MicrosoftConnector.syncCalendar — a window entry is claimed as not n
     };
     const cursor = JSON.stringify({ ...far, link: `${GRAPH}/me/calendarView/delta?$deltatoken=CAL_R1` });
     installFetch((url) => {
-      if (url.includes("$deltatoken=CAL_R1")) return calPageWithDelta([event("odd", 320 * DAY_MS, 30 * DAY_MS)], "CAL_R2");
+      if (url.includes("$deltatoken=CAL_R1")) return calPageWithDelta([event("odd", 320 * DAY_MS, 730 * DAY_MS)], "CAL_R2");
       throw new Error(`unexpected url: ${url}`);
     });
-    const recs = await collect(new MicrosoftConnector().sync(calCtx({ cursor, since: since() })));
+    const recs = await collect(new MicrosoftConnector().sync(calCtx({ cursor, since: since(), watchingSince: watched() })));
     expect(recs.map((r) => r.claim)).toEqual([undefined]);
   });
 
   // Mutation: the 410 restart keeps the resumed chain's (absent) prior.
-  it("a 410 on a resumed chain restarts a fresh one, which claims against the stored window end", async () => {
+  it("a 410 on a resumed chain restarts a fresh one, which claims against the stored window", async () => {
     const cursor = storedCursor({ we: new Date(Date.now() + 250 * DAY_MS).toISOString() }, "$deltatoken=CAL_GONE");
     installFetch((url) => {
       if (url.includes("$deltatoken=CAL_GONE")) return new Response("gone", { status: 410 });
       if (isCalInitial(url)) {
         return calPageWithDelta(
-          [event("past-250", 300 * DAY_MS, 30 * DAY_MS), event("before-250", 200 * DAY_MS, 30 * DAY_MS)],
+          [event("past-250", 300 * DAY_MS, 730 * DAY_MS), event("before-250", 200 * DAY_MS, 730 * DAY_MS)],
           "CAL_FRESH",
         );
       }
       throw new Error(`unexpected url: ${url}`);
     });
-    const recs = await collect(new MicrosoftConnector().sync(calCtx({ cursor, since: since() })));
+    const recs = await collect(
+      new MicrosoftConnector().sync(calCtx({ cursor, since: since(), watchingSince: watched() })),
+    );
     expect(recs.map((r) => [r.externalId, r.claim])).toEqual([
       ["past-250", "appeared"],
       ["before-250", undefined],

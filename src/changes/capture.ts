@@ -27,12 +27,14 @@
 //   4. First load: until the connection's first load is over (`change_log_load.loaded`, a fact that
 //      src/changes/first-load.ts holds and an erase resets — never `last_synced_at`), it records nothing.
 //   5. History: an APPEARANCE dated (historyTime) more than CHANGE_BOUNDS.historyGraceDays before the
-//      connection was created records nothing; for a push source, nor does one dated before its first
-//      push (`change_log_load.history_before`).
-//   6. A claim (src/changes/claim.ts): an `appeared` or `removed` entry the writing transaction claimed,
-//      with its own transaction id, as not news. Read last, only for a row about to be recorded, and only
-//      the setting of that row's kind: a write that claims nothing pays one setting read beside the entry
-//      it inserts anyway. `changed` and `returned` never read one, so nothing can claim them.
+//      connection was created records nothing, unless the writing transaction holds an `appeared` stamp
+//      for this table and connection (its writer declared that claim, so its claims decide: rule 6); for
+//      a push source, nor does one dated before its first push (`change_log_load.history_before`).
+//   6. A claim (src/changes/claim.ts): an `appeared` or `removed` entry for a row the writing
+//      transaction named in its stamp (its own transaction id, this table, this connection, this row's
+//      source_object_id) as not news. Read only for a row about to be recorded, and only the setting of
+//      that row's kind: a write that claims nothing pays one setting read beside the entry it inserts
+//      anyway. `changed` and `returned` never read one, so nothing can claim them.
 //
 // FINANCE IS STAGED. For `serveDeduped` tables the agent must hear about the SERVED view, which only the
 // dedup decides, after the rows are written. Their triggers write `change_log_stage` instead, and no
@@ -44,7 +46,7 @@ import { randomUUID } from "node:crypto";
 import type { ClientBase } from "pg";
 import { REGISTRY, type SectorSchema } from "../core/schema.js";
 import { CHANGE_BOUNDS } from "./bounds.js";
-import { CLAIM_SETTINGS } from "./claim.js";
+import { CLAIM_SETTINGS, claimMatchSql } from "./claim.js";
 
 /** The one trigger name, on every domain table. */
 export const CAPTURE_TRIGGER = "postern_capture";
@@ -52,7 +54,7 @@ export const CAPTURE_TRIGGER = "postern_capture";
 const OWNED_FUNCTION_PREFIXES = ["postern_capture_", "postern_change_"];
 
 /** First line of every generated body: what it is and who owns it. Part of the compared text. */
-const STAMP = "-- postern change capture v1: generated from the REGISTRY by src/changes/capture.ts. Never edit by hand.";
+const STAMP = "-- postern change capture v2: generated from the REGISTRY by src/changes/capture.ts. Never edit by hand.";
 
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 
@@ -148,6 +150,8 @@ function logBody(key: string, s: SectorSchema): string {
     "  kind text;",
     "  d jsonb := '{}'::jsonb;",
     "  c record;",
+    "  cl text;",
+    "  own boolean := false;",
     "BEGIN",
     `  ${STAMP}`,
     ...QUIET_CHECK,
@@ -190,31 +194,33 @@ function logBody(key: string, s: SectorSchema): string {
     lines.push("  SELECT l.loaded INTO c FROM change_log_load l WHERE l.connection_id = NEW.connection_id;");
   }
   lines.push("  IF c.loaded IS NOT TRUE THEN", "    RETURN NULL;", "  END IF;");
-  if (cols.historyTime) {
-    const t = `NEW.${qi(cols.historyTime)}`;
-    lines.push(
-      `  IF kind = 'appeared' AND (${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' OR ${t} < c.history_before) THEN`,
-      "    RETURN NULL;",
-      "  END IF;",
-    );
-  }
-  // Rule 6, claims: each kind reads only its own setting, nested so nothing else ever reads one.
-  const claimed = (k: "appeared" | "removed"): string[] => {
+  // Rules 5 and 6. Each kind reads only its own setting, and only for its own kind. `own`: the stamp is
+  // this transaction's, for this table and this row's connection; only then is the row's id hashed.
+  const match = claimMatchSql(s.table); // checks the name against the same strict pattern
+  const setting = (k: "appeared" | "removed"): string[] => {
     const name = CLAIM_SETTINGS[k];
     if (!/^postern\.[a-z_]+$/.test(name)) throw new Error(`change capture: refusing setting ${JSON.stringify(name)}`);
     return [
-      `    IF current_setting('${name}', true) = pg_current_xact_id()::text THEN`,
-      "      RETURN NULL;",
+      `    cl := current_setting('${name}', true);`,
+      "    IF cl IS NOT NULL AND cl <> '' THEN",
+      `      own := ${match.head};`,
       "    END IF;",
     ];
   };
-  lines.push(
-    "  IF kind = 'appeared' THEN",
-    ...claimed("appeared"),
-    "  ELSIF kind = 'removed' THEN",
-    ...claimed("removed"),
-    "  END IF;",
-  );
+  const listed = ["    IF own THEN", `      IF ${match.listed} THEN`, "        RETURN NULL;", "      END IF;", "    END IF;"];
+  lines.push("  IF kind = 'appeared' THEN", ...setting("appeared"));
+  if (cols.historyTime) {
+    const t = `NEW.${qi(cols.historyTime)}`;
+    lines.push(
+      `    IF NOT own AND ${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' THEN`,
+      "      RETURN NULL;",
+      "    END IF;",
+      `    IF ${t} < c.history_before THEN`,
+      "      RETURN NULL;",
+      "    END IF;",
+    );
+  }
+  lines.push(...listed, "  ELSIF kind = 'removed' THEN", ...setting("removed"), ...listed, "  END IF;");
   lines.push(
     "  INSERT INTO change_log (user_id, connection_id, sector, object, row_id, source_object_id, kind, fields)",
     `  VALUES (NEW.user_id, NEW.connection_id, ${sector}, ${object}, NEW.id, NEW.source_object_id, kind, NULLIF(d, '{}'::jsonb));`,
