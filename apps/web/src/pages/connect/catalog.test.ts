@@ -243,6 +243,8 @@ describe("the connect cards state the live-caught traps (#121)", () => {
   it("Gmail: 2SV only makes the page appear, the person makes the password, at the direct URL", () => {
     const steps = providerBySlug("gmail")!.steps.map((s) => s.before);
     expect(steps[0]).toMatch(/2-Step Verification/);
+    // Where it is turned on, in the words the walkthrough recorded (Google Account), with its address.
+    expect(steps[0]).toMatch(/in your Google Account, at myaccount\.google\.com/);
     expect(steps[0]).toMatch(/only makes the app-passwords page appear/);
     expect(steps[0]).toMatch(/does not make a password/);
     expect(steps[1]).toContain("myaccount.google.com/apppasswords");
@@ -395,10 +397,12 @@ function expectNoBannedClaim(text: string): void {
 }
 
 describe("the Google-connect parts of README.md, docs/SETUP.md and setup-with-your-agent.md", () => {
-  const readme = repoFile("README.md");
-  const setup = repoFile("docs/SETUP.md");
-  const agent = repoFile("setup-with-your-agent.md");
-  const parts = {
+  // Found inside each test, so a part that is gone fails that test (not the file's collection).
+  const googleParts = () => {
+    const readme = repoFile("README.md");
+    const setup = repoFile("docs/SETUP.md");
+    const agent = repoFile("setup-with-your-agent.md");
+    return {
     "README rows": readme
       .split("\n")
       .filter((l) => l.startsWith("| Gmail |") || l.startsWith("| Google |"))
@@ -408,9 +412,11 @@ describe("the Google-connect parts of README.md, docs/SETUP.md and setup-with-yo
     "SETUP sign-in lead": between(setup, "**Google** — Calendar and Contacts, read-only.", "Everything happens inside"),
     "agent app password": between(agent, "### Google mail, calendar and contacts: one app password", "### Google Calendar and Contacts"),
     "agent sign-in lead": between(agent, "Take this path only when", "Driving on the person's answer only"),
+    };
   };
 
   it("claim nothing that was not measured: no 'most Google accounts', 'all', 'everything' or 'real-time'", () => {
+    const parts = googleParts();
     for (const [name, text] of Object.entries(parts)) {
       expect(text.length, name).toBeGreaterThan(40);
       expectNoBannedClaim(text);
@@ -419,6 +425,7 @@ describe("the Google-connect parts of README.md, docs/SETUP.md and setup-with-yo
 
   // MUTATION: drop the sentence from any one of the three → red.
   it("each document says Google does not promise the app password for calendar and contacts, and that Google sign-in is the way then", () => {
+    const parts = googleParts();
     for (const name of ["README note", "SETUP app password", "agent app password"] as const) {
       expect(parts[name], name).toMatch(/does not promise/);
       expect(parts[name], name).toMatch(/personal Google account when this was written/);
