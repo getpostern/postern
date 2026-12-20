@@ -692,7 +692,8 @@ describe.skipIf(!HAS_DB)("change record: first load and history", () => {
   // Mutation: drop the `last_synced_at IS NULL` check.
   it("a first load across several batch transactions and a failed run records nothing; the next sync is news", async () => {
     const conn = await makeConn("mail", "chg_mail_first");
-    const first = Array.from({ length: 5 }, (_, i) => mailRec(`f${i}`, { subject: `Old ${i}`, received_at: ago(10 + i) }));
+    // Dated INSIDE the history grace: only the first-load rule can keep these quiet (R2 would not).
+    const first = Array.from({ length: 5 }, (_, i) => mailRec(`f${i}`, { subject: `Recent ${i}`, received_at: ago(i * 0.5) }));
     // A first run that dies after two batches (one row per statement): rows land, the run fails.
     const { registerConnector, syncConnection } = await import("../sync/index.js");
     registerConnector(
