@@ -218,34 +218,42 @@ describe("events", () => {
     expect((seen[0].data as { entity_id: string }).entity_id).toBe("light.x");
   });
 
-  // Mutation: the handler payload drops `time_fired`. It is Home Assistant's own time of a removal and
-  // the stream's clock (the connector orders a removal and sees the clock go back with it).
-  it("an event's time_fired reaches the handler; a frame without one carries none", async () => {
+  // Mutation: the hook runs when the promise resolves (or not at all). Home Assistant's single writer
+  // places a list's answer among the events with it (src/connectors/homeassistant.ts).
+  it("a command's inOrder hook runs AT its result's frame: after the events before it, before the events after it", async () => {
     const { client, sock } = makeClient();
     const connected = client.connect();
     sock.open();
     sock.server({ type: "auth_required" });
     await connected;
-    const seen: { event_type: string; data: unknown; time_fired?: string }[] = [];
-    client.onEvent((e) => seen.push(e));
+    const order: string[] = [];
+    client.onEvent((e) => order.push(`event ${(e.data as { n: number }).n}`));
     const subP = client.subscribe({ event_type: "state_changed" });
     const subId = sock.lastSent().id as number;
     sock.server({ type: "result", id: subId, success: true });
     await subP;
 
-    sock.server({
-      type: "event",
-      id: subId,
-      event: {
-        event_type: "state_changed",
-        time_fired: "2026-04-01T10:00:00.123456+00:00",
-        origin: "LOCAL",
-        data: { entity_id: "light.x", new_state: null },
-      },
-    });
-    sock.server({ type: "event", id: subId, event: { event_type: "state_changed", data: { entity_id: "light.y" } } });
-    expect(seen[0].time_fired).toBe("2026-04-01T10:00:00.123456+00:00");
-    expect("time_fired" in seen[1]).toBe(false);
+    const answered = client.command("get_states", {}, { inOrder: () => order.push("list (hook)") });
+    const listId = sock.lastSent().id as number;
+    void answered.then(() => order.push("list (promise)"));
+    // One read of the socket: two events, the answer, two more events (ws emits them in one go).
+    const ev = (n: number) => ({ type: "event", id: subId, event: { event_type: "state_changed", data: { n } } });
+    sock.server(ev(1));
+    sock.server(ev(2));
+    sock.server({ type: "result", id: listId, success: true, result: [] });
+    sock.server(ev(3));
+    sock.server(ev(4));
+    await answered;
+    expect(order).toEqual(["event 1", "event 2", "list (hook)", "event 3", "event 4", "list (promise)"]);
+
+    // A failed command never calls the hook; a throwing hook never breaks the socket loop.
+    const failed = client.command("get_config", {}, { inOrder: () => order.push("never") });
+    sock.server({ type: "result", id: sock.lastSent().id as number, success: false, error: { message: "no" } });
+    await expect(failed).rejects.toThrow();
+    const throwing = client.command("get_config", {}, { inOrder: () => { throw new Error("hook"); } });
+    sock.server({ type: "result", id: sock.lastSent().id as number, success: true, result: { state: "RUNNING" } });
+    await expect(throwing).resolves.toEqual({ state: "RUNNING" });
+    expect(order).not.toContain("never");
   });
 });
 

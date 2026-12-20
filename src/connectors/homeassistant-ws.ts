@@ -24,11 +24,7 @@ export interface HaMessage {
   [k: string]: unknown;
 }
 
-/**
- * One event as the handlers see it. `time_fired` is Home Assistant's own time of the event (its clock,
- * ISO 8601), passed on when the frame carries it: it orders a removal against the states around it.
- */
-export type HaEventHandler = (event: { event_type: string; data: unknown; time_fired?: string }) => void;
+export type HaEventHandler = (event: { event_type: string; data: unknown }) => void;
 
 export interface HaWsOptions {
   /** Base HA URL, e.g. "http://homeassistant.local:8123" or "https://ha.example.com". */
@@ -57,6 +53,8 @@ export interface HaSocket {
 interface Pending {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
+  /** Called with the result AT ITS FRAME, before any later frame is read (see `command`). */
+  inOrder?: (result: unknown) => void;
 }
 
 /** Derive the ws(s)://<host>/api/websocket URL from an http(s) base. */
@@ -155,11 +153,9 @@ export class HaWsClient {
         return;
       }
       case "event": {
-        const ev = msg.event as { event_type?: string; data?: unknown; time_fired?: unknown } | undefined;
+        const ev = msg.event as { event_type?: string; data?: unknown } | undefined;
         if (ev && typeof ev.event_type === "string") {
-          const out: { event_type: string; data: unknown; time_fired?: string } = { event_type: ev.event_type, data: ev.data };
-          if (typeof ev.time_fired === "string") out.time_fired = ev.time_fired;
-          for (const h of this.eventHandlers) h(out);
+          for (const h of this.eventHandlers) h({ event_type: ev.event_type, data: ev.data });
         }
         return;
       }
@@ -236,6 +232,11 @@ export class HaWsClient {
       // Surface a sanitized error — HA error messages never contain the token.
       p.reject(new Error(msg.error?.message ?? `home assistant command ${id} failed`));
     } else {
+      try {
+        p.inOrder?.(msg.result);
+      } catch {
+        // swallowed — a caller's hook must not take down the socket loop
+      }
       p.resolve(msg.result);
     }
   }
@@ -278,12 +279,22 @@ export class HaWsClient {
   /**
    * Send an id-correlated command and resolve with HA's `result`. The id is allocated here and
    * matched on the result frame. Rejects on `success:false` or a socket close.
+   *
+   * `opts.inOrder` places the result among the events: it is called synchronously while the result's
+   * frame is handled, so it runs after every event frame before it and before every frame after it.
+   * Awaiting the promise does not give that: `ws` emits all the frames of one TCP read in one go, and
+   * a promise continuation runs only after all of them. Home Assistant's single writer needs the
+   * place (a list's answer is its state at that frame of the stream).
    */
-  command(type: string, fields: Record<string, unknown> = {}): Promise<unknown> {
+  command(
+    type: string,
+    fields: Record<string, unknown> = {},
+    opts?: { inOrder?: (result: unknown) => void },
+  ): Promise<unknown> {
     if (!this.ready) return Promise.reject(new Error("home assistant websocket not ready"));
     const id = this.nextId++;
     return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, inOrder: opts?.inOrder });
       this.rawSend({ id, type, ...fields });
     });
   }

@@ -261,11 +261,15 @@ const MAX_BIND_PARAMS = 30_000;
  * The caller must also dedupe by `source_object_id` within one call: two rows with the same conflict
  * key in ONE statement raise Postgres' `ON CONFLICT DO UPDATE command cannot affect row a second
  * time`. (applyRecords does it last-writer-wins, matching the per-record behaviour it replaces.)
+ *
+ * `opts.updateWhere` (Home Assistant only): a CONSTANT condition on the conflict arm (`do update set …
+ * where <it>`), owned by the calling connector's code and never built from a record or agent input. It
+ * may name only the table and `excluded`. A stored row is replaced only when it holds.
  */
 export function buildBatchUpsert(
   table: string,
   rows: ReadonlyArray<Record<string, unknown>>,
-  opts?: BatchUpsertOptions,
+  opts?: { updateWhere?: string },
 ): { sql: string; values: unknown[] } {
   const first = rows[0];
   if (!first) throw new Error("buildBatchUpsert: no rows");
@@ -273,15 +277,8 @@ export function buildBatchUpsert(
   if (!cols.includes("source_object_id")) {
     throw new Error("buildBatchUpsert: row is missing required column 'source_object_id'");
   }
-  const stamps = Object.entries(opts?.stamps ?? {});
-  for (const [col] of stamps) {
-    if (cols.includes(col) || CONFLICT_KEYS.includes(col as (typeof CONFLICT_KEYS)[number])) {
-      throw new Error(`buildBatchUpsert: stamped column '${col}' is also a row column or a conflict key`);
-    }
-  }
 
-  // The condition's own values come first ($1..$k), so the constant condition can name them.
-  const values: unknown[] = [...(opts?.updateWhereValues ?? [])];
+  const values: unknown[] = [];
   const tuples: string[] = [];
   for (const row of rows) {
     // Fail-closed uniformity check (see the doc comment): a divergent shape is a caller bug, and
@@ -293,12 +290,11 @@ export function buildBatchUpsert(
       values.push(row[col]);
       return `$${values.length}`;
     });
-    tuples.push(`(${[...placeholders, ...stamps.map(([, expr]) => expr)].join(", ")})`);
+    tuples.push(`(${placeholders.join(", ")})`);
   }
 
-  const allCols = [...cols, ...stamps.map(([col]) => col)];
-  const colList = allCols.map(quoteIdent).join(", ");
-  const updateCols = allCols.filter((col) => !CONFLICT_KEYS.includes(col as (typeof CONFLICT_KEYS)[number]));
+  const colList = cols.map(quoteIdent).join(", ");
+  const updateCols = cols.filter((col) => !CONFLICT_KEYS.includes(col as (typeof CONFLICT_KEYS)[number]));
   const updateSet = updateCols
     .map((col) => `${quoteIdent(col)} = excluded.${quoteIdent(col)}`)
     .join(", ");
@@ -311,23 +307,6 @@ export function buildBatchUpsert(
     (opts?.updateWhere ? ` where ${opts.updateWhere}` : "");
 
   return { sql, values };
-}
-
-/**
- * Options for a batched upsert. Home Assistant uses them for the order of an entity's versions;
- * nothing else does. Every string here is a CONSTANT owned by the calling connector's code, never
- * built from a record or from agent input.
- *   * `updateWhere` — a condition on the conflict arm (`do update set … where <it>`): a stored row is
- *     replaced only when it holds. It may name only the table, its infra columns and `excluded`.
- *   * `updateWhereValues` — values the condition needs, bound as `$1..$k` (the rows' values follow).
- *   * `stamps` — infra columns set by a SQL expression on the database (`now()`, a sequence draw), in
- *     the insert and in the conflict arm alike, so a time the database compares later is the
- *     database's own, at full precision, and never a value carried through this process.
- */
-export interface BatchUpsertOptions {
-  updateWhere?: string;
-  updateWhereValues?: readonly unknown[];
-  stamps?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -379,21 +358,23 @@ type PendingWrite =
  *
  * EXPORTED so a SELF-MANAGED writer can reuse it instead of growing a twin: Home Assistant's
  * (re)connect snapshot writes hundreds of entities the same way and now feeds them through this
- * (cursor left null — HA holds no runner cursor). One dedupe, one chunker, one param-cap.
+ * (cursor left null — HA holds no runner cursor). One dedupe, one chunker, one param-cap. Home
+ * Assistant passes `opts`: its own Postgres session (`db`, the one its single writer holds the
+ * connection's lock on) and the condition of its conflict arm (`updateWhere`, see buildBatchUpsert).
  */
 export class IngestBatcher {
   upserted = 0;
   deleted = 0;
-  /** Rows the upserts actually inserted or replaced (rowCount). Below `upserted` only when an
-   *  `updateWhere` refused a stored row (or a record repeated one soid in one batch). */
-  written = 0;
   private pending: PendingWrite | null = null;
   private pendingCursor: string | null = null;
 
   constructor(
     private readonly connectionId: string,
     private readonly batchRows: number,
-    private readonly upsertOptions?: BatchUpsertOptions,
+    private readonly opts?: {
+      updateWhere?: string;
+      db?: { query(sql: string, values?: unknown[]): Promise<{ rowCount: number | null }> };
+    },
   ) {}
 
   /** Buffer one live record; `cursor` is the committed-through cursor it carries (or null). */
@@ -459,15 +440,15 @@ export class IngestBatcher {
     // above all no pending checkpoint that a later flush could write for rows that never landed.
     this.pending = null;
     this.pendingCursor = null;
+    const db = this.opts?.db ?? pool;
     if (batch) {
       if (batch.kind === "upsert") {
-        const { sql, values } = buildBatchUpsert(batch.table, batch.rows, this.upsertOptions);
-        const res = await pool.query(sql, values);
-        this.written += res?.rowCount ?? 0;
+        const { sql, values } = buildBatchUpsert(batch.table, batch.rows, this.opts);
+        await db.query(sql, values);
       } else {
         // Table name is REGISTRY-derived; both values parameterized (the SQL-safety invariant is
         // unchanged). `deleted_at is null` keeps the original tombstone timestamp on re-delivery.
-        const res = await pool.query(
+        const res = await db.query(
           `update ${quoteIdent(batch.table)} set deleted_at = now() where connection_id = $1 and source_object_id = any($2) and deleted_at is null`,
           [this.connectionId, batch.ids],
         );
@@ -477,7 +458,7 @@ export class IngestBatcher {
     if (cursor != null) {
       // Incremental checkpoint (ADR 0016) — OPT-IN, and ONLY reached for a connector that declared
       // its cursor committed-through. One write per flush, AFTER the batch it covers committed.
-      await pool.query(`update connectors set cursor = $2 where id = $1`, [this.connectionId, cursor]);
+      await db.query(`update connectors set cursor = $2 where id = $1`, [this.connectionId, cursor]);
     }
   }
 }

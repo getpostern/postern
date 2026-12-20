@@ -1,7 +1,8 @@
 // The timers a started Home Assistant connection arms (plan know-what-changed, "Home Assistant (pull
 // request 3a)"): the first-load check that reads an owed first full list (after an erase in any
 // process) without waiting for a reconnect, and the scheduled re-read (a list taken while Home
-// Assistant starts is read again). start() is driven over a replaced socket module; the pool and the
+// Assistant starts is read again), and the claim of a process that is not the writer, asked again on
+// its timer. start() is driven over a replaced socket module; the pool, the writer's session and the
 // first-load fact are mocked, so this is about WHEN a full read runs, not what it writes (that is in
 // homeassistant.order.db.test.ts). All data is invented.
 
@@ -12,7 +13,7 @@ vi.mock("../db.js", () => ({ pool: { query: (...a: unknown[]) => (query as (...x
 
 const firstLoadDone = vi.fn(async () => true);
 vi.mock("../changes/first-load.js", () => ({
-  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: new Date(0) }),
+  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: "1970-01-01T00:00:00.000000Z" }),
   finishFullRead: async () => {},
   firstLoadDone: (...a: unknown[]) => (firstLoadDone as (...x: unknown[]) => unknown)(...a),
 }));
@@ -23,6 +24,19 @@ const ha = {
   /** Home Assistant changes the study light right after it assembles the FIRST list (X6). */
   changeDuringFirstList: false,
 };
+
+/** The writer's session: it gets the lock when `lock.free`, and sends every other statement to `query`. */
+const lock = { free: true, asks: 0 };
+const session = () => ({
+  on() {},
+  async connect() {},
+  async end() {},
+  query: (sql: unknown, values?: unknown) => {
+    if (!/pg_try_advisory_lock/.test(String(sql))) return (query as (...x: unknown[]) => Promise<unknown>)(sql, values);
+    lock.asks++;
+    return Promise.resolve({ rows: [{ ok: lock.free }] });
+  },
+});
 vi.mock("./homeassistant-ws.js", () => ({
   HaWsClient: class {
     private handlers: ((ev: unknown) => void)[] = [];
@@ -33,16 +47,18 @@ vi.mock("./homeassistant-ws.js", () => ({
         ha.lists++;
         const list = [{ entity_id: "light.study", state: "on", attributes: {}, last_updated: "2026-04-01T10:00:00.000000+00:00" }];
         if (ha.changeDuringFirstList && ha.lists === 1 && this.subscribed.has("state_changed")) {
-          // Home Assistant sends the event only to a socket subscribed to it, to the handlers registered.
+          // Home Assistant sends the event only to a socket subscribed to it, to the handlers registered,
+          // and after the list it assembled before the change.
           const ev = {
             event_type: "state_changed",
-            time_fired: "2026-04-01T10:00:05.000000+00:00",
             data: {
               entity_id: "light.study",
               new_state: { entity_id: "light.study", state: "off", attributes: {}, last_updated: "2026-04-01T10:00:05.000000+00:00" },
             },
           };
-          for (const h of this.handlers) h(ev);
+          setTimeout(() => {
+            for (const h of this.handlers) h(ev);
+          }, 0);
         }
         return list;
       }
@@ -64,7 +80,12 @@ vi.mock("./homeassistant-ws.js", () => ({
   },
 }));
 
-const { HomeAssistantConnector } = await import("./homeassistant.js");
+const { HomeAssistantConnector: Connector } = await import("./homeassistant.js");
+const HomeAssistantConnector = class extends Connector {
+  constructor() {
+    super({ openSession: () => session() as never });
+  }
+};
 const CTX = { userId: "u1", connectionId: "c-timers", secretRef: null, secret: "invented-token", haUrl: "http://ha.invalid:8123" };
 
 beforeEach(() => {
@@ -72,6 +93,8 @@ beforeEach(() => {
   ha.coreState = "RUNNING";
   ha.lists = 0;
   ha.changeDuringFirstList = false;
+  lock.free = true;
+  lock.asks = 0;
   query.mockClear();
   firstLoadDone.mockReset();
   firstLoadDone.mockResolvedValue(true);
@@ -126,6 +149,26 @@ describe("a started Home Assistant connection's timers", () => {
     // Lists at 0, 30, 90, 210, 450 s, then every 300 s (the cap) up to 3,450 s: 15 in the hour. Two timers
     // without backoff listed it 241 times.
     expect(ha.lists).toBe(15);
+    c.stop("c-timers");
+  });
+
+  // Mutations: a reader's claim is not asked again; a reader lists.
+  it("a process that is not the writer lists nothing, asks for the lock every 5 s, and lists at once when it wins", async () => {
+    lock.free = false;
+    const c = new HomeAssistantConnector();
+    await c.start(CTX);
+    expect(ha.lists).toBe(0);
+    expect(lock.asks).toBe(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(lock.asks).toBe(2);
+    await vi.advanceTimersByTimeAsync(30_000); // the first-load check: not this process's to read
+    expect(ha.lists).toBe(0);
+    lock.free = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ha.lists).toBe(1);
+    const asks = lock.asks; // the writer asks no more
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lock.asks).toBe(asks);
     c.stop("c-timers");
   });
 

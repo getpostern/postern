@@ -129,7 +129,7 @@ create table if not exists audit_log (
   id           bigserial primary key,
   user_id      uuid references users(id),
   agent_id     text,
-  tool         text not null,                         -- describe_context|get_schema|query|get_record|fetch_live|list_actions|invoke_action
+  tool         text not null,                         -- describe_context|get_schema|query|get_record|get_changes|fetch_live|list_actions|invoke_action
   sector       text,
   decision     text not null,                         -- allow | deny (domain-level grant check)
   deny_reason  text,
@@ -467,8 +467,6 @@ create table if not exists home_entities (
   raw              jsonb,
   ingested_at      timestamptz not null default now(),
   deleted_at        timestamptz,                     -- tombstone: source removed this object (null = live; ADR 0004)
-  source_updated_at timestamptz,                     -- infra (0019): HA's own time of the held version (last_updated, or a removal's time_fired); the newer-wins order, not in the REGISTRY
-  written_seq      bigint,                           -- infra (0019): home_entities_write_seq drawn by the write that last wrote the row; a full list wins over a lower draw, not in the REGISTRY
   unique (connection_id, source_object_id)
 );
 create index if not exists home_entities_scope on home_entities (user_id, connection_id, state_timestamp);
@@ -488,15 +486,6 @@ alter table mail_messages          add column if not exists deleted_at timestamp
 alter table contacts               add column if not exists deleted_at timestamptz;
 alter table calendar_events        add column if not exists deleted_at timestamptz;
 alter table home_entities          add column if not exists deleted_at timestamptz;
-
--- ── Home Assistant's own order of an entity's versions (0019) ────────────────
--- Infra columns, not in the REGISTRY: the time Home Assistant gave the version the row holds, and the
--- sequence draw of the write that wrote it (a full list replaces a row written before the list began).
--- The rules are in src/connectors/homeassistant.ts. Keep in sync with
--- db/migrations/0019_home_source_order.sql. Idempotent on existing volumes.
-alter table home_entities add column if not exists source_updated_at timestamptz;
-create sequence if not exists home_entities_write_seq;
-alter table home_entities add column if not exists written_seq bigint;
 
 -- ── Push-ingest webhook secret (push-ingest) ─────────────────────────────────
 -- Per-connection webhook secret for the authenticated push endpoint (POST /api/ingest/:connectionId).
@@ -673,6 +662,8 @@ create table if not exists change_log_horizon (
   txid      xid8 not null,
   seq       bigint not null,
   pruned_at timestamptz not null default now(),
+  seen_at   timestamptz,           -- the newest seen_at pruned (migration 0021): a start from a time at or before it is too old
+  moved_by  xid8 not null default '1',  -- the transaction that last moved it (0021): a cursor is told of one move once
   primary key (user_id, sector)
 );
 
@@ -694,8 +685,19 @@ create table if not exists change_log_load (
 create table if not exists change_log_meta (
   id         smallint primary key check (id in (1, 2)),
   generation uuid,
-  witness    text
+  witness    text,
+  started_at timestamptz not null default now()  -- when this generation began (migration 0021)
 );
+
+-- The record's CLOCK (migration 0021, src/changes/clock.ts): about once a minute, the time and the
+-- cluster's next transaction id. Every transaction that starts after `at` gets an id at or above `txid`,
+-- so a read that starts from a time begins at the newest row at or before it, not at the oldest entry.
+create table if not exists change_log_clock (
+  generation uuid not null,
+  at         timestamptz not null,
+  txid       xid8 not null
+);
+create index if not exists change_log_clock_at_idx on change_log_clock (generation, at);
 
 -- ── Self-host seed: one local user so single-tenant works out of the box ─────
 insert into users (id, label)

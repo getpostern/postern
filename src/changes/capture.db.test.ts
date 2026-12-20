@@ -187,9 +187,11 @@ describe.skipIf(!HAS_DB)("change record: nothing different records nothing", () 
     expect((await entries(conn)).map((e) => e.kind)).toEqual(["appeared", "appeared"]);
 
     // Postern restarts: the same snapshot. Then Home Assistant restarts: same states, new last_changed.
+    await ha.stop(conn); // the process ends, and with it its hold on the connection's writes
     const ha2 = new HomeAssistantConnector();
     ha2.registerConnection(conn, ws(states("2026-03-01T08:00:00Z")) as never, buildCapabilityCache({}, [], [], []), USER);
     await (ha2 as unknown as { onWsReconnect(id: string): Promise<void> }).onWsReconnect(conn);
+    await ha2.stop(conn);
     const ha3 = new HomeAssistantConnector();
     ha3.registerConnection(conn, ws(states("2026-03-02T09:30:00Z")) as never, buildCapabilityCache({}, [], [], []), USER);
     await (ha3 as unknown as { onWsReconnect(id: string): Promise<void> }).onWsReconnect(conn);
@@ -366,19 +368,22 @@ describe.skipIf(!HAS_DB)("change record: every write and remove path records", (
     const { HomeAssistantConnector, buildCapabilityCache } = await import("../connectors/homeassistant.js");
     const conn = await makeConn("home", "home_assistant", { loaded: true });
     interface HaPrivate {
-      upsertEntity(c: string, conn: { userId: string }, row: unknown, raw: unknown): Promise<void>;
-      tombstoneEntity(c: string, e: string): Promise<void>;
+      onEvent(c: string, e: unknown): Promise<void>;
       onWsReconnect(c: string): Promise<void>;
     }
-    const row = (eid: string, state: string) => ({
-      source_object_id: eid, entity_id: eid, domain: "lock", area: null, state, unit: null,
-      availability: "online", state_timestamp: null, attributes: {},
+    const ev = (eid: string, state: string | null) => ({
+      event_type: "state_changed",
+      data: { entity_id: eid, new_state: state === null ? null : { entity_id: eid, state, attributes: {} } },
     });
-    const ha = new HomeAssistantConnector() as unknown as HaPrivate;
-    await ha.upsertEntity(conn, { userId: USER }, row("lock.front", "locked"), {});
-    await ha.upsertEntity(conn, { userId: USER }, row("lock.front", "unlocked"), {});
-    await ha.tombstoneEntity(conn, "lock.front");
-    await ha.upsertEntity(conn, { userId: USER }, row("lock.front", "unlocked"), {});
+    // The stream's writes, by the connection's one writer (an empty list first: it writes nothing).
+    const stream = new HomeAssistantConnector();
+    stream.registerConnection(conn, { command: async () => [], close() {} } as never, buildCapabilityCache({}, [], [], []), USER);
+    const ha = stream as unknown as HaPrivate;
+    await ha.onEvent(conn, ev("lock.front", "locked"));
+    await ha.onEvent(conn, ev("lock.front", "unlocked"));
+    await ha.onEvent(conn, ev("lock.front", null));
+    await ha.onEvent(conn, ev("lock.front", "unlocked"));
+    await stream.stop(conn);
     const live = new HomeAssistantConnector();
     live.registerConnection(
       conn,
