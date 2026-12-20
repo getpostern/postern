@@ -241,7 +241,7 @@ function buildRouter(deps: RestDeps): Router {
   router.get("/api/connectors/:connectionId", localOnly(connectionDetailRoute));
   router.delete("/api/connectors/:connectionId", localOnly((ctx) => withBody(ctx, deleteConnectorRoute))); // #18 Disconnect (destructive; confirm-token in body)
   router.post("/api/connectors/:connectionId/pause", localOnly(pauseRoute));
-  router.post("/api/connectors/:connectionId/resume", localOnly(resumeRoute));
+  router.post("/api/connectors/:connectionId/resume", localOnly((ctx) => withBody(ctx, resumeRoute)));
   router.post("/api/connectors/:connectionId/sync", localOnly(syncNowRoute));
   router.post(
     "/api/connectors/:connectionId/sync-window",

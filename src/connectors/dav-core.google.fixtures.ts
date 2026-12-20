@@ -338,23 +338,46 @@ export function fakeGoogle(opts: { address?: string; password?: string } = {}): 
     return xmlAnswer(rows.join("") + `<D:sync-token>${escapeXml(tokenFor(c, upTo))}</D:sync-token>`);
   }
 
-  const fetchImpl = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-    const url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
-    const headers = new Headers(init?.headers);
+  /** One request on the wire: recorded, then answered. */
+  const send = (url: string, method: string, headers: Headers, body: string): Response => {
     const authorization = headers.get("authorization");
     const req: GoogleRequest = {
-      method: (init?.method ?? "GET").toUpperCase(),
+      method,
       url,
       host: new URL(url).hostname,
       depth: headers.get("depth"),
       authorization,
       withPassword: authorization === expected,
-      body: typeof init?.body === "string" ? init.body : "",
+      body,
     };
     requests.push(req);
     const resp = override?.(req) ?? serve(req);
     Object.defineProperty(resp, "url", { value: url });
     return resp;
+  };
+
+  // Honours the redirect mode as fetch does: "manual" hands the 3xx back; anything else ("follow",
+  // the default) follows it here, sending each hop to the network (and so into `requests`), up to 20.
+  // Like undici, a hop to another origin drops the Authorization header, and a 303 becomes a GET.
+  const fetchImpl = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    let url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
+    let method = (init?.method ?? "GET").toUpperCase();
+    const headers = new Headers(init?.headers);
+    let body = typeof init?.body === "string" ? init.body : "";
+    for (let hop = 0; ; hop++) {
+      const resp = send(url, method, headers, body);
+      const location = resp.headers.get("location");
+      if (init?.redirect === "manual" || resp.status < 300 || resp.status >= 400 || location == null) return resp;
+      if (init?.redirect === "error") throw new TypeError("fetch failed: redirect");
+      if (hop >= 20) throw new TypeError("fetch failed: redirect count exceeded");
+      const next = new URL(location, url);
+      if (next.origin !== new URL(url).origin) headers.delete("authorization");
+      if (resp.status === 303 && method !== "HEAD") {
+        method = "GET";
+        body = "";
+      }
+      url = next.href;
+    }
   };
 
   return {

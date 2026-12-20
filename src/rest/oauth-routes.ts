@@ -27,7 +27,7 @@ import { getProviderApp, setProviderApp } from "../oauth/provider-apps.js";
 import { startPkce, takePending } from "../oauth/pkce.js";
 import { exchangeCode, TokenEndpointError, type TokenSet } from "../oauth/exchange.js";
 import { readJson, sendJson, ValidationError, type RouteContext } from "./router.js";
-import { lockGoogleAccounts, sectorsReadBy } from "./google-accounts.js";
+import { lockGoogleAccounts, sectorsReadBy } from "../core/google-accounts.js";
 
 // ── Scope → sector mapping (declarative; keyed on the EXACT strings providers.ts requests) ──────
 //
@@ -366,19 +366,6 @@ export async function oauthCallback(ctx: RouteContext): Promise<void> {
     throw err;
   }
 
-  // Seal access at purpose 'access' (uniform with static-token onboarding) and refresh at 'refresh'.
-  const secretRef = await seal(
-    { userId: LOCAL_USER_ID, provider, purpose: "access" },
-    tokens.accessToken,
-  );
-  let refreshRef: string | null = null;
-  if (tokens.refreshToken) {
-    refreshRef = await seal(
-      { userId: LOCAL_USER_ID, provider, purpose: "refresh" },
-      tokens.refreshToken,
-    );
-  }
-
   const expiresAt =
     tokens.expiresInSec != null ? new Date(Date.now() + tokens.expiresInSec * 1000) : null;
   // An ABSENT scope field means granted == requested (RFC 6749 §5.1) — null routes
@@ -386,46 +373,61 @@ export async function oauthCallback(ctx: RouteContext): Promise<void> {
   const granted = tokens.scope ? tokens.scope.split(/\s+/).filter(Boolean) : null;
   const grantedScopes = granted ?? [];
 
-  const credRes = await pool.query(
-    // `where external_item_id is null` infers the (user_id, provider) PARTIAL unique index that
-    // migration 0007 substituted for the old table-level unique (Plaid is now per-Item keyed). OAuth
-    // providers leave external_item_id NULL, so this is the same one-row-per-(user, provider) upsert.
-    `insert into provider_credentials
-       (user_id, provider, custody, secret_ref, refresh_ref, granted_scopes, status, expires_at)
-     values ($1, $2, 'first_party', $3, $4, $5, 'active', $6)
-     on conflict (user_id, provider) where external_item_id is null do update set
-       custody        = 'first_party',
-       secret_ref     = excluded.secret_ref,
-       refresh_ref    = excluded.refresh_ref,
-       granted_scopes = excluded.granted_scopes,
-       status         = 'active',
-       expires_at     = excluded.expires_at
-     returning id`,
-    [LOCAL_USER_ID, provider, secretRef, refreshRef, grantedScopes, expiresAt],
-  );
-  const credentialId = credRes.rows[0].id as string;
-
-  // Auto-create one connector per covered sector — one consent = a fully connected provider.
-  // Verbatim duplicate of the create-connector route's SQL (deliberate — this unit doesn't own
-  // admin.ts). Re-consent reactivating a paused/error/revoked connector is intended: a fresh
-  // consent supersedes revocation, same as the token re-paste precedent.
-  //
   // THE SAME GOOGLE ACCOUNT BY BOTH PATHS (ADR 0043 §4). Postern cannot tell whether this sign-in is
   // the account a stored Google app password belongs to, so it does not guess: a sector the app
   // password already reads is created PAUSED here (and a paused or revoked one stays paused) until the
-  // person says it is another account (resume it) or the same one (disconnect one of the two). The
-  // redirect names those sectors in `held`. A sector that was already running is left running: the
-  // person answered before. The app-password side takes the same lock, so the two cannot cross.
+  // person says it is another account (resume it with that answer) or the same one (disconnect one of
+  // the two). The redirect names those sectors in `held`. A sector that was already running is left
+  // running: the person answered before. Every Google writer takes the same lock, so none can cross.
   const sectors = sectorsForScopes(provider, granted);
   const held: string[] = [];
+  let credentialId: string;
   const client = await pool.connect();
   try {
+    // ONE transaction: the tokens are sealed inside it and the tokens they replace are deleted inside
+    // it, so a failure, or a process that dies before commit, leaves nothing in the vault, and after
+    // commit the vault holds exactly what the credential row points to.
     await client.query("begin");
-    let overlap: string[] = [];
-    if (provider === "google") {
-      await lockGoogleAccounts(client, LOCAL_USER_ID);
-      overlap = await sectorsReadBy(client, LOCAL_USER_ID, "gmail", sectors);
+    if (provider === "google") await lockGoogleAccounts(client, LOCAL_USER_ID);
+    const prior = await client.query(
+      `select secret_ref, refresh_ref from provider_credentials
+        where user_id = $1 and provider = $2 and external_item_id is null for update`,
+      [LOCAL_USER_ID, provider],
+    );
+    // Seal access at purpose 'access' (uniform with static-token onboarding) and refresh at 'refresh'.
+    const secretRef = await seal({ userId: LOCAL_USER_ID, provider, purpose: "access" }, tokens.accessToken, client);
+    let refreshRef: string | null = null;
+    if (tokens.refreshToken) {
+      refreshRef = await seal({ userId: LOCAL_USER_ID, provider, purpose: "refresh" }, tokens.refreshToken, client);
     }
+
+    const credRes = await client.query(
+      // `where external_item_id is null` infers the (user_id, provider) PARTIAL unique index that
+      // migration 0007 substituted for the old table-level unique (Plaid is now per-Item keyed). OAuth
+      // providers leave external_item_id NULL, so this is the same one-row-per-(user, provider) upsert.
+      `insert into provider_credentials
+         (user_id, provider, custody, secret_ref, refresh_ref, granted_scopes, status, expires_at)
+       values ($1, $2, 'first_party', $3, $4, $5, 'active', $6)
+       on conflict (user_id, provider) where external_item_id is null do update set
+         custody        = 'first_party',
+         secret_ref     = excluded.secret_ref,
+         refresh_ref    = excluded.refresh_ref,
+         granted_scopes = excluded.granted_scopes,
+         status         = 'active',
+         expires_at     = excluded.expires_at
+       returning id`,
+      [LOCAL_USER_ID, provider, secretRef, refreshRef, grantedScopes, expiresAt],
+    );
+    credentialId = credRes.rows[0].id as string;
+    for (const old of [prior.rows[0]?.secret_ref, prior.rows[0]?.refresh_ref] as Array<string | null | undefined>) {
+      if (old != null && old !== secretRef && old !== refreshRef) await deleteSecret(old, client);
+    }
+
+    // Auto-create one connector per covered sector — one consent = a fully connected provider.
+    // Re-consent reactivating a paused/error/revoked connector is intended (a fresh consent supersedes
+    // revocation, the token re-paste precedent), except for a sector held by the rule above.
+    let overlap: string[] = [];
+    if (provider === "google") overlap = await sectorsReadBy(client, LOCAL_USER_ID, "gmail", sectors);
     for (const sector of sectors) {
       const hold = overlap.includes(sector);
       const r = await client.query(

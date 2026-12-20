@@ -5,7 +5,8 @@
 // The request is either a new address and app password, or `useStoredPassword: true` ("add calendar
 // and contacts" to a Gmail connection that already has a stored app password). In order:
 //
-//   1. SHAPE. A new password must be shaped like a Google app password (16 letters once spaces go).
+//   1. SHAPE. A new password must be shaped exactly like a Google app password: 16 lowercase letters,
+//      in four groups of four, with any spaces only between the groups.
 //      Postern cannot see whether an account has 2-Step Verification; without it there is no app
 //      password, so what arrives is the normal Google password. It is refused here, before it is sent
 //      anywhere (422).
@@ -19,8 +20,12 @@
 //      DAV sector. A sector Google refuses is NOT created, so a refused password is not sent again on
 //      every poll; the answer names it and the way round it (Google sign-in). A failure worth trying
 //      again, or an answer Postern cannot read, stops everything (502), nothing is written.
-//   5. WRITE, in one transaction under a per-user lock that the sign-in side takes too, re-checking
-//      steps 2 and 3 inside it: the credential, then one connector per accepted sector.
+//   5. WRITE, in one transaction under a per-user lock that every writer of a Google credential or
+//      connector takes, re-checking steps 2 and 3 inside it. The password is sealed INSIDE that
+//      transaction, after every check that can refuse, and the password it replaces is deleted in it:
+//      a refusal, or a process that dies before commit, leaves nothing in the vault, and after commit
+//      the vault holds exactly the secret the row points to. The upsert itself refuses to change a
+//      row whose address is not the one checked.
 //
 // The address and the password never appear in a response, an error or a log line. The password is
 // sealed into the vault; the row holds only its reference.
@@ -28,11 +33,11 @@
 import { z } from "zod";
 import type { PoolClient } from "pg";
 import { pool } from "../db.js";
-import { seal, open } from "../secrets/index.js";
+import { seal, open, deleteSecret } from "../secrets/index.js";
 import { LOCAL_USER_ID } from "../auth/sectors.js";
 import { getConnector } from "../sync/registry.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
-import { lockGoogleAccounts, sectorsReadBy } from "./google-accounts.js";
+import { lockGoogleAccounts, sectorsReadBy } from "../core/google-accounts.js";
 import {
   GmailAccountConnector,
   GOOGLE_APP_PASSWORD_SECTORS,
@@ -61,12 +66,14 @@ const onboardBody = z.union([
 ]);
 
 /**
- * The app password as Google shows it, with every space gone, or null when it is not shaped like one.
- * Google makes app passwords of 16 letters and shows them in four groups of four.
+ * The app password exactly as Google issues it, with the spaces between its groups gone, or null when
+ * it is not one. Google makes app passwords of 16 LOWERCASE letters and shows them in four groups of
+ * four. Anything else (mixed case, a digit, a dash, a space inside a group, more letters) is most
+ * likely an account password, which is never sent anywhere.
  */
 export function appPasswordOf(raw: string): string | null {
-  const compact = raw.replace(/\s+/g, "");
-  return /^[A-Za-z]{16}$/.test(compact) ? compact : null;
+  const m = /^\s*([a-z]{4})\s*([a-z]{4})\s*([a-z]{4})\s*([a-z]{4})\s*$/.exec(raw);
+  return m ? m.slice(1).join("") : null;
 }
 
 /** A trimmed address that can be a Google account's, or null. */
@@ -97,8 +104,8 @@ export function googleAccountKey(address: string): string {
 // URL or anything Google said.
 
 export const NOT_AN_APP_PASSWORD =
-  "This is not a Google app password, so Postern did not send it anywhere. A Google app password has " +
-  "16 letters, shown in four groups of four. You make it yourself: turn on 2-Step Verification (that " +
+  "This is not a Google app password, so Postern did not send it anywhere. A Google app password is " +
+  "16 lowercase letters, shown in four groups of four. You make it yourself: turn on 2-Step Verification (that " +
   "only makes the app-passwords page appear), then open myaccount.google.com/apppasswords and make an " +
   "app password. Never enter your normal Google password here.";
 
@@ -162,21 +169,37 @@ export const USE_GOOGLE_ONBOARD =
 
 // ── The route ──────────────────────────────────────────────────────────────────────────
 
-interface StoredCredential {
+export interface StoredCredential {
   id: string;
   username: string | null;
   secretRef: string | null;
+  /** Whether any connector row (any status) hangs off it: a cursor that a new address would inherit. */
+  hasConnectors: boolean;
 }
 
-async function storedGmail(q: Pick<PoolClient, "query">, userId: string, lock: boolean): Promise<StoredCredential | null> {
+/** The one Gmail credential of a user, `for update` inside a transaction when `lock` is set. */
+export async function storedGmail(
+  q: Pick<PoolClient, "query">,
+  userId: string,
+  lock: boolean,
+): Promise<StoredCredential | null> {
   const res = await q.query(
-    `select id, username, secret_ref from provider_credentials
-      where user_id = $1 and provider = 'gmail' and external_item_id is null
-      ${lock ? "for update" : ""}`,
+    `select pc.id, pc.username, pc.secret_ref,
+            exists (select 1 from connectors c where c.credential_id = pc.id) as has_connectors
+       from provider_credentials pc
+      where pc.user_id = $1 and pc.provider = 'gmail' and pc.external_item_id is null
+      ${lock ? "for update of pc" : ""}`,
     [userId],
   );
   const row = res.rows[0];
-  return row ? { id: row.id, username: row.username ?? null, secretRef: row.secret_ref ?? null } : null;
+  return row
+    ? {
+        id: row.id,
+        username: row.username ?? null,
+        secretRef: row.secret_ref ?? null,
+        hasConnectors: row.has_connectors === true,
+      }
+    : null;
 }
 
 /**
@@ -186,6 +209,64 @@ async function storedGmail(q: Pick<PoolClient, "query">, userId: string, lock: b
  */
 export function isAnotherAccount(storedUsername: string | null | undefined, address: string): boolean {
   return storedUsername != null && googleAccountKey(storedUsername) !== googleAccountKey(address);
+}
+
+/**
+ * Does the stored credential keep `address` out? Only when it is another account AND something hangs
+ * off it. A credential with no connector reads nothing and carries no cursor, and there is nothing the
+ * person could disconnect to clear it, so it is removed (never taken over) rather than blocking every
+ * other address for good.
+ */
+export function blocksAddress(stored: StoredCredential | null, address: string): boolean {
+  return stored != null && stored.hasConnectors && isAnotherAccount(stored.username, address);
+}
+
+/**
+ * Write the one Gmail credential for `address`, INSIDE the caller's transaction and after the caller
+ * took lockGoogleAccounts and read `now` with storedGmail(…, true). Every path that creates or changes
+ * a Gmail credential goes through here (this route and POST /api/credentials).
+ *
+ *   - The password is sealed here, after every check that can refuse, on the caller's client, so a
+ *     refusal or a crash before commit leaves nothing in the vault.
+ *   - The upsert changes only the row that was read under the lock, and only while its address is
+ *     still the one read: it never changes a credential to another Google account. A row that
+ *     appeared some other way is left as it is, and null is returned (the caller rolls back, 409).
+ *   - Another account's credential with nothing hanging off it is deleted first, with its secret, so
+ *     the new account gets a new id: nothing that named the old credential reaches the new account.
+ *   - The password the new one replaces is deleted in the same transaction.
+ *
+ * Returns the credential id, or null when nothing may be written.
+ */
+export async function writeGmailCredential(
+  client: PoolClient,
+  userId: string,
+  now: StoredCredential | null,
+  address: string,
+  password: string,
+): Promise<string | null> {
+  let checked = now;
+  if (checked != null && isAnotherAccount(checked.username, address)) {
+    if (checked.hasConnectors) return null;
+    await client.query(`delete from provider_credentials where id = $1`, [checked.id]);
+    if (checked.secretRef != null) await deleteSecret(checked.secretRef, client);
+    checked = null;
+  }
+  const secretRef = await seal({ userId, provider: "gmail", purpose: "access" }, password, client);
+  const cr = await client.query(
+    `insert into provider_credentials (user_id, provider, custody, secret_ref, username, status)
+     values ($1, 'gmail', 'static_token', $2, $3, 'active')
+     on conflict (user_id, provider) where external_item_id is null do update set
+       secret_ref = excluded.secret_ref,
+       username   = excluded.username,
+       custody    = 'static_token',
+       status     = 'active'
+     where provider_credentials.id = $4 and provider_credentials.username is not distinct from $5
+     returning id`,
+    [userId, secretRef, address, checked?.id ?? null, checked?.username ?? null],
+  );
+  if (!cr.rows[0]) return null;
+  if (checked?.secretRef != null && checked.secretRef !== secretRef) await deleteSecret(checked.secretRef, client);
+  return cr.rows[0].id as string;
 }
 
 function googleConnector(): GmailAccountConnector {
@@ -227,7 +308,11 @@ export async function postGoogleOnboard(ctx: RouteContext, raw: unknown): Promis
       sendJson(ctx.res, 422, { error: NOT_AN_APP_PASSWORD, code: "not_an_app_password" });
       return;
     }
-    if (isAnotherAccount(stored?.username, a)) {
+    // Answered before Google is asked, on purpose: this edge is the loopback operator's (the Host
+    // allowlist), who can already read the stored account's own mail through the operator routes, so
+    // telling them a guessed address is not the stored one reveals nothing new; and asking Google first
+    // would send a password that is refused anyway.
+    if (blocksAddress(stored, a)) {
       sendJson(ctx.res, 409, { error: ANOTHER_ADDRESS, code: "another_address" });
       return;
     }
@@ -277,14 +362,13 @@ export async function postGoogleOnboard(ctx: RouteContext, raw: unknown): Promis
     }
   }
 
-  // 5: write. Seal first (a failed seal writes no row; a rollback leaves only an unreferenced blob).
-  const secretRef = fresh ? await seal({ userId, provider: "gmail", purpose: "access" }, password) : null;
+  // 5: write, all of it in one transaction (see the head of this file).
   const client = await pool.connect();
   try {
     await client.query("begin");
     await lockGoogleAccounts(client, userId);
     const now = await storedGmail(client, userId, true);
-    if (fresh && isAnotherAccount(now?.username, address)) {
+    if (fresh && blocksAddress(now, address)) {
       await client.query("rollback");
       sendJson(ctx.res, 409, { error: ANOTHER_ADDRESS, code: "another_address" });
       return;
@@ -304,18 +388,13 @@ export async function postGoogleOnboard(ctx: RouteContext, raw: unknown): Promis
 
     let credentialId: string;
     if (fresh) {
-      const cr = await client.query(
-        `insert into provider_credentials (user_id, provider, custody, secret_ref, username, status)
-         values ($1, 'gmail', 'static_token', $2, $3, 'active')
-         on conflict (user_id, provider) where external_item_id is null do update set
-           secret_ref = excluded.secret_ref,
-           username   = excluded.username,
-           custody    = 'static_token',
-           status     = 'active'
-         returning id`,
-        [userId, secretRef, address],
-      );
-      credentialId = cr.rows[0].id as string;
+      const written = await writeGmailCredential(client, userId, now, address, password);
+      if (written == null) {
+        await client.query("rollback");
+        sendJson(ctx.res, 409, { error: ANOTHER_ADDRESS, code: "another_address" });
+        return;
+      }
+      credentialId = written;
     } else {
       credentialId = (now as StoredCredential).id;
     }
