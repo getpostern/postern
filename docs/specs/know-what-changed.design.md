@@ -246,3 +246,46 @@ Written before the build, from `721c75f`; it overrides sections 1 to 12.
 9. **Bridge re-id.** Plaid: `removed`, `appeared` (`replaced` if merged). SimpleFIN sends no removals: `appeared` per new id; old rows stay served. Not told apart; the read's text says so.
 10. **Stage bounds.** `maxEntriesPerSector` rows per user, 30 days. Dropping an unpublished row moves the finance horizon: readers get "too old".
 11. **How "one change, one entry" is read.** One charge seen by two providers in different syncs gives `appeared`, then the join's `replaced`; never two `appeared`. Holding the first back waits on a provider that may never see it. An unjoin gives a `replaced` per successor.
+
+## 14. What the build of PR 2 changed
+
+Added after the build (commits `a195b53` to `a1b777a`). Where it disagrees with section 13, this section is correct.
+
+1. **The publish is generic over the REGISTRY.** `src/changes/publish.ts` reads every `serveDeduped` object and its compare rules. `changes.replaces` is a new REGISTRY rule: a text field that names, by source id within its connection, the record it replaced. Only `finance.transaction` sets it (`pending_source_id`). The link is followed in both directions when the publish picks its records, so a pending row and its posted row are judged in one publish.
+2. **No step of the publish joins two intermediate results.** Section 13 item 2 said "one `delete … returning`". Built that way, it was correct and slow: the stage fills and empties all day, and a new user's tables have no statistics, so the planner believed one row and re-ran subqueries once per row (1.4 s for 1,100 staged rows; 178 ms in the link lookup on a first sync). Now the records are chosen by set logic over one linear read of the staged ids, each link is an index lookup per record, and one delete takes the chosen records' rows and reads their state.
+3. **The horizon after a dropped stage row.** Section 13 item 10 said "moves the finance horizon". `(xmin, 0)` is not enough: a reader can hold exactly that position, and it is not behind it. The prune uses its own transaction id with sequence 1. Readers that start while an older transaction is open can be told "too old" too, which is the safe side. Orphan rows (connection gone) are dropped without moving it.
+4. **Erase forgets one more kind of entry.** After an unjoin, the `replaced` entry that names the merged row is filed under a provider's id, so PR 1's rule (forget entries under a merged id) missed it. `forgetMerged` now also deletes a finance `replaced` whose old id is no longer a provider's row. This over-deletes, as PR 1's rule does.
+5. **Merged holdings.** Plaid dates a position by its price and gets a few days of credit for it (`freshestMember`). So a SimpleFIN value change can leave the merged values as they were, and then nothing is told. That is correct. A merged holding whose values switch provider because only a date moved is not told.
+6. **Migration 0020 follows PR 4's 0019.** The migrator applies files in number order and tolerates a gap, so either PR can merge first.
+7. **Tests and mutations.** Each mutation below made its test red; without it the test is green. The harness edits exact, once-only strings, restores each file byte for byte and checks `git status` before and after. The publish mutations were run again on the final code. The migration's backfill was mutated in memory, because the migrator refuses an edited applied file.
+
+   | # | Mutation | Red test (`publish.db` unless named) |
+   |---|---|---|
+   | M01 | the reconcile never publishes | one provider; re-id at SimpleFIN |
+   | M02 | a hidden provider row counts as served | the second provider |
+   | M03 / M04 | a new merged row never told / told with no member in the publish | both in one publish / two first loads |
+   | M05 | one `replaced` per merged successor only | a join |
+   | M06 / M07 | an ended merged row: told `removed` with successors / never told | an unjoin / both remove |
+   | M08 | an ended provider row never told `removed` | re-id at Plaid |
+   | M09 | a quiet reconcile publishes | quiet reconcile |
+   | M10 / M11 | `replaces` ignored / the successor's merged id not followed | linked / linked and joined |
+   | M12 | the link followed across connections | not linked |
+   | M13 | a successor outside the stage cannot be named | posted a run earlier |
+   | M14 | the runner ends the first load whatever the source says | Plaid |
+   | M15 to M18 | Plaid: no status, no link, every status loading, first page's status | Plaid; `plaid.test` |
+   | M19 | the stage trigger skips rule 4 | SimpleFIN; second load; two first loads; Plaid |
+   | M20 / M35 | `as_of` / `balance_at` no longer dates-only | holding / `capture.db` balance |
+   | M21 | a merged row never told `changed` | merged holding |
+   | M22 / M23 | erase: reconcile not quiet / wipe not quiet | erase whose last step fails / erase; `capture.db` anchor |
+   | M24 | `forgetMerged` keeps `replaced` from merged rows | unjoin then erase |
+   | M25 / M26 | disconnect: reconcile not quiet / skips forget | disconnect; `capture.db` other / `capture.db` anchor |
+   | M27 | erase skips forget | erase; `capture.db` anchor and other |
+   | M28 / M29 | no snapshot test / no members clause | snapshot / members |
+   | M37 / M38 | the seed drops the record that names / is named by a seeded one | posted after the snapshot / removal after it |
+   | M30 / M31 | the horizon never moves / moves to `(xmin, 0)` | age |
+   | M32 | orphans moved the horizon | orphan |
+   | M33 / M34 | the keep position ordered as text / size pass skipped | size |
+   | M36 | a merged row's delete not staged | `capture.db` merged account |
+   | MIG1 to MIG4 | backfill without the provider, merged-row, empty-string or string-type test | migration 0020 (in memory) |
+
+8. **Cost.** One sync of 500 transactions with 200 joins, on the shared throwaway database, statistics taken on an empty stage, 10 runs each, interleaved: the reconcile's median is 805 ms without the publish and 838 ms with it. The publish's own statements take 15 to 30 ms; the rest is noise, and the dedup's own update of the transactions table takes most of the time either way. The single-statement version took 1.2 to 1.7 s more under the same statistics.
