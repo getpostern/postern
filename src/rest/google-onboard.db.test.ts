@@ -19,6 +19,9 @@ import {
   GOOGLE_ADDRESS,
   GOOGLE_APP_PASSWORD,
   CAL_MAIN,
+  CAL_TEAM,
+  BOOK_DEFAULT,
+  googleVcard,
   CALDAV_HOST,
   CARDDAV_HOST,
   type FakeGoogle,
@@ -657,6 +660,90 @@ describe.skipIf(!HAS_DB)("POST /api/onboard/google (DB)", () => {
     expect(imap.connects).toBe(connects);
     expect(server.requests.length).toBe(requests);
     expect((await connectorsOf("gmail")).map((c) => c.status)).toEqual(["revoked", "revoked", "revoked"]);
+  });
+});
+
+// ── The record of changes (ADR 0042) on the app-password path ──────────────────────────────────
+
+describe.skipIf(!HAS_DB)("the record of changes on a Google app-password connection (DB)", () => {
+  beforeEach(async () => {
+    await cleanup();
+    server = fakeGoogle();
+    globalThis.fetch = server.fetch;
+    await register();
+  });
+  afterEach(() => {
+    globalThis.fetch = trap.blocked;
+  });
+
+  async function entries(connectionId: string): Promise<string[]> {
+    const { pool } = await import("../db.js");
+    const r = await pool.query<{ kind: string; source_object_id: string }>(
+      `select kind, source_object_id from change_log where connection_id = $1 order by txid, seq`,
+      [connectionId],
+    );
+    return r.rows.map((e) => `${e.kind}:${e.source_object_id}`);
+  }
+  async function sync(connectionId: string) {
+    const { syncConnection } = await import("../sync/runner.js");
+    const res = await syncConnection(connectionId, { attempts: 1 });
+    expect(res.ok, res.error).toBe(true);
+    expect(res.unfinished).toBeUndefined();
+  }
+
+  // One event in two calendars of the account: when the shown copy goes, the row takes the other
+  // copy's values. That is the SAME row updated (one `changed`), never a removal and an appearance.
+  // MUTATION: write a tombstone before the other copy's values when the shown copy changes → red.
+  it("the shown copy goes: one row, updated in place, recorded as changed", async () => {
+    const { pool } = await import("../db.js");
+    const r = await onboard(fresh());
+    expect(r.status).toBe(201);
+    const cal = (r.json.connectors as Array<{ connectionId: string; sector: string }>).find((c) => c.sector === "calendar")!;
+    server.put(CAL_MAIN, "standup.ics", googleOnceTokyo("shared-1", "Standup"));
+    server.put(CAL_TEAM, "standup.ics", googleOnceTokyo("shared-1", "Standup (team copy)"));
+    await sync(cal.connectionId); // the first load: quiet
+    const row = async () =>
+      (
+        await pool.query(`select id, summary, deleted_at from calendar_events where connection_id = $1 and source_object_id = 'shared-1'`, [
+          cal.connectionId,
+        ])
+      ).rows;
+    const before = await row();
+    expect(before).toHaveLength(1);
+    expect(before[0].summary).toBe("Standup");
+    expect(await entries(cal.connectionId)).toEqual([]);
+
+    server.remove(CAL_MAIN, "standup.ics");
+    await sync(cal.connectionId);
+    const after = await row();
+    expect(after).toEqual([{ id: before[0].id, summary: "Standup (team copy)", deleted_at: null }]);
+    expect(await entries(cal.connectionId)).toEqual(["changed:shared-1"]);
+  });
+
+  // "Use the stored password" makes NEW calendar and contacts connections: their first full read is
+  // their first load, and history being loaded is not news. MUTATION: mark the new connections loaded
+  // when they are created → red.
+  it("calendar and contacts added with the stored password: the first full read records nothing; the next change does", async () => {
+    const { postCredential, postConnector } = await import("./admin.js");
+    const c = ctxFor();
+    await postCredential(c.ctx, { provider: "gmail", secret: SPACED, username: GOOGLE_ADDRESS });
+    await postConnector(ctxFor().ctx, { credentialId: c.r.json.credentialId, sector: "mail" });
+    server.put(CAL_MAIN, "dinner.ics", googleOnceTokyo("dinner-1"));
+    server.put(BOOK_DEFAULT, "r.vcf", googleVcard("robin-1", "Robin", "Ash"));
+
+    const r = await onboard({ useStoredPassword: true });
+    expect(r.status).toBe(201);
+    const added = r.json.connectors as Array<{ connectionId: string; sector: string }>;
+    expect(added.map((x) => x.sector)).toEqual(["calendar", "contacts"]);
+    for (const x of added) {
+      await sync(x.connectionId);
+      expect(await entries(x.connectionId)).toEqual([]);
+    }
+    // Not a record that cannot fail: a change after the first load is news.
+    const cal = added.find((x) => x.sector === "calendar")!;
+    server.put(CAL_MAIN, "dinner.ics", googleOnceTokyo("dinner-1", "Dinner (moved)"));
+    await sync(cal.connectionId);
+    expect(await entries(cal.connectionId)).toEqual(["changed:dinner-1"]);
   });
 });
 

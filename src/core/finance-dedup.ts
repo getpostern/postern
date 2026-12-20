@@ -35,6 +35,7 @@ import { pool } from "../db.js";
 import { audit, type AuditTool } from "../audit/index.js";
 import { QueryValidationError } from "./query.js";
 import { NotFoundError } from "./context.js";
+import { quietThisTransaction } from "../changes/quiet.js";
 
 // ── Single-source-of-truth policy constants (the comparator's only knobs) ─────────────────────────
 
@@ -405,7 +406,12 @@ interface ValidGroup {
   groupClass: AcctClass;
 }
 
-export async function reconcileFinance(userId: string): Promise<ReconcileResult> {
+/**
+ * `quiet`: record nothing about what this reconcile writes (ADR 0042). Only erase and disconnect pass it:
+ * the merged rows that fall apart because the person removed data are a consequence of that act, not a
+ * change at the source. Every other caller's writes are staged for the record (src/changes/capture.ts).
+ */
+export async function reconcileFinance(userId: string, opts?: { quiet?: boolean }): Promise<ReconcileResult> {
   const result: ReconcileResult = {
     accountGroups: 0,
     syntheticAccounts: 0,
@@ -427,6 +433,7 @@ export async function reconcileFinance(userId: string): Promise<ReconcileResult>
     // can overlap; the lock serializes them per-user (the second runs against the first's committed state
     // and converges). Never blocks other users or non-finance work.
     await client.query("select pg_advisory_xact_lock(hashtext($1)::bigint)", [userId]);
+    if (opts?.quiet) await quietThisTransaction(client);
 
     const validGroups = await reconcileAccounts(client, userId, result);
     await reconcileTransactions(client, userId, validGroups, result);

@@ -18,6 +18,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import pg from "pg";
 import type { ClientBase } from "pg";
 import { config } from "../config.js";
+import { ensureChangeCapture } from "../changes/capture.js";
+import { quietThisTransaction } from "../changes/quiet.js";
 
 // A single constant lock key shared by every replica/boot so concurrent runs serialize and never
 // double-apply. Arbitrary but fixed (must fit in a signed 64-bit int for pg_advisory_lock(bigint)).
@@ -72,8 +74,14 @@ export async function applyMigrations(opts: {
   client: ClientBase;
   dir: string;
   markApplied?: string;
+  /**
+   * Runs after the pending files, on the same client and STILL UNDER the advisory lock, so whatever it
+   * changes at start-up is serialized with the migrations and with every other process starting at the
+   * same time. `runMigrations` passes the change-record step (src/changes/capture.ts).
+   */
+  afterApply?: (client: ClientBase) => Promise<void>;
 }): Promise<{ applied: string[]; alreadyAt: string[] }> {
-  const { client, dir, markApplied } = opts;
+  const { client, dir, markApplied, afterApply } = opts;
   await ensureMigrationsTable(client);
   await client.query("select pg_advisory_lock($1)", [ADVISORY_LOCK_KEY]);
   try {
@@ -121,6 +129,9 @@ export async function applyMigrations(opts: {
       }
       try {
         await client.query("begin");
+        // A migration that rewrites domain rows is Postern changing its own representation, not the
+        // source changing: it records nothing (ADR 0042; the quiet switch is bound to this transaction).
+        await quietThisTransaction(client);
         await client.query(f.sql);
         await client.query(
           "insert into schema_migrations (version, name, checksum) values ($1, $2, $3)",
@@ -133,6 +144,7 @@ export async function applyMigrations(opts: {
         throw e; // fail-closed; earlier migrations stay recorded
       }
     }
+    if (afterApply) await afterApply(client);
     return { applied, alreadyAt };
   } finally {
     await client.query("select pg_advisory_unlock($1)", [ADVISORY_LOCK_KEY]);
@@ -150,7 +162,16 @@ export async function runMigrations(
   const client = new pg.Client({ connectionString: config.databaseUrl });
   await client.connect();
   try {
-    return await applyMigrations({ client, dir: migrationsDir(), markApplied: opts?.markApplied });
+    return await applyMigrations({
+      client,
+      dir: migrationsDir(),
+      markApplied: opts?.markApplied,
+      // The record of changes: generate the capture triggers from the REGISTRY (a no-op when they already
+      // match) and run the restore check. Same step, same lock as the migrations.
+      afterApply: async (c) => {
+        await ensureChangeCapture(c);
+      },
+    });
   } finally {
     await client.end();
   }

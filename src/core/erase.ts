@@ -16,10 +16,20 @@
 // Not atomic across tables by design: the per-table DELETEs run as independent statements (the
 // codebase's no-explicit-transaction style). A DELETE is idempotent, so a mid-run failure is fully
 // recovered by simply re-running the erase — re-deleting already-gone rows is a no-op.
+//
+// The record of changes (ADR 0042): the erase records nothing, and the entries about the erased data go
+// with it — in that order (src/changes/forget.ts): delete the rows with the record silenced, resetting
+// the first load of every connection in scope in each delete's own transaction (its next reload is
+// history until a full read that started after the delete has finished), re-reconcile finance with the
+// record silenced, then forget the scope's entries. Each step is idempotent, so an erase that stops half
+// way and runs again leaves no entry behind.
 
 import { pool } from "../db.js";
 import { allDomainTables, tablesForSector, type DomainTableRef } from "./schema.js";
 import { reconcileFinance } from "./finance-dedup.js";
+import { forgetChanges, type ForgetScope } from "../changes/forget.js";
+import { resetFirstLoad } from "../changes/first-load.js";
+import { withQuietTransaction } from "../changes/quiet.js";
 // Reuse context.ts's NotFoundError so the REST edge's errorToStatus (which checks `instanceof
 // NotFoundError` against THAT class) maps a foreign/unknown connectionId to 404.
 import { NotFoundError } from "./context.js";
@@ -97,9 +107,22 @@ export async function eraseData(
   // Whether this erase could have touched finance rows → re-reconcile the synthetic-union after (#34b).
   let touchedFinance = false;
 
-  /** Run one DELETE and fold its rowCount into the result. Table is a frozen REGISTRY identifier. */
+  // The scope as the record of changes sees it — set in each case below, before any row goes.
+  let forget: ForgetScope | null = null;
+
+  /**
+   * Run one DELETE and fold its rowCount into the result. Table is a frozen REGISTRY identifier. In its
+   * own short transaction with the record silenced: the delete itself records nothing, and neither does
+   * the `shadowed_by_id … on delete set null` it fires on merged finance rows. The same transaction
+   * resets the first load of every connection in scope, so the rows and that fact change together.
+   */
   const wipe = async (table: string, where: string, values: unknown[]): Promise<void> => {
-    const res = await pool.query(`delete from "${table}" where ${where}`, values);
+    const scope = forget;
+    if (!scope) throw new Error("erase: the scope must be set before any row is deleted");
+    const res = await withQuietTransaction(pool, async (c) => {
+      await resetFirstLoad(c, ctx.userId, scope);
+      return c.query(`delete from "${table}" where ${where}`, values);
+    });
     const n = res.rowCount ?? 0;
     if (n > 0) deleted[table] = n;
     total += n;
@@ -124,6 +147,7 @@ export async function eraseData(
         throw new NotFoundError(`unknown connectionId '${connectionId}'`);
       }
       if ((owns.rows[0].sector as string) === "finance") touchedFinance = true;
+      forget = { kind: "connection", connectionId, sector: owns.rows[0].sector as string };
       // Plaid billing safety: stop this Item upstream BEFORE dropping its rows (no-op for non-Plaid).
       await stopPlaidItems("c.id = $1 and c.user_id = $2", [connectionId, ctx.userId], ctx.userId);
       // The connection's rows live only in its sector's table(s); the rest return 0 (omitted).
@@ -144,6 +168,7 @@ export async function eraseData(
       } catch {
         throw new QueryValidationError(`unknown sector: ${sector}`);
       }
+      forget = { kind: "sector", sector: tables[0].sector };
       // Plaid billing safety: when erasing the finance sector, stop every Plaid Item upstream first.
       if (sector.split(".")[0] === "finance") {
         touchedFinance = true;
@@ -157,6 +182,7 @@ export async function eraseData(
 
     case "all": {
       touchedFinance = true;
+      forget = { kind: "all" };
       // Plaid billing safety: stop every Plaid Item upstream BEFORE wiping all of the user's data.
       await stopPlaidItems("c.user_id = $1", [ctx.userId], ctx.userId);
       for (const t of allDomainTables()) {
@@ -176,11 +202,16 @@ export async function eraseData(
   // shadow pointer (a deleted synthetic auto-nulls its shadows via the shadowed_by_id FK). Best-effort.
   if (touchedFinance) {
     try {
-      await reconcileFinance(ctx.userId);
+      await reconcileFinance(ctx.userId, { quiet: true });
     } catch {
       // best-effort — erase already removed the rows; the dedup state converges on the next sync.
     }
   }
+
+  // Last, so an entry written by a sync that raced the erase goes too. Not best-effort: an erase that
+  // leaves entries behind keeps data the person asked to remove, so a failure here fails the erase
+  // (and running it again finishes the job).
+  if (forget) await forgetChanges(pool, ctx.userId, forget);
 
   return { scope: opts.scope, deleted, total };
 }
