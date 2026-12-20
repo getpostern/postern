@@ -55,6 +55,17 @@ All of this is in the code on `main`.
 - The read is one function in `src/core/`. Each adapter that serves reads serves it (MCP and the bearer REST mirror), and no adapter decides anything. Its description tells an agent, in a few lines, what a change is, what the position is, and what to do when the position is too old.
 - The read is in the audit log like the other reads, and the audit write is not awaited.
 
+#### After the reviews of the read
+
+Two reviews added these. Each was a gap in the list above.
+
+- **No input makes the read fail.** A position that is damaged, forged or out of range is answered as "start again". A time that is not a real time is refused with a message that says what is accepted. Neither is a server error.
+- **The cost of one call has a stated bound, whatever the filter.** A filter that matches little must not make the read examine the whole record. One call examines at most one stated budget of entries. It can then answer with few or no changes, say that there is more, and give a position that has moved. An agent that follows it reaches the end in a small number of calls.
+- **A position belongs to the question it was made with.** Under a position, a call may leave the filter out or ask for less; asking for more is refused, because it would skip changes.
+- **Taking a sector away never strands a position.** The agent goes on with the sectors it still has and misses nothing in them, and the answer says which sector is gone.
+- **When the read is not sure that it already said "too old", it says it again.** A repeat is harmless. Silence is not.
+- **A hold says how long it has lasted.** Past a few minutes it says that a database session holds the changes back, so that the person can look.
+
 ### It stays fast
 
 - A poll that changes nothing adds no write to the record.

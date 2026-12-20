@@ -152,7 +152,7 @@
       <div>
         <p class="eyebrow">Postern · how it works</p>
         <h1 class="title">One neutral surface over <span class="grad">the sectors of your life</span>.</h1>
-        <p class="lede">Connect your accounts once. Any agent then <b>reads your life and acts on it</b> — finance, mail, calendar, contacts, health, home — through <b>one grant and seven verbs</b>, served from a local cache in milliseconds. The agent reasons; the gateway authenticates, normalizes, stores, serves, and dispatches. <b>No LLM on our side.</b></p>
+        <p class="lede">Connect your accounts once. Any agent then <b>reads your life and acts on it</b> — finance, mail, calendar, contacts, health, home — through <b>one grant and eight verbs</b>, served from a local cache in milliseconds. The agent reasons; the gateway authenticates, normalizes, stores, serves, and dispatches. <b>No LLM on our side.</b></p>
         <div class="meta-row">
           <span class="chip"><b>7</b>&nbsp;primitives</span>
           <span class="chip"><b>1</b>&nbsp;grant per sector</span>
@@ -196,7 +196,7 @@
     <ol>
       <li><a href="#model">The mental model</a></li>
       <li><a href="#mantras">The three mantras</a></li>
-      <li><a href="#primitives">The seven primitives</a></li>
+      <li><a href="#primitives">The eight primitives</a></li>
       <li><a href="#flow">A query, end to end</a></li>
       <li><a href="#cache">Cache vs. live — speed &amp; freshness</a></li>
       <li><a href="#fetchlive">How <code>fetch_live</code> works</a></li>
@@ -254,8 +254,8 @@
   <!-- 3 -->
   <section id="primitives">
     <h2 class="sec">The interface</h2>
-    <h3 class="head">Seven primitives — discover, read, act.</h3>
-    <p>Everything an agent can do maps onto these seven functions. They are the MCP tools, and they are mirrored 1:1 by a REST surface (for non-MCP harnesses and the Console). Reads and writes are symmetric: each has a <em>discover</em> verb and a <em>do</em> verb.</p>
+    <h3 class="head">Eight primitives — discover, read, act.</h3>
+    <p>Everything an agent can do maps onto these eight functions. They are the MCP tools, and they are mirrored 1:1 by a REST surface (for non-MCP harnesses and the Console). Reads and writes are symmetric: each has a <em>discover</em> verb and a <em>do</em> verb.</p>
     <table class="tbl">
       <thead><tr><th>Primitive</th><th>Kind</th><th>What it does</th></tr></thead>
       <tbody>
@@ -263,6 +263,7 @@
         <tr><td><code>get_schema</code></td><td>discover</td><td>The queryable fields + types for a sector (the read contract). Cached in memory.</td></tr>
         <tr><td><code>query</code></td><td><span class="yes">read</span></td><td>Structured read from the cache — filters, operators, server-side aggregation. Always instant, never touches a provider.</td></tr>
         <tr><td><code>get_record</code></td><td><span class="yes">read</span></td><td>One record by id, drilled truthfully from the cache (tombstones included).</td></tr>
+        <tr><td><code>get_changes</code></td><td><span class="yes">read</span></td><td>What changed since the agent&rsquo;s last call: records that appeared, changed or were removed, read from a bounded record of changes in the cache. The agent keeps a cursor.</td></tr>
         <tr><td><code>fetch_live</code></td><td><span class="yes">read</span></td><td>The one read-time upstream path (opt-in, bounded): a sector sync-now, or a per-record live drill against the source.</td></tr>
         <tr><td><code>list_actions</code></td><td>discover</td><td>The action catalog across granted sectors — served from the cache, never a live poll.</td></tr>
         <tr><td><code>invoke_action</code></td><td><span class="yes">act</span></td><td>Perform one action. We resolve the target deterministically and dispatch the single live call.</td></tr>
@@ -362,7 +363,7 @@
   <section id="fetchlive">
     <h2 class="sec">The live path</h2>
     <h3 class="head">How <code>fetch_live</code> works — one verb, two modes.</h3>
-    <p>The agent never talks to a provider directly — it has no vendor credential and no vendor endpoint, only our seven tools. So <strong>we fetch and hand back</strong>. <em>What</em> to fetch the agent learned from the cache (a record&rsquo;s <code>id</code>, or a sector&rsquo;s staleness); the fetch itself is ours.</p>
+    <p>The agent never talks to a provider directly — it has no vendor credential and no vendor endpoint, only our eight tools. So <strong>we fetch and hand back</strong>. <em>What</em> to fetch the agent learned from the cache (a record&rsquo;s <code>id</code>, or a sector&rsquo;s staleness); the fetch itself is ours.</p>
     <div class="grid-2">
       <div class="card">
         <div class="num">mode: record</div>
@@ -440,7 +441,7 @@
   strongKeys(raw):            Record&lt;string,string&gt;;     <span class="c">// dedup identity</span>
   execute(actionId, params, ctx): ActionResult;  <span class="c">// perform the action</span>
 }</pre>
-    <p>A new source is: implement this once + add a <code>REGISTRY</code> entry, and all seven tools light up. Four precisions worth holding:</p>
+    <p>A new source is: implement this once + add a <code>REGISTRY</code> entry, and all eight tools light up. Four precisions worth holding:</p>
     <ul>
       <li><strong>&ldquo;API/SDK&rdquo; is whatever the source speaks, behind one wrapper.</strong> Home Assistant is a hand-built <strong>WebSocket</strong> client; SimpleFIN, Plaid, Google, Microsoft, Whoop are <strong>REST over HTTP</strong> (+ OAuth); Gmail is <strong>IMAP</strong>. All collapse to the same shape.</li>
       <li><strong>Only sources that can act declare actions.</strong> Today Home Assistant is the only actor (its catalog is the dynamic <code>listActions</code> join). The rest — finance, mail, calendar, contacts, health — are read-only: <code>actions: []</code> and <code>execute()</code> throws. &ldquo;We know how to act&rdquo; is true <em>per source</em>, only where the source supports it.</li>
@@ -522,7 +523,7 @@
   <section id="connect">
     <h2 class="sec">Using it</h2>
     <h3 class="head">Point an agent at it.</h3>
-    <p>Two paths, same seven tools, same domain grant:</p>
+    <p>Two paths, same eight tools, same domain grant:</p>
     <ul>
       <li><strong>Local (stdio)</strong> — the harness spawns the gateway over a stdin/stdout pipe; no auth, operating as the seeded local user. The reliable default for a local agent.</li>
       <li><strong>Remote (HTTP + bearer)</strong> — enable the MCP edge (<code>MCP_HTTP_PORT</code>, default <code>8788</code>) and point any harness at <code>http://localhost:8788/mcp</code> with a minted <strong>bearer key</strong> in the <code>Authorization</code> header. Mint the key + choose its sectors in the Console.</li>
