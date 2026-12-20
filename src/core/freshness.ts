@@ -31,6 +31,20 @@ export interface Freshness {
   /** Push-stream transport fact (feeds captions, never the badge). null for non-stream connections. */
   stream_state: "connected" | "retrying" | "down" | null;
   error: { message: string; since: string | null } | null;
+  /**
+   * Entries the source holds that this connection could not read (a body refused or left out every
+   * time, or not calendar or contact data; src/connectors/dav-unread.ts), or null when there are none.
+   * Everything else is read, so it changes no state word: the connection is as healthy as `state`
+   * says, with this many entries missing or showing what was read before. Any state carries it.
+   */
+  unreadable: { count: number; message: string } | null;
+}
+
+/** The sentence an `unreadable` count carries. Secret-free and provider-agnostic. */
+export function unreadableMessage(count: number): string {
+  return count === 1
+    ? "1 entry could not be read; it keeps what was read before, or is missing if it was never read"
+    : `${count} entries could not be read; they keep what was read before, or are missing if they were never read`;
 }
 
 /** Stream-silence fallback for a push-stream row with NO persisted stream_state (pre-migration /
@@ -145,6 +159,8 @@ export function deriveFreshness(
     streamChangedAt: Date | string | null;
     lastError: string | null;
     lastErrorAt: Date | string | null;
+    /** connectors.unreadable_count (migration 0019): entries the last successful run could not read. */
+    unreadableCount?: number | null;
   },
   now?: Date,
 ): Freshness {
@@ -155,6 +171,10 @@ export function deriveFreshness(
       ? input.streamState
       : null;
 
+  const unreadableCount =
+    typeof input.unreadableCount === "number" && input.unreadableCount > 0 ? Math.floor(input.unreadableCount) : 0;
+  const unreadable =
+    unreadableCount > 0 ? { count: unreadableCount, message: unreadableMessage(unreadableCount) } : null;
   const tuple = (
     state: FreshnessState,
     over?: Partial<Pick<Freshness, "next_expected_at" | "stream_state" | "error">>,
@@ -164,6 +184,7 @@ export function deriveFreshness(
     next_expected_at: over?.next_expected_at ?? null,
     stream_state: over && "stream_state" in over ? (over.stream_state ?? null) : streamState,
     error: over?.error ?? null,
+    unreadable,
   });
 
   // ── Non-active statuses win outright (the row's own word about itself). ──

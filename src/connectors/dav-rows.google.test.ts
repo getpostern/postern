@@ -8,8 +8,8 @@
 //     repeating events and the window re-read; from a cursor that records no copy;
 //   - HREF FORMS: one key per href ("%40" or "@", relative or absolute, any trailing slash) in every
 //     store and every lookup, a cursor that stored other forms included;
-//   - A CHANGE NOT READ: a changed body that was asked for and did not come back is read later, never
-//     skipped, and every run until then says so (ctx.unfinished);
+//   - AN ENTRY NOT READ (dav-unread.ts): a changed body that was asked for and did not come back is
+//     read later, never skipped, and counted until then (ctx.unreadable); the run is a success;
 //   - one entry's status in a multiget is that entry's alone; numbers are read as text; a refused
 //     position is not stored back; an empty full read removes only what a second request agrees on;
 //     a removal whose run was not saved is written again.
@@ -64,7 +64,7 @@ afterAll(() => {
 
 let clock = NOW;
 const calendar = () => new IcloudCalendarConnector(googleDavTransportFactory, { names: GOOGLE_NAMES, now: () => clock });
-const contacts = () => new IcloudContactsConnector(googleDavTransportFactory, { names: GOOGLE_NAMES });
+const contacts = () => new IcloudContactsConnector(googleDavTransportFactory, { names: GOOGLE_NAMES, now: () => clock });
 const ctxFor = (sector: string, cursor?: string): SyncContext => ({
   userId: "u1",
   connectionId: `c-${sector}`,
@@ -82,9 +82,10 @@ beforeEach(() => {
 class Store {
   rows = new Map<string, string>();
   cursor: string | undefined;
-  /** The last run's records and what it said it could not finish. */
+  /** The last run's records, what it said it could not finish, and how many entries it could not read. */
   last: RawRecord[] = [];
   unfinished: string | undefined;
+  unreadable: number | undefined;
   constructor(
     private readonly sector: "calendar" | "contacts",
     public conn: IcloudCalendarConnector | IcloudContactsConnector,
@@ -95,6 +96,7 @@ class Store {
     for await (const r of this.conn.sync(ctx)) out.push(r);
     this.land(out);
     this.unfinished = ctx.unfinished;
+    this.unreadable = ctx.unreadable;
     return out;
   }
   /** A run whose records reached the runner, which then failed: nothing lands, the cursor stays. */
@@ -385,8 +387,9 @@ describe("one key per href, whatever form the server writes", () => {
     expect(r2.filter((r) => r.deleted)).toEqual([]);
     expect(s.ids()).toEqual(["a-1", "f-1", "n-1", ...s.ids("weekly-1::")].sort());
     expect(Object.keys(s.tracked())).toHaveLength(4);
-    // The refused entry is owed a read, and the run says so.
-    expect(s.unfinished).toMatch(/1 calendar event\(s\) changed and could not be read yet/);
+    // The refused entry is owed a read and counted; the run is a success for the rest.
+    expect(s.unreadable).toBe(1);
+    expect(s.unfinished).toBeUndefined();
   });
 
   it("the collection's own entry in a report, written with @, is not read as an event", async () => {
@@ -493,7 +496,7 @@ describe("a changed body that was asked for and did not come back", () => {
     ["left out of the multiget answer", (t: string) => t.replace(entryOf("b.ics"), "")],
     ["a 500 on its own entry", (t: string) => t.replace(entryOf("b.ics"), statusEntry("500 Internal Server Error"))],
   ] as const) {
-    it(`${name}: is read on the next poll, and the run that missed it says so`, async () => {
+    it(`${name}: is read on the next poll, and the run that missed it counts it`, async () => {
       server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
       const s = cal();
       await s.poll();
@@ -503,9 +506,11 @@ describe("a changed body that was asked for and did not come back", () => {
       await s.poll();
       restore();
       expect(s.ids()).toEqual(["a-1", "c-1"]);
-      expect(s.unfinished).toMatch(/^1 calendar event\(s\) changed and could not be read yet/);
+      expect(s.unreadable).toBe(1);
+      expect(s.unfinished).toBeUndefined();
       await s.poll();
       expect(s.ids()).toEqual(["a-1", "b-1", "c-1"]);
+      expect(s.unreadable).toBe(0);
       expect(s.unfinished).toBeUndefined();
     });
   }
@@ -531,7 +536,7 @@ describe("a changed body that was asked for and did not come back", () => {
     expect(s.unfinished).toBeUndefined();
   });
 
-  it("a change to a known event that fails again and again keeps its old row, is asked for once a day, and every run says so; other changes keep coming", async () => {
+  it("a change to a known event that fails again and again keeps its old row, is asked for on the next polls, then once a day, and is counted; other changes keep coming", async () => {
     server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
     const s = cal();
     await s.poll();
@@ -539,11 +544,13 @@ describe("a changed body that was asked for and did not come back", () => {
     rewrite((b) => isMultiget(b), (t) => t.replace(entryOf("a.ics"), statusEntry("503 Service Unavailable")));
     const asked = () => server.requests.filter((r) => isMultiget(r.body) && r.body.includes("a.ics")).length;
     await s.poll(); // the report's read: not back
-    await s.poll(); // the next poll asks again: not back, then once a day
+    await s.poll(); // the next polls ask again: not back…
+    await s.poll(); // …then once a day
     const n = asked();
     for (let i = 0; i < 3; i++) {
       await s.poll();
-      expect(s.unfinished).toMatch(/1 calendar event\(s\) changed and could not be read yet/);
+      expect(s.unreadable).toBe(1);
+      expect(s.unfinished).toBeUndefined();
     }
     expect(asked()).toBe(n);
     expect(s.rows.get("a-1")).toMatch(/^Dinner\|/);
@@ -555,10 +562,10 @@ describe("a changed body that was asked for and did not come back", () => {
     await s.poll();
     expect(asked()).toBe(n + 1);
     expect(s.rows.get("a-1")).toMatch(/^Dinner MOVED\|/);
-    expect(s.unfinished).toBeUndefined();
+    expect(s.unreadable).toBe(0);
   });
 
-  it("a 403 on one entry of the report: the event is read on the next poll, and the run is not a plain success", async () => {
+  it("a 403 on one entry of the report: the event is read on the next poll, and is counted until then", async () => {
     server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
     const s = cal();
     await s.poll();
@@ -566,13 +573,14 @@ describe("a changed body that was asked for and did not come back", () => {
     rewrite((b) => isReport(b), (t) => t.replace(entryOf("a.ics"), statusEntry("403 Forbidden")));
     await s.poll();
     restore();
-    expect(s.unfinished).toMatch(/1 calendar event\(s\) changed/);
+    expect(s.unreadable).toBe(1);
+    expect(s.unfinished).toBeUndefined();
     await s.poll();
     expect(s.rows.get("a-1")).toMatch(/^Dinner MOVED\|/);
-    expect(s.unfinished).toBeUndefined();
+    expect(s.unreadable).toBe(0);
   });
 
-  it("contacts: a card left out of the multiget is asked for on the next poll, and the run says so", async () => {
+  it("contacts: a card left out of the multiget is asked for on the next poll, and is counted until then", async () => {
     server.put(BOOK_DEFAULT, "r.vcf", googleVcard("robin-1", "Robin", "Ash"));
     const s = book();
     await s.poll();
@@ -582,16 +590,210 @@ describe("a changed body that was asked for and did not come back", () => {
     await s.poll();
     restore();
     expect(s.ids()).toEqual(["jo-1", "robin-1"]);
-    expect(s.unfinished).toMatch(/^1 changed contact\(s\) could not be read/);
+    expect(s.unreadable).toBe(1);
+    expect(s.unfinished).toBeUndefined();
     await s.poll();
     expect(s.ids()).toEqual(["jo-1", "kim-1", "robin-1"]);
-    expect(s.unfinished).toBeUndefined();
+    expect(s.unreadable).toBe(0);
+  });
+});
+
+// ── The rule for an entry not read (dav-unread.ts): the bound, the line, a new version ──────────
+
+describe("an entry that is never read: given up after a week, a broken run still fails", () => {
+  const fiveHundred = (names: string[]) => (t: string) =>
+    names.reduce((acc, n) => acc.replace(entryOf(n), statusEntry("500 Internal Server Error")), t);
+
+  // MUTATION: count entries that were already failing towards the line, or drop the line → red.
+  it("a change report whose bodies come back short by five or more, and a quarter or more, fails the run; four do not", async () => {
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
+    const s = cal();
+    await s.poll();
+    const names = ["b", "c", "d", "e", "f", "g", "h"].map((x) => `${x}.ics`);
+    for (const n of names) server.put(CAL_MAIN, n, googleOnceTokyo(`${n[0]}-1`, "Booking"));
+    rewrite((b) => isMultiget(b), fiveHundred(names.slice(0, 5)));
+    await expect(s.poll()).rejects.toThrow(/did not return 5 of the 7 events/);
+    restore();
+    // Nothing was written and the position did not move: the next poll reads all seven.
+    expect(s.ids()).toEqual(["a-1"]);
+    await s.poll();
+    expect(s.ids()).toEqual(["a-1", "b-1", "c-1", "d-1", "e-1", "f-1", "g-1", "h-1"]);
+
+    // Four bad entries out of many are a few bad entries: the run is a success, and counts them.
+    const more = ["i", "j", "k", "l", "m"].map((x) => `${x}.ics`);
+    for (const n of more) server.put(CAL_MAIN, n, googleOnceTokyo(`${n[0]}-1`, "Booking"));
+    rewrite((b) => isMultiget(b), fiveHundred(more.slice(0, 4)));
+    await s.poll();
+    restore();
+    expect(s.unreadable).toBe(4);
+    expect(s.ids()).toContain("m-1");
+  });
+
+  it("contacts: the same line", async () => {
+    server.put(BOOK_DEFAULT, "r.vcf", googleVcard("robin-1", "Robin", "Ash"));
+    const s = book();
+    await s.poll();
+    const names = ["k", "l", "m", "n", "o"].map((x) => `${x}.vcf`);
+    for (const n of names) server.put(BOOK_DEFAULT, n, googleVcard(`${n[0]}-1`, n[0].toUpperCase(), "Moss"));
+    rewrite((b) => isMultiget(b), fiveHundred(names));
+    await expect(s.poll()).rejects.toThrow(/did not return 5 of the 5 cards/);
+    restore();
+    await s.poll();
+    expect(s.ids()).toEqual(["k-1", "l-1", "m-1", "n-1", "o-1", "robin-1"]);
+  });
+
+  // Contacts keeps what a run that wrote nothing decided, until a saved cursor carries it: without
+  // that, a card failing in quiet runs starts its tries afresh every poll and is never given up.
+  // MUTATION: drop the contacts memory → red.
+  it("contacts: a card that fails in runs that write nothing is still given up a week after its first failure", async () => {
+    server.put(BOOK_DEFAULT, "r.vcf", googleVcard("robin-1", "Robin", "Ash"));
+    const s = book();
+    await s.poll();
+    server.put(BOOK_DEFAULT, "k.vcf", googleVcard("kim-1", "Kim", "Lee"));
+    rewrite((b) => isMultiget(b), fiveHundred(["k.vcf"]));
+    const asked = () => server.requests.filter((q) => isMultiget(q.body) && q.body.includes("k.vcf")).length;
+    expect(await s.poll()).toEqual([]); // nothing written: the runner saves no cursor
+    expect(s.unreadable).toBe(1);
+    for (const at of [1, 2, 3, 4, 5, 6, 7]) {
+      clock = NOW + at * DAY + 60_000;
+      await s.poll();
+      expect(s.unreadable).toBe(1);
+    }
+    const n = asked();
+    clock = NOW + 8 * DAY + 60_000;
+    await s.poll();
+    expect(asked()).toBe(n); // given up
+    expect(s.unreadable).toBe(1);
+  });
+
+  // MUTATION: keep a given-up record when the server reports a new version (calendar: drop
+  // `newVersion`; contacts: keep the record when the etag moved) → red.
+  it("a given-up event that the server changes again is read again", async () => {
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
+    const s = cal();
+    await s.poll();
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner MOVED"));
+    rewrite((b) => isMultiget(b), fiveHundred(["a.ics"]));
+    await s.poll();
+    for (const at of [1, 3, 5, 8]) {
+      clock = NOW + at * DAY;
+      await s.poll();
+    }
+    expect(s.rows.get("a-1")).toMatch(/^Dinner\|/);
+    // A new version, whose first read also fails: it gets its own tries, so the next poll reads it.
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner MOVED AGAIN"));
+    clock = NOW + 9 * DAY;
+    await s.poll();
+    restore();
+    clock = NOW + 9 * DAY + 20 * 60_000;
+    await s.poll();
+    expect(s.rows.get("a-1")).toMatch(/^Dinner MOVED AGAIN\|/);
+    expect(s.unreadable).toBe(0);
+  });
+
+  it("contacts: a given-up card whose etag moves is read again", async () => {
+    server.put(BOOK_DEFAULT, "r.vcf", googleVcard("robin-1", "Robin", "Ash"));
+    const s = book();
+    await s.poll();
+    server.put(BOOK_DEFAULT, "r.vcf", googleVcard("robin-1", "Robin", "Ashe"));
+    rewrite((b) => isMultiget(b), fiveHundred(["r.vcf"]));
+    await s.poll();
+    for (const at of [1, 3, 5, 8]) {
+      clock = NOW + at * DAY;
+      await s.poll();
+    }
+    restore();
+    clock = NOW + 8 * DAY + 60_000;
+    await s.poll();
+    expect(s.rows.get("robin-1")).toBe("Robin Ash"); // given up: not asked, though it would read now
+    server.put(BOOK_DEFAULT, "r.vcf", googleVcard("robin-1", "Robin", "Asher"));
+    clock = NOW + 9 * DAY;
+    await s.poll();
+    expect(s.rows.get("robin-1")).toBe("Robin Asher");
+    expect(s.unreadable).toBe(0);
+  });
+
+  // The owed list is read by key, like every other href in the cursor. MUTATION: keep the stored form
+  // (X11 of the second review) → red: the read no longer writes the changed row.
+  it("an owed change stored in another href form is still read in full", async () => {
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
+    const s = cal();
+    await s.poll();
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner MOVED"));
+    server.put(CAL_MAIN, "z.ics", googleOnceTokyo("z-1", "Other"));
+    rewrite((b) => isMultiget(b), (t) => t.replace(entryOf("a.ics"), ""));
+    await s.poll();
+    restore();
+    const c = JSON.parse(s.cursor as string);
+    const col = c.collections[CAL_MAIN];
+    const key = `/calendar/dav/${ENC}/events/a.ics`;
+    expect(col.owed).toEqual([key]);
+    col.owed = [key.replace(ENC, GOOGLE_ADDRESS)];
+    s.cursor = JSON.stringify(c);
+    s.conn = calendar();
+    await s.poll();
+    expect(s.rows.get("a-1")).toMatch(/^Dinner MOVED\|/);
   });
 });
 
 // ── One entry, numbers, positions, empty answers, unsaved removals ────────────────────────
 
 describe("what each answer means, and what is stored", () => {
+  // RFC 4918 §14.24: one <response> may name several hrefs with one status. MUTATION: read only the
+  // first href of an entry (drop perHref in dav-core) → red (both rows stay live).
+  it("two hrefs in one 404 entry of a change report remove both events", async () => {
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
+    server.put(CAL_MAIN, "b.ics", googleOnceTokyo("b-1", "Lunch"));
+    server.put(CAL_MAIN, "c.ics", googleOnceTokyo("c-1", "Other"));
+    const s = cal();
+    await s.poll();
+    server.remove(CAL_MAIN, "a.ics");
+    server.remove(CAL_MAIN, "b.ics");
+    const gone = (n: string) =>
+      new RegExp(`<D:response><D:href>([^<]*${n.replace(".", "\\.")})</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>`);
+    rewrite(
+      (b) => isReport(b),
+      (t) => {
+        const a = gone("a.ics").exec(t);
+        const b = gone("b.ics").exec(t);
+        if (a == null || b == null) return t;
+        return t
+          .replace(a[0], `<D:response><D:href>${a[1]}</D:href><D:href>${b[1]}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>`)
+          .replace(b[0], "");
+      },
+    );
+    const r = await s.poll();
+    restore();
+    expect([...written(r, "a-1"), ...written(r, "b-1")]).toEqual(["-a-1", "-b-1"]);
+    expect(s.ids()).toEqual(["c-1"]);
+  });
+
+  it("two hrefs in one 404 entry of the multiget the report starts remove both events", async () => {
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
+    server.put(CAL_MAIN, "b.ics", googleOnceTokyo("b-1", "Lunch"));
+    const s = cal();
+    await s.poll();
+    server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner MOVED"));
+    server.put(CAL_MAIN, "b.ics", googleOnceTokyo("b-1", "Lunch MOVED"));
+    // Both are deleted between the report and the multiget, and the server says so in one entry.
+    rewrite(
+      (b) => isMultiget(b),
+      (t) => {
+        const a = entryOf("a.ics").exec(t);
+        const b = entryOf("b.ics").exec(t);
+        if (a == null || b == null) return t;
+        return t
+          .replace(a[0], `<D:response><D:href>${a[1]}</D:href><D:href>${b[1]}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>`)
+          .replace(b[0], "");
+      },
+    );
+    const r = await s.poll();
+    restore();
+    expect([...written(r, "a-1"), ...written(r, "b-1")]).toEqual(["-a-1", "-b-1"]);
+    expect(s.ids()).toEqual([]);
+    expect(s.unreadable).toBe(0);
+  });
+
   it("one 404 entry in a multiget is the removal of that entry, and the rest of the sync goes on", async () => {
     server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
     const s = cal();

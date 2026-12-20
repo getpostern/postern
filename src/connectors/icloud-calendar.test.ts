@@ -996,8 +996,12 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     cursor: string | undefined;
     readonly rows = new Map<string, { live: boolean; raw: Row | null }>();
     constructor(public conn: IcloudCalendarConnector) {}
+    /** How many entries the last run said it could not read (SyncContext.unreadable). */
+    unreadable: number | undefined;
     async poll(opts: { failsLater?: boolean } = {}): Promise<RawRecord[]> {
-      const recs = await drain(this.conn.sync(ctx(this.cursor)));
+      const c0 = ctx(this.cursor);
+      const recs = await drain(this.conn.sync(c0));
+      this.unreadable = c0.unreadable;
       if (opts.failsLater) return recs; // another record failed the run: nothing it yielded was saved
       for (const r of recs) {
         if (r.deleted) {
@@ -1464,7 +1468,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
           [
             { [URL]: { changed: [obj("flaky", good)], nextToken: "t1", ctag: "a" } },
             { [URL]: { changed: [obj("flaky", bad, "e2")], nextToken: "t2", ctag: "b" } },
-            ...quiet(2, "b", "t2"),
+            ...quiet(4, "b", "t2"),
             { [URL]: { deletions: [obj("flaky", bad).href], nextToken: "t3", ctag: "c" } },
           ],
         );
@@ -1491,14 +1495,23 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
         expect(runner.live("FLAKY-1").length).toBe(rows);
         transport.takeCalls();
 
-        // It is read again later — not on the next poll, but a week on — and still keeps its rows.
-        c.set(TODAY + 16 * 60 * 1000);
+        expect(runner.unreadable).toBe(1);
+
+        // It is read again by the rule for an entry not read (dav-unread.ts): on the next polls, then
+        // once a day, and it keeps its rows and its count meanwhile.
+        for (const minutes of [16, 31]) {
+          c.set(TODAY + minutes * 60 * 1000);
+          expect(await runner.poll()).toEqual([]);
+          expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
+        }
+        c.set(TODAY + 46 * 60 * 1000);
         expect(await runner.poll()).toEqual([]);
         expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag"]);
-        c.set(TODAY + 7 * DAY + 2 * 60 * 1000);
+        c.set(TODAY + 31 * 60 * 1000 + DAY);
         expect(await runner.poll()).toEqual([]);
         expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
         expect(runner.live("FLAKY-1").length).toBe(rows);
+        expect(runner.unreadable).toBe(1);
 
         c.set(TODAY + 7 * DAY + 3 * 60 * 1000);
         const r2 = await runner.poll();
@@ -1615,7 +1628,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       return { transport, c, runner, due };
     };
 
-    it("a failed re-read in a run that also writes records is not recorded as done", async () => {
+    it("a failed re-read in a run that also writes records is not recorded as done, and is asked again on the next poll", async () => {
       const renamed = obj(
         "one",
         singleEventIcs("ONE-1", new Date("2027-02-01T15:00:00Z"), "Dentist (moved)"),
@@ -1634,17 +1647,16 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "syncCollection", "multiget"]);
       expect(ups(r1).map((r) => r.externalId)).toEqual(["ONE-1"]); // the run wrote, so its cursor was saved …
       expect(colOf(runner.cursor).rereadAt[key(REVIEW)]).toBe(due); // … says the event is still due …
-      expect(colOf(runner.cursor).retryAt[key(REVIEW)]).toBe(due + DAY); // … and is asked for in a day
+      // … and that it could not be read once, to be asked for on the next poll (dav-unread.ts).
+      expect(colOf(runner.cursor).unread[key(REVIEW)]).toEqual({ since: due, tries: 1, next: due });
+      expect(runner.unreadable).toBe(1);
       expect(runner.live("REVIEW-1").length).toBe(before);
 
-      c.set(due + 15 * 60 * 1000); // the next poll does not ask again
-      await runner.poll();
-      expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag"]);
-
-      c.set(due + DAY); // a day later it does, and the rows that entered are written
+      c.set(due + 15 * 60 * 1000); // the next poll asks again, and the rows that entered are written
       const r3 = await runner.poll();
       expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
       expect(ups(r3).length).toBeGreaterThanOrEqual(1);
+      expect(runner.unreadable).toBe(0);
     });
 
     it("an event left out of the answer is neither deleted nor done", async () => {
@@ -1659,13 +1671,12 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
       expect(dels(r1)).toEqual([]);
       expect(runner.live("REVIEW-1").length).toBe(before);
-      c.set(due + 15 * 60 * 1000);
-      await runner.poll();
-      expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag"]);
-      c.set(due + DAY);
+      expect(runner.unreadable).toBe(1);
+      c.set(due + 15 * 60 * 1000); // the next poll asks again
       const r3 = await runner.poll();
       expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
       expect(ups(r3).length).toBeGreaterThanOrEqual(1);
+      expect(runner.unreadable).toBe(0);
     });
 
     for (const [label, form] of [
@@ -1705,7 +1716,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     });
   });
 
-  it("the re-read asks for at most 500 events per request; a failed request is retried a day later, the rest next poll", async () => {
+  it("the re-read asks for at most 500 events per request; a failed request is asked again on the next poll with the rest, and fails no run", async () => {
     // Cheap open-ended series (a yearly date), so 1,100 of them read quickly.
     const many = Array.from({ length: 1_100 }, (_, i) =>
       obj(`y-${i}`, seriesIcs(`Y-${i}`, ["DTSTART;VALUE=DATE:20270101", "RRULE:FREQ=YEARLY"])),
@@ -1731,20 +1742,21 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     expect(gets1.map((g) => g.hrefs?.length)).toEqual([500, 500]);
     const failed = new Set(gets1[1].hrefs);
 
-    c.set(due + 15 * 60 * 1000); // the rest of the batch, not the failed request
+    // A re-read of unchanged events is not a change report: its failed request fails no run, and its
+    // events are counted until they are read.
+    expect(runner.unreadable).toBe(500);
+
+    c.set(due + 15 * 60 * 1000); // the rest of the batch, and the failed request again
     await runner.poll();
     const gets2 = transport.takeCalls().filter((x) => x.op === "multiget");
-    expect(gets2.map((g) => g.hrefs?.length)).toEqual([100]);
-    expect(gets2[0].hrefs?.some((h) => failed.has(h))).toBe(false);
+    expect(gets2.map((g) => g.hrefs?.length)).toEqual([500, 100]);
+    const asked2 = new Set(gets2.flatMap((g) => g.hrefs ?? []));
+    for (const h of failed) expect(asked2.has(h)).toBe(true);
+    expect(runner.unreadable).toBe(0);
 
-    c.set(due + 30 * 60 * 1000); // nothing left until the retry
+    c.set(due + 30 * 60 * 1000); // nothing left
     await runner.poll();
     expect(transport.takeCalls().filter((x) => x.op === "multiget")).toEqual([]);
-
-    c.set(due + DAY);
-    await runner.poll();
-    const gets4 = transport.takeCalls().filter((x) => x.op === "multiget");
-    expect(new Set(gets4.flatMap((g) => g.hrefs ?? []))).toEqual(failed);
   }, 30_000);
 
   describe("what a re-read decided survives a run whose cursor is not saved", () => {
@@ -1805,7 +1817,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     });
   });
 
-  it("changes that could not be read are not fetched again on every poll, one after another", async () => {
+  it("changes that could not be read are not fetched again on every poll, one after another: the next polls, then once a day", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const bad = (name: string) => obj(name, "BEGIN:VCALENDAR\r\nnot a calendar\r\nEND:VCALENDAR");
     const { factory, transport } = makeFakeCalFactory(
@@ -1814,7 +1826,7 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
         { [URL]: { changed: [REVIEW], nextToken: "t1", ctag: "a" } },
         { [URL]: { changed: [bad("x")], nextToken: "t2", ctag: "b" } },
         { [URL]: { changed: [bad("y")], nextToken: "t3", ctag: "c" } },
-        ...quiet(2, "c", "t3"),
+        ...quiet(5, "c", "t3"),
       ],
     );
     const c = clock(TODAY);
@@ -1830,10 +1842,19 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
       const sc = transport.takeCalls().filter((x) => x.op === "syncCollection");
       expect(sc.map((x) => x.token)).toEqual([token]); // each change report is fetched once
     }
+    // Each unreadable change is read again on the next polls (three tries in all), never its report again.
     for (const i of [3, 4]) {
       c.set(TODAY + i * 15 * 60 * 1000);
       await runner.poll();
+      expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag", "multiget"]);
+      expect(runner.unreadable).toBe(2);
+    }
+    // Then they wait for the daily try: a poll asks for nothing.
+    for (const i of [5, 6]) {
+      c.set(TODAY + i * 15 * 60 * 1000);
+      await runner.poll();
       expect(ops(transport.takeCalls())).toEqual(["discover", "fetchCtag"]);
+      expect(runner.unreadable).toBe(2);
     }
   });
 

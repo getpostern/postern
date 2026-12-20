@@ -100,6 +100,10 @@ export interface CtagEtagDiffResult {
   changed: string[];
   removedHrefs: string[];
   ctag: string;
+  /** key (davHrefKey) → the etag the listing gave, for every member listed with one. */
+  etags?: Record<string, string>;
+  /** Members the listing names but cannot give an etag for (there, but not readable now), as written. */
+  unreadableHrefs?: string[];
 }
 
 // ── The injectable transport seam ───────────────────────────────────────────────────
@@ -179,15 +183,22 @@ export async function runCtagEtagDiff(
   for (const [href, etag] of Object.entries(priorEtags)) prior.set(davHrefKey(href, collectionUrl), etag);
   const seen = new Set<string>();
   const changed: string[] = [];
+  const etags: Record<string, string> = {};
+  const unreadableHrefs: string[] = [];
   for (const { href, etag, unreadable } of listing) {
     const key = davHrefKey(href, collectionUrl);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (unreadable) continue; // there, but not readable now: keep what is stored, fetch nothing
+    if (unreadable) {
+      // There, but not readable now: keep what is stored, fetch nothing (the caller counts it).
+      unreadableHrefs.push(href);
+      continue;
+    }
+    etags[key] = etag;
     if (prior.get(key) !== etag) changed.push(href);
   }
   const removedHrefs = Object.keys(priorEtags).filter((h) => !seen.has(davHrefKey(h, collectionUrl)));
-  return { changed, removedHrefs, ctag };
+  return { changed, removedHrefs, ctag, etags, unreadableHrefs };
 }
 
 // ── The FROZEN dav-core surface (spec §Public signatures) ────────────────────────────
@@ -612,8 +623,8 @@ function multigetInit(kind: DavKind, hrefs: string[], headers: Record<string, st
  * Read a multiget answer entry by entry: a body that came back, a member whose own entry is 404
  * (gone), or neither (a 5xx, a 403, an entry with no body: not back, and not removed).
  */
-function multigetEntries(kind: DavKind, collectionUrl: string, entries: DAVResponse[]): MultigetAnswer {
-  const statuses = ownStatuses(entries);
+function multigetEntries(kind: DavKind, collectionUrl: string, answer: DAVResponse[]): MultigetAnswer {
+  const { entries, statuses } = perHref(answer);
   const dataKey = DATA_KEY[kind];
   const objects: DavObject[] = [];
   const gone: string[] = [];
@@ -645,6 +656,26 @@ function ownStatuses(entries: DAVResponse[]): number[] {
     const m = typeof line === "string" ? /^\S+\s+(\d{3})(?:\s|$)/.exec(line.trim()) : null;
     return m ? Number(m[1]) : r.status;
   });
+}
+
+/**
+ * One entry per href, each with its entry's own status. RFC 4918 (§14.24) lets one <response> name
+ * several hrefs with one status ("two members are gone": href, href, 404); tsdav then gives `href` as
+ * an array. Read as one href, both members were missed: their removal was lost and their rows stayed
+ * live. Every reader of an answer reads it through this.
+ */
+function perHref(entries: DAVResponse[]): { entries: DAVResponse[]; statuses: number[] } {
+  const statuses = ownStatuses(entries);
+  const out: DAVResponse[] = [];
+  const st: number[] = [];
+  entries.forEach((r, i) => {
+    const raw: unknown = r.href;
+    for (const h of Array.isArray(raw) ? raw : [raw]) {
+      out.push({ ...r, href: h == null ? undefined : String(h) });
+      st.push(statuses[i]);
+    }
+  });
+  return { entries: out, statuses: st };
 }
 
 /**
@@ -682,9 +713,9 @@ async function readChangesInParts(
   const asked = new Set<string>([from ?? ""]);
   let partToken: string | null = null;
   for (let part = 1; ; part++) {
-    const entries = entriesOrThrow(responses, io.failed, true);
-    partToken = reportToken(entries);
-    const statuses = ownStatuses(entries);
+    const answer = entriesOrThrow(responses, io.failed, true);
+    partToken = reportToken(answer);
+    const { entries, statuses } = perHref(answer);
     const cut = statuses.some((st) => st === 507);
     // A member is REMOVED only when its entry says 404 (RFC 6578 §3.5.2). Any other refusal of one
     // entry ("403 Forbidden") says the member is there but cannot be read now: it is neither removed
@@ -776,8 +807,8 @@ async function readChangesInParts(
  * names only members that exist; a member whose own status is 404 is the one exception, and is left
  * out.
  */
-function etagListing(entries: DAVResponse[], collectionUrl: string): DavEtag[] {
-  const statuses = ownStatuses(entries);
+function etagListing(answer: DAVResponse[], collectionUrl: string): DavEtag[] {
+  const { entries, statuses } = perHref(answer);
   const out: DavEtag[] = [];
   entries.forEach((r, i) => {
     if (r.href == null || isSelfHref(r.href, collectionUrl) || statuses[i] === 404) return;

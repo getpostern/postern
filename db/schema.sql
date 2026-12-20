@@ -555,6 +555,12 @@ alter table connectors add column if not exists stream_changed_at timestamptz;
 -- migration 0012. Idempotent. ──
 alter table connectors add column if not exists sync_interval_sec int;
 
+-- ── Entries a connection could not read (migration 0019_connector_unreadable_count.sql). The count a
+-- connector reports (SyncContext.unreadable, src/connectors/dav-unread.ts), stored by the runner on every
+-- successful run and served by core/freshness.ts. NULL = none known. Separate from status and last_error.
+-- Keep in sync with migration 0019. Idempotent. ──
+alter table connectors add column if not exists unreadable_count int;
+
 -- ── MCP OAuth bridge + bearer-key expiry (mcp-auth-bridge, migration 0014, ADR 0029) ─────────────
 -- The opt-in same-origin OAuth 2.1 bridge on the MCP HTTP edge (MCP_PUBLIC_URL is the switch).
 -- HASHES ONLY (sha256 of the full prefixed pcgac_/pcgat_/pcgrt_ value); every table FK-cascades

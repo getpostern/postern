@@ -45,6 +45,14 @@ export interface SyncContext {
    * a complete run.
    */
   unfinished?: string;
+  /**
+   * Set BY THE CONNECTOR during sync(): how many entries the source holds that this connection could
+   * not read (a body refused or left out every time, or not calendar or contact data), still being
+   * tried or given up (src/connectors/dav-unread.ts). It does not make the run fail: the runner stores
+   * the count and core/freshness.ts serves it, so a person and an agent see it. Unset = the connector
+   * does not count them (stored as none).
+   */
+  unreadable?: number;
 }
 
 export type SyncMode = "push" | "poll" | "on_demand";

@@ -232,6 +232,7 @@ interface StatusRow {
   stream_state: string | null;
   stream_error: string | null;
   stream_changed_at: unknown;
+  unreadable_count?: number | null;
   cred_status: string;
   cred_expires_at: unknown;
   /** provider_credentials.custody — the reconnect_kind input (#89 item 1); read-only here. */
@@ -244,7 +245,7 @@ interface StatusRow {
 const STATUS_SELECT = `
   select c.id, c.credential_id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
          c.last_error_at, c.scopes, c.webhook_secret_set_at, c.sync_window_days, c.sync_interval_sec,
-         c.stream_state, c.stream_error, c.stream_changed_at,
+         c.stream_state, c.stream_error, c.stream_changed_at, c.unreadable_count,
          pc.status as cred_status, pc.expires_at as cred_expires_at,
          pc.custody as cred_custody, pc.external_item_id as cred_external_item_id
     from connectors c
@@ -348,6 +349,7 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
       streamChangedAt: (r.stream_changed_at ?? null) as Date | string | null,
       lastError: r.last_error ?? null,
       lastErrorAt: (r.last_error_at ?? null) as Date | string | null,
+      unreadableCount: r.unreadable_count ?? null,
     }),
     // #89 item 1 — the stored custody + the DECLARED transport, never a provider→custody map.
     reconnect_kind: reconnectKindOf({
