@@ -101,3 +101,55 @@ What was built:
 7. `start()` subscribes before its first list. All full reads are single-flight, and a whole list drops a pending read that it already answers.
 
 Limits: a stream more than 120 s behind another lets its older value through until the next newer version or list; an older-build process during a rolling upgrade writes no draw and no database-clock stamp; an integration reload while Home Assistant runs gives two entries per entity (the placeholder, then the real value).
+
+## 9. One writer per connection (pull request 3a, third build)
+
+The plan's section "After two reviews of the Home Assistant build" replaces the order rules of section 8. This is the design for it.
+
+**Who starts a stream.** Every process that runs `main()` starts every active Home Assistant connection: `src/index.ts:219` calls `startPushConnectors()`, which calls the connector's `start()` at `src/bootstrap.ts:213`. That is the gateway (`Dockerfile:132`) and each agent's stdio process (the same `main()`, `package.json` `start`). The poll scheduler never starts it (`src/sync/scheduler.ts:134`), and nothing else calls `start()`. So N processes hold N sockets to one Home Assistant, and until now each of them wrote.
+
+**The design.**
+
+1. Each process opens, per connection, one Postgres session of its own (outside the pool, which keeps its 10) and asks `pg_try_advisory_lock` with a key made from the connection id. The process that gets the lock is the connection's writer. The others keep their sockets for actions, `fetch_live` and the capability cache, drop the state events, and ask again every 5 s.
+2. The writer applies every write of the connection on that session and nowhere else. A statement cannot run on a session that has ended, and a living session keeps its lock, so only the lock holder can apply a write. A process that wrongly believes it still owns cannot write: its statement fails on the dead session.
+3. In the writer, one queue per connection applies one write at a time. The queue is filled in the order of the frames on the socket: an event when its frame is read, and the answer to `get_states` at the frame that carries it. The socket client calls a hook in frame order for that; a JavaScript `await` would resume only after the later frames of the same TCP read. Home Assistant sends results and events on one socket in the order it handles them, so a list's answer sits among the events where Home Assistant took it: the events before it are in it, the events after it are newer.
+4. The record orders entries by transaction id. One session that commits each write before the next begins gives each later write a higher id, and a new writer's first write begins after the old writer's session ended. So for one entity the record is in the order of application, and replaying it ends on the row, by construction.
+5. A list is three commands sent together: `get_config`, `get_states`, `get_config`. It counts as taken while Home Assistant runs only when both answers say `RUNNING` (its run state only moves forward inside one Home Assistant process, and a restart closes the socket). Only such a list removes rows, ends a first load, or writes a placeholder over a stored row. `fetch_live` follows the same rule for its removal.
+6. A placeholder from the stream is held off a stored row unless the last `get_config` answer before its frame said `RUNNING`. A failed `get_config` counts as not running: it removes nothing, and the one reader with backoff reads again.
+
+**Takeover and its bound.** When the writer's process dies, its socket closes, and Postgres ends the session and frees the lock at once. Another process gets the lock at its next try, at most 5 s later, and asks for the list at once. Events that reach it before the list's answer are older than the list and are applied before it. A writer whose session drops while the process lives stops writing at that moment (its queued writes are dropped), opens a new session, and becomes a reader or the writer again, with a list first. A host that disappears without closing its socket is noticed by the server's keepalive, which the writer's session sets to about 25 s. So a home is without a writer for at most 5 s plus one list after its writer dies, and about 30 s plus one list after its host vanishes. A process that hangs with its socket open keeps the lock: that home has no writer until the process resumes or dies, and nothing is written wrong meanwhile.
+
+**Cost.** One more Postgres session per Home Assistant connection per process. Idle, it holds no transaction id and no snapshot (probed: `backend_xid` and `backend_xmin` are null while it holds the lock), so it never holds back the readers of the record (`src/changes/position.ts`). Writes for one connection are serial.
+
+**Each writing path.**
+
+| path | in the writer | in another process |
+|---|---|---|
+| stream: a state, or a null state | queued at its frame | dropped |
+| registry `remove` | no row write. Home Assistant removes the entity's state after it (the platform's own removal, or `cleanup_restored_states` for a placeholder), and that null state removes the row | the same |
+| full list: start, reconnect, takeover, the first-load check, the starting backoff, RUNNING reached | queued at its answer's frame; the sweep runs in the same job, with no fence | not read |
+| `fetch_live` | answers at once; the found state, or a removal when the list was taken while running and the entity is not registered, is queued at its answer's frame | answers from its own socket and writes nothing |
+| re-sync after an action | queued like `fetch_live`, never a removal | nothing: the writer's stream carries the change |
+| erase, disconnect | not a write of this connector: a hard delete that records nothing and resets the first load; the writer's check reads the list within 30 s | the same |
+
+**Removed from the earlier builds**, because one writer in socket order makes them unnecessary: the columns `source_updated_at` and `written_seq` and their sequence (migration 0019 is deleted, and the number 0019 is left unused; 0020 and 0021 stay with their branches); the conditions NEWER_WINS and listWins, the 120 s window, the list asked 125 s after a refused write, the stream clock check and `haInstant`; the draw before a list and the sweep's fence; the ask counters and the session counter; the runner's stamps, bound condition values and written counter (its `updateWhere` stays, for the held placeholder); `time_fired` in the socket client; the tombstone on a registry `remove`, which gave removed, returned, removed.
+
+**Kept:** the run state from `get_config` and `core_config_updated`; the placeholder rule; one reader with backoff while Home Assistant starts; the first-load check every 30 s; the quiet first load; the erase behaviour.
+
+**Attack it.** Each is a test against real Postgres; where the property is about processes, with separate sessions or a real child process.
+
+1. B1: two processes each get E1 then E2 for one entity while a third session holds the row (and the old sequence, where it exists, is set to log on the next draw): only the writer writes; the record is `0->1`, `1->2`; the row is `2`.
+2. B2: Home Assistant restarts, the socket comes back while it is NOT_RUNNING, and `fetch_live` asks for an entity not loaded yet, in the writer and in a reader: nothing is removed, and when it runs nothing is recorded.
+3. B3: one process gets 300 pairs of events for one entity back to back: 600 entries in Home Assistant's order, and the row holds the last value.
+4. Two processes start at once: exactly one writes, and the first list is written once.
+5. The writer is a real child process, killed while its write waits on a row lock: the lock is free when its session ends; the next writer reads the list; the row is Home Assistant's value and the record replays to it.
+6. The server ends the writer's session while its process lives: none of its later writes is applied; another process takes over with a list.
+7. Split view: the writer's session is ended and the writer gets an event before it notices: the statement fails; the row and the record show only the new writer.
+8. A list answer in the middle of 300 events, in one TCP read, over a real socket: for every entity the record replays to the row, and no entry repeats a value.
+9. `fetch_live` from a reader during a burst: it returns the live value and writes nothing.
+10. An erase and an immediate reconnect in a reader while another process writes: quiet; the writer's check reads the list; the next change is one entry.
+11. Home Assistant goes NOT_RUNNING and back while the socket stays up: the lists in between remove nothing and hold placeholders; the list at RUNNING sweeps and writes a placeholder that stays.
+12. Registry `remove`, a list before Home Assistant drops the state, then the null state: one removal.
+13. The writer's session cannot be opened (the database is down): nothing is written, nothing crashes, and the process becomes the writer when the database answers.
+
+**Not verified, stated as limits:** that Home Assistant sends results and events on the socket in the order it handles them (its websocket code has one send queue; not checked live); that a registry removal is always followed by the entity's null state (if not, the next list taken while running removes the row); a process of an older build writes without the lock until it is restarted.
