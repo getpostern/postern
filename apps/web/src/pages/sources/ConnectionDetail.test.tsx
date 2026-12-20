@@ -482,6 +482,28 @@ describe("the connection masthead wears the bank's own mark, from the stable ide
 // ADR 0043 §4 — the same-account question, on the side that waits for it. A Google connection paused
 // while the OTHER Google path reads its sector resumes only with the person's answer; the toast that
 // said so is gone in seconds, and THIS page is where the person answers, so the reason stays here.
+// The gateway's count of entries it could not read (freshness.unreadable): said on the connection's own
+// health, in the gateway's words, and never as an alarm. MUTATION: drop the line from StatusPill → red.
+describe("entries this connection could not read", () => {
+  it("are said beside its health, in the gateway's words, and nothing is said without them", () => {
+    const message = "1 entry could not be read; it keeps what was read before, or is missing if it was never read";
+    h.detail = detail({
+      provider: "gmail",
+      sector: "calendar",
+      freshness: { ...fresh("ok"), unreadable: { count: 1, message } },
+    });
+    h.all = [h.detail as ConnectorStatus];
+    renderDetail();
+    expect(screen.getByText(message)).toBeTruthy();
+    cleanup();
+
+    h.detail = detail({ provider: "gmail", sector: "calendar", freshness: { ...fresh("ok"), unreadable: null } });
+    h.all = [h.detail as ConnectorStatus];
+    renderDetail();
+    expect(screen.queryByText(/could not be read/)).toBeNull();
+  });
+});
+
 describe("a paused Google connection that the other Google path also reads asks the question where it is answered", () => {
   const appPassword = (sector: string) =>
     detail({ connectionId: `gm-${sector}`, provider: "gmail", sector, credentialId: "cred-gm" }) as ConnectorStatus;

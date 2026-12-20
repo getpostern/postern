@@ -92,6 +92,9 @@ function StatusPill({ d }: { d: FreshnessDisplay }): JSX.Element {
           {d.caption}
         </div>
       ) : null}
+      {/* Entries the source holds that this connection could not read: the gateway's own sentence. It
+          changes no state word, so it is said in the caption's voice, not as an alarm. */}
+      {d.unreadable ? <div className={styles.statusCaption}>{d.unreadable}</div> : null}
     </div>
   );
 }

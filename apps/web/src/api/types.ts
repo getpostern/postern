@@ -144,6 +144,9 @@ export interface Freshness {
   /** Push-stream transport fact — feeds captions, never the badge. null for non-stream. */
   stream_state: StreamState | null;
   error: { message: string; since: string | null } | null;
+  /** Entries the source holds that this connection could not read, with the gateway's sentence; null
+   *  when there are none. It changes no state word. Absent on a gateway that predates it. */
+  unreadable?: { count: number; message: string } | null;
 }
 
 export interface ConnectorStatus {
