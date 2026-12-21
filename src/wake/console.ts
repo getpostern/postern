@@ -10,20 +10,17 @@
 //     paused request's wake-up at its last look).
 //   - resume: the pause is lifted; the burst rule tells what matched meanwhile, at the pace of the
 //     interval. A suspension is not lifted here: only the agent's renewal confirms the address again.
-//   - remove: the request, its secrets and its queued wake-up are deleted in one transaction, at once;
-//     then one signed `terminated` tells the agent, with the URL and secrets opened just before the delete
-//     and held in memory only. One attempt, on the hardened path, no retry.
+//   - remove: the life ends at once, on the road every end takes (`endRequest`): its queued wake-up goes,
+//     one `terminated` is queued and sent by the sender, and the row and its secrets go once that is sent
+//     or given up. A renewal meanwhile is handled as for every end (`settleEndedLife`).
 //
 // Nothing here returns a secret, a callback path, a position or a vault ref.
 
 import { pool } from "../db.js";
-import { open } from "../secrets/index.js";
-import { audit } from "../audit/index.js";
 import { NotFoundError } from "../core/errors.js";
-import { attemptDeadlineMs, CATEGORIES, categoryOf, type Category, type Outcome } from "./sender.js";
-import { deliverOnce } from "./deliver.js";
-import { newWebhookId, secretKey } from "./sign.js";
-import { deleteRequestIn, terminatedBody, wakeSecretContext, wakeUrlContext } from "./requests.js";
+import { CATEGORIES, type Category } from "./sender.js";
+import { endRequest } from "./requests.js";
+import { nudgeSender } from "./nudge.js";
 
 export { REMOVED_MESSAGE } from "./requests.js";
 
@@ -160,100 +157,27 @@ export async function resumeWakeUp(userId: string, id: string): Promise<WakeUpRe
 }
 
 export interface Removed {
-  /** The receiver accepted the `terminated` (a 2xx answer). */
-  told: boolean;
   agentId: string;
   origin: string;
 }
 
-let beforeTerminated: (() => Promise<void>) | null = null;
-/** Test seam: run after the delete has committed and before the `terminated` is posted. */
-export function __beforeRemovedTerminatedForTests(f: typeof beforeTerminated): void {
-  beforeTerminated = f;
-}
-
 /**
- * Remove a saved request at once, and tell its agent. In one transaction: the request, its signing secrets,
- * its sealed callback URL and its queued wake-up (by cascade) are deleted. After that commit nothing of it is
- * left; a sender that claimed its wake-up finds nothing at its last look and sends nothing. Then one
- * `terminated`, signed with the secret opened before the delete, goes to the URL opened before the delete,
- * on the hardened path: one attempt, at most 5 s, with no retry. A vault that cannot open them never keeps
- * the request: it goes, and the agent is not told.
+ * Remove a saved request: its life ends at once, on the same road as every other end (`endRequest`). It is
+ * no longer listed, a wake-up that waits is dropped and none is sent (a claimed one is caught at the
+ * sender's last look), and one `terminated` is queued and the sender is woken to send it now. Once that is
+ * sent, or given up by the queue's rule for an end, the row and its vault rows are deleted. A renewal that
+ * comes first is handled as for every end (`settleEndedLife`): an end on the wire is answered before the
+ * new life is confirmed; an end not yet sent is cancelled, because the client has moved on.
  */
 export async function removeWakeUp(userId: string, id: string, now = new Date()): Promise<Removed> {
-  const found = await pool.query<{
-    life: string;
-    agent_grant_id: string;
-    agent_id: string;
-    origin: string;
-    url_ref: string;
-    secret_ref: string;
-    prev_secret_ref: string | null;
-    prev_secret_until: Date | null;
-  }>(
-    `select r.life::text as life, r.agent_grant_id, g.agent_id, r.origin, r.url_ref, r.secret_ref, r.prev_secret_ref, r.prev_secret_until
+  const found = await pool.query<{ agent_id: string; origin: string }>(
+    `select g.agent_id, r.origin
        from wake_requests r join agent_grants g on g.id = r.agent_grant_id and g.user_id = r.user_id
       where r.id = $1 and r.user_id = $2 and r.ended_at is null`,
     [id, userId],
   );
   const row = found.rows[0];
-  if (!row) throw notFound();
-  // What the end message needs, opened before the delete: after it, nothing of the request is left.
-  let url: string | null = null;
-  const keys: Buffer[] = [];
-  try {
-    url = (await open(row.url_ref, wakeUrlContext(userId))).toString("utf8");
-    for (const ref of [row.secret_ref, row.prev_secret_until && row.prev_secret_until > now ? row.prev_secret_ref : null]) {
-      if (!ref) continue;
-      const k = secretKey((await open(ref, wakeSecretContext(userId))).toString("utf8"));
-      if (k) keys.push(k);
-    }
-  } catch {
-    url = null; // the removal goes on; the agent is not told
-  }
-  const q = await pool.connect();
-  let deleted = false;
-  try {
-    await q.query("begin");
-    const own = await q.query(`select 1 from wake_requests where id = $1 and user_id = $2 and life = $3::uuid and ended_at is null for update`, [id, userId, row.life]);
-    if (own.rowCount) deleted = await deleteRequestIn(q, id, row.life);
-    await q.query("commit");
-  } catch (e) {
-    await q.query("rollback").catch(() => {});
-    throw e;
-  } finally {
-    q.release();
-  }
-  if (!deleted) throw notFound(); // removed or ended meanwhile
-  let told = false;
-  if (url !== null && keys.length > 0) {
-    await beforeTerminated?.();
-    const outcome = await postOnce(row.agent_grant_id, url, id, keys, terminatedBody("removed"));
-    told = outcome !== null && categoryOf(outcome) === null;
-    audit({
-      userId,
-      agentId: row.agent_id,
-      tool: "events_deliver",
-      sector: null,
-      decision: "allow",
-      outcome: told ? "ok" : "error",
-      args: { kind: "terminated", origin: row.origin, attempt: 1, result: outcome === null ? "no_call" : told ? "delivered" : categoryOf(outcome) },
-    });
-  }
-  return { told, agentId: row.agent_id, origin: row.origin };
-}
-
-/**
- * One delivery attempt on a call of the key's own share (src/wake/sender.ts), waiting at most one attempt's
- * time for a free one; null when none came free.
- */
-async function postOnce(grantId: string, url: string, id: string, keys: Buffer[], body: string): Promise<Outcome | null> {
-  const until = performance.now() + attemptDeadlineMs();
-  const webhookId = newWebhookId("terminated");
-  for (;;) {
-    const o = await deliverOnce(grantId, url, id, keys, webhookId, body);
-    if (o !== "key" && o !== "wait") return o;
-    if (performance.now() >= until) return null;
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  if (!row || !(await endRequest(id, "removed", now, { userId }))) throw notFound();
+  nudgeSender();
+  return { agentId: row.agent_id, origin: row.origin };
 }

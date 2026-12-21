@@ -101,6 +101,15 @@ function boundedLookup(f: () => Promise<string[]>): Promise<string[]> | null {
   return p;
 }
 
+/**
+ * A system lookup for an origin the person listed, on the same bound as the sender's own (at most
+ * LOOKUPS_AT_ONCE at once, counted until the resolver's thread really returns). null: every place is taken.
+ * The Console's check of a new entry uses it (src/wake/origins.ts), so a save cannot pile lookups up either.
+ */
+export function lookupListed(name: string): Promise<string[]> | null {
+  return boundedLookup(() => wakeNetwork().lookup(name));
+}
+
 /** Whether every address may be called (and there is one). The decision of the whole attempt. */
 function allowed(addresses: string[], listed: boolean): boolean {
   return addresses.length > 0 && addresses.every((a) => mayConnect(a, listed));

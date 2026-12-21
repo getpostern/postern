@@ -12,13 +12,16 @@
 
 import { pool } from "../db.js";
 import { canonicalAddress, isMetadataAddress, mayConnect, ownAddresses, parseIpv4, parseIpv6 } from "./address.js";
-import { wakeNetwork } from "./network.js";
+import { lookupListed } from "./sender.js";
 import { MAX_URL_CHARS, parseCallbackUrl } from "./url.js";
 
 /** The most origins the list may hold. */
 export const MAX_PRIVATE_ORIGINS = 32;
-/** How long a save waits for the system resolver to answer for one new entry. */
-export const ORIGIN_LOOKUP_MS = 2_000;
+/** How long one save waits, in all, for the system resolver to answer for its new entries. */
+export const SAVE_LOOKUP_MS = 2_000;
+
+/** Names that are this machine by their name alone (RFC 6761, and the usual hosts-file aliases). */
+const LOOPBACK_NAMES = new Set(["localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6", "ip6-localhost", "ip6-loopback"]);
 
 /** A refused entry: the sentence the Console shows, verbatim. */
 export class OriginRefusal extends Error {
@@ -58,14 +61,23 @@ function refusedAs(ip: string): string {
 
 const NEVER_CALLED = "Postern never calls one, listed or not.";
 
-async function lookupWithin(name: string): Promise<string[]> {
+/**
+ * The addresses of a listed name, through the sender's own bounded system lookup, by `deadline` (a time on
+ * `performance.now()`): a lookup that cannot start or does not answer in time refuses the entry with a
+ * sentence the person can act on. A name with no address is kept: the check at each call decides.
+ */
+async function addressesBy(name: string, origin: string, deadline: number): Promise<string[]> {
+  const pending = lookupListed(name);
+  if (pending === null) throw new OriginRefusal(`Postern is still waiting for other name lookups, so ${origin} could not be checked. Try again in a minute.`);
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<string[]>((resolve) => {
-    timer = setTimeout(() => resolve([]), ORIGIN_LOOKUP_MS);
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()));
     timer.unref?.();
   });
   try {
-    return await Promise.race([wakeNetwork().lookup(name).catch(() => [] as string[]), late]);
+    const got = await Promise.race([pending.catch(() => [] as string[]), late]);
+    if (got === null) throw new OriginRefusal(`The name of ${origin} did not answer in time, so it could not be checked. Check the name, or try again.`);
+    return got;
   } finally {
     clearTimeout(timer);
   }
@@ -73,9 +85,10 @@ async function lookupWithin(name: string): Promise<string[]> {
 
 /**
  * One entry, checked: the origin as the URL standard serializes it (a trailing `/` and the default port
- * dropped), or an OriginRefusal with the sentence that says why it cannot be listed.
+ * dropped), or an OriginRefusal with the sentence that says why it cannot be listed. `deadline`: when the
+ * save stops waiting for name lookups (a time on `performance.now()`).
  */
-export async function checkPrivateOrigin(entry: unknown): Promise<string> {
+export async function checkPrivateOrigin(entry: unknown, deadline = performance.now() + SAVE_LOOKUP_MS): Promise<string> {
   if (typeof entry !== "string" || entry.trim() === "") throw new OriginRefusal("Each origin must be an address, such as https://hooks.example.com:8443.");
   const text = entry.trim();
   if (text.length > MAX_URL_CHARS) throw new OriginRefusal("This origin is too long to be an address.");
@@ -93,15 +106,18 @@ export async function checkPrivateOrigin(entry: unknown): Promise<string> {
   }
   const parsed = parseCallbackUrl(`${u.origin}/`);
   if (typeof parsed === "string") throw new OriginRefusal(`"${quoted(text)}" is not an address. Write it as https://host:port.`);
-  const name = parsed.hostname.toLowerCase();
-  if (!parsed.literal && (name === "localhost" || name.endsWith(".localhost"))) {
+  const name = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!parsed.literal && name.includes("*")) {
+    throw new OriginRefusal(`${quoted(parsed.origin)} is a pattern. Patterns are not supported: list each exact origin, such as https://nas.home.example.com:8443.`);
+  }
+  if (!parsed.literal && (LOOPBACK_NAMES.has(name) || name.endsWith(".localhost"))) {
     throw new OriginRefusal(`${parsed.origin} is this machine. ${NEVER_CALLED}`);
   }
   if (parsed.literal) {
     if (!mayConnect(parsed.hostname, true)) throw new OriginRefusal(`${parsed.origin} is ${refusedAs(parsed.hostname)}. ${NEVER_CALLED}`);
     return parsed.origin;
   }
-  for (const a of await lookupWithin(parsed.hostname)) {
+  for (const a of await addressesBy(parsed.hostname, parsed.origin, deadline)) {
     if (!mayConnect(a, true)) throw new OriginRefusal(`${parsed.origin} resolves to ${a}, ${refusedAs(a)}. ${NEVER_CALLED}`);
   }
   return parsed.origin;
@@ -123,8 +139,9 @@ export async function replacePrivateOrigins(input: unknown): Promise<{ origins: 
   if (input.length > MAX_PRIVATE_ORIGINS) throw new OriginRefusal(`At most ${MAX_PRIVATE_ORIGINS} origins can be listed.`);
   const current = await readPrivateOrigins();
   const next: string[] = [];
+  const deadline = performance.now() + SAVE_LOOKUP_MS;
   for (const entry of input) {
-    const origin = typeof entry === "string" && current.includes(entry) ? entry : await checkPrivateOrigin(entry);
+    const origin = typeof entry === "string" && current.includes(entry) ? entry : await checkPrivateOrigin(entry, deadline);
     if (!next.includes(origin)) next.push(origin);
   }
   await pool.query(

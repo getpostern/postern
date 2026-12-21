@@ -4,7 +4,7 @@
 //   GET    /api/wake-ups[?agent=]       -> { requests: WakeUpRequest[] }
 //   POST   /api/wake-ups/:id/pause      -> WakeUpRequest
 //   POST   /api/wake-ups/:id/resume     -> WakeUpRequest
-//   DELETE /api/wake-ups/:id            -> { removed: true, told }
+//   DELETE /api/wake-ups/:id            -> { removed: true }
 //   GET    /api/private-origins         -> { origins }
 //   POST   /api/private-origins         -> { origins }   (body { origins: string[] }, replaces the list)
 //
@@ -43,13 +43,13 @@ export async function resumeWakeUpRoute(ctx: RouteContext): Promise<void> {
   sendJson(ctx.res, 200, r);
 }
 
-/** DELETE /api/wake-ups/:id — removed at once, with its secrets; its agent is told once (`told`). */
+/** DELETE /api/wake-ups/:id — the request ends at once; Postern tries to tell its agent, as for every end. */
 export async function removeWakeUpRoute(ctx: RouteContext): Promise<void> {
   const auth = await resolveLocal();
   const id = ctx.params.id;
   const r = await removeWakeUp(auth.userId, id);
-  auditAdmin(auth.userId, "wake_remove", { request: id, agent: r.agentId, origin: r.origin, told: r.told }, "ok");
-  sendJson(ctx.res, 200, { removed: true, told: r.told });
+  auditAdmin(auth.userId, "wake_remove", { request: id, agent: r.agentId, origin: r.origin }, "ok");
+  sendJson(ctx.res, 200, { removed: true });
 }
 
 /** GET /api/private-origins — the person's list of private callback origins (empty by default). */

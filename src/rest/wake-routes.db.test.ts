@@ -18,8 +18,11 @@ import { __setWakeNetworkForTests } from "../wake/network.js";
 import { __setOwnInterfacesForTests } from "../wake/address.js";
 import { __setAttemptMsForTests } from "../wake/sender.js";
 import { __betweenCountAndQueueForTests, tick } from "../wake/matcher.js";
-import { __beforePostForTests, sendDue } from "../wake/queue.js";
-import { __beforeRemovedTerminatedForTests, REMOVED_MESSAGE, type WakeUpRequest } from "../wake/console.js";
+import { __beforePostForTests, __setRetryDelaysForTests, MAX_ATTEMPTS, sendDue } from "../wake/queue.js";
+import { REMOVED_MESSAGE, type WakeUpRequest } from "../wake/console.js";
+import { sweep } from "../wake/requests.js";
+import { lookupListed } from "../wake/sender.js";
+import { onNudge } from "../wake/nudge.js";
 import { MAX_PRIVATE_ORIGINS } from "../wake/origins.js";
 import { ACCEPT, NAMES, PUBLIC_A, PUBLIC_B, PUBLIC_C, startReceiver, TestNet, type Receiver, type Seen } from "../test-support/wake-net.js";
 import { testCerts } from "../test-support/tls.js";
@@ -209,7 +212,8 @@ afterEach(async () => {
   __setAttemptMsForTests(null);
   __betweenCountAndQueueForTests(null);
   __beforePostForTests(null);
-  __beforeRemovedTerminatedForTests(null);
+  __setRetryDelaysForTests(null);
+  net.endHangingLookups();
   __setOwnInterfacesForTests(null);
   await receiver.close();
   await pool.query(`update wake_settings set private_origins = '{}'`);
@@ -438,29 +442,31 @@ describe.skipIf(!HAS_DB)("pause stops delivery and keeps the request; resume tel
 
 // ── 3. Remove ──────────────────────────────────────────────────────────────────────────────────────
 
-describe.skipIf(!HAS_DB)("remove takes effect at once and tells the agent with the standard's own end message", () => {
-  it("the request, its three vault rows and its queued wake-up are gone; one signed terminated reaches the receiver", async () => {
+describe.skipIf(!HAS_DB)("remove ends the request at once, on the road every end takes", () => {
+  const vaultLeft = async (row: { secret_ref: string; url_ref: string; prev_secret_ref: string | null }) =>
+    (await pool.query(`select count(*)::int as n from secrets where ref = any($1::text[])`, [[row.secret_ref, row.url_ref, row.prev_secret_ref].filter(Boolean)])).rows[0].n as number;
+  const kinds = async (id: string) => (await pool.query(`select kind from wake_deliveries where request_id = $1`, [id])).rows.map((r) => r.kind as string);
+  const heard = () => receiver.seen.map((x) => (JSON.parse(x.body) as { type?: string }).type ?? "event");
+
+  it("ended at once (not listed, its queued wake-up dropped, its end queued); the sender tells it, signed; then the row and its vault rows go", async () => {
     const g = await localGrant(["mail"]);
     const conn = await localMail();
     const id = await saved(g.key);
     const row = await rowOf(id);
-    // A queued wake-up, not yet sent.
     await mail(LOCAL_USER_ID, conn, 1);
     const clock = new Clock();
     await tickUntilQueued(clock, id);
-    // When the end message goes out, the delete has already committed.
-    let goneBeforeTold = false;
-    __beforeRemovedTerminatedForTests(async () => {
-      goneBeforeTold = (await pool.query(`select 1 from wake_requests where id = $1`, [id])).rowCount === 0;
-    });
+    let nudged = 0;
+    onNudge(() => void nudged++);
     const r = await call("DELETE", `/api/wake-ups/${id}`);
-    expect([r.status, r.json]).toEqual([200, { removed: true, told: true }]);
-    expect(goneBeforeTold).toBe(true);
-    expect(await rowOf(id)).toBeUndefined();
-    expect(await queued(id)).toBe(0);
-    const left = await pool.query(`select count(*)::int as n from secrets where ref = any($1::text[])`, [[row.secret_ref, row.url_ref, row.prev_secret_ref].filter(Boolean)]);
-    expect(left.rows[0].n).toBe(0);
-    // The end message: once, to the URL that was verified, signed with the client's own secret.
+    onNudge(null);
+    expect([r.status, r.json]).toEqual([200, { removed: true }]);
+    expect(nudged).toBe(1); // this process's sender is woken to tell the end now
+    expect(await rowOf(id)).toMatchObject({ end_reason: "removed" });
+    expect((await rowOf(id)).ended_at).not.toBeNull();
+    expect(await kinds(id)).toEqual(["terminated"]); // the wake-up that waited is gone
+    expect((await list(g.agentId)).map((x) => x.id)).not.toContain(id);
+    await sendDue(clock.at());
     const ends = terminations(receiver);
     expect(ends).toHaveLength(1);
     expect(ends[0].url).toBe(TOKEN_PATH);
@@ -471,22 +477,110 @@ describe.skipIf(!HAS_DB)("remove takes effect at once and tells the agent with t
       { forSubscription: (s) => (s === id ? [SECRET] : undefined), pending: () => [] },
     );
     expect(verified).toMatchObject({ kind: "terminated", subscriptionId: id });
-    // The queued wake-up is never sent, and the request is not listed any more.
+    expect(await rowOf(id)).toBeUndefined();
+    expect(await vaultLeft(row)).toBe(0);
     for (let i = 0; i < 3; i++) await clock.step();
     expect(events(receiver)).toEqual([]);
-    expect((await list(g.agentId)).map((x) => x.id)).not.toContain(id);
   }, 60_000);
 
-  it("a receiver that does not accept the end: removed all the same, and told:false", async () => {
+  it("a receiver that does not accept the end: tried again as every end is, then given up; the row and its secrets go", async () => {
     const g = await localGrant(["mail"]);
     const id = await saved(g.key);
+    const row = await rowOf(id);
     receiver.behave = (_s, res) => void res.writeHead(500).end();
-    __setAttemptMsForTests(500);
-    const r = await call("DELETE", `/api/wake-ups/${id}`);
-    expect([r.status, r.json]).toEqual([200, { removed: true, told: false }]);
+    __setRetryDelaysForTests([1, 1, 1, 1]);
+    expect((await call("DELETE", `/api/wake-ups/${id}`)).status).toBe(200);
+    const clock = new Clock();
+    for (let i = 0; i < 20 && (await rowOf(id)) !== undefined; i++) {
+      clock.t += 1_000;
+      await sendDue(clock.at());
+    }
+    expect(terminations(receiver)).toHaveLength(MAX_ATTEMPTS);
     expect(await rowOf(id)).toBeUndefined();
-    expect(terminations(receiver)).toHaveLength(1); // one attempt, no retry
+    expect(await vaultLeft(row)).toBe(0);
   });
+
+  it("a renewal that lands before the end is sent: the end is cancelled, and the client hears only its new life's verification", async () => {
+    const g = await localGrant(["mail"]);
+    const id = await saved(g.key);
+    const lifeBefore = (await rowOf(id)).life;
+    expect((await call("DELETE", `/api/wake-ups/${id}`)).status).toBe(200);
+    // A sender looks while the renewal's address is being verified: the end it would have sent is cancelled.
+    let looked = false;
+    receiver.behave = (seen, res) => {
+      if (!looked && seen.body.includes(`"type":"verification"`)) {
+        looked = true;
+        void sendDue(new Date()).then(() => ACCEPT(seen, res));
+        return;
+      }
+      ACCEPT(seen, res);
+    };
+    const renewed = await subscribe(g.key); // the agent's renewal, before any sender ran
+    expect(looked).toBe(true);
+    expect(renewed.result?.id).toBe(id);
+    expect(renewed.result?.deliveryStatus).toBeUndefined(); // a new save, not a refresh of the ended life
+    expect((await rowOf(id)).life).not.toBe(lifeBefore);
+    expect((await rowOf(id)).ended_at).toBeNull();
+    await sendDue(new Date());
+    expect(heard()).toEqual(["verification", "verification"]); // never told that the life it now holds ended
+    expect(await kinds(id)).toEqual([]);
+    expect((await list(g.agentId)).map((x) => x.id)).toEqual([id]); // the agent asked again; it is listed
+  });
+
+  it("a renewal while the end is on the wire waits for its answer: the client hears the end, then its new life's verification", async () => {
+    const g = await localGrant(["mail"]);
+    const id = await saved(g.key);
+    const lifeBefore = (await rowOf(id)).life;
+    expect((await call("DELETE", `/api/wake-ups/${id}`)).status).toBe(200);
+    let renewal: ReturnType<typeof subscribe> | undefined;
+    __beforePostForTests(async () => {
+      renewal = subscribe(g.key); // the renewal starts while the sender holds the end, claimed
+      await sleep(300);
+    });
+    await sendDue(new Date());
+    __beforePostForTests(null);
+    const renewed = await renewal!;
+    expect(renewed.error).toBeUndefined();
+    expect(heard()).toEqual(["verification", "terminated", "verification"]);
+    expect((await rowOf(id)).life).not.toBe(lifeBefore);
+    expect((await rowOf(id)).ended_at).toBeNull();
+  }, 30_000);
+
+  it("the process dies before the end is told: the end is durable, the next sender tells it, and only then the row and its secrets go", async () => {
+    const g = await localGrant(["mail"]);
+    const id = await saved(g.key);
+    const row = await rowOf(id);
+    expect((await call("DELETE", `/api/wake-ups/${id}`)).status).toBe(200);
+    // No sender ran (the process is gone). What tells the end later is all in the database, and the
+    // sweep of a new process's first tick leaves it alone.
+    await sweep(new Date(Date.now() + 120_000));
+    expect(await kinds(id)).toEqual(["terminated"]);
+    expect(await vaultLeft(row)).toBe(3 - (row.prev_secret_ref ? 0 : 1));
+    // A sender that claimed it and died: its lease runs out, and the next one sends it.
+    const now = new Date();
+    await pool.query(`update wake_deliveries set claimed_until = $2, attempts = 1 where request_id = $1`, [id, new Date(now.getTime() + 30_000)]);
+    await sendDue(now);
+    expect(terminations(receiver)).toEqual([]);
+    await sendDue(new Date(now.getTime() + 31_000));
+    expect(terminations(receiver)).toHaveLength(1);
+    expect(await rowOf(id)).toBeUndefined();
+    expect(await vaultLeft(row)).toBe(0);
+  });
+
+  it("an end cancelled by a renewal that then failed leaves nothing for long: the sweep deletes the ended life and its secrets", async () => {
+    const g = await localGrant(["mail"]);
+    const id = await saved(g.key);
+    const row = await rowOf(id);
+    expect((await call("DELETE", `/api/wake-ups/${id}`)).status).toBe(200);
+    __setAttemptMsForTests(300);
+    receiver.behave = (_s, res) => void res.writeHead(500).end(); // the renewal's address does not confirm
+    expect((await subscribe(g.key)).error).toMatchObject({ code: -32027 });
+    expect((await rowOf(id)).ended_at).not.toBeNull();
+    expect(await kinds(id)).toEqual([]); // the end was cancelled, and nothing will send for it
+    await sweep(new Date(Date.now() + 120_000));
+    expect(await rowOf(id)).toBeUndefined();
+    expect(await vaultLeft(row)).toBe(0);
+  }, 30_000);
 
   it("an id that is not a live request of this installation: 404 with one answer, and nothing is touched", async () => {
     const other = await seeds.grant(await seeds.user(), ["mail"]);
@@ -498,7 +592,7 @@ describe.skipIf(!HAS_DB)("remove takes effect at once and tells the agent with t
     for (const id of [theirs, "sub_unknown", encodeURIComponent("' or 1=1 --")]) {
       for (const r of await answersFor(id)) expect([r.status, r.json]).toEqual([404, { error: "no such saved request: it may have ended or been removed" }]);
     }
-    expect(await rowOf(theirs)).toMatchObject({ paused_at: null });
+    expect(await rowOf(theirs)).toMatchObject({ paused_at: null, ended_at: null });
     expect(terminations(receiver)).toEqual([]);
     // Removed once, it is gone: a second removal is the same 404.
     expect((await call("DELETE", `/api/wake-ups/${mine}`)).status).toBe(200);
@@ -530,6 +624,10 @@ describe.skipIf(!HAS_DB)("the private callback origins: off by default, exact or
     ["another scheme", "ftp://hooks.test", /is not an https address/],
     ["localhost", "https://localhost:8443", /^https:\/\/localhost:8443 is this machine\. Postern never calls one, listed or not\.$/],
     ["a name under localhost", "https://agent.localhost", /is this machine/],
+    ["localhost with a trailing dot", "https://LOCALHOST.", /is this machine/],
+    ["a name under localhost, with a trailing dot", "https://a.localhost.", /is this machine/],
+    ["localhost.localdomain", "https://localhost.localdomain", /is this machine/],
+    ["a pattern", "https://*.home.test", /is a pattern\. Patterns are not supported: list each exact origin/],
     ["loopback", "https://127.0.0.1:8443", /is this machine \(loopback\)\. Postern never calls one, listed or not\.$/],
     ["IPv6 loopback", "https://[::1]:8443", /this machine \(loopback\)/],
     ["IPv4-mapped loopback", "https://[::ffff:127.0.0.1]", /this machine \(loopback\)/],
@@ -573,6 +671,34 @@ describe.skipIf(!HAS_DB)("the private callback origins: off by default, exact or
     await save(["https://slow.hooks.test", "https://rebind.hooks.test", "https://10.9.9.9"]);
     expect(net.lookupCalls.get("rebind.hooks.test")).toBe(1);
   });
+
+  it("a save waits 2 s in all for name lookups, on the sender's own bound, and says what to do", async () => {
+    const names = ["h1", "h2", "h3", "h4", "h5", "h6"].map((h) => `${h}.hooks.test`);
+    for (const n of names) net.hangingLookups.add(n);
+    const t0 = performance.now();
+    const r = await save(names.map((n) => `https://${n}`));
+    const ms = performance.now() - t0;
+    expect(r.status).toBe(400);
+    expect(r.json.error).toBe("The name of https://h1.hooks.test did not answer in time, so it could not be checked. Check the name, or try again.");
+    expect(ms).toBeGreaterThan(1_900);
+    expect(ms).toBeLessThan(3_500);
+    expect([...net.lookupCalls.values()].reduce((a, b) => a + b, 0)).toBe(1); // one lookup hangs, not six
+    // The bound is the sender's: with all its places taken, a save says so at once and looks nothing up.
+    for (const n of ["slow.hooks.test", "rebind.hooks.test", "mixed.hooks.test"]) {
+      net.hangingLookups.add(n);
+      expect(lookupListed(n)).not.toBeNull();
+    }
+    const t1 = performance.now();
+    const busy = await save(["https://c.hooks.test"]);
+    expect(busy.json.error).toBe("Postern is still waiting for other name lookups, so https://c.hooks.test could not be checked. Try again in a minute.");
+    expect(performance.now() - t1).toBeLessThan(500);
+    expect(net.lookupCalls.get("c.hooks.test")).toBeUndefined();
+    net.endHangingLookups();
+    await sleep(20);
+    net.answer("c.hooks.test", ["10.20.30.40"]);
+    expect((await save(["https://c.hooks.test"])).status).toBe(200);
+    expect(await read()).toEqual(["https://c.hooks.test"]);
+  }, 15_000);
 
   it(`at most ${MAX_PRIVATE_ORIGINS} entries; a body that is not {origins: [...]} is refused`, async () => {
     const many = Array.from({ length: MAX_PRIVATE_ORIGINS + 1 }, (_, i) => `https://10.0.0.${i + 1}`);
@@ -618,6 +744,7 @@ describe.skipIf(!HAS_DB)("every action of the person is in the audit log, with t
     await call("POST", `/api/wake-ups/${id}/pause`);
     await call("POST", `/api/wake-ups/${id}/resume`);
     await call("DELETE", `/api/wake-ups/${id}`);
+    await sendDue(new Date()); // the sender tells the end, and records it as a delivery of the agent
     net.answer("c.hooks.test", ["10.20.30.40"]);
     await call("POST", "/api/private-origins", { origins: ["https://c.hooks.test"] });
     await call("POST", "/api/private-origins", { origins: ["https://c.hooks.test"] }); // no change: no line
@@ -638,14 +765,14 @@ describe.skipIf(!HAS_DB)("every action of the person is in the audit log, with t
     expect(mine.map((l) => [l.tool, l.agent_id, l.decision, l.outcome])).toEqual([
       ["wake_pause", "operator", "allow", "ok"],
       ["wake_resume", "operator", "allow", "ok"],
-      ["events_deliver", g.agentId, "allow", "ok"],
       ["wake_remove", "operator", "allow", "ok"],
+      ["events_deliver", g.agentId, "allow", "ok"],
       ["set_private_origins", "operator", "allow", "ok"],
       ["set_private_origins", "operator", "allow", "ok"],
     ]);
     expect(mine[0].args).toEqual({ request: id, agent: g.agentId, origin: "https://hooks.test" });
-    expect(mine[2].args).toMatchObject({ kind: "terminated", origin: "https://hooks.test", result: "delivered" });
-    expect(mine[3].args).toEqual({ request: id, agent: g.agentId, origin: "https://hooks.test", told: true });
+    expect(mine[2].args).toEqual({ request: id, agent: g.agentId, origin: "https://hooks.test" });
+    expect(mine[3].args).toMatchObject({ kind: "terminated", origin: "https://hooks.test", result: "delivered" });
     expect(mine[4].args).toEqual({ added: ["https://c.hooks.test"], removed: [] });
     expect(mine[5].args).toEqual({ added: [], removed: ["https://c.hooks.test"] });
     expect(JSON.stringify(all)).not.toContain("invented-token-path");
