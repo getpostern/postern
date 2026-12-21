@@ -34,17 +34,18 @@ const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345678
 describe("decodeCursor: a cursor is either one Postern made for this user, or null (answered as reset)", () => {
   it("round-trips a cursor, with the sectors its told value speaks for", () => {
     const c = {
-      position: { generation: GEN, txid: "1234", seq: "56" },
-      told: "77",
+      position: { generation: GEN, txid: "12345678", seq: "56789012" },
+      told: "77654321",
       toldFor: ["contacts", "calendar"],
       filter: { sectors: "*", kinds: "removed" },
     };
     const text = seal(c);
     expect(open(text)).toEqual(c);
-    // Opaque: one length, one alphabet, and none of its numbers or names in it.
+    // Opaque: one length, one alphabet, and none of its numbers or names in it. (Each part is long enough
+    // that random text holds it by chance about once in 10^12 runs; a two-digit part did once in 20.)
     expect(text).toHaveLength(CURSOR_CHARS);
     expect(text).toMatch(/^[A-Za-z0-9_-]+$/);
-    for (const part of ["1234", "56", "77", "removed", GEN.slice(0, 8)]) expect(text).not.toContain(part);
+    for (const part of ["12345678", "56789012", "77654321", "removed", GEN.slice(0, 8)]) expect(text).not.toContain(part);
     // Without toldFor, the sectors the cursor follows.
     const named = { position: c.position, told: "0", filter: { sectors: "calendar,contacts", kinds: "*" } };
     expect(open(seal(named))?.toldFor).toEqual(["contacts", "calendar"]);
