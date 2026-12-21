@@ -15,6 +15,7 @@
 // so with `heldBack` — a separate signal from "there is more", because "there is more" means "ask again
 // now" and a held-back read must not be retried in a loop — and with `heldSince`, so that a hold that never
 // ends (a session left idle in a transaction, anywhere on the Postgres server) can be told apart from a sync.
+// `heldSince` is the reader's OWN first waiting entry: what holds the gate may be another user's write.
 //
 // THE COST OF ONE CALL IS BOUNDED. Every scan here walks the position index `(user_id, sector, txid, seq)`
 // from a lower bound, merged across sectors, and stops after a fixed number of entries, whatever the
@@ -342,9 +343,9 @@ export interface ChangePage {
   /** Committed entries exist behind an open write transaction: ask again LATER, not now. */
   heldBack: boolean;
   /**
-   * With heldBack: since when. The start of the transaction that holds the gate when Postgres shows it
-   * to this role (pg_stat_activity, or pg_prepared_xacts for a prepared one); otherwise the time the first
-   * waiting entry was seen. Null when nothing is held back.
+   * With heldBack: since when. The time the first waiting entry of this user and these sectors was seen
+   * (with kinds, the first that matches, or the end of the examined stretch). Never the start of the
+   * transaction that holds the gate: that may be another user's write. Null when nothing is held back.
    */
   heldSince: Date | null;
   /** With heldBack: how long, in ms, by the DATABASE's clock (the clock `heldSince` comes from). */
@@ -417,14 +418,19 @@ export async function readChangesAfter(
   const beyond = rows.some((e) => Number(e.rn) > window);
   let full: RawEntry[] = matched.slice(0, limit);
   if (kinds && full.length > 0) {
-    // The page's entries, by key, in the same snapshot as the walk (the read's one transaction).
+    // The page's entries, by key, in the same snapshot as the walk (the read's one transaction). Each key is
+    // ONE probe of the position index (`lateral`, so the probe is the only plan): a plain join may be run as
+    // a merge join over every entry of the user, in every sector, and its length, so the time of the call,
+    // then follows the other sectors' entries (design note, section 20).
     full = (
       await q.query<RawEntry>(
         `select l.seq::text as seq, l.txid::text as txid, l.change_id, l.connection_id, l.sector, l.object,
                 l.row_id, l.source_object_id, l.kind, l.fields, l.seen_at
            from unnest($2::text[], $3::text[], $4::text[]) as k(sector, txid, seq)
-           join change_log l
-             on l.user_id = $1 and l.sector = k.sector and l.txid = k.txid::xid8 and l.seq = k.seq::bigint
+           cross join lateral (
+             select * from change_log c
+              where c.user_id = $1 and c.sector = k.sector and c.txid = k.txid::xid8 and c.seq = k.seq::bigint
+              limit 1) l
           order by l.txid, l.seq`,
         [userId, full.map((e) => e.sector), full.map((e) => e.txid), full.map((e) => e.seq)],
       )
@@ -476,10 +482,13 @@ export async function readChangesAfter(
   const heldParams: unknown[] = [userId, heldFrom.txid, heldFrom.seq, kinds, heldWindow];
   const heldFirst = heldParams.length + 1;
   for (const s of sectors) heldParams.push(s);
-  // A matching entry, or the end of a full window of non-matching ones: either says held back.
+  // A matching entry, or the end of a full window of non-matching ones: either says held back. Since when,
+  // and for how long by the DATABASE's clock (the clock `seen_at` comes from, never this process's), from
+  // that entry of the caller's own: never the start of the transaction that holds the gate, which may be
+  // another user's write (design note, section 20).
   const heldRow = (
-    await q.query<{ seen_at: Date }>(
-      `select w.seen_at
+    await q.query<{ seen_at: Date; for_ms: number }>(
+      `select w.seen_at, (extract(epoch from clock_timestamp() - w.seen_at) * 1000)::float8 as for_ms
          from (${numberedWalk(sectors, heldFirst, "l.txid, l.seq, l.kind, l.seen_at", ["$2", "$3"], null, "$5")}) w
         where ($4::text[] is null or w.kind = any($4::text[])) or w.rn = $5
         order by w.txid, w.seq
@@ -488,28 +497,7 @@ export async function readChangesAfter(
     )
   ).rows[0];
   if (heldRow === undefined) return { entries, next, more, ...none };
-  const hold = await holdStart(q, gate, heldRow.seen_at);
-  return { entries, next, more, heldBack: true, heldSince: hold.since, heldForMs: hold.forMs };
-}
-
-/**
- * Since when the gate has been held, and for how long by the database's clock (a hold is measured against
- * the clock its start came from, never against this process's). The gate is the oldest transaction id
- * still running anywhere on the Postgres server, so it belongs to a session (pg_stat_activity.backend_xid)
- * or to a prepared transaction (pg_prepared_xacts). Postgres hides another role's xact_start from a role
- * without pg_read_all_stats; then, or if the holder ended in between, the time the first waiting entry was
- * seen stands in for it.
- */
-async function holdStart(q: Queryable, gate: string, firstWaiting: Date): Promise<{ since: Date; forMs: number }> {
-  const r = await q.query<{ since: Date; for_ms: number }>(
-    `select h.since, (extract(epoch from clock_timestamp() - h.since) * 1000)::float8 as for_ms
-       from (select coalesce(
-                      (select min(a.xact_start) from pg_stat_activity a where a.backend_xid = $1::xid8::xid),
-                      (select min(p.prepared) from pg_prepared_xacts p where p.transaction = $1::xid8::xid),
-                      $2::timestamptz) as since) h`,
-    [gate, firstWaiting],
-  );
-  return { since: r.rows[0].since, forMs: r.rows[0].for_ms };
+  return { entries, next, more, heldBack: true, heldSince: heldRow.seen_at, heldForMs: Math.max(0, heldRow.for_ms) };
 }
 
 /** What a count of the record found: matching entries per (sector, object, kind), and where to go on from. */

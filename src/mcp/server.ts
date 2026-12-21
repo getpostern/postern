@@ -209,8 +209,9 @@ export const GET_CHANGES_DESCRIPTION =
   "`status: too_old` = for the sectors in `too_old` some changes after your cursor are no longer held (the record " +
   `keeps ${CHANGE_BOUNDS.maxAgeDays} days and at most ${CHANGE_BOUNDS.maxEntriesPerSector} changes per sector): ` +
   "read their current state with query, then keep following the cursor (it is said once per cursor). " +
-  "`status: reset` = the cursor is not from " +
-  "this store's record (it was restored from a backup): read the current state, then continue from the new cursor. " +
+  "`status: reset` = the cursor is not one this store gave you (the store was restored from a backup, or the " +
+  "cursor was changed): read the current state, then continue from the new cursor. A cursor is opaque: pass it " +
+  "back exactly as you got it. " +
   "`appeared` and `removed` carry identity only; `includeCurrent: true` adds each record's current values as query " +
   "serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: " +
   "archived and deleted look the same. In finance, a bank that gives old transactions new ids looks like removals " +
