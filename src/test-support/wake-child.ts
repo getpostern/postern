@@ -5,7 +5,7 @@
 // inherits the test's environment.
 
 import { __setWakeNetworkForTests } from "../wake/network.js";
-import { __setLeaseForTests, sendDue } from "../wake/queue.js";
+import { __setLeaseForTests, __setRetryDelaysForTests, sendDue } from "../wake/queue.js";
 import { tick } from "../wake/matcher.js";
 import { TestNet, NAMES, PUBLIC_A } from "./wake-net.js";
 
@@ -15,6 +15,7 @@ for (const n of NAMES) net.answer(n, [PUBLIC_A]);
 net.route(PUBLIC_A, port);
 __setWakeNetworkForTests(net);
 if (process.env.WAKE_CHILD_LEASE_MS) __setLeaseForTests(Number(process.env.WAKE_CHILD_LEASE_MS));
+if (process.env.WAKE_CHILD_RETRY_MS) __setRetryDelaysForTests(Array(4).fill(Number(process.env.WAKE_CHILD_RETRY_MS)));
 
 let stopped = false;
 process.on("SIGTERM", () => {

@@ -31,10 +31,10 @@ const children = new Set<ChildProcess>();
 let releaseLock: (() => Promise<void>) | undefined;
 
 /** A second Postern process: the real tick and sender, until it is killed. */
-async function child(leaseMs?: number): Promise<ChildProcess> {
+async function child(leaseMs?: number, retryMs?: number): Promise<ChildProcess> {
   const p = spawn(process.execPath, ["--import", "tsx", "src/test-support/wake-child.ts"], {
     cwd: ROOT,
-    env: { ...process.env, WAKE_CHILD_PORT: String(receiver.port), WAKE_CHILD_CA: CERTS.ca, ...(leaseMs ? { WAKE_CHILD_LEASE_MS: String(leaseMs) } : {}) },
+    env: { ...process.env, WAKE_CHILD_PORT: String(receiver.port), WAKE_CHILD_CA: CERTS.ca, ...(leaseMs ? { WAKE_CHILD_LEASE_MS: String(leaseMs) } : {}), ...(retryMs ? { WAKE_CHILD_RETRY_MS: String(retryMs) } : {}) },
     stdio: ["ignore", "pipe", "inherit"],
   });
   children.add(p);
@@ -107,18 +107,7 @@ async function saved(): Promise<{ u: string; mc: string; key: string }> {
 }
 
 describe.skipIf(!HAS_DB)("several processes, one database", () => {
-  it("two processes run the tick and the sender: a wake-up is sent once", async () => {
-    const { u, mc } = await saved();
-    await Promise.all([child(), child()]);
-    await seeds.mail(u, mc, 3);
-    await waitFor(() => events(receiver).length > 0);
-    await sleep(1_000); // both processes keep running: nothing more comes
-    expect(events(receiver)).toHaveLength(1);
-    expect(JSON.parse(events(receiver)[0].body).data.count).toBe(3);
-    await waitFor(async () => (await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n === 0);
-  }, 60_000);
-
-  it("while one process's call is in flight, the other does not send the same wake-up (the lease holds it)", async () => {
+  it("two processes run the tick and the sender: a wake-up is sent once, also while its call is in flight (the lease holds it)", async () => {
     const { u, mc } = await saved();
     receiver.behave = (seen, res) => {
       if (seen.body.includes('"verification"')) return ACCEPT(seen, res);
@@ -128,7 +117,9 @@ describe.skipIf(!HAS_DB)("several processes, one database", () => {
     await seeds.mail(u, mc, 1);
     await waitFor(() => events(receiver).length > 0);
     await waitFor(async () => (await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n === 0);
+    await sleep(500); // both processes keep running: nothing more comes
     expect(events(receiver)).toHaveLength(1);
+    expect(JSON.parse(events(receiver)[0].body).data.count).toBe(1);
   }, 60_000);
 
   it("the process that claimed a delivery dies mid-call: another sends it again after the lease, under the same id; nothing is lost or held for ever", async () => {
@@ -159,7 +150,7 @@ describe.skipIf(!HAS_DB)("several processes, one database", () => {
   it("a restart loses nothing: the request, its positions and a queued wake-up survive the process, and the next process delivers it", async () => {
     const { u, mc, key } = await saved();
     receiver.behave = (seen, res) => (seen.body.includes('"verification"') ? ACCEPT(seen, res) : res.writeHead(503).end());
-    const a = await child();
+    const a = await child(undefined, 300); // its retry is due 300 ms after the failure (not 5 s)
     await seeds.mail(u, mc, 4);
     await waitFor(() => events(receiver).length === 1);
     await kill(a);
