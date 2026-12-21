@@ -524,7 +524,7 @@ describe.skipIf(!HAS_DB)("POST /api/onboard/google (DB)", () => {
         done = true;
       });
       for (let i = 0; i < 200 && !done; i++) {
-        const w = await pool.query(`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`);
+        const w = await pool.query(`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())`);
         if (w.rows[0].n > 0) break;
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -1329,7 +1329,7 @@ async function whileLockHeldOutside<T>(run: () => Promise<T>, meanwhile: () => P
       done = true;
     });
     for (let i = 0; i < 200 && !done; i++) {
-      const w = await pool.query(`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`);
+      const w = await pool.query(`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted and database = (select oid from pg_database where datname = current_database())`);
       if (w.rows[0].n > 0) break;
       await new Promise((r) => setTimeout(r, 25));
     }
