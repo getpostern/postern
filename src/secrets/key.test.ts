@@ -236,3 +236,36 @@ describe("keyById", () => {
     expect(() => mod.keyById("nope")).toThrow(MasterKeyError);
   });
 });
+
+describe("purposeKey: a key for one purpose, derived from the master key", () => {
+  // Mutations: return the master key itself; derive from a constant (not the master key); ignore the purpose.
+  it("is not the master key, differs per purpose, and is the same in every process of one installation", async () => {
+    const raw = randomBytes(32);
+    process.env.PCI_MASTER_KEY = raw.toString("base64");
+    const first = await freshKeyModule();
+    const a = first.purposeKey("get_changes cursor");
+    expect(a.length).toBe(32);
+    expect(a.equals(raw)).toBe(false);
+    expect(a.equals(first.purposeKey("another purpose"))).toBe(false);
+    // Another process (a fresh module) with the same master key derives the same key.
+    const second = await freshKeyModule();
+    expect(second.purposeKey("get_changes cursor").equals(a)).toBe(true);
+  });
+
+  // Mutation: derive once and keep it when the master key changes.
+  it("changes with the master key: another installation, or a rotation, derives another key", async () => {
+    process.env.PCI_MASTER_KEY = randomBytes(32).toString("base64");
+    const before = (await freshKeyModule()).purposeKey("get_changes cursor");
+    process.env.PCI_MASTER_KEY = randomBytes(32).toString("base64");
+    process.env.PCI_MASTER_KEY_ID = "rotated";
+    const after = (await freshKeyModule()).purposeKey("get_changes cursor");
+    expect(after.equals(before)).toBe(false);
+    // In one process too: the active master key decides, not the first one seen.
+    const mod = await freshKeyModule();
+    const { config } = await import("../config.js");
+    const k1 = mod.purposeKey("get_changes cursor");
+    config.masterKey = randomBytes(32).toString("base64");
+    config.masterKeyId = "rotated-again";
+    expect(mod.purposeKey("get_changes cursor").equals(k1)).toBe(false);
+  });
+});

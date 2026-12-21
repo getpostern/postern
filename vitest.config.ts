@@ -1,4 +1,6 @@
 import { defineConfig, configDefaults } from "vitest/config";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // Exclude the harness's transient agent worktrees (.claude/worktrees/*) so a main-tree
 // `npm test` never discovers and re-runs the same suites copied inside them.
@@ -18,5 +20,11 @@ export default defineConfig({
     // real failures. This excludes only the generated ARTIFACT — never apps/web or any authored suite.
     // `dist` is named here because vitest 4 took it out of its own defaults.
     exclude: [...configDefaults.exclude, "**/dist/**", ".claude/**", "**/.claude/**", "release/out/**"],
+    // A vault key that a test makes goes to a directory outside the repository, never to the default
+    // `.pci/master.key` of the working tree: any suite that seals a secret or a get_changes cursor without
+    // a key of its own would otherwise write one there. One path per machine user, so runs do not pile up
+    // files; creating it is safe when several runs race (src/secrets/key.ts, loadOrCreateKeyFile). A suite
+    // that needs its own key still sets PCI_MASTER_KEY or PCI_MASTER_KEY_PATH itself.
+    env: { PCI_MASTER_KEY_PATH: join(tmpdir(), "postern-test-vault", "master.key") },
   },
 });

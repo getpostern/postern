@@ -1,73 +1,157 @@
-// get_changes' edge checks that need no database: the cursor codec and the `since` parser. The database
+// get_changes' edge checks that need no database: the sealed cursor codec and the `since` parser. The database
 // suite (changes.db.test.ts) drives the same inputs through core, REST and MCP; this file keeps the two
 // checks guarded where that suite does not run. All data is invented.
 
 import { describe, it, expect } from "vitest";
+import { randomBytes } from "node:crypto";
 import { ALL_SECTORS } from "../auth/index.js";
-import { CURSOR_SECTOR_BITS, decodeCursor, encodeCursor, parseSince } from "./changes.js";
+import {
+  CHANGE_KINDS,
+  CURSOR_CHARS,
+  CURSOR_KIND_BITS,
+  CURSOR_SECTOR_BITS,
+  MAX_CURSOR_CHARS,
+  decodeCursor,
+  encodeCursor,
+  parseSince,
+  type ChangeCursor,
+} from "./changes.js";
 import { QueryValidationError } from "./query.js";
 
+// The cursor's key is passed in here, so this file needs no vault (and never writes a key file).
+const KEY = randomBytes(32);
+const USER = "5d1f0c2a-7b3e-4a9d-8c61-2e4f9a0b7c13";
 const GEN = "0b6f3a52-4c1e-4f7a-9d2b-5e8c1a7f3d90";
-const at = (txid: string, seq: string, told = "0", sectors = "*", kinds = "*", mask = "0") =>
-  `c1.${GEN}.${txid}.${seq}.${told}.${mask}.${sectors}.${kinds}`;
+const seal = (c: ChangeCursor, user = USER, key = KEY) => encodeCursor(c, user, key);
+const open = (s: string, user = USER, key = KEY) => decodeCursor(s, user, key);
+const at = (txid: string, seq: string, told = "0", filter = { sectors: "*", kinds: "*" }): ChangeCursor => ({
+  position: { generation: GEN, txid, seq },
+  told,
+  filter,
+});
+const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-describe("decodeCursor: a cursor is either one Postern could have given, or null (answered as reset)", () => {
+describe("decodeCursor: a cursor is either one Postern made for this user, or null (answered as reset)", () => {
   it("round-trips a cursor, with the sectors its told value speaks for", () => {
     const c = {
-      position: { generation: GEN, txid: "1234", seq: "56" },
-      told: "77",
+      position: { generation: GEN, txid: "12345678", seq: "56789012" },
+      told: "77654321",
       toldFor: ["contacts", "calendar"],
       filter: { sectors: "*", kinds: "removed" },
     };
-    expect(encodeCursor(c)).toBe(`c1.${GEN}.1234.56.77.18.*.removed`); // contacts = bit 3, calendar = bit 4
-    expect(decodeCursor(encodeCursor(c))).toEqual(c);
+    const text = seal(c);
+    expect(open(text)).toEqual(c);
+    // Opaque: one length, one alphabet, and none of its numbers or names in it. (Each part is long enough
+    // that random text holds it by chance about once in 10^12 runs; a two-digit part did once in 20.)
+    expect(text).toHaveLength(CURSOR_CHARS);
+    expect(text).toMatch(/^[A-Za-z0-9_-]+$/);
+    for (const part of ["12345678", "56789012", "77654321", "removed", GEN.slice(0, 8)]) expect(text).not.toContain(part);
     // Without toldFor, the sectors the cursor follows.
     const named = { position: c.position, told: "0", filter: { sectors: "calendar,contacts", kinds: "*" } };
-    expect(decodeCursor(encodeCursor(named))?.toldFor).toEqual(["contacts", "calendar"]);
+    expect(open(seal(named))?.toldFor).toEqual(["contacts", "calendar"]);
+    const kinds = at("1", "0", "0", { sectors: "calendar,contacts,mail", kinds: "appeared,changed,removed,replaced" });
+    expect(open(seal(kinds))?.filter).toEqual(kinds.filter);
   });
 
-  // Mutation: reorder CURSOR_SECTOR_BITS, or add a sector to the REGISTRY without a bit. A reordered list
-  // makes a cursor in an agent's hands look told about a sector it never was.
-  it("gives every sector a bit, and never moves one", () => {
+  // Mutation: reorder CURSOR_SECTOR_BITS or CURSOR_KIND_BITS, or add a sector or kind without a bit. A
+  // reordered list makes a cursor in an agent's hands follow, or look told about, what it never did.
+  it("gives every sector and every kind a bit, and never moves one", () => {
     expect(CURSOR_SECTOR_BITS.slice(0, 6)).toEqual(["finance", "health", "mail", "contacts", "calendar", "home"]);
     for (const s of ALL_SECTORS) expect(CURSOR_SECTOR_BITS, s).toContain(s);
     expect(new Set(CURSOR_SECTOR_BITS).size).toBe(CURSOR_SECTOR_BITS.length);
+    expect(CURSOR_SECTOR_BITS.length).toBeLessThanOrEqual(16); // two bytes
+    expect(CURSOR_KIND_BITS.slice(0, 5)).toEqual(["appeared", "changed", "removed", "returned", "replaced"]);
+    for (const k of CHANGE_KINDS) expect(CURSOR_KIND_BITS, k).toContain(k);
+    expect(CURSOR_KIND_BITS.length).toBeLessThanOrEqual(8); // one byte
   });
 
-  // Mutation: isXid8Text / isSeqText reduced to the digit test — the out-of-range numbers then decode, and
-  // Postgres refuses them at the cast (a 500 over REST, Postgres's own words over MCP).
+  // Mutation: the seq check after the seal opens removed (isSeqText) — a sealed seq past a bigint then
+  // decodes, and Postgres refuses it at the cast (a 500 over REST, Postgres's own words over MCP).
   it("takes every number up to the range of its Postgres type, and nothing past it", () => {
-    expect(decodeCursor(at("18446744073709551615", "0"))).not.toBeNull(); // xid8 max
-    expect(decodeCursor(at("18446744073709551616", "0"))).toBeNull();
-    expect(decodeCursor(at("99999999999999999999", "0"))).toBeNull();
-    expect(decodeCursor(at("1", "9223372036854775807"))).not.toBeNull(); // bigint max
-    expect(decodeCursor(at("1", "9223372036854775808"))).toBeNull();
-    expect(decodeCursor(at("1", "0", "18446744073709551616"))).toBeNull();
-    expect(decodeCursor(at("1", "0", "-1"))).toBeNull();
-    expect(decodeCursor(at("123456789012345678901", "0"))).toBeNull(); // 21 digits
+    const max64 = "18446744073709551615";
+    expect(open(seal(at(max64, "0")))?.position.txid).toBe(max64); // xid8 max
+    expect(open(seal(at("1", "0", max64)))?.told).toBe(max64);
+    expect(open(seal(at("1", "9223372036854775807")))?.position.seq).toBe("9223372036854775807"); // bigint max
+    expect(open(seal(at("1", "9223372036854775808")))).toBeNull();
+    expect(open(seal(at("1", max64)))).toBeNull();
+    // Past 64 bits nothing can be sealed at all.
+    expect(() => seal(at("18446744073709551616", "0"))).toThrow();
   });
 
   it("refuses any other shape", () => {
+    const text = seal(at("1", "0"));
     for (const bad of [
       "",
       "c1.x",
-      `c1.${GEN}.1.0`, // the first build's four parts
-      `c1.${GEN}.1.0.0.*.*`, // the seven parts before the told-for mask
+      `c1.${GEN}.1.0`, // the first build's forms
+      `c1.${GEN}.1.0.0.*.*`,
+      `c1.${GEN}.1.0.0.0.*.*`,
       `c2.${GEN}.1.0.0.0.*.*`,
-      `c1.${GEN.toUpperCase()}.1.0.0.0.*.*`,
-      at("1", "0", "0", "*", "*", "G"),
-      at("1", "0", "0", "*", "*", "12345"),
-      at("1", "0", "0", "*", "*", ""),
-      at("1", "0", "0", "weather"), // a sector this build does not know
-      at("1", "0", "0", "Contacts"),
-      at("1", "0", "0", "contacts,"),
-      at("1", "0", "0", "*", "nope"),
-      at("1", "0", "0", "*", ""),
-      `${at("1", "0")}.extra`,
-      at("1", "0", "0", "a".repeat(600)),
+      `${text}.extra`,
+      `${text}=`,
+      `${text.slice(0, -1)}=`,
+      ` ${text.slice(1)}`,
+      `${text.slice(0, 50)}.${text.slice(51)}`,
+      `${text.slice(0, 50)}+${text.slice(51)}`,
+      `${text.slice(0, 50)}/${text.slice(51)}`,
+      `${text.slice(0, 50)}é${text.slice(51)}`,
+      `${text.slice(0, 50)}\u0000${text.slice(51)}`,
+      text.toUpperCase(),
+      "A".repeat(CURSOR_CHARS),
+      "a".repeat(600),
     ]) {
-      expect(decodeCursor(bad), bad.slice(0, 60)).toBeNull();
+      expect(open(bad), bad.slice(0, 60)).toBeNull();
     }
+  });
+
+  // Mutations: the tag not checked (the GCM `final` skipped: a changed byte then opens as other numbers);
+  // the user left out of the associated data; a cursor sealed under another key taken.
+  it("opens only unchanged, for its own user, under its own key", () => {
+    const c = at("123456", "789", "0", { sectors: "contacts", kinds: "*" });
+    const text = seal(c);
+    expect(open(text)).toEqual({ ...c, toldFor: ["contacts"] });
+    expect(open(text, "8b2c4e1f-0a3d-4c5e-9f7a-1b2c3d4e5f60")).toBeNull(); // another user
+    expect(open(text, USER, randomBytes(32))).toBeNull(); // another installation, or a rotated key
+    // Every character, changed to every other character of the alphabet.
+    let tried = 0;
+    for (let i = 0; i < text.length; i++) {
+      for (const ch of BASE64URL) {
+        if (ch === text[i]) continue;
+        tried++;
+        const changed = `${text.slice(0, i)}${ch}${text.slice(i + 1)}`;
+        if (open(changed) !== null) throw new Error(`opened with character ${i} changed to ${ch}`);
+      }
+    }
+    expect(tried).toBe(CURSOR_CHARS * 63);
+    // Cut or made longer, by whole groups of characters too.
+    for (const n of [1, 4, 8, 50, 99]) expect(open(text.slice(0, n))).toBeNull();
+    for (const tail of ["A", "AAAA", text]) expect(open(text + tail)).toBeNull();
+    // Parts of two honest cursors swapped (version, nonce, sealed fields, tag). Both are random where they
+    // differ, so a cut where they agree gives one of them back whole: that is not a swap, and is left out,
+    // so the cases are the same in every run whatever the two nonces drew.
+    const other = seal(at("123456", "790", "0", { sectors: "contacts", kinds: "*" }));
+    let swapped = 0;
+    for (let cut = 1; cut < CURSOR_CHARS; cut++) {
+      for (const x of [text.slice(0, cut) + other.slice(cut), other.slice(0, cut) + text.slice(cut)]) {
+        if (x === text || x === other) continue;
+        swapped++;
+        expect(open(x), `cut at ${cut}`).toBeNull();
+      }
+    }
+    expect(swapped).toBeGreaterThan(150); // all but the few cuts inside the version's characters
+  });
+
+  // Mutation: a fixed nonce. One position then always seals to one text, and two positions share every
+  // character their fields share.
+  it("seals one position to unrelated texts each time", () => {
+    const c = at("123456", "789");
+    const texts = Array.from({ length: 20 }, () => seal(c));
+    expect(new Set(texts).size).toBe(texts.length);
+    for (let i = 1; i < texts.length; i++) {
+      const same = [...texts[0]].filter((ch, j) => texts[i][j] === ch).length;
+      expect(same).toBeLessThan(CURSOR_CHARS / 4); // about 1 in 64 by chance, and the version's first character
+    }
+    expect(CURSOR_CHARS).toBeLessThanOrEqual(MAX_CURSOR_CHARS);
   });
 });
 

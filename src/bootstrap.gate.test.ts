@@ -21,13 +21,16 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 // is re-invoked on every reset, and inline vi.fn()s would be replaced each time.
 const vault = vi.hoisted(() => ({
   assertVaultKey: vi.fn(async (): Promise<void> => {}),
+  ensureVaultKey: vi.fn((): void => {}),
   vaultBackupNotice: vi.fn((): string | null => null),
 }));
 
-// bootstrap.ts imports exactly { open, assertVaultKey, vaultBackupNotice } from the secrets barrel.
+// bootstrap.ts imports exactly { open, assertVaultKey, ensureVaultKey, vaultBackupNotice } from the
+// secrets barrel. ensureVaultKey is mocked too: this file must never create a key file.
 vi.mock("./secrets/index.js", () => ({
   open: vi.fn(),
   assertVaultKey: vault.assertVaultKey,
+  ensureVaultKey: vault.ensureVaultKey,
   vaultBackupNotice: vault.vaultBackupNotice,
 }));
 // No database, no audit writer, no REST app: the gate touches none of them, and mocking them keeps
@@ -62,6 +65,7 @@ beforeEach(() => {
   vault.assertVaultKey.mockImplementation(async () => {});
   vault.vaultBackupNotice.mockReset();
   vault.vaultBackupNotice.mockImplementation(() => null);
+  vault.ensureVaultKey.mockReset();
   stderrSpy = spyOnWrite(process.stderr);
   stdoutSpy = spyOnWrite(process.stdout);
 });
@@ -160,5 +164,26 @@ describe("assertVaultOpens: the un-acknowledged-key banner (#97)", () => {
 
     expect(vault.assertVaultKey).toHaveBeenCalledTimes(1);
     expect(stderrSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("assertVaultOpens: the vault has its key before any edge serves", () => {
+  // Mutations: ensureVaultKey not called (the first agent request of any process then creates the key);
+  // called before the check (a vault whose key is missing then gets a fresh key instead of a refusal).
+  it("makes sure the key exists after the check passes, and never after it fails", async () => {
+    const order: string[] = [];
+    vault.assertVaultKey.mockImplementation(async () => void order.push("verify"));
+    vault.ensureVaultKey.mockImplementation(() => void order.push("ensure"));
+    vault.vaultBackupNotice.mockImplementation(() => {
+      order.push("notice");
+      return null;
+    });
+    await (await freshGate())();
+    expect(order).toEqual(["verify", "ensure", "notice"]);
+
+    vault.ensureVaultKey.mockClear();
+    vault.assertVaultKey.mockRejectedValue(new VaultKeyError("nope"));
+    await expect((await freshGate())()).rejects.toBeInstanceOf(VaultKeyError);
+    expect(vault.ensureVaultKey).not.toHaveBeenCalled();
   });
 });

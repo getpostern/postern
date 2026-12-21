@@ -17,6 +17,7 @@ export {
   vaultKeyStatus,
   acknowledgeVaultKey,
   vaultBackupNotice,
+  ensureVaultKey,
   type VaultKeyCustody,
   type VaultKeyStatus,
 } from "./key.js";
