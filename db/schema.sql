@@ -677,7 +677,8 @@ create table if not exists change_log_load (
   connection_id  uuid primary key references connectors(id) on delete cascade,
   epoch          bigint not null default 0,
   loaded         boolean not null default false,
-  history_before timestamptz  -- push sources: an appearance dated before this is loaded history
+  history_before timestamptz,  -- push sources: an appearance dated before this is loaded history
+  watching_since timestamptz   -- when the full read that ended the first load started (0023)
 );
 
 -- The record's generation (row 1) and the restore witness (row 2 holds row 1's system xmin, which a

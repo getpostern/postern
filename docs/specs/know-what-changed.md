@@ -75,10 +75,66 @@ Two reviews added these. Each was a gap in the list above.
 
 Four pull requests. Each is reviewed and merged by itself. The first goes alone. The other three can then be built at the same time, because nothing reads the record until the last one is merged, and no release is cut before all four are in.
 
-1. The record: the store, the compare rules, the bounds, first loads and history, erase and disconnect, restore. Finance changes are held back, not published. Tests read the record directly.
+1. The record: the store, the compare rules, the bounds, first loads and history, erase and disconnect, restore. Finance changes are held back, not published. Tests read the record directly. **Merged.**
 2. Finance: entries are published when the dedup has decided, with the join.
-3. Windows and repairs: each connector says which of its rows are not news.
+3. Windows and repairs: each connector says which of its rows are not news. After the design check this is three pull requests, in this order: Home Assistant; the claim that a connector makes, with the calendars; mail.
 4. The read: the core function, the MCP tool, the REST mirror and the texts.
+
+## Pull requests 2 and 3, after the design check
+
+The design check for windows and repairs is in `know-what-changed.windows.design.md`. It read every connector and found that three things in this plan were wrong or not decided. This section decides them.
+
+### Finance (pull request 2)
+
+- One real change at the bank gives one entry, published when the dedup has decided what is served. The requirements above stand.
+- The first load of a finance source is not over after its first successful run when the source says that more history is still coming. Plaid says so itself. Until the source says the history is complete, old transactions that arrive are history and not news. Where a source gives no such signal, say what rule is used and what it wrongly hides.
+- A pending transaction that becomes posted is one change to one transaction for the agent, not a removal and an appearance. If the provider links the pair, use the link. If it does not, say what the agent sees.
+- When one provider is erased or disconnected and the other provider's row becomes the served row, decide whether the agent is told that the id changed. The entry must hold nothing from the erased data.
+- A bridge that gives old transactions new ids cannot be told apart from removals and new transactions. Do not guess. Say it in the pull request and in the read's text.
+
+### Home Assistant (pull request 3a)
+
+The over-report in Home Assistant is not a window. It is a race between writers, and it also leaves stale values in the cache today.
+
+- Two writers write one entity: the list read after a reconnect, and the live event. Every Postern process runs its own stream. An older value must never replace a newer one, in the row and in the record. Home Assistant gives each state its own time. Prove it with two writers in the wrong order.
+- An entity that is unloaded for a moment (an integration reloads) was not removed at the source. Only a removal from Home Assistant's own registry is a removal. Where the two cannot be told apart, say so.
+- A placeholder that Home Assistant writes while it starts must not replace a real value.
+- "Unavailable" and back is a real change, and it is recorded.
+- After an erase, Home Assistant must not stay silent until the next reconnect, which can be weeks away. Its first full list after an erase is read soon, and it is the first load.
+
+### The claim, and the calendars (pull request 3b)
+
+- A connector can say two things about a record that it writes, and nothing else: "this appearance is not news" and "this removal is not news". Neither can silence a change to a record or a record that came back.
+- The claim is bound to its own transaction, like the "do not record" switch. It cannot outlive the transaction on a pooled connection. Prove it.
+- A connector declares which claims it can make, and why. A claim that is not declared fails the run. A connector that declares nothing gets every write recorded: it can report too much, and it can never silence.
+- For each connector, a test shows that a real change in the same run as a re-read or a repair is still recorded.
+- The calendar window: the next date of a repeating event that comes inside the window is not news. An event that was changed at the source is. The same holds for a calendar that moves its window forward (Microsoft).
+- The one-time repair of wrong dates (ADR 0041) is not news. It corrects Postern's own mistake, and no agent holds a position from before this record existed. If the same event also changed at the source in that run, the agent sees removals and appearances. Say so; do not guess.
+- With claims in place, the 7-day history rule is no longer needed for a connector that claims. Remove it there, because what it hides is real (an event made today for a past date).
+
+#### After the review of the first claims build
+
+A review blocked the first build on two points. Both were gaps in this plan and in the design note.
+
+- **What "not news" means, exactly.** An appearance is not news only when the source itself says that the record has not changed since before Postern began to watch that connection. That is loaded history, the same thing that a first load is. Everything that was made or changed at the source while Postern watched is news, also when Postern sees it late because its window of dates only now reached it. The first build compared with the time of the last sync. A review showed a meeting made 3 days ago for a date 250 days ahead that was stored with no entry, ever: the last sync read another range of dates, so it proves nothing about this one. No agent was told, and "nothing important slips past" was broken by the very rule that was meant to stop noise.
+- **When in doubt, record.** The evidence comes from the source (its own "last changed" time), never from Postern's bookkeeping about another range. If the source gives no such time, or the time is within the clock margin of the start of watching, the appearance is recorded. A claim may report too little noise reduction; it may never hide a change.
+- **The contract gives the connector the time that watching began.** A connector cannot derive it from `since`.
+- **A claim covers one write of one record, on every path.** There is no way to claim for a whole transaction, and no exported way to claim without the declaration check. A review showed a repair helper that silenced another user's new event in another table. A path with no user yet is removed, not left for the next author to find.
+- **Repeating events from Microsoft are not verified.** Whether an occurrence carries the series' "last changed" time is not known. Either answer only reports more; neither hides a change. It stays a stated limit until someone checks it on a real account.
+
+- **As built, and what it changes for the next parts.** The 7-day history rule sits on a REGISTRY object that several connectors share, so it is switched off per writer that claims, not per object. Mail needs the same switch. Calendar rows already hold the source's own "last changed" time, so the rule "unchanged since before watching began" could be applied to every calendar by the record itself, with no claim from the connector. That is the first thing to weigh when the iCloud and Google calendars are done.
+
+### Mail (pull request 3c)
+
+- A folder whose ids were reset is not a folder of new mail. Use the id that survives the reset where the source gives one. Where a mail has none, say what the agent sees.
+- A wider mail window loads old mail. That is history. It must be told apart from an old mail that was moved into the inbox, which is news. If the connector cannot tell today, keep what it needs to tell, or report it.
+- iCloud mail: a reset of one folder must not leave the old rows and the new rows both live.
+- The 7-day history rule hides an old mail that is moved back into the inbox. Remove the rule for mail when the claims cover its cases.
+
+### Not now
+
+- Gmail labels are stored but are not in the REGISTRY, so an agent cannot query them and a label change is not recorded. Recording a change to a field that agents cannot read helps nobody. Labels come back as their own plan: first in the REGISTRY, then in the record.
+- Two Apple Health devices that write the same instant share one key. This is a defect of the key, not of the record. It is filed, not fixed here.
 
 The builder's design is in `know-what-changed.design.md`. It is the builder's own note, and it may change during the build. Where it differs from this plan, this plan decides.
 
