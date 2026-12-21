@@ -22,7 +22,7 @@ export const WAKE_UPS_HELP = [
 
 /** What the two actions do, said once under the list. */
 export const WAKE_UPS_ACTIONS_NOTE =
-  "Pause stops the calls and keeps the request. When you resume, the agent is told once about what matched in the meantime. Remove ends the request now and tells the agent. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
+  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose. Remove ends the request now and tells the agent. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
 
 /** Open streams are not listed by this gateway (design note §17): said in the "not served" register. */
 export const STREAMS_NOT_SERVED =

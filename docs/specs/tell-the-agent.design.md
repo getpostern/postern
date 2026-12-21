@@ -287,7 +287,7 @@ Step 3 of the plan. Where this section and an earlier one disagree, this section
 
 ## 17. The Console page as built
 
-Step 4 of the plan. Where this section and §9 disagree, this section is what the code does.
+Step 4 of the plan. Where this section and §9 disagree, this section is what the code does. It also makes two lines of §14 history: there are now routes to list and remove saved requests, and the allow-list is set from the Console.
 
 **Routes.** Admin routes, registered like every other one: `localOnly`, no `crossSiteAllowed` (so behind the cross-site guard and in the route-table walk), and the one body read only when it is declared JSON. All of them act for this installation's one user (`LOCAL_USER_ID`); a request of another user, an ended one, or an unknown id is `404` with the same words.
 
