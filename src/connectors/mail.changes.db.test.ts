@@ -438,6 +438,40 @@ describe.skipIf(!HAS_DB)("mail: the record of changes holds only real news", () 
     expect((await served(id)).map((r) => `${r.soid} ${r.ident}`)).toEqual(["inbox:1 GM-p6b"]);
   });
 
+  // Mutation: remove for absence after a scan that came back short (a mail the server left out of its
+  // answer, though the SEARCH listed it, would be reported gone while it is still in the folder).
+  it("Gmail: an identity scan that comes back short removes nothing for being absent", async () => {
+    const old = mail("sh1", 200); // older than the window: only the identity scan reads it
+    const recent = mail("sh2", 3);
+    let clients = 0;
+    // The reset run's identity fetch (it asks for no envelope) leaves the old mail out of its answer.
+    const shortScan = (f: ImapClientFactory): ImapClientFactory => (opts) => {
+      const client = f(opts);
+      if (++clients !== 3) return client;
+      const fetch = client.fetch.bind(client);
+      client.fetch = (range, q, o) =>
+        (async function* () {
+          for await (const m of fetch(range, q, o)) if (q.envelope || m.emailId !== "GM-sh1") yield m;
+        })();
+      return client;
+    };
+    await useGmail(
+      [
+        { folders: [gmailInbox(10_000n, 50n, [at(old, 1, 10n), at(recent, 2, 10n)])] },
+        { folders: [gmailInbox(10_000n, 50n, [at(old, 1, 10n), at(recent, 2, 10n)])] },
+        { folders: [gmailInbox(10_001n, 60n, [at(old, 5, 20n), at(recent, 6, 20n)])] },
+      ],
+      shortScan,
+    );
+    const id = await conn("gmail", { windowDays: 365 });
+    await run(id);
+    await setWindow(id, 30);
+    await run(id);
+    expect(await during(id, () => run(id))).toEqual([]);
+    // The old mail's row stays live, parked: Postern does not know its new UID, and nothing says it is gone.
+    expect((await served(id)).map((r) => `${r.soid} ${r.ident}`)).toEqual(["inbox:1@10000 GM-sh1", "inbox:6 GM-sh2"]);
+  });
+
   // Mutation: park under `@<old UIDVALIDITY>` alone (the fourth reset parks onto a key the second left).
   it("Gmail: a UIDVALIDITY that comes back to an earlier value (A, B, A, B) never collides", async () => {
     const [x, y, w] = [mail("rx", 3), mail("ry", 3), mail("rw", 2)];
