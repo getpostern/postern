@@ -27,6 +27,7 @@ import type {
   Freshness,
   QueryResult,
   WakeUpRequest,
+  WakeUpStream,
 } from "../../api/types";
 
 /** The gate's own MCP address, as the GATEWAY reports it. Deliberately not the old baked-in :8788
@@ -156,8 +157,9 @@ function mockApi(opts: {
   audit?: AuditRow[];
   exposure?: ExposureStatus;
   wakeUps?: WakeUpRequest[];
+  streams?: WakeUpStream[];
 }) {
-  vi.spyOn(api, "listWakeUps").mockResolvedValue({ requests: opts.wakeUps ?? [] });
+  vi.spyOn(api, "listWakeUps").mockResolvedValue({ requests: opts.wakeUps ?? [], streams: opts.streams ?? [] });
   vi.spyOn(api, "listConnectors").mockResolvedValue(opts.connectors ?? []);
   vi.spyOn(api, "listAgents").mockResolvedValue(opts.agents ?? []);
   vi.spyOn(api, "audit").mockResolvedValue(opts.audit ?? []);
@@ -229,6 +231,12 @@ describe("the wake-up clause", () => {
     mockApi({ connectors: [conn({})], agents: [agent({ agentId: "myclaw" })], wakeUps: [wakeUp("sub_a")] });
     renderGatehouse();
     expect(await screen.findByRole("link", { name: "one wake-up request" })).toBeTruthy();
+    cleanup();
+    vi.restoreAllMocks();
+    // An open stream is a wake-up request too: it is counted with the saved ones.
+    mockApi({ connectors: [conn({})], agents: [agent({ agentId: "myclaw" })], wakeUps: [wakeUp("sub_a")], streams: [{ id: "str_a", agentId: "myclaw", via: "key", arguments: { sectors: null, kinds: null, intervalSeconds: 60 }, openedAt: "2026-07-21T12:00:00Z", endsAt: "2099-01-01T00:00:00Z", lastMatchAt: null, lastWakeAt: null, wakeUps: 0 }] });
+    renderGatehouse();
+    expect(await screen.findByRole("link", { name: "two wake-up requests" })).toBeTruthy();
     cleanup();
     vi.restoreAllMocks();
     mockApi({ connectors: [conn({})], agents: [agent({ agentId: "myclaw" })], wakeUps: [] });

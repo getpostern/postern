@@ -8,13 +8,14 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { WakeUpRequest, WakeUps } from "../../api/types";
+import type { WakeUpRequest, WakeUpStream, WakeUps } from "../../api/types";
 
 const M = vi.hoisted(() => ({
   listWakeUps: vi.fn(),
   pauseWakeUp: vi.fn(),
   resumeWakeUp: vi.fn(),
   removeWakeUp: vi.fn(),
+  endWakeUpStream: vi.fn(),
 }));
 vi.mock("../../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/client")>();
@@ -29,7 +30,9 @@ import {
   resumedToast,
   NO_WAKE_UPS,
   REMOVE_BLAST,
-  STREAMS_NOT_SERVED,
+  STREAMS_SCOPE,
+  endStreamBlast,
+  endedToast,
   WAKE_UPS_ACTIONS_NOTE,
   WAKE_UPS_HELP,
   detailLines,
@@ -69,8 +72,25 @@ function req(over: Partial<WakeUpRequest> = {}): WakeUpRequest {
   };
 }
 
-function served(requests: WakeUpRequest[]): void {
-  M.listWakeUps.mockResolvedValue({ requests } satisfies WakeUps);
+function served(requests: WakeUpRequest[], streams: WakeUpStream[] = []): void {
+  M.listWakeUps.mockResolvedValue({ requests, streams } satisfies WakeUps);
+}
+
+let m = 0;
+function stream(over: Partial<WakeUpStream> = {}): WakeUpStream {
+  m += 1;
+  return {
+    id: `str_invented${String(m).padStart(4, "0")}`,
+    agentId: "study-helper",
+    via: "key",
+    arguments: { sectors: ["mail"], kinds: null, intervalSeconds: 60 },
+    openedAt: at(4 * MIN),
+    endsAt: ahead(56 * MIN + 30_000),
+    lastMatchAt: null,
+    lastWakeAt: null,
+    wakeUps: 0,
+    ...over,
+  };
 }
 
 function LocationProbe(): JSX.Element {
@@ -173,7 +193,7 @@ describe("the words of a request (wakeUpModel)", () => {
 
   // Mutation: any of these words in the help, or the help losing one of its three facts.
   it("the help says what is true, to you, without the words this product never uses", () => {
-    const all = [...WAKE_UPS_HELP, WAKE_UPS_ACTIONS_NOTE, STREAMS_NOT_SERVED, REMOVE_BLAST].join(" ");
+    const all = [...WAKE_UPS_HELP, WAKE_UPS_ACTIONS_NOTE, STREAMS_SCOPE, REMOVE_BLAST, endStreamBlast({ via: "key" }), endStreamBlast({ via: "local" })].join(" ");
     expect(all).not.toMatch(/\b(simply|just|seamless(ly)?)\b/i);
     expect(all).toContain("It never carries their content");
     // What a wake-up carries is said whole, not as "only counts".
@@ -198,7 +218,7 @@ describe("WakeUpsSection — what the person sees", () => {
   it("no requests: one sentence, and still the streams note (an empty list is not 'no streams')", async () => {
     ui(<WakeUpsSection />);
     expect(await screen.findByText(NO_WAKE_UPS)).toBeTruthy();
-    expect(screen.getByText(STREAMS_NOT_SERVED)).toBeTruthy();
+    expect(screen.getByText(STREAMS_SCOPE)).toBeTruthy();
     expect(screen.queryByText(WAKE_UPS_ACTIONS_NOTE)).toBeNull();
     cleanup();
     ui(<WakeUpsSection agentId="study-helper" />);
@@ -417,6 +437,97 @@ describe("WakeUpsSection — what the person sees", () => {
     served([req()]);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(bodyRows()).toHaveLength(1));
+  });
+
+  // Mutations: claim the list is every stream; drop the other-process sentence; say revoking ends it "at once".
+  it("the sentence about streams claims only what this process can know, and says what to do for the rest", () => {
+    expect(STREAMS_SCOPE).toBe(
+      "Open streams are shown only when this gateway process holds them. A stream that another Postern process holds is not shown here: one an agent started over stdio, or one held by a second server. Revoking the agent’s key ends such a stream within five seconds. A stream over stdio has no key: it ends when the agent closes it, when that process stops, or after an hour.",
+    );
+    expect(STREAMS_SCOPE).not.toMatch(/every (open )?stream|all (open )?streams/i);
+    expect(endStreamBlast({ via: "key" })).toMatch(/It can open a new one: to stop it for good, revoke its key or take the sector away\.$/);
+    expect(endStreamBlast({ via: "local" })).toMatch(/over stdio there is no key to revoke/);
+  });
+
+  // Mutations: draw a stream as a request (Pause, Remove, an origin), or link the operator to an agent page.
+  it("an open stream: held open by the agent, through its key; Open since when, and when it ends at the latest; End only", async () => {
+    served([], [stream({ lastMatchAt: at(2 * MIN), lastWakeAt: at(MIN), wakeUps: 3 })]);
+    ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(1));
+    const r = within(bodyRows()[0]);
+    expect(r.getByRole("link", { name: "study-helper" }).getAttribute("href")).toBe("/agents/study-helper");
+    expect(r.getByText("a stream it holds open")).toBeTruthy();
+    expect(r.getByText("through its key")).toBeTruthy();
+    expect(r.getByText("matched 2m ago")).toBeTruthy();
+    expect(r.getByText("woken 1m ago")).toBeTruthy();
+    expect(r.getByText("Open")).toBeTruthy();
+    expect(r.getByText("opened 4m ago")).toBeTruthy();
+    expect(r.getByText("ends in 56m at the latest; the agent may open it again")).toBeTruthy();
+    expect(r.getByRole("button", { name: "End" })).toBeTruthy();
+    expect(r.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(r.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(screen.getByText(STREAMS_SCOPE)).toBeTruthy();
+    expect(screen.queryByText(NO_WAKE_UPS)).toBeNull();
+  });
+
+  // Mutation: show a stream's condition as JSON, or drop it.
+  it("a stream with a condition says it in words, as a request does", async () => {
+    served([], [stream({ arguments: { sectors: ["mail"], kinds: ["appeared"], intervalSeconds: 10, object: "mail", where: { from_address: { eq: "sender@example.com" } } } })]);
+    ui(<WakeUpsSection />);
+    expect(await screen.findByText('mail where from_address is "sender@example.com"')).toBeTruthy();
+    expect(screen.getByText("appeared · at most one wake-up every 10 s")).toBeTruthy();
+  });
+
+  // Mutation: link "operator" to an agent page, or offer revoking a key that does not exist.
+  it("a stream over stdio: the operator, as text, with no key to revoke", async () => {
+    served([], [stream({ agentId: "operator", via: "local" })]);
+    ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(1));
+    const r = within(bodyRows()[0]);
+    expect(r.queryByRole("link", { name: "operator" })).toBeNull();
+    expect(r.getByText("over stdio")).toBeTruthy();
+    expect(r.getByText("over stdio, as the operator · no key")).toBeTruthy();
+    fireEvent.click(r.getByRole("button", { name: "End" }));
+    expect(within(screen.getByRole("dialog")).getByText(endStreamBlast({ via: "local" }))).toBeTruthy();
+  });
+
+  // Mutations: end without the confirm, end another stream's id, or report success on a 404.
+  it("End goes through the one ConfirmBar and ends that stream; one already ended answers the gateway's words", async () => {
+    const a = stream({ agentId: "trip-planner" });
+    const b = stream({ agentId: "study-helper" });
+    served([req()], [a, b]);
+    M.endWakeUpStream.mockResolvedValueOnce({ ended: true });
+    ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(3));
+    fireEvent.click(within(bodyRows()[2]).getByRole("button", { name: "End" }));
+    expect(M.endWakeUpStream).not.toHaveBeenCalled();
+    const dialog = screen.getByRole("dialog", { name: "End an open stream of study-helper" });
+    expect(within(dialog).getByText("End study-helper's open stream?")).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(M.endWakeUpStream).not.toHaveBeenCalled();
+    fireEvent.click(within(bodyRows()[2]).getByRole("button", { name: "End" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "End the stream" }));
+    await waitFor(() => expect(M.endWakeUpStream).toHaveBeenCalledWith(b.id));
+    expect(await screen.findByText(endedToast("study-helper"))).toBeTruthy();
+    // Ended elsewhere meanwhile: the gateway's one 404, said, and the list read again.
+    M.endWakeUpStream.mockRejectedValueOnce(new RestError(404, "no such open stream here: it may have ended", {}));
+    const calls = M.listWakeUps.mock.calls.length;
+    fireEvent.click(within(bodyRows()[1]).getByRole("button", { name: "End" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "End the stream" }));
+    expect(await screen.findByText("Not ended — no such open stream here: it may have ended")).toBeTruthy();
+    await waitFor(() => expect(M.listWakeUps.mock.calls.length).toBeGreaterThan(calls));
+    expect(screen.queryByText(endedToast("trip-planner"))).toBeNull();
+  });
+
+  // Mutation: render a stream's agent or arguments as markup.
+  it("a stream's agent and arguments are text, whatever they hold", async () => {
+    const html = `<img src=x onerror="window.__wakeStream=1">`;
+    served([], [stream({ agentId: html, arguments: { sectors: [html], object: html, where: { [html]: html } } })]);
+    const { container } = ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(1));
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toContain(html);
+    expect((window as unknown as { __wakeStream?: number }).__wakeStream).toBeUndefined();
   });
 
   // Mutation: print the help only on one of the two views.

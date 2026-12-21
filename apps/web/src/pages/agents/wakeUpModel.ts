@@ -5,7 +5,7 @@
 // the gateway did not send is "none yet", an argument this Console does not know is printed as it is.
 
 import { ago } from "../../api/format";
-import { isSector, type Sector, type WakeFailureCategory, type WakeUpRequest } from "../../api/types";
+import { isSector, type Sector, type WakeFailureCategory, type WakeUpRequest, type WakeUpStream } from "../../api/types";
 
 /** The arguments this Console reads in words. Any other key is shown as it is stored (`otherArguments`). */
 const KNOWN = new Set(["sectors", "kinds", "intervalSeconds", "object", "where"]);
@@ -15,18 +15,43 @@ const KNOWN = new Set(["sectors", "kinds", "intervalSeconds", "object", "where"]
  * position, never your data; the gate tells and does not act; nothing is real time.
  */
 export const WAKE_UPS_HELP = [
-  "An agent can ask your gate to tell it when something it reads has changed. Your gate then calls an address the agent named.",
+  "An agent can ask your gate to tell it when something it reads has changed. Your gate then calls an address the agent named, or tells it on a stream the agent holds open.",
   "A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when, with a position to read from. It never carries their content. The agent reads the changes with its own key, and sees only what you allow. Your gate tells; it does not act.",
   "Your gate sees a change when it syncs a source, then tells at the pace the agent chose, from every ten seconds to once a day, and later while the agent’s address fails. It is not real time.",
 ] as const;
 
 /** What the two actions do, said once under the list. */
 export const WAKE_UPS_ACTIONS_NOTE =
-  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose; a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
+  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose; a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. End closes a stream and tells the agent why. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
 
-/** Open streams are not listed by this gateway (design note §17): said in the "not served" register. */
-export const STREAMS_NOT_SERVED =
-  "Open streams aren’t listed here yet. A stream lasts an hour at most before the agent has to open it again, and revoking its key ends it at once.";
+/**
+ * What the list of streams can know, said beside it (design note §19). A stream lives in the memory of the ONE
+ * Postern process that holds it, and this Console talks to one process: the list must never claim to be all.
+ */
+export const STREAMS_SCOPE =
+  "Open streams are shown only when this gateway process holds them. A stream that another Postern process holds is not shown here: one an agent started over stdio, or one held by a second server. Revoking the agent’s key ends such a stream within five seconds. A stream over stdio has no key: it ends when the agent closes it, when that process stops, or after an hour.";
+
+/** Ending a stream, for the confirm and the toast. The agent can open another, as it can ask again after a removal. */
+export function endStreamBlast(s: Pick<WakeUpStream, "via">): string {
+  return s.via === "local"
+    ? "The stream ends now, and the agent is told why. It can open a new one: over stdio there is no key to revoke, so close the agent to stop it for good."
+    : "The stream ends now, and the agent is told why. It can open a new one: to stop it for good, revoke its key or take the sector away.";
+}
+export const endedToast = (agentId: string): string => `Ended. ${agentId}’s stream is closed; the agent can open a new one.`;
+
+/** How a stream reaches its agent: held open by it, through its key, a sign-in, or stdio (no key). */
+export function streamDeliveryWords(s: Pick<WakeUpStream, "via">): string {
+  return s.via === "local" ? "over stdio, as the operator · no key" : s.via === "sign-in" ? "through a sign-in" : "through its key";
+}
+export function streamWakeWords(s: WakeUpStream, now: Date = new Date()): string {
+  return s.lastWakeAt ? `woken ${ago(s.lastWakeAt, now)}` : "no wake-up sent yet";
+}
+export function streamMatchWords(s: WakeUpStream, now: Date = new Date()): string {
+  return s.lastMatchAt ? `matched ${ago(s.lastMatchAt, now)}` : "no match yet";
+}
+export function streamTimesWords(s: WakeUpStream, now: Date = new Date()): [string, string] {
+  return [`opened ${ago(s.openedAt, now)}`, `ends ${ago(s.endsAt, now)} at the latest; the agent may open it again`];
+}
 
 /** The empty list, for the whole gate and for one agent. */
 export const NO_WAKE_UPS = "No agent has asked to be told about a change.";

@@ -433,7 +433,7 @@ export interface RestClient {
   clearExposure(): Promise<ExposureStatus>;
 
   // ── wake-ups (design note §17): what agents asked to be told, and the person's hand on it ──
-  /** `GET /api/wake-ups[?agent=]` — every live saved request, or one agent's. Open streams are not listed yet. */
+  /** `GET /api/wake-ups[?agent=]` — every live saved request, or one agent's, and the open streams this process holds. */
   listWakeUps(agentId?: string): Promise<WakeUps>;
   /** Stop delivery and keep the request. Its queued wake-up is dropped; nothing that matched is lost. */
   pauseWakeUp(id: string): Promise<WakeUpRequest>;
@@ -441,6 +441,8 @@ export interface RestClient {
   resumeWakeUp(id: string): Promise<WakeUpRequest>;
   /** End it at once; the gateway tries to tell the agent, and deletes its secrets once that is done. */
   removeWakeUp(id: string): Promise<WakeUpRemoved>;
+  /** End one open stream this gateway process holds; the agent is told, and can open another. */
+  endWakeUpStream(id: string): Promise<{ ended: true }>;
   /** The private callback origins (empty by default). */
   privateOrigins(): Promise<{ origins: string[] }>;
   /** Replace the list. A refused entry rejects with the gateway's own sentence, which the page shows verbatim. */
@@ -695,6 +697,9 @@ export const api: RestClient = {
   },
   removeWakeUp(id) {
     return request<WakeUpRemoved>("DELETE", `/api/wake-ups/${seg(id)}`);
+  },
+  endWakeUpStream(id) {
+    return request<{ ended: true }>("DELETE", `/api/wake-ups/streams/${seg(id)}`);
   },
   privateOrigins() {
     return request<{ origins: string[] }>("GET", "/api/private-origins");

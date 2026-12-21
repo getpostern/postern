@@ -69,7 +69,7 @@ function VerdictSub({
   attentionCount: number;
   agentCount: number;
   lastHeard: string | null;
-  /** Saved wake-up requests, gate-wide; 0 or not yet read draws no clause (design note §17). */
+  /** Saved wake-up requests and the open streams this process holds; 0 or not yet read draws no clause (§17, §19). */
   wakeUpCount: number;
 }): JSX.Element {
   const agents = (
@@ -200,7 +200,7 @@ export function Gatehouse(): JSX.Element {
             attentionCount={attention.length}
             agentCount={agentCount}
             lastHeard={lastHeard}
-            wakeUpCount={wakeUpsQ.data?.requests.length ?? 0}
+            wakeUpCount={(wakeUpsQ.data?.requests.length ?? 0) + (wakeUpsQ.data?.streams?.length ?? 0)}
           />
         }
         right={

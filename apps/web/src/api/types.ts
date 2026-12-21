@@ -927,11 +927,29 @@ export interface WakeUpRequest {
 }
 
 /**
- * `GET /api/wake-ups`. Saved requests only: open streams are not listed by this gateway (design note §17),
- * and this Console says so beside the list rather than letting an empty list claim there are none.
+ * One open stream: an agent holds a connection open to be told (design note §19). Only the streams of the ONE
+ * gateway process that serves this Console: a stream lives in the memory of the process that holds it.
  */
+export interface WakeUpStream {
+  /** The registry's own id, only good for ending this stream from the admin API. Not shown. */
+  id: string;
+  agentId: string;
+  /** Through the agent's key, through a sign-in of the OAuth bridge, or over stdio as the operator (no key). */
+  via: "key" | "sign-in" | "local";
+  /** What it asks for, as the agent sent it (with a condition: `object` and `where`). */
+  arguments: Record<string, unknown>;
+  openedAt: string;
+  /** Its lifetime's end at the latest (an hour); the agent may open it again. */
+  endsAt: string;
+  lastMatchAt: string | null;
+  lastWakeAt: string | null;
+  wakeUps: number;
+}
+
+/** `GET /api/wake-ups`: the saved requests, and the open streams this gateway process holds. */
 export interface WakeUps {
   requests: WakeUpRequest[];
+  streams: WakeUpStream[];
 }
 
 /** `DELETE /api/wake-ups/:id`. The request has ended; the gateway tries to tell its agent, as for every end. */

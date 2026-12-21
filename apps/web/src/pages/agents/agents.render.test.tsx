@@ -27,7 +27,7 @@ const H = vi.hoisted(() => ({
   audit: [] as AuditRow[],
   exposure: undefined as ExposureStatus | undefined,
   exposureFailed: false,
-  wakeUps: { requests: [] } as WakeUps,
+  wakeUps: { requests: [], streams: [] } as WakeUps,
   wakeUpsAsked: [] as (string | undefined)[],
 }));
 vi.mock("../../api/hooks", () => ({
@@ -117,7 +117,7 @@ function ui(children: React.ReactNode, initialEntries: string[] = ["/"]) {
 beforeEach(() => {
   H.agents = [];
   H.audit = [];
-  H.wakeUps = { requests: [] };
+  H.wakeUps = { requests: [], streams: [] };
   H.wakeUpsAsked = [];
   H.exposure = exposure();
   H.exposureFailed = false;
@@ -268,7 +268,7 @@ describe("the Wake-ups section on both agent pages (design note §17)", () => {
   // Mutation: leave the section off the register page, or ask for one agent's list there.
   it("Agents & keys lists what every agent asked to be told, under the register", () => {
     H.agents = [agent({ agentId: "myclaw" })];
-    H.wakeUps = { requests: [wakeUp(), wakeUp({ id: "sub_invented0002", agentId: "trip-planner", delivery: { mode: "webhook", origin: "https://b.hooks.example.com" } })] };
+    H.wakeUps = { requests: [wakeUp(), wakeUp({ id: "sub_invented0002", agentId: "trip-planner", delivery: { mode: "webhook", origin: "https://b.hooks.example.com" } })], streams: [] };
     ui(<AgentsPage />, ["/agents"]);
     const section = screen.getByRole("region", { name: "Wake-ups" });
     expect(section.id).toBe("wake-ups");
@@ -288,7 +288,7 @@ describe("the Wake-ups section on both agent pages (design note §17)", () => {
   // Mutation: render the gate-wide list on an agent's page.
   it("an agent's page lists that agent's requests only, with the way to the whole gate's list", () => {
     H.agents = [agent({ agentId: "myclaw" })];
-    H.wakeUps = { requests: [wakeUp()] };
+    H.wakeUps = { requests: [wakeUp()], streams: [] };
     ui(<Routes><Route path="/agents/:agentId" element={<AgentDetailPage />} /></Routes>, ["/agents/myclaw"]);
     const section = screen.getByRole("region", { name: "Wake-ups" });
     expect(H.wakeUpsAsked).toEqual(expect.arrayContaining(["myclaw"]));
