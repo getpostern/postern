@@ -7,13 +7,13 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectorDetail, ConnectorStatus, Freshness, FreshnessState } from "../../api/types";
 
 const h = vi.hoisted(() => ({
   detail: null as ConnectorDetail | null,
-  all: [] as ConnectorStatus[],
+  all: [] as ConnectorStatus[] | undefined,
   banks: [] as unknown[],
   // The credentialId map the detail wire proves (the list wire lacks it). Keyed by connectionId.
   creds: {} as Record<string, string | undefined>,
@@ -38,6 +38,8 @@ vi.mock("./credentials", () => ({
 }));
 
 import { ConnectionDetail, HOME_ASSISTANT_PROVIDER } from "./ConnectionDetail";
+import { RestError, api } from "../../api/client";
+import { ToastProvider } from "../../kit";
 
 function fresh(state: FreshnessState, over: Partial<Freshness> = {}): Freshness {
   return { state, last_heard_at: "2026-07-23T12:00:00Z", next_expected_at: null, stream_state: null, error: null, ...over };
@@ -474,5 +476,182 @@ describe("the connection masthead wears the bank's own mark, from the stable ide
     expect(tile!.getAttribute("style")).toContain("#056DAE");
     expect(tile!.getAttribute("style")).not.toContain("#2A2118");
     expect(tile!.textContent).toBe("C");
+  });
+});
+
+// ADR 0043 §4 — the same-account question, on the side that waits for it. A Google connection paused
+// while the OTHER Google path reads its sector resumes only with the person's answer; the toast that
+// said so is gone in seconds, and THIS page is where the person answers, so the reason stays here.
+// The gateway's count of entries it could not read (freshness.unreadable): said on the connection's own
+// health, in the gateway's words, and never as an alarm. MUTATION: drop the line from StatusPill → red.
+describe("entries this connection could not read", () => {
+  it("are said beside its health, in the gateway's words, and nothing is said without them", () => {
+    const message = "1 entry could not be read; it keeps what was read before, or is missing if it was never read";
+    h.detail = detail({
+      provider: "gmail",
+      sector: "calendar",
+      freshness: { ...fresh("ok"), unreadable: { count: 1, message } },
+    });
+    h.all = [h.detail as ConnectorStatus];
+    renderDetail();
+    expect(screen.getByText(message)).toBeTruthy();
+    cleanup();
+
+    h.detail = detail({ provider: "gmail", sector: "calendar", freshness: { ...fresh("ok"), unreadable: null } });
+    h.all = [h.detail as ConnectorStatus];
+    renderDetail();
+    expect(screen.queryByText(/could not be read/)).toBeNull();
+  });
+});
+
+describe("a paused Google connection that the other Google path also reads asks the question where it is answered", () => {
+  const appPassword = (sector: string) =>
+    detail({ connectionId: `gm-${sector}`, provider: "gmail", sector, credentialId: "cred-gm" }) as ConnectorStatus;
+  const signIn = (sector: string) =>
+    detail({ connectionId: `g-${sector}`, provider: "google", sector, credentialId: "cred-g" }) as ConnectorStatus;
+  afterEach(() => vi.restoreAllMocks());
+
+  // MUTATION: render the callout unconditionally, or never → red in one of the two cells.
+  it("names the app password and both answers, beside a Resume that says what it answers", () => {
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
+    renderDetail();
+    expect(screen.getByText("Also read by an app password")).toBeTruthy();
+    expect(screen.getByText(/a Google app password also reads Calendar here/)).toBeTruthy();
+    expect(screen.getByText(/If this sign-in is another Google account, press Resume as another account/)).toBeTruthy();
+    expect(screen.getByText(/If it is the same account, disconnect one of the two/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+  });
+
+  // The gateway refuses a resume of this row without the answer (409 read_by_both_paths), so the one
+  // Resume beside the question carries it. MUTATION: drop the answer from the resume call → red.
+  it("Resume as another account sends the answer, and a plain Resume elsewhere sends none", async () => {
+    const resume = vi.spyOn(api, "resume").mockResolvedValue({ connectionId: "c1", status: "active" });
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
+    renderDetail();
+    fireEvent.click(screen.getByRole("button", { name: "Resume as another account" }));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    expect(resume).toHaveBeenCalledWith("c1", { anotherAccount: true });
+    cleanup();
+
+    resume.mockClear();
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("contacts")];
+    renderDetail();
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    expect(resume).toHaveBeenCalledWith("c1", undefined);
+  });
+
+  // The gateway refuses a manual sync of a held row too; the button says why it waits, not a 409 later.
+  // MUTATION: leave Sync now enabled while held → red.
+  it("Sync now waits for the answer, with its reason beside it", () => {
+    const sync = vi.spyOn(api, "syncNow");
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "contacts", status: "paused", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("contacts")];
+    renderDetail();
+    const button = screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(sync).not.toHaveBeenCalled();
+    expect(screen.getByText(/Sync now waits for your answer above/)).toBeTruthy();
+  });
+
+  // The gateway asks in both directions: an app-password connection paused while sign-in reads its
+  // sector waits for the same answer. MUTATION: keep the old google-only condition → red.
+  it("asks on the app-password side too, naming Google sign-in", () => {
+    h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
+    h.all = [h.detail as ConnectorStatus, signIn("calendar")];
+    renderDetail();
+    expect(screen.getByText("Also read by Google sign-in")).toBeTruthy();
+    expect(screen.getByText(/Google sign-in also reads Calendar here/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
+  });
+
+  // The person answered "another account" while connecting, then paused the app-password calendar
+  // themselves: both paths read it, so the gateway refuses a resume without the answer. The page cannot
+  // tell who paused it, and does not need to: the one Resume it offers carries the answer.
+  // MUTATION: send no answer from the app-password side (`otherPath` google-only) → red.
+  it("an app-password calendar the person paused, beside sign-in, resumes with the answer", async () => {
+    const resume = vi.spyOn(api, "resume").mockResolvedValue({ connectionId: "c1", status: "active" });
+    h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
+    h.all = [h.detail as ConnectorStatus, { ...signIn("calendar"), status: "active" }];
+    renderDetail();
+    fireEvent.click(screen.getByRole("button", { name: "Resume as another account" }));
+    await waitFor(() => expect(resume).toHaveBeenCalledTimes(1));
+    expect(resume).toHaveBeenCalledWith("c1", { anotherAccount: true });
+  });
+
+  // Until the list is in, whether the question applies is unknown: a plain Resume could be refused with
+  // words meant for an agent. MUTATION: never set `heldUnknown` (Resume enabled while loading) → red.
+  it("until the connection list is in, Resume waits and says why", () => {
+    const resume = vi.spyOn(api, "resume").mockResolvedValue({ connectionId: "c1", status: "active" });
+    h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
+    h.all = undefined;
+    renderDetail();
+    const button = screen.getByRole("button", { name: "Resume" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(resume).not.toHaveBeenCalled();
+    expect(screen.getByText("Checking which Google connections read this sector.")).toBeTruthy();
+    cleanup();
+
+    // Another provider never waits for it.
+    h.detail = detail({ connectionId: "c1", provider: "apple", sector: "calendar", status: "paused" });
+    h.all = undefined;
+    renderDetail();
+    expect((screen.getByRole("button", { name: "Resume" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // The list can be older than the gateway: the gateway's refusal names the field an agent sends, and a
+  // person never sees a field name. MUTATION: drop the `read_by_both_paths` branch in onError → red.
+  it("a resume refused because both paths read the sector is said in words, never the field name", async () => {
+    const agentWords =
+      'Google sign-in also reads calendar here. Send {"anotherAccount": true} to resume it (invented).';
+    vi.spyOn(api, "resume").mockRejectedValue(
+      new RestError(409, agentWords, { error: agentWords, code: "read_by_both_paths" }),
+    );
+    h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
+    h.all = [h.detail as ConnectorStatus];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={["/sources/c1"]}>
+            <Routes>
+              <Route path="/sources/:connectionId" element={<ConnectionDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(
+      await screen.findByText("Google sign-in also reads Calendar here. Answer the question on this page first."),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain("anotherAccount");
+  });
+
+  it("says nothing once it runs, when the other path reads another sector, or for another provider", () => {
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "active", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
+    renderDetail();
+    expect(screen.queryByText("Also read by an app password")).toBeNull();
+    expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
+    cleanup();
+
+    h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
+    h.all = [h.detail as ConnectorStatus, appPassword("contacts")];
+    renderDetail();
+    expect(screen.queryByText("Also read by an app password")).toBeNull();
+    expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
+    cleanup();
+
+    h.detail = detail({ connectionId: "c1", provider: "apple", sector: "calendar", status: "paused", credentialId: "cred-a" });
+    h.all = [h.detail as ConnectorStatus, appPassword("calendar"), signIn("calendar")];
+    renderDetail();
+    expect(screen.queryByText(/Also read by/)).toBeNull();
   });
 });

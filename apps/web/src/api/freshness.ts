@@ -46,6 +46,8 @@ export interface FreshnessDisplay {
   tone: Tone;
   /** The one "last synced" clock, straight off the tuple — for callers that render it themselves. */
   lastHeardAt: string | null;
+  /** The served sentence for entries this connection could not read, or null (it changes no tone). */
+  unreadable: string | null;
 }
 
 /**
@@ -255,6 +257,7 @@ export function renderFreshness(input: FreshnessInput): FreshnessDisplay {
     nextLine: nextLineFor(input),
     tone: toneFor(input),
     lastHeardAt: input.freshness.last_heard_at,
+    unreadable: input.freshness.unreadable?.message ?? null,
   };
 }
 
@@ -325,6 +328,7 @@ const EMPTY_ROLLUP: FreshnessDisplay = {
   nextLine: "",
   tone: "idle",
   lastHeardAt: null,
+  unreadable: null,
 };
 
 /** Newest of a set of ISO timestamps, ignoring nulls and unparseable values. */
@@ -448,6 +452,7 @@ export function freshnessRollup(cs: ConnectorStatus[]): FreshnessDisplay {
     pushKind,
   });
 
-  return { ...display, nextLine, lastHeardAt: lastHeard };
+  // A count is one connection's fact: a rollup over several never carries one of them.
+  return { ...display, nextLine, lastHeardAt: lastHeard, unreadable: null };
 }
 

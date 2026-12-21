@@ -144,6 +144,9 @@ export interface Freshness {
   /** Push-stream transport fact — feeds captions, never the badge. null for non-stream. */
   stream_state: StreamState | null;
   error: { message: string; since: string | null } | null;
+  /** Entries the source holds that this connection could not read, with the gateway's sentence; null
+   *  when there are none. It changes no state word. Absent on a gateway that predates it. */
+  unreadable?: { count: number; message: string } | null;
 }
 
 export interface ConnectorStatus {
@@ -418,6 +421,27 @@ export interface AppleOnboardResult {
   credentialId: string;
   provider: "apple";
   connectors: { connectionId: string; sector: string; status: string }[];
+}
+
+/**
+ * POST /api/onboard/google — one Google account by ONE app password: mail, calendar and contacts
+ * (ADR 0043, `src/rest/google-onboard.ts`). Either a new address and app password, or the app password
+ * Postern already holds for a Gmail connection. `otherSignIn` is the person's answer when Google
+ * sign-in already reads calendar or contacts here: "another-account" starts everything, "leave-out"
+ * starts only what sign-in does not read. The password is sealed server-side and never echoed.
+ */
+export type GoogleOtherSignIn = "another-account" | "leave-out";
+export type GoogleOnboardBody =
+  | { address: string; appPassword: string; otherSignIn?: GoogleOtherSignIn }
+  | { useStoredPassword: true; otherSignIn?: GoogleOtherSignIn };
+/** `refused` are sectors Google refused (NOT created), each with the gateway's own words; `leftOut`
+ *  are sectors left to Google sign-in on the person's "leave-out" answer. */
+export interface GoogleOnboardResult {
+  credentialId: string;
+  provider: "gmail";
+  connectors: { connectionId: string; sector: string; status: string }[];
+  refused: { sector: string; message: string }[];
+  leftOut: string[];
 }
 
 export interface OAuthStartResult {

@@ -10,22 +10,28 @@ import { providerDisplay } from "./model";
 export interface OauthReturn {
   credentialId: string;
   provider: string;
+  /** The sectors the gateway started PAUSED because a Google app password already reads them (ADR
+   *  0043 §4: the same Google account by both paths is never guessed). Empty when none were held. */
+  held: string[];
 }
 
 /** Read the consent-return params the gateway appends (src/rest/oauth-routes.ts successLocation).
- *  Both must be present — a half-set of params is not a return and must not announce anything. */
+ *  Both ids must be present — a half-set of params is not a return and must not announce anything.
+ *  `held` is optional: the gateway adds it only when it held a sector. */
 export function readOauthReturn(params: URLSearchParams): OauthReturn | null {
   const credentialId = params.get("credential_id");
   const provider = params.get("provider");
   if (!credentialId || !provider) return null;
-  return { credentialId, provider };
+  const held = (params.get("held") ?? "").split(",").filter((s) => s.length > 0);
+  return { credentialId, provider, held };
 }
 
-/** The same params minus `credential_id` + `provider`, every other key preserved in order. */
+/** The same params minus `credential_id` + `provider` + `held`, every other key preserved in order. */
 export function withoutOauthReturn(params: URLSearchParams): URLSearchParams {
   const next = new URLSearchParams(params);
   next.delete("credential_id");
   next.delete("provider");
+  next.delete("held");
   return next;
 }
 
@@ -52,8 +58,20 @@ function joinList(items: string[]): string {
 export function oauthReturnToast(
   provider: string,
   sectorLabels: string[],
+  /** Sectors this consent covers but the gateway started PAUSED, because a Google app password
+   *  already reads them here (read off the served list: paused, and named in `held`). A consent whose
+   *  every sector was held granted them all: it must never read as "granted no sectors". */
+  heldLabels: string[] = [],
 ): { tone: "ok" | "error"; message: string } {
   const name = providerDisplay(provider);
+  if (heldLabels.length > 0) {
+    const lead = sectorLabels.length > 0 ? `${name} connected: ${joinList(sectorLabels)}.` : `${name} signed in.`;
+    const one = heldLabels.length === 1;
+    return {
+      tone: "ok",
+      message: `${lead} ${joinList(heldLabels)} ${one ? "is" : "are"} paused, because a Google app password already reads ${one ? "it" : "them"} here. Open ${one ? "it" : "each"} to choose.`,
+    };
+  }
   if (sectorLabels.length === 0) {
     return {
       tone: "error",

@@ -8,17 +8,28 @@
 //   • theirs    — the provider's RestError string, rendered VERBATIM in mono, never paraphrased.
 //   • nobody's  — already-connected; no seal, no red, states what will happen + requires intent (#55).
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Copyable, FieldError, ZeroState, useToast } from "../../kit";
 import { useConnectors } from "../../api/hooks";
 import { RestError, api } from "../../api/client";
 import type { PlaidAppStatus, PlaidConnectedItem } from "../../api/client";
-import type { ConnectorStatus } from "../../api/types";
-import { providerBySlug, type ConnectField, type ProviderDef } from "./catalog";
+import { sectorsReadBy } from "../../api/googleAccounts";
+import type { ConnectorStatus, Sector } from "../../api/types";
+import { SECTOR_LABEL } from "../sources/model";
+import { providerBySlug, type ProviderDef } from "./catalog";
 import { HEALTH_PUSH_TEMPLATE } from "./ingestPayload";
-import { StepsColumn, CreatesFooter, ProviderTileBox } from "./parts";
+import { GoogleAppPasswordForm } from "./GoogleAppPasswordForm";
+import {
+  AlreadyNotice,
+  CreatesFooter,
+  FieldInput,
+  IntentCheckbox,
+  OtherPath,
+  ProviderTileBox,
+  StepsColumn,
+} from "./parts";
 import {
   errorMessage,
   openInNewTab,
@@ -33,8 +44,6 @@ import {
   type DeviceResult,
 } from "./connectApi";
 import styles from "./connect.module.css";
-
-const cx = (...c: (string | false | undefined)[]) => c.filter(Boolean).join(" ");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Route entry
@@ -103,7 +112,10 @@ function ConnectScreen({ def }: { def: ProviderDef }): JSX.Element {
 
       <div className={styles.body}>
         <StepsColumn def={def} redirectUri={redirectUri} />
-        {def.custody === "paste" ? (
+        {def.providerKey === "gmail" ? (
+          // One Google account by one app password (ADR 0043): its own request, not the paste pair.
+          <GoogleAppPasswordForm def={def} existing={existing} />
+        ) : def.custody === "paste" ? (
           <PasteForm def={def} existing={existing} />
         ) : def.custody === "oauth" ? (
           <OAuthForm def={def} existing={existing} />
@@ -120,78 +132,6 @@ function ConnectScreen({ def }: { def: ProviderDef }): JSX.Element {
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared form pieces
 // ─────────────────────────────────────────────────────────────────────────────
-
-let fieldSeq = 0;
-
-function FieldInput({
-  field,
-  value,
-  onChange,
-  errorMessage: err,
-  disabled,
-}: {
-  field: ConnectField;
-  value: string;
-  onChange: (v: string) => void;
-  errorMessage?: string;
-  disabled?: boolean;
-}): JSX.Element {
-  const idRef = useRef<string>();
-  if (!idRef.current) idRef.current = `connect-field-${fieldSeq++}`;
-  const id = idRef.current;
-  return (
-    <div className={styles.field}>
-      <label className={styles.fieldLabel} htmlFor={id}>
-        {field.label}
-      </label>
-      <input
-        id={id}
-        className={cx(styles.input, field.mono && styles.inputMono, err && styles.inputError)}
-        type={field.secret ? "password" : "text"}
-        value={value}
-        placeholder={field.placeholder}
-        disabled={disabled}
-        autoComplete="off"
-        spellCheck={false}
-        aria-invalid={err ? true : undefined}
-        onChange={(e) => onChange(e.target.value)}
-      />
-      {/* An always-visible constraint the placeholder can't carry (#96 §3) — before the error, so a
-          sealed field still shows what right looks like. Not an error: never sealed, never red. */}
-      {field.hint ? <div className={styles.fieldHint}>{field.hint}</div> : null}
-      {err ? <FieldError kind="shape" message={err} /> : null}
-    </div>
-  );
-}
-
-/** The nobody's-failure banner (#55/#14.1d): already-connected, stated plainly with a route to
- *  manage — no seal, no red. */
-function AlreadyNotice({
-  message,
-  connectionId,
-}: {
-  message: ReactNode;
-  connectionId?: string;
-}): JSX.Element {
-  return (
-    <FieldError
-      kind="already"
-      message={
-        <>
-          {message}
-          {connectionId ? (
-            <>
-              {" "}
-              <Link className={styles.manageLink} to={`/sources/${connectionId}`}>
-                Manage this connection →
-              </Link>
-            </>
-          ) : null}
-        </>
-      }
-    />
-  );
-}
 
 /** Turn a thrown value into the "theirs" failure — the provider's own string, verbatim, in mono. */
 function providerFailure(def: ProviderDef, err: unknown): { our: string; their: string } {
@@ -297,6 +237,7 @@ function PasteForm({ def, existing }: { def: ProviderDef; existing: ConnectorSta
       ) : null}
 
       <div className={styles.divider} aria-hidden="true" />
+      <OtherPath def={def} />
       <CreatesFooter sectors={def.sectors} line={def.createsLine} />
     </form>
   );
@@ -326,6 +267,10 @@ function OAuthForm({ def, existing }: { def: ProviderDef; existing: ConnectorSta
   const gate = isConnected;
   const set = (wire: keyof ConnectValues, v: string) =>
     setValues((prev) => ({ ...prev, [wire]: v }));
+  // The sign-in side of the same-account question (ADR 0043 §4): a sector a Google app password
+  // already reads starts PAUSED on sign-in, unless sign-in already runs it. Said before the consent,
+  // so a paused row afterwards is no surprise; the return to Sources names what was held.
+  const held = useSignInWouldHold(def);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -365,6 +310,8 @@ function OAuthForm({ def, existing }: { def: ProviderDef; existing: ConnectorSta
         <AlreadyNotice message={alreadyText(def, existing)} connectionId={existing[0]?.connectionId} />
       ) : null}
 
+      {held.length > 0 ? <AlreadyNotice message={heldText(held)} /> : null}
+
       {def.fields.map((field) => {
         // The secret field is disabled for a public client (Microsoft) — the reason is the ghost text,
         // not a bare dim (build-notes §1.5).
@@ -391,9 +338,33 @@ function OAuthForm({ def, existing }: { def: ProviderDef; existing: ConnectorSta
       {their ? <FieldError kind="provider" ourSentence={their.our} theirString={their.their} /> : null}
 
       <div className={styles.divider} aria-hidden="true" />
+      <OtherPath def={def} />
       <CreatesFooter sectors={def.sectors} line={def.createsLine} />
     </form>
   );
+}
+
+/**
+ * The sectors a Google sign-in would start PAUSED: those a Google app password already reads here,
+ * except a sector sign-in already runs (the callback leaves a running one running: the person answered
+ * before). The same rule as the callback (src/rest/oauth-routes.ts); empty for every other provider.
+ */
+function useSignInWouldHold(def: ProviderDef): string[] {
+  const { data } = useConnectors();
+  if (def.providerKey !== "google") return [];
+  return sectorsReadBy(data, "gmail", def.sectors).filter(
+    (s) =>
+      !(data ?? []).some(
+        (c) => c.provider === "google" && c.sector === s && c.status !== "paused" && c.status !== "revoked",
+      ),
+  );
+}
+
+function heldText(held: string[]): string {
+  const names = held.map((s) => SECTOR_LABEL[s as Sector] ?? s);
+  const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names.join(", ");
+  const them = held.length === 1 ? "it" : "them";
+  return `A Google app password already reads ${list} here. Signing in starts ${list} paused, so an agent does not get every item twice. Afterwards, resume ${them} if this sign-in is another Google account; if it is the same account, disconnect one of the two.`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -482,7 +453,7 @@ function PlaidForm({ def, existing }: { def: ProviderDef; existing: ConnectorSta
     return (
       <div className={styles.form}>
         <div className={styles.formHeader}>Link your banks</div>
-        <p className={styles.plaidLead}>
+        <p className={styles.formLead}>
           Plaid Link opened in a new tab — choose your bank(s) and authorise there. Each bank appears
           here as its own connection when you finish; Postern never sees your bank login.
         </p>
@@ -720,23 +691,6 @@ function PayloadTemplate(): JSX.Element {
 // ─────────────────────────────────────────────────────────────────────────────
 // Connection-awareness copy (#55) — what re-connecting does, and the intent it requires
 // ─────────────────────────────────────────────────────────────────────────────
-
-function IntentCheckbox({
-  label,
-  checked,
-  onChange,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-}): JSX.Element {
-  return (
-    <label className={styles.intentRow}>
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      <span>{label}</span>
-    </label>
-  );
-}
 
 function alreadyText(def: ProviderDef, existing: ConnectorStatus[]): ReactNode {
   if (def.providerKey === "apple") {

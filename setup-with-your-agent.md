@@ -158,8 +158,9 @@ The Console path to every source form starts the same way — name it every time
 
 Two different onboarding shapes, and the strings are exact (underscores included; nothing validates them — a misspelling creates a healthy-looking connection that never syncs):
 
-- **These take the credential route** (`POST /api/credentials`): `simplefin` · `apple_health` · `gmail` · `home_assistant`
+- **These take the credential route** (`POST /api/credentials`): `simplefin` · `apple_health` · `home_assistant`
 - **`apple` has its own onboarding route** — `POST /api/onboard/apple` creates the credential and all three connections in one transaction; never `POST /api/credentials` or `POST /api/connectors` for apple.
+- **`gmail` has its own onboarding route too**: `POST /api/onboard/google` checks the app password with Google and creates mail, calendar and contacts in one transaction. Never `POST /api/credentials` or `POST /api/connectors` for gmail.
 - **These never touch either** — they have their own routes below: `google` · `microsoft` · `whoop` (via `/api/oauth/...`) and `plaid` (via `/api/plaid/...`). Do not "fall back" to `/api/credentials` for them; it would 201 and never sync.
 
 Where a response carries `connectionId`, that is the id every later per-connection call takes (`/sync`, `/webhook`, disconnect). `POST /api/connectors` returns `201 {"connectionId", "sector", "provider", "status"}`.
@@ -216,22 +217,40 @@ POST /api/connectors    {"credentialId": "...", "sector": "home"}
 
 Home is the one sector with actions, not just reads — https://docs.getpostern.com/reference/mcp-actions.
 
-### Gmail — an app password, not OAuth
+### Google mail, calendar and contacts: one app password
 
-Postern asks for no Gmail OAuth scope, ever, by design; mail comes over IMAP with an app password.
+Postern asks for no Gmail OAuth scope, ever, by design. One app password reads mail over IMAP, and calendar and contacts over CalDAV and CardDAV.
 
-**HUMAN** — 2-Step Verification must be ON first: without it the App passwords page does not exist — it does not even appear in account search. Turning it on does not create the password; **they create it themselves afterwards**, at https://myaccount.google.com/apppasswords (go directly — searching the Security page won't find it). Then, in the Console: **Sources** → **Add a source** → **Gmail** → the **Gmail address** and **App password** fields. Say the warning out loud, because the form has been mistaken for a Google sign-in: **the App password field takes the 16-character generated password, never their normal Google password.** Postern never sees the Google password. Guide: https://docs.getpostern.com/connect/google
+Tell the person plainly: calendar and contacts by app password depend on something Google does not promise. Google documents only Google sign-in for them; an app password opened them on a personal Google account when this was written. If Google stops accepting it, connect calendar and contacts with Google sign-in (the next section).
 
-**AGENT** — verify with `GET /api/connectors`. Driving on request (`username` is mandatory for gmail — the full address):
+**HUMAN** — the person makes the app password themselves, in this order. Say each step: the form has been mistaken for a Google sign-in, and a first-time user believed Google makes the password by itself once 2-Step Verification is on. It does not.
+
+1. Turn on **2-Step Verification** in the Google Account, at https://myaccount.google.com. That only makes the App passwords page appear: before it is on, the page does not exist, and account search does not find it.
+2. Open https://myaccount.google.com/apppasswords directly (searching the Security page does not find it), name the password (for example `Postern`) and create it. Google shows it **once**, as 16 lowercase letters in four groups of four: copy it before closing that window.
+3. In the Console: **Sources** → **Add a source** → **Gmail** → the **Google address** and **App password (not your Google password)** fields → **Connect with app password**. Say the warning out loud: **the App password field takes the app password, never their normal Google password.** The form refuses anything not shaped like an app password before it is sent anywhere.
+
+A work or school account may not allow app passwords (its administrator can turn them off), and an account in Advanced Protection cannot make them. Then take Google sign-in, the next section. Guide: https://docs.getpostern.com/connect/gmail
+
+Postern connects **one Google account by app password at a time**. For a second Google account, use Google sign-in: another address is refused (`409`, `code: "another_address"`) while the first account still has connections.
+
+If Gmail mail is already connected from before, the Gmail screen offers to add calendar and contacts with the stored app password: one action, no new password. When Google sign-in already reads calendar or contacts here, the screen asks whether it is the same Google account before anything is sent. The person answers it; never answer it for them.
+
+**AGENT** — verify with `GET /api/connectors`: expect `gmail` rows sharing one credential, one for each sector Google accepted. If the person asks you to drive instead, the one exact call. It checks the password with Google and creates the connections itself; do **not** also call `POST /api/credentials` or `POST /api/connectors` for gmail:
 
 ```
-POST /api/credentials   {"provider": "gmail", "secret": "<app password>", "username": "<full gmail address>"}
-POST /api/connectors    {"credentialId": "...", "sector": "mail"}
+POST /api/onboard/google
+{"address": "<their Google address>", "appPassword": "<the app password>"}
 ```
+
+→ `201 {credentialId, provider: "gmail", connectors: [...], refused: [...], leftOut: [...]}`. `refused` names each sector Google did not accept for this password, with the way round it (Google sign-in); the other sectors are connected. To add calendar and contacts to an existing Gmail mail connection, send `{"useStoredPassword": true}` in place of the address and the password.
+
+A `409` with `code: "signed_in_overlap"` means Google sign-in already reads the `sectors` it names. Ask the person whether it is the same Google account, then send the same request again with `"otherSignIn": "leave-out"` (the same account: do not start those sectors here) or `"otherSignIn": "another-account"` (start them). Every other refusal carries its own sentence in `error`: pass it on as it is.
 
 ### Google Calendar and Contacts — their own Google Cloud app
 
 The longest human half (about 20 minutes). Do not paraphrase it — the guide walks every screen: https://docs.getpostern.com/connect/google
+
+Take this path only when the account cannot make app passwords, for a second Google account, or if Google stops accepting the app password for calendar and contacts: the section above connects one Google account with much less work. Google sign-in reads calendar and contacts, and only the main calendar. When an app password already reads one of those sectors here, the sign-in connection for it starts paused, and its page in the Console asks whether it is the same Google account: **Resume as another account**, or disconnect one of the two. Driving on the person's answer only: `POST /api/connectors/<connectionId>/resume {"anotherAccount": true}`.
 
 **AGENT, first** — read the redirect URI; never compose or edit it:
 

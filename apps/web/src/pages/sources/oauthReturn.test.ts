@@ -8,6 +8,7 @@ describe("readOauthReturn", () => {
     expect(readOauthReturn(new URLSearchParams("credential_id=cred-x&provider=google"))).toEqual({
       credentialId: "cred-x",
       provider: "google",
+      held: [],
     });
     // A HALF-set of params is not a return. Announcing off one of them would either name a provider
     // with no credential to look up, or a credential with no name to say.
@@ -76,5 +77,32 @@ describe("oauthReturnToast", () => {
     // `apple` → iCloud is exactly the rename a second name table has already broken once.
     expect(oauthReturnToast("whoop", ["Health"]).message).toBe("WHOOP connected — Health.");
     expect(oauthReturnToast("apple", ["Mail"]).message).toBe("iCloud connected — Mail.");
+  });
+});
+
+// ADR 0043 §4: a sector a Google app password already reads starts PAUSED on sign-in, and the redirect
+// names it in `held`. A consent whose every sector was held granted them all.
+describe("the held sectors of a Google sign-in", () => {
+  it("are read from `held`, and stripped with the other return params", () => {
+    const p = new URLSearchParams("credential_id=cred-x&provider=google&held=calendar,contacts&tab=banks");
+    expect(readOauthReturn(p)?.held).toEqual(["calendar", "contacts"]);
+    expect(withoutOauthReturn(p).toString()).toBe("tab=banks");
+    expect(readOauthReturn(new URLSearchParams("credential_id=cred-x&provider=google&held="))?.held).toEqual([]);
+  });
+
+  // MUTATION: drop the held branch in oauthReturnToast → red (it says "granted no sectors").
+  it("a consent whose every sector was held never reads as 'granted no sectors'", () => {
+    const t = oauthReturnToast("google", [], ["Calendar", "Contacts"]);
+    expect(t.message).not.toMatch(/granted no sectors/);
+    expect(t.message).toBe(
+      "Google signed in. Calendar and Contacts are paused, because a Google app password already reads them here. Open each to choose.",
+    );
+    expect(t.tone).toBe("ok");
+  });
+
+  it("names what runs and what is held when a consent did both", () => {
+    expect(oauthReturnToast("google", ["Contacts"], ["Calendar"]).message).toBe(
+      "Google connected: Contacts. Calendar is paused, because a Google app password already reads it here. Open it to choose.",
+    );
   });
 });
