@@ -237,7 +237,7 @@ describe("slow, endless and huge receivers", () => {
   }, 10_000);
 
   it("a byte a second ends at the limit too; a 5 MiB answer is cut at the read bound", async () => {
-    __setAttemptMsForTests(1_500);
+    __setAttemptMsForTests(800);
     receiver.behave = (_s, res) => {
       res.writeHead(200);
       const t = setInterval(() => (res.writableEnded ? clearInterval(t) : res.write("x")), 1_000);
@@ -246,7 +246,7 @@ describe("slow, endless and huge receivers", () => {
     net.answer("slow.hooks.test", [PUBLIC_A]);
     const t0 = Date.now();
     expect(await send("https://slow.hooks.test/in")).toEqual({ error: "timeout" });
-    expect(Date.now() - t0).toBeLessThan(2_500);
+    expect(Date.now() - t0).toBeLessThan(1_800);
     receiver.behave = (_s, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(Buffer.alloc(5 * 1024 * 1024, "y"));
@@ -266,7 +266,7 @@ describe("slow, endless and huge receivers", () => {
   });
 
   it("at most 2 calls at once per origin and 8 in the process; a slow origin does not hold another one", async () => {
-    __setAttemptMsForTests(1_500);
+    __setAttemptMsForTests(800);
     const held: (() => void)[] = [];
     for (let i = 0; i < CALLS_PER_ORIGIN; i++) held.push(takeSlot("https://slow.hooks.test")!);
     expect(takeSlot("https://slow.hooks.test")).toBeNull();

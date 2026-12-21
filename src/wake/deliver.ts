@@ -6,6 +6,12 @@ import { post, takeSlot, type Outcome } from "./sender.js";
 import { signature } from "./sign.js";
 import { parseCallbackUrl } from "./url.js";
 
+let clock = (): number => Date.now();
+/** Test seam: the clock of `webhook-timestamp` (null: the real one). A receiver drops a time far from its own. */
+export function __setWakeClockForTests(f: (() => number) | null): void {
+  clock = f ?? (() => Date.now());
+}
+
 /** The extension's header that names the subscription on every delivery. */
 export const SUBSCRIPTION_HEADER = "x-mcp-subscription-id";
 
@@ -20,7 +26,7 @@ export async function deliverOnce(url: string, subscriptionId: string, keys: rea
   if (!release) return "busy";
   try {
     const listed = (await listedOrigins()).has(u.origin);
-    const timestamp = Math.floor(Date.now() / 1000);
+    const timestamp = Math.floor(clock() / 1000);
     return await post({ url: u, listed }, {
       "webhook-id": webhookId,
       "webhook-timestamp": String(timestamp),

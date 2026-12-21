@@ -28,7 +28,7 @@ const loop = async () => {
     } catch {
       // the next round
     }
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 100));
   }
   process.exit(0);
 };

@@ -112,7 +112,7 @@ describe.skipIf(!HAS_DB)("several processes, one database", () => {
     await Promise.all([child(), child()]);
     await seeds.mail(u, mc, 3);
     await waitFor(() => events(receiver).length > 0);
-    await sleep(2_000); // both processes keep running: nothing more comes
+    await sleep(1_000); // both processes keep running: nothing more comes
     expect(events(receiver)).toHaveLength(1);
     expect(JSON.parse(events(receiver)[0].body).data.count).toBe(3);
     await waitFor(async () => (await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n === 0);
@@ -122,7 +122,7 @@ describe.skipIf(!HAS_DB)("several processes, one database", () => {
     const { u, mc } = await saved();
     receiver.behave = (seen, res) => {
       if (seen.body.includes('"verification"')) return ACCEPT(seen, res);
-      setTimeout(() => res.writeHead(200).end(), 2_500); // a slow receiver: both processes run meanwhile
+      setTimeout(() => res.writeHead(200).end(), 1_500); // a slow receiver: both processes run meanwhile
     };
     await Promise.all([child(), child()]);
     await seeds.mail(u, mc, 1);
@@ -140,13 +140,13 @@ describe.skipIf(!HAS_DB)("several processes, one database", () => {
       answered++;
       res.writeHead(200).end();
     };
-    const a = await child(2_000);
+    const a = await child(1_000);
     await seeds.mail(u, mc, 2);
     await waitFor(() => events(receiver).length === 1);
     await kill(a);
     const held = (await pool.query(`select claimed_until, attempts from wake_deliveries where user_id = $1`, [u])).rows[0];
     expect(held.attempts).toBe(1);
-    await child(2_000);
+    await child(1_000);
     await waitFor(() => answered === 1);
     const [first, second] = events(receiver);
     expect(second.headers["webhook-id"]).toBe(first.headers["webhook-id"]);

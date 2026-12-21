@@ -15,6 +15,7 @@ import { getChanges } from "../core/changes.js";
 import { resolveBearer } from "../auth/index.js";
 import { seal } from "../secrets/index.js";
 import { __setWakeNetworkForTests } from "./network.js";
+import { __setWakeClockForTests } from "./deliver.js";
 import { __setAttemptMsForTests } from "./sender.js";
 import { tick } from "./matcher.js";
 import { sendDue, MAX_ATTEMPTS, RETRY_DELAYS_MS, SUSPEND_AFTER_MS, __setRetryDelaysForTests } from "./queue.js";
@@ -111,6 +112,7 @@ afterEach(async () => {
   __setWakeNetworkForTests(null);
   __setAttemptMsForTests(null);
   __setRetryDelaysForTests(null);
+  __setWakeClockForTests(null);
   await receiver.close();
   await pool.query(`update wake_settings set private_origins = '{}'`);
 });
@@ -376,8 +378,10 @@ describe.skipIf(!HAS_DB)("retries keep the id and renew the timestamp; failing f
     receiver.behave = (seen, res) => (seen.body.includes('"verification"') ? ACCEPT(seen, res) : res.writeHead(500).end());
     await seeds.mail(u, mc, 2);
     const clock = new Clock();
+    // Each attempt in a new second, without waiting for one: the timestamps' clock moves a second a call.
+    let calls = 0;
+    __setWakeClockForTests(() => Date.now() + ++calls * 1_000);
     await clock.until(() => events(receiver).length > 0);
-    await sleep(1_100); // a new second: a new timestamp
     for (const wait of RETRY_DELAYS_MS) {
       const n = events(receiver).length;
       clock.t += wait - 1_000;
@@ -386,7 +390,6 @@ describe.skipIf(!HAS_DB)("retries keep the id and renew the timestamp; failing f
       clock.t += 1_000;
       await sendDue(clock.at());
       expect(events(receiver).length, `at ${wait} ms`).toBe(n + 1);
-      await sleep(1_100); // a new second: a new timestamp
     }
     const posts = events(receiver);
     expect(posts).toHaveLength(MAX_ATTEMPTS);
