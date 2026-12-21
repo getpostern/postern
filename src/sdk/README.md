@@ -64,6 +64,11 @@ import { describeConformance, type ConformanceFixtures } from "../sdk/index.js";
 - **H7** The cursor advances only from a **non-null** `rec.cursor`; a null run keeps the prior.
   *(integration layer)*
 - **H8** `fetch_live` persists **nothing** core-side. *(integration layer)*
+- **H9** A record's `claim` (`appeared` on a live record, `removed` on a deletion) is declared, with a
+  reason, in `policy.claims` for its object, and never on a staged (finance) object. Else the run
+  fails. The harness checks the declaration and every claim your fixtures carry. Claim only loaded
+  history: the source's own last-changed time is before `ctx.watchingSince`, less a margin. Never
+  `ctx.since`. What to claim, and when: the `new-connector` skill, "Windows, repairs and claims".
 - **H-types** The required `Connector` members are present (compile-time; the harness adds a runtime
   presence guard).
 

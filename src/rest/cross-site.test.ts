@@ -251,6 +251,7 @@ describe("route table walk — exemptions are written down and each one has its 
         "GET /api/schema — bearer",
         "POST /api/query — bearer",
         "GET /api/records/:sector/:id — bearer",
+        "POST /api/changes — bearer",
         "POST /api/fetch_live — bearer",
       ].sort(),
     );

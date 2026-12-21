@@ -165,11 +165,11 @@ describe.skipIf(!HAS_DB)("one entry that cannot be read, through the runner and 
   async function connection(id: string) {
     const { pool } = await import("../db.js");
     const row = (await pool.query(`select status, last_error, unreadable_count from connectors where id = $1`, [id])).rows[0];
-    const load = (await pool.query(`select loaded from change_log_load where connection_id = $1`, [id])).rows[0];
+    const load = (await pool.query(`select loaded, watching_since from change_log_load where connection_id = $1`, [id])).rows[0];
     const changes = (
       await pool.query(`select kind, source_object_id from change_log where connection_id = $1 order by seq`, [id])
     ).rows as Array<{ kind: string; source_object_id: string }>;
-    return { ...row, loaded: load?.loaded === true, changes };
+    return { ...row, loaded: load?.loaded === true, watchingSince: (load?.watching_since ?? null) as Date | null, changes };
   }
 
   /** What a person (the connections list) and an agent (describe_context) read for this connection. */
@@ -272,8 +272,13 @@ describe.skipIf(!HAS_DB)("one entry that cannot be read, through the runner and 
     server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
     server.put(CAL_MAIN, "b.ics", googleOnceTokyo("b-1", "Lunch"));
     failing.add("b.ics");
+    const runStart = Date.now();
     await syncConnection(calId);
-    expect((await connection(calId)).loaded).toBe(true);
+    // The first load ended with this run, and watching began at its start (src/changes/first-load.ts).
+    const first = await connection(calId);
+    expect(first.loaded).toBe(true);
+    expect(first.watchingSince).not.toBeNull();
+    expect(Math.abs(first.watchingSince!.getTime() - runStart)).toBeLessThan(60_000);
     failing = new Set();
     clock += 20 * 60 * 1000; // the next poll asks again, and it comes back
     await syncConnection(calId);

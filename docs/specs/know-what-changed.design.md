@@ -19,7 +19,7 @@ Evidence: `file:line` on `1cde6b5`, or a probe on the throwaway Postgres 16.14 (
 8. **Disconnect and erase are not transactions** (`lifecycle.ts:730-740`, `src/core/erase.ts:16-17`). Deleting entries must therefore be safe to repeat. Unions hold both providers' values, so erasing one provider also removes those union entries.
 9. **To state.**
    - Gmail syncs INBOX and Sent only (`gmail.ts:74`), so an archived mail arrives as a removal. The text must say "no longer synced", not "deleted".
-   - Stars and labels exist only in `raw` (`gmail.ts:344,789`), so they are not changes.
+   - Gmail labels are stored in the `labels` column (`gmail.ts:344`, `db/schema.sql:372`) and `get_record` serves them, but they are not in the REGISTRY (`src/core/schema.ts:354`), so they are not compared: a label change, starring included, is not recorded. The tool text must not promise it. Whether to record it is a gap to decide.
    - Apple Health keys a sample `metric:window_start` (`src/connectors/apple-health.ts:181`). Two devices at one instant collide, and the last writer wins (`runner.ts:391`). A reordered re-export would record a false change (unverified).
 
 Checked and true: the sweep counts are dropped (`runner.ts:207-214`), the offset cap (`query.ts:107`), and grant edits end sessions (`src/rest/admin.ts:597`).
@@ -230,3 +230,115 @@ This section was added after the review of PR 1 (commits `b1ad656`, `fcaa188`, `
 3. **For PR 2.** Finance staging still applies no first-load rule. The runner ends the first load after the finance dedup, so a publish step inside that reconcile sees the first run's rows as first load. A staged row that a failed reconcile keeps is published later, when the fact says loaded. If PR 2 needs the state at write time, the stage trigger can stamp it on the row.
 4. **Found, not changed: erase keeps the cursor** (`src/core/erase.ts`). The first run after an erase of a cursor-based poll connector is incremental. It ends the first load without a reload. A later full re-read (a wider window, a cursor reset) is then recorded, except what R2 hides.
 5. **Found, not changed: the read gate is cluster-wide.** `pg_snapshot_xmin` counts open transactions in every database of the cluster. Probe on the throwaway Postgres 16: a transaction held open in one database (xid 149309), then a commit in a second database (149310), gave the second database the snapshot `149309:149311:149309`. So an open transaction in any database holds every reader back. On the shared throwaway Postgres, another suite's open transaction can make the position tests flake.
+
+## 13. What the build of the read (PR 4) decided and found
+
+1. **One snapshot.** The position check, the page and the current values run in one read-only REPEATABLE READ transaction. Read separately, a prune that commits between the check and the page deletes entries the check said were still held, and the answer is short but says `ok`. A test runs a real prune between the two steps.
+2. **`too_old` delivers what is still held.** One cursor spans several sectors. A reset when one sector is pruned past the cursor would silently skip the other sectors' changes. So `too_old` names the sectors, the entries that remain still come, and the cursor continues.
+3. **An empty poll moves the cursor.** A page that is not full continues from the gate (or from the cursor, if that is later). So a poll with nothing new does not read the same entries again.
+4. **`since` is exact.** The start is just before the first entry, in position order, seen at or after `since`, over the asked sectors, and never after the gate. To tell what a time is too old for, the record must know two times it did not keep: when its generation began, and the newest `seen_at` a prune removed in each sector. Migration 0021 adds both. Neither default rewrites a row: on a table shaped like 0018, the migration kept row 1's `xmin` and the file node, so the restore canary does not fire.
+5. **"Ahead of the cluster" is `> xmax`, not `>=`.** A fresh cursor IS the gate, and on an idle cluster xmin equals xmax. With `>=`, every fresh cursor used before the next write was a reset.
+6. **The held-back check had two lower bounds** (after the cursor, and at or above the gate). For that `exists`, the planner chose a sequential scan of the whole `change_log`: 1,725 buffers, while the page itself read 6. It is now one row-comparison start, ordered like the index, `limit 1`. A test bounds the buffers of a page of 100 out of 30,000 entries (under 60; 450 with either old form).
+7. **`get_schema` serves the REGISTRY without `changes`.** The read already applies those rules, and an agent cannot act on them. Serving them would make every `get_schema` answer bigger for nothing.
+8. **`includeCurrent` uses `query`'s own SELECT builder,** so it has the same rules by construction: user scope, live rows only, served finance rows only, default fields only. It shares one exposure with `query`: with no statistics (after a bulk load, before autovacuum analyzes the table), the built statement walks the user's primary-time index. That was 26 ms for 100 ids among 100,000 contacts, against 0.55 ms with statistics.
+9. **Cost** (local Docker, 100,000 contact entries made by real writes, statistics current, p50 / p95):
+
+    | read | ms |
+    |---|---|
+    | page of 100, one sector | 3.7 / 5.0 |
+    | page of 100, every granted sector | 4.8 / 6.1 |
+    | page of 100, with current values | 5.7 / 8.1 |
+    | page of 500, with current values | 12.7 / 22.9 |
+    | start from now | 1.5 / 2.3 |
+    | `since` the middle of the record | 11.9 / 14.1 |
+    | `since` the last 1,000 entries | 16.1 / 26.6 |
+
+    A page with current values is about twice the bytes (55 KB against 29 KB for 100 contacts). A `since` start reads the sector from its oldest entry, filtered on `seen_at`, so its cost grows with the sector, up to the 500,000 cap. It is a start, not the poll.
+10. **The gate is the cluster's, not the database's.** Transaction ids and `pg_current_snapshot()` span every database in the Postgres cluster. A probe opened a write transaction in the maintenance database: a read in the Postern database answered `count: 0, held_back: true` until it rolled back. In the shipped compose, the cluster is Postern's own. On a shared cluster, another application's long transaction holds every read back (signalled, never skipped), and one left idle in a transaction holds it back until it ends. The same applies to "start from now": the cursor is the gate, so it can sit behind writes already committed, and those come again. The full suite failed seven tests this way while another suite ran on the shared test cluster. The tests now do what the tool text tells an agent: ask again while `held_back` is true.
+11. **Gap to decide:** Gmail labels and stars are not recorded (section 1, item 9).
+
+## 14. What the fix round of the read changed
+
+This section supersedes 13.4 (`since` is exact) and the `since` rows of 13.9.
+
+1. **No input reaches a database error.** The cursor is `c1.<generation>.<txid>.<seq>.<told>.<sectors>.<kinds>`. A number past its Postgres type (xid8: 2^64-1, bigint: 2^63-1), any other shape, or more than 512 characters is answered as `reset`. `since` must be ISO-8601 with a zone. A date that does not exist (`2026-02-30T00:00:00Z`) is refused, not rolled over to March. The range is 1970-01-01 to the server's time plus 5 minutes (a client clock a little ahead still works). A time further ahead is refused with the server's time in the message. A fraction past milliseconds is cut, so the start can only move earlier. One test sends 38 hostile inputs (cursor, `since`, `sectors`, `kinds`, `limit`, `includeCurrent`) through core, REST and MCP: REST answers exactly 200, 400 or 403 as core does, never 500, and MCP never gives Postgres text.
+2. **One call costs about a page.** `seen_at` is the writer's transaction start, and the position is the transaction id, which a transaction takes at its first write. The two are not ordered alike, so the first entry seen at or after a time could only be found by reading the sector from its oldest entry. Now:
+   - **The clock** (`change_log_clock`, `src/changes/clock.ts`). About once a minute, while anything takes transaction ids, the scheduler writes one row: the database time, and the snapshot's xmax read before that time. Every transaction that starts later takes an id at or above it. So the newest row at or before `since` is a lower bound for every entry seen at or after `since`.
+   - **The window.** Each call examines at most `CHANGE_BOUNDS.readScanEntries` (2,000) entries, merged over the sectors, from that bound (for `since`) or from the cursor (for `kinds`). A `kinds` page that matches little is short or empty, with `has_more: true` and a cursor that moved past everything examined. A rare kind over a long record takes about (entries / 2,000) calls of about 5 ms each.
+   - **The `since` start is exact** when its first match is inside the window. It is not exact only when more than 2,000 entries were written between the clock row and `since`. Then some changes seen just before `since` can come.
+   - **The invariant this needs:** every writer of the record stamps `seen_at` no later than its transaction takes its id (the column default `now()` does), and the database clock does not step backward. PR 2's finance publish must keep this.
+   - **No index on `change_log`, by choice.** The added write cost per entry is 0 and the added size per entry is 0 B. The review's estimate for an added index was about 20 µs and 250–410 B per entry; that was not measured here, because no index was added. Also, the migrator runs each file in a transaction, so `CREATE INDEX CONCURRENTLY` cannot run there. A plain build on 3,000,000 entries locks out every capture write while it runs, and it waits behind any session that is idle in a transaction.
+   - **The added cost:** one row of about 100 B (with its index) per minute, which is at most about 4 MB at the 30-day age bound (the prune removes older rows and rows of another generation), plus one `moved_by` column on the small horizon table. Migration 0021 changes only the two small control tables and creates an empty table. It does not touch `change_log` and takes no lock on it.
+   - **Proof:** a test counts the shared buffers (`EXPLAIN (ANALYZE, BUFFERS)`) at 60,000 entries. The page reads about 12, the `since` start about 9 and a `kinds` window about 90. The old forms of the `since` start and the `kinds` page read the whole sector (more than 1,500 buffers), and the test goes red with either one restored.
+3. **A hold says since when.** `held_since` is the start of the transaction that holds the gate. It comes from `pg_stat_activity.backend_xid`, or from `pg_prepared_xacts` for a prepared transaction. If Postgres hides that from this role, the time of the oldest waiting entry is used. Past `CHANGE_BOUNDS.heldWarnAfterMs` (5 minutes), a message tells the person to look in `pg_stat_activity` for a session idle in a transaction. Nothing ends a session and nothing skips the gate. `held_back` is now given only on a page with `has_more: false`, so "call again now" and "wait" are never said together.
+4. **A cursor follows one question.** The cursor carries its sectors and kinds. A call that asks for others under it is refused (400), because the cursor moved past entries the new question never looked at. Asking for all five kinds is the same question as asking for none. With no `sectors`, the cursor follows every sector granted at the time of each call.
+5. **`too_old` is said once per cursor walk.** A prune deletes only below the gate, so after one call a cursor is above the horizon of every sector it read. It stays below another sector's horizon while its pages are still in older entries of other sectors, and before this change every such page said `too_old` again. A horizon carries `moved_by`, the id of the prune transaction that last moved it. Prune batches commit one after another, so a later move has a higher id. The cursor carries `told`, the newest move it was told about, and a sector is reported only for a move after that. A `since` start weighs every horizon, so its cursor starts told. Edge: with no `sectors`, a sector granted later whose horizon moved before `told` is not reported.
+6. **An exactly full last page says `has_more: false`.** The read takes one entry more than the page.
+7. **The tool text** now says that a cursor follows its sectors and kinds, that Gmail label and star changes are not recorded, and that a start from now under a hold can repeat changes.
+8. **Cost**, 3 sectors of 500,000 entries each, median of 7 calls on local Docker:
+
+    | read | before (ms) | after (ms) |
+    |---|---|---|
+    | page of 100 from the record's start | 5.1 | 4.8 |
+    | `since` before every entry | 6.0 | 7.3 |
+    | `since` after every entry | 262.9 | 4.2 |
+    | `kinds: [replaced]` from the record's start (no match) | 344.0 | 5.5 |
+    | 10 parallel `since` calls (wall) | 580 (review) | 28 |
+
+9. **Not covered.** `describe_context` does not yet carry the hold. The recommendation is one server-level fact past the threshold, "changes held back since X", so an agent that does not poll still sees it. The migration was renumbered from 0019 to 0021, because Home Assistant takes 0019 and finance takes 0020.
+
+## 15. The bound comes from a time budget (second fix round)
+
+This section supersedes the bound of 2,000 in 14.2.
+
+1. **Why.** The caller is an LLM agent, and it pays a whole model turn per call. With 2,000 entries per call, `kinds: ["replaced"]` from an old cursor over 3 sectors of 500,000 entries took 751 calls, each one empty with `has_more: true`. No agent will make that many calls.
+2. **The budget.** The worst call (a filter that matches nothing) may cost about 25 ms. A page and a `since my last poll` start stay at about 4 ms.
+3. **What makes the budget reachable:**
+   - **Every walk is a pipeline.** Nothing is materialized. A page stops at its last row and a `since` start at its first match, so neither pays for the bound.
+   - **The walk numbers its rows**, so the last row of a full window comes back from the same walk. A second walk to find the window's end costs about 0.15 µs more per entry.
+   - **The gate and the clock row are read first and passed as values.** When they were subqueries, the planner could not see them. At a window of 100,000 it changed plans, and the poll-style `since` went from 3.4 ms to 28.8 ms.
+   - **A filtered walk carries only position, sector and kind.** The page's own entries are then fetched by key. Full rows through the merge cost about a third more per entry.
+4. **The cost.** One examined entry costs about 0.25–0.3 µs. The merge over sectors alone is about 0.15–0.2 µs of that, and a single-sector walk is about 0.11 µs. So `CHANGE_BOUNDS.readScanEntries` is **70,000**.
+5. **Measured** on local Docker, 3 sectors of 500,000 interleaved entries, median of 9 calls:
+
+    | read | ms |
+    |---|---|
+    | page of 100 | 4.7 |
+    | `since` now (after every entry) | 4.2 |
+    | `since` before every entry | 4.7 |
+    | worst call: `kinds: [replaced]`, nothing matches | 24.1 (p90 26.8) |
+    | 10 parallel worst calls on the pool of 10 (wall) | 74 |
+    | the whole walk of that filter | 22 calls, 658 ms in all |
+
+    Over 6 sectors, the worst call was 25.1 ms (measured at 60,000 entries per sector). The walk over the full record, 6 sectors at the cap (3,000,000 entries), takes 43 calls (computed). The shared test server holds its data on a 3.9 GB tmpfs and cannot hold that record: one attempt filled it.
+6. **The plan is pinned.** In the full test suite (a record shared by many users), the planner rated the ordered walk of 70,000 rows as costly. It chose a parallel scan of the whole table with a sort on disk: 11,357 buffers for a `since` start that reads under 60. Another user's interleaved entries reproduce this in one test. So the read's transaction runs its walks with `enable_seqscan` and `enable_bitmapscan` off (`SET LOCAL`, sent with its `begin`), and the ordered index walk is the only way in. `jit` goes off too: a statement that costs 10^10 on paper is compiled first, which took 56 ms for a 0.03 ms statement. The defaults come back before the current values are read, because that statement is `query`'s and keeps its own plan. Turning sorts off made that JIT case happen, so sorts stay on.
+7. **No index.** The scan bound meets the budget, so the write path and the size per entry are unchanged.
+8. **The test** sizes its sector from the real bound (two windows and more), with another user's entries interleaved. It compares the buffers of one filtered call with the same call where the bound is raised past the sector. The bounded call read 1,788 buffers and the unbounded one 3,829, a share of 0.47. Each statement is explained under the `begin` and `set local` statements the read itself sent. It is red when the walk, the `kinds` window or the `since` window is unbounded, and when the plan is not pinned. The tests of how a walk crosses windows use a bound of 2,000 at run time.
+9. **The tool text** now says that under a filter, an empty page with `has_more: true` is normal, and that the agent calls again with the new cursor.
+
+
+## 16. One budget per call, and a cursor that narrows (third fix round)
+
+This section supersedes 14.4 (a cursor follows one question), the edge in 14.5, and the cursor format in 14.1.
+
+1. **A cursor narrows, never widens.** Under a cursor, `sectors` and `kinds` may be left out (the cursor's own, less any sector that is no longer granted) or name fewer of them, and the next cursor follows what the call asked. A call that names a sector or kind the cursor does not follow is refused (400). The cursor continues from where it last looked, so a wider question would skip what the cursor never looked at. A narrower question is safe for the same reason: the cursor looked at everything it asks for. The price is that narrowing is one way: a cursor narrowed from "every granted sector" no longer picks up a sector granted later.
+   - **A sector taken away never strands a cursor.** Before, a cursor made with `[contacts, calendar]` got 403 with both sectors, 400 with `[contacts]` and 400 with none, after calendar was taken away. The refusal's only advice was a new cursor from now, which lost a contact committed after the last read. Now a call that names the sector gets 403 with one sentence on how to go on: "A cursor goes on without calendar: call again naming only sectors you are granted, or leave sectors out to follow the cursor's sectors that are still granted". REST shows the sentence too. `AccessDenied` takes an optional `hint`, and `errorToStatus` adds it to the body (that is the only change to the shared auth and REST code). With `[contacts]`, or with no sectors, the change is delivered. With no sectors, the answer's `message` says "calendar is no longer granted: this cursor now follows contacts". The next cursor drops calendar for good, because it did not look at calendar while calendar was away. If none of the cursor's sectors is still granted, the answer is 403 with the advice to start a new cursor.
+   - A cursor that names a sector this build does not know is a `reset`.
+2. **One budget per call.** Before, a call's walks each had a full window: the `since` start, the page, and the held-back check. The held-back check ran on every call, also when `has_more` threw its answer away. Now one budget (`readScanEntries`) covers every walk of a call. The `since` start says how many entries it examined: the walk marks its last row with `lead`, which looks one row ahead and keeps the walk a pipeline. The page gets what is left, and the held-back check runs only when there is nothing more to read now, with what the page left. Measured on local Docker at the real bound (140,000 entries below the gate and 70,000 above it, median of 9, both columns in the same run):
+
+    | shape | before (ms) | after (ms) |
+    |---|---|---|
+    | page of 500, no filter | 6.2 | 5.9 |
+    | `kinds` matching nothing, a full window below the gate | 38.7 | 27.2 |
+    | `kinds`, half a budget below the gate and the rest above it | 31.9 | 27.4 |
+    | `since`, no match in a full window | 25.2 | 27.0 |
+    | `since` + `kinds` | 57.0 | 24.9 |
+    | `since` + `kinds`, entries above the gate | 31.7 | 27.9 |
+
+    The test counts entries examined (the rows of every scan of `change_log`, by `EXPLAIN ANALYZE`), not buffers, because a count does not depend on how rows lie on disk. At a bound of 3,000, five shapes each examine at most the budget plus the page plus 10. It is red when the held-back check runs with its own full window, on every call or only at the gate, and when the page gets its own full window after a `since` start.
+3. **A `kinds` window that ends exactly at the last entry says `has_more: false`.** The walk looks one entry past its window. If nothing is there, the window reached the gate.
+4. **`told` speaks for named sectors.** The cursor is now `c1.<generation>.<txid>.<seq>.<told>.<toldFor>.<sectors>.<kinds>`. `toldFor` is a bit mask in hex (one or two characters) of the sectors `told` speaks for. The bits are `CURSOR_SECTOR_BITS`, which is append only, and a unit test fails if a bit moves or a sector has none. A sector outside the mask is weighed as told nothing, so a sector granted after the cursor was told of a later prune is still told of its own older one. When `told` moves, the mask becomes the sectors asked in that call. When nothing is said, the asked sectors join the mask. The mask must shrink when `told` moves: a value set while calendar was away does not speak for calendar's prunes in that time. A sector with no bit is never in a mask, so at worst a prune is said twice, never not at all. The read is not released, so no cursor of the old seven-part form is in an agent's hands; one would be a `reset`.
+5. **A hold is measured by the database's clock.** `held_since` comes from the database, so its age is now computed there too (`clock_timestamp()`), not with this process's clock.
+6. **With no clock row at or before `since`** (the first minute of a record, or a scheduler that never ran), the lower bound is 0, and the window starts at the oldest entry still held. That is correct: it can only bring changes seen before `since` first.
+7. **The tests the review asked for**, each red on its mutation: a window over sectors of very different density, with each sector's walk given a share of the window; `told` moving on every call, which loses a prune made while a sector was away; a `since` window with no match that jumps to the gate; the defaults not restored before the current values; `SET` for the session in place of `SET LOCAL` (the next user of the pooled connection then runs without table scans); and `>` for `>=` on the `since` match. The last one cannot show with a `since` that has a fraction past milliseconds, because that fraction is cut and `seen_at` keeps microseconds. The test plants an entry on a whole millisecond.
+8. **The REST edge.** `POST /api/changes` is registered like the read mirror's routes under the cross-site guard (ADR 0044): the bearer is the gate, and the body is read as JSON whatever type it declares.

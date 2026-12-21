@@ -129,7 +129,7 @@ create table if not exists audit_log (
   id           bigserial primary key,
   user_id      uuid references users(id),
   agent_id     text,
-  tool         text not null,                         -- describe_context|get_schema|query|get_record|fetch_live|list_actions|invoke_action
+  tool         text not null,                         -- describe_context|get_schema|query|get_record|get_changes|fetch_live|list_actions|invoke_action
   sector       text,
   decision     text not null,                         -- allow | deny (domain-level grant check)
   deny_reason  text,
@@ -668,6 +668,8 @@ create table if not exists change_log_horizon (
   txid      xid8 not null,
   seq       bigint not null,
   pruned_at timestamptz not null default now(),
+  seen_at   timestamptz,           -- the newest seen_at pruned (migration 0021): a start from a time at or before it is too old
+  moved_by  xid8 not null default '1',  -- the transaction that last moved it (0021): a cursor is told of one move once
   primary key (user_id, sector)
 );
 
@@ -681,7 +683,8 @@ create table if not exists change_log_load (
   connection_id  uuid primary key references connectors(id) on delete cascade,
   epoch          bigint not null default 0,
   loaded         boolean not null default false,
-  history_before timestamptz  -- push sources: an appearance dated before this is loaded history
+  history_before timestamptz,  -- push sources: an appearance dated before this is loaded history
+  watching_since timestamptz   -- when the full read that ended the first load started (0023)
 );
 
 -- The record's generation (row 1) and the restore witness (row 2 holds row 1's system xmin, which a
@@ -689,8 +692,19 @@ create table if not exists change_log_load (
 create table if not exists change_log_meta (
   id         smallint primary key check (id in (1, 2)),
   generation uuid,
-  witness    text
+  witness    text,
+  started_at timestamptz not null default now()  -- when this generation began (migration 0021)
 );
+
+-- The record's CLOCK (migration 0021, src/changes/clock.ts): about once a minute, the time and the
+-- cluster's next transaction id. Every transaction that starts after `at` gets an id at or above `txid`,
+-- so a read that starts from a time begins at the newest row at or before it, not at the oldest entry.
+create table if not exists change_log_clock (
+  generation uuid not null,
+  at         timestamptz not null,
+  txid       xid8 not null
+);
+create index if not exists change_log_clock_at_idx on change_log_clock (generation, at);
 
 -- ── Self-host seed: one local user so single-tenant works out of the box ─────
 insert into users (id, label)

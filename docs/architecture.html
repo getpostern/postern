@@ -267,7 +267,7 @@
     <p class="narrow">One Postgres database. Each sector has its own table-set; there are <strong>no foreign keys or joins across sectors</strong>. Every domain table is the <strong>same template</strong> — <code class="inl">id</code> uuid PK (the <code class="inl">get_record</code> drill key) / <code class="inl">connection_id</code> → <code class="inl">connectors</code> / <code class="inl">user_id</code> / <code class="inl">source_object_id</code> (the provider id) / normalized columns / <code class="inl">raw</code> jsonb / <code class="inl">ingested_at</code> / <code class="inl">unique(connection_id, source_object_id)</code> — so the surrogate uuid PK (never the provider id) keeps it multi-user and multi-connection safe and the upsert idempotent. <code class="inl">get_record</code> drills to source truth via the <code class="inl">raw</code> payload. A small in-code <strong>registry</strong> (<code class="inl">src/core/schema.ts</code>) declares, per sector, the table and its queryable fields, and the query API validates every field against it. Full table-by-table definitions: <a href="../db/schema.sql">Data Model</a>.</p>
     <div class="note"><div class="nt">Not here in V1</div><p>No <code class="inl">source_events</code> / entity resolution / <code class="inl">derived_facts</code>. Those belong to chapters 2–3. V1 is normalized per-domain rows and nothing more.</p></div>
 
-    <h3>Core API — the seven primitives</h3>
+    <h3>Core API — the eight primitives</h3>
     <p class="narrow">Plain functions over Postgres. Everything else (MCP, REST, CLI) is a thin adapter over it — never a second implementation. <strong>"Anything and everything" comes from a few powerful primitives, not a tool per question:</strong> the agent introspects the schema, composes any query, drills to raw, forces a live fetch, or discovers and invokes an action — without us anticipating questions. Cross-sector breadth is a <strong>fan-out, not a join</strong>.</p>
     <div class="tbl"><table>
       <thead><tr><th class="m">primitive</th><th>purpose</th></tr></thead>
@@ -276,6 +276,7 @@
         <tr><td class="m">get_schema(sector?)</td><td>the queryable objects + fields per sector (the contract <code class="inl">query</code> validates)</td></tr>
         <tr><td class="m">query({sector, where?, select?, aggregate?, limit?})</td><td>structured read over <strong>one</strong> sector</td></tr>
         <tr><td class="m">get_record(sector, id)</td><td>drill to the raw source record</td></tr>
+        <tr><td class="m">get_changes({cursor?, since?, sectors?, kinds?})</td><td>what changed since the agent's last call, from a bounded record of changes</td></tr>
         <tr><td class="m">fetch_live(sector)</td><td>bounded live pull beyond the cache</td></tr>
         <tr><td class="m">list_actions(sector?)</td><td>discover a connector's typed action catalog — the write analog of <code class="inl">get_schema</code> (empty for read-only)</td></tr>
         <tr><td class="m">invoke_action(actionId, params)</td><td>perform a declared action; params validated against its <code class="inl">ActionSpec</code>, then dispatched OUT + re-synced</td></tr>
@@ -484,7 +485,7 @@
       <li><strong>Sector</strong> — a domain of life (finance, health, mail, contacts, calendar, home).</li>
       <li><strong>Connector</strong> — an adapter for one source that normalizes into a sector's schema.</li>
       <li><strong>Normalized store</strong> — per-sector tables; the only place data lives; no cross-sector joins.</li>
-      <li><strong>Core API</strong> — the seven primitives (five reads + <code class="inl">list_actions</code> / <code class="inl">invoke_action</code>); the single place permission/cost/schema/audit are enforced.</li>
+      <li><strong>Core API</strong> — the eight primitives (six reads + <code class="inl">list_actions</code> / <code class="inl">invoke_action</code>); the single place permission/cost/schema/audit are enforced.</li>
       <li><strong>Adapter</strong> — MCP / REST / CLI surface over the core (no logic of its own).</li>
       <li><strong>Console</strong> — the connect/permission/export/audit UI.</li>
       <li><strong>Recall (ch. 2)</strong> — rented semantic/temporal search over the store.</li>

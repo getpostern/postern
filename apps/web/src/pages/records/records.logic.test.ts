@@ -252,11 +252,13 @@ describe("args rendering", () => {
     });
   });
 
-  it("the tool vocabulary is the seven core primitives", () => {
+  // Mutation: leave get_changes out of the list (its audit rows can then not be filtered).
+  it("the tool vocabulary is the eight core primitives", () => {
     expect(AUDIT_TOOLS).toContain("query");
     expect(AUDIT_TOOLS).toContain("invoke_action");
     expect(AUDIT_TOOLS).toContain("fetch_live");
-    expect(AUDIT_TOOLS.length).toBe(7);
+    expect(AUDIT_TOOLS).toContain("get_changes");
+    expect(AUDIT_TOOLS.length).toBe(8);
   });
 });
 
