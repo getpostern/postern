@@ -1,0 +1,106 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Postern tells the agent
+
+Postern's direction is one sentence: nothing important slips past your agent. Step 1 made Postern know what changed and let an agent ask (`docs/specs/know-what-changed.md`). Step 2 made Postern speak the MCP revision that the standard for wake-ups needs (`docs/specs/serve-the-new-mcp-revision.md`). This plan is step 3: an agent says once what it wants to hear about, and Postern tells it when that happens.
+
+## The problem
+
+- An agent that reads Postern learns of a change only when it asks. An agent that is not running, or is busy with something else, learns nothing. A new charge, a moved meeting or an open door waits until someone starts a conversation.
+- Agents work around this with timers: wake every few minutes, read everything, compare. Each wake-up is a model turn that costs money and usually finds nothing. Builders report that these loops are the least reliable part of their agents.
+- `get_changes` took the "read everything and compare" out of that loop. It did not take the loop out. Postern knows the moment something changed, and it says nothing.
+
+## Proof that it is real
+
+- The plan for step 1 says so itself, under "What this change will not do": "No wake-up. Postern still sends nothing by itself."
+- The standard exists and is in use. The MCP Events extension (`io.modelcontextprotocol/events`, revision `2026-07-28`) defines how a server offers event types and how a client receives them: by asking (poll), by an open stream (push), or by a signed HTTPS request to an address the client names (webhook).
+- The agent clients that can be woken today receive by webhook only. A local coding agent and at least one agent framework receive by poll or push. The clients' own documentation and source were read for this (December 2026); what they showed is under "Traps".
+- Postern can reach none of them: it implements no part of the extension.
+
+## What must be true at the end
+
+### An agent can save a request
+
+- An agent says what it wants to hear about, once: which sectors, which kinds of change, and, for one kind of record, conditions on its values. The conditions are the ones that `query` already accepts for that record, checked against the same schema. "Transactions over 500", "mail from this sender", "this lock".
+- Postern decides a match from facts in its own data, with the same deterministic checks as a read. There is no model on Postern's side, and no judging of meaning.
+- A saved request belongs to the agent key that made it. It can never reach more than that key may read at the moment of each match: sectors granted now, for that user. Taking a sector away, revoking the key, or erasing the data ends what the request can see at once.
+- An agent can list its own saved requests and remove one.
+
+### Postern tells, and nothing is lost when it cannot
+
+- **A wake-up is a hint. The record is the truth.** A wake-up says that there are changes that match, how many, of what kinds, and the position to read from. The agent then reads them with `get_changes`. A wake-up that is late, lost, or merged with another loses nothing, because the record still holds every change and the agent's position has not moved.
+- A wake-up carries no content of the person's data: no amounts, no subjects, no names, no values. It carries counts, kinds, sectors, record types, and a position. The content is read through the same authorized read as always. This keeps personal data out of delivery queues, logs and the receiving service, and it means that a key which is misused to point wake-ups somewhere gains almost nothing.
+- A burst does not become a flood. A sync that brings 500 new mails gives one wake-up for a saved request, not 500. State the rule (how soon after a match, how often at most) and let the agent choose within bounds.
+- First loads, history and everything else that step 1 keeps out of the record never cause a wake-up.
+
+### Every agent that can be woken, can be woken by Postern
+
+- The three ways of the standard are served: an agent can ask (poll), hold a stream (push), or be called (webhook), on the stateless edge, and where the standard allows it over stdio.
+- The agent clients that exist are served as they are, not as the specification says they should be. Where a deployed client departs from the specification, Postern is accepted by both: by a client that follows the text and by the clients read for this plan. Each such departure is listed in "Traps"; each one gets a fixture taken from that client's own documentation or source, and a test.
+- Clients of older revisions cannot be woken by the standard. They keep `get_changes`, unchanged.
+
+### Calling out is safe
+
+Postern has never called an address that someone else named. This is the new risk in this plan.
+
+- Only HTTPS. An address that leads to the machine itself, to the home network, or to any private or special range is refused, when the request is saved and again at each call, because a name can be pointed somewhere else later. Redirects are not followed.
+- The person who runs Postern can allow named private origins, for an agent on the same network that has its own HTTPS name. It is off by default, it is a setting in the Console, and it lists exact origins.
+- Nothing is sent to an address until the address has shown that it wants it, in one of the ways the standard gives.
+- Each call is signed as the standard says, with the secret that the client gave. That secret is a secret: it goes in the vault, never in a row, a log or an error.
+- A call has a short time limit and a size limit, and failures are retried a bounded number of times over a bounded time. A receiver that keeps failing is put on hold, and the agent can see why when it next refreshes. Postern never retries for ever.
+- What Postern learns from a call (status, timing, errors) is never returned to the caller in a way that lets it map the network: errors are categories, not messages.
+- A saved request with a callback survives a restart of Postern. It ends when its lifetime ends and the client did not renew it, when the key is revoked, when the sector is taken away, or when the person removes it.
+- There are limits per key and in total, and reaching one is a clear refusal.
+
+### The person can see and stop it
+
+- The Console shows every saved request: which agent, what it asks for, how it is delivered (and to which origin), when it last matched, when it was last delivered, and whether delivery is failing. The person can pause one and remove one. Removing takes effect at once.
+- Saving, removing, pausing, and each delivery are in the audit log, as detective records, never awaited.
+
+### It stays fast
+
+- Reads and syncs cost what they cost today. Matching and delivery happen off the path of a sync and of a tool call. A sync never waits for a receiver.
+- State the cost of matching: for 100 saved requests after a sync that changed 1,000 records, how long, and how many statements.
+- State how long it takes from a change to a wake-up, and call it what it is. Nothing here is "real time".
+
+## Order of work
+
+1. A design note first, then stop for a check. It names the event type or types and their arguments; the matching rule and the burst rule; the tables; how each of the three ways is served and authorized; the table of client departures with its fixtures; the threat list for calling out.
+2. Asking and streaming (poll and push), with saved requests that carry sectors and kinds. This is the smallest piece that a real client can use.
+3. Calling (webhook), with everything under "Calling out is safe".
+4. The Console page and the setting for private origins.
+5. Conditions on values.
+
+Each is its own pull request. The third and fourth get a security review.
+
+## Limits that bind
+
+- The invariants in `CLAUDE.md`. No model on Postern's side. `AuthContext` first; a match is a read and is authorized like one. Permission is at the level of a sector: no per-request approval by the person is added (a client may ask its own user, and some do). Audit is async. Postgres is the cache and the queue: no second store.
+- Secrets are never in rows.
+- ADR 0035: the edge may be public, and every limiter is a lever for locking the owner out.
+- ADR 0045: the stateless edge keeps no state for a client between requests. A stream that an agent holds open, and a saved request with a callback, are state. Each needs its own answer to "what ends it when the key is revoked", and that answer is part of the design note. ADR 0046 records the decision.
+- The Events API of the server package is marked experimental and changes fast. What Postern's wake-ups mean must not depend on it: if the package's part is replaced, the saved requests, the matching and the safety rules stay.
+- Claims: Postern reads and tells; it does not act on a wake-up. Actions stay with Home Assistant, through `invoke_action`, when an agent asks.
+
+## What this change will not do
+
+- No content of the person's data in a wake-up.
+- No rules that act ("when X, do Y"). Postern tells; the agent decides.
+- No wake-up for a client of an older revision, and no private wake-up protocol beside the standard.
+- No events about a connection's health (a source that went quiet or needs a new sign-in). That is the next plan, and it uses what this one builds.
+- No relay or tunnel for agents that have no public HTTPS address. The clients that need one say so in their own setup; the Console setting covers the case of an HTTPS name on a private network.
+
+## Traps
+
+From reading the specification, the server package and the clients, December 2026. Verify each against the source before you rely on it; they move.
+
+- **Deployed clients read a capability key that the specification says is not part of the extension.** The specification puts the extension under `extensions`. At least two deployed clients look for a top-level `events` key and refuse a server that lacks it. One bridge in the wild advertises both.
+- **The id of a delivery.** The specification says it must not be derived from the event's id. One vendor's page says it is the same value. Find what each client accepts.
+- **Control messages.** The specification defines messages that say "you missed some" and "this request has ended". One client answers them with an error, which a sender then retries. One vendor's page says they are not supported.
+- **An event without a cursor** is refused by one client, though the specification says a receiver must not fail on that.
+- **The server package's default store for saved requests is in memory.** A restart loses every one. A vendor's page requires that they survive a restart.
+- **The package's sender refuses private addresses unless an origin is listed, and retries by itself.** Know what it does before adding a second retry on top.
+- **Event callbacks in the package get a principal as a string, and no request.** Postern's rule is that every read takes an `AuthContext` and checks grants now. The path from that string back to a current `AuthContext` is where a mistake becomes a data leak instead of a crash.
+- **Calling out is server-side request forgery by design.** The classic holes: a name that resolves to a public address when checked and a private one when called; a redirect to a private address; an IPv6 or encoded form of a private address; a slow receiver that holds a worker; a receiver that answers with a huge body.
+- **One wake-up per change does not scale.** A mailbox, a busy home and a bank feed each produce bursts. The record is bounded and cheap to read; a model turn per event is neither.
+- **A client may drop the data of an event before the agent sees it.** The wake-up must be useful with no data at all: "something you asked about changed; read the changes."
