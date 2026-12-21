@@ -5,7 +5,8 @@
 //
 // Measured before the claims (main at 76e5542), three runs each: the first load took 30 statements and 30
 // commits (25 upserts of 200 rows), 6.6–6.7 s; the weekly re-read wrote 400 rows in 7 statements and 7
-// commits, 0.4–0.8 s, and recorded 400 entries, every one of them noise.
+// commits, 0.4–0.8 s, and recorded 400 entries, every one of them noise; a report of 100 new series
+// (7,200 rows) is measured alongside.
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import pg from "pg";
@@ -134,8 +135,10 @@ describe.skipIf(!HAS_DB)("iCloud calendar: cost of a first load and of a weekly 
     report("first load 5000", out);
     expect(out.upserted).toBe(5000);
     expect(out.entries).toBe(0); // a first load is quiet
-    // Mutation: a claim (or the stamp that turns the 7-day rule off) splits a batch.
+    // Mutation: a claim splits a batch, or a batch that claims nothing is stamped (the calendar object has
+    // no history date, so only a batch carrying a claimed row needs its own transaction).
     expect(out.upsertStatements).toBe(25); // 200 rows a statement, as before claims
+    expect(out.statements).toBe(out.commits); // no explicit transaction: as on main
     expect(out.commits).toBe(30);
   }, 120_000);
 
@@ -162,5 +165,18 @@ describe.skipIf(!HAS_DB)("iCloud calendar: cost of a first load and of a weekly 
     expect(out.entries - before).toBe(0);
     expect(out.upsertStatements).toBe(Math.ceil(out.upserted / 200));
     expect(out.commits).toBe(7);
+
+    // A report that brings 100 new series (7,200 rows) claims nothing: no stamp, as on main.
+    const added: DavObject[] = Array.from({ length: 100 }, (_, i) => ({
+      href: `${URL}added-${i}.ics`,
+      etag: `a-${i}`,
+      body: seriesIcs(`ADDED-${i}`, ["DTSTART:20260105T100000Z", "DURATION:PT30M", "RRULE:FREQ=WEEKLY"], { summary: `Added ${i}` }),
+    }));
+    rounds.reread.push({ [URL]: { changed: added, present: objs, nextToken: "t2", ctag: "c2" } });
+    clockMs += 60 * 60 * 1000;
+    const brought = await first();
+    report("report of 100 new series", { ...brought, entriesThisRun: brought.entries - out.entries });
+    expect(brought.entries - out.entries).toBe(brought.upserted); // every row is news
+    expect(brought.statements).toBe(brought.commits);
   }, 120_000);
 });

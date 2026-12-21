@@ -36,13 +36,23 @@ const WORK: DavCollection = { url: "https://p11-caldav.icloud.com/1234/calendars
 const ical = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
 /** iCalendar's UTC form back to ISO 8601. */
 const iso = (v: string) => `${v.slice(0, 4)}-${v.slice(4, 6)}-${v.slice(6, 8)}T${v.slice(9, 11)}:${v.slice(11, 13)}:${v.slice(13, 15)}Z`;
-/** The first Monday, 09:00 UTC, strictly after `ms`. */
-function mondayAfter(ms: number): number {
+/** The first `weekday` (Monday by default) at `hour`:00 UTC strictly after `ms`. */
+function mondayAfter(ms: number, weekday = 1, hour = 9): number {
   const d = new Date(ms);
-  let t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 9);
-  while (t <= ms || new Date(t).getUTCDay() !== 1) t += DAY;
+  let t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), hour);
+  while (t <= ms || new Date(t).getUTCDay() !== weekday) t += DAY;
   return t;
 }
+/** An override of the occurrence at `slot`: moved an hour later, renamed, last changed at `lm`. */
+const override = (slot: number, summary: string, lm: string) => [
+  `RECURRENCE-ID:${ical(slot)}`,
+  `DTSTART:${ical(slot + HOUR)}`,
+  "DURATION:PT30M",
+  `SUMMARY:${summary}`,
+  `LAST-MODIFIED:${lm}`,
+];
+/** An invitation's people: the organizer is somebody else. */
+const INVITED = ["ORGANIZER:mailto:organizer@example.org", "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:someone@example.com"];
 const obj = (name: string, body: string, etag = "e1", url = URL): DavObject => ({ href: `${url}${name}.ics`, etag, body });
 /** A weekly series, Mondays 09:00 UTC from `start` (default 5 January 2026), last changed at `lastModified`. */
 const weekly = (
@@ -144,6 +154,23 @@ describe.skipIf(!HAS_DB)("iCloud calendar: the record holds real news and only t
     const r = await syncConnection(c.id, { attempts: 1 });
     expect(r.ok, r.error).toBe(true);
     return (await entries(c.id)).slice(before);
+  }
+
+  /** One run whatever its outcome (a run that must fail). */
+  async function attempt(c: Conn, round: Record<string, CalRound>, at?: number) {
+    const { registerConnector, syncConnection } = await import("../sync/index.js");
+    if (at != null) c.clock.ms = at;
+    c.rounds.push(round);
+    registerConnector(c.connector);
+    return syncConnection(c.id, { attempts: 1 });
+  }
+
+  /** The saved cursor, to read or to change as an earlier build or a clock that was ahead left it. */
+  async function cursorOf(c: Conn): Promise<{ collections: Record<string, Record<string, unknown>> }> {
+    return JSON.parse((await pool.query(`select cursor from connectors where id = $1`, [c.id])).rows[0].cursor as string);
+  }
+  async function setCursor(c: Conn, cursor: unknown): Promise<void> {
+    await pool.query(`update connectors set cursor = $2 where id = $1`, [c.id, JSON.stringify(cursor)]);
   }
 
   /** Plant the start of watching (after a real first load ended it). */
@@ -265,37 +292,31 @@ describe.skipIf(!HAS_DB)("iCloud calendar: the record holds real news and only t
     expect(next.every((e) => Object.keys(e.fields ?? {}).includes("summary"))).toBe(true);
   });
 
-  // Mutations: an override counts as a plain date of the rule (MOVED-LATE goes quiet); the source-time
-  // evidence is dropped (MOVED-EARLY, an override from before watching, is recorded).
-  it("an occurrence edited while Postern watched, beyond the window, is recorded when it enters; one edited before is quiet", async () => {
+  // Mutations: an override counts as a plain date of the rule (EDITED's go quiet); no source-time evidence in
+  // a re-read (QUIET's override, from before watching, is recorded); a change report does not end an
+  // event's first-read status (EDITED's override from before watching goes quiet).
+  it("an occurrence moved before watching, beyond the window, is quiet when it enters; those of an event that changed while Postern watched are recorded", async () => {
     const c = await connection();
     const early = mondayAfter(TODAY + AHEAD); // beyond the window when the series is first read
     const late = early + 7 * DAY;
-    const override = (slot: number, summary: string, lm: string) => [
-      `RECURRENCE-ID:${ical(slot)}`,
-      `DTSTART:${ical(slot + HOUR)}`,
-      "DURATION:PT30M",
-      `SUMMARY:${summary}`,
-      `LAST-MODIFIED:${lm}`,
-    ];
-    const v1 = obj("ovr", weekly("OVR", BEFORE, { overrides: [override(early, "Moved early", BEFORE)] }));
-    await sync(c, { [URL]: { changed: [v1], nextToken: "t1", ctag: "c1" } });
+    const quiet = obj("quiet", weekly("QUIET", BEFORE, { overrides: [override(early, "Moved long ago", BEFORE)] }));
+    const v1 = obj("edited", weekly("EDITED", BEFORE, { overrides: [override(early, "Moved long ago", BEFORE)] }));
+    await sync(c, { [URL]: { changed: [quiet, v1], nextToken: "t1", ctag: "c1" } });
     await watchFrom(c);
-    // While Postern watches, another far occurrence is moved: nothing in the window changes, so nothing yet.
+    // While Postern watches, another far occurrence of EDITED is moved: nothing in the window changes.
     const v2 = obj(
-      "ovr",
-      weekly("OVR", BEFORE, { overrides: [override(early, "Moved early", BEFORE), override(late, "Moved late", DURING)] }),
+      "edited",
+      weekly("EDITED", BEFORE, { overrides: [override(early, "Moved long ago", BEFORE), override(late, "Moved late", DURING)] }),
       "e2",
     );
     expect(await sync(c, { [URL]: { changed: [v2], nextToken: "t2", ctag: "c2" } }, TODAY + HOUR)).toEqual([]);
 
-    const at = (await due(c, [v2])) + DAY; // due, and a day on: both far dates are inside the window
-    const before = await live(c, "OVR::");
-    const log = await sync(c, { [URL]: { present: [v2], nextToken: "t2", ctag: "c2" } }, at);
-    const entered = (await live(c, "OVR::")).filter((s) => !before.includes(s));
-    expect(entered).toContain(`OVR::${ical(early)}`);
-    expect(entered).toContain(`OVR::${ical(late)}`);
-    expect(log.map(line)).toEqual([`appeared OVR::${ical(late)}`]);
+    const at = Math.max(await due(c, [quiet]), await due(c, [v2])) + DAY; // both far dates inside the window
+    const before = [...(await live(c, "QUIET::")), ...(await live(c, "EDITED::"))];
+    const log = await sync(c, { [URL]: { present: [quiet, v2], nextToken: "t2", ctag: "c2" } }, at);
+    const entered = [...(await live(c, "QUIET::")), ...(await live(c, "EDITED::"))].filter((s) => !before.includes(s));
+    for (const id of [`QUIET::${ical(early)}`, `EDITED::${ical(early)}`, `EDITED::${ical(late)}`]) expect(entered).toContain(id);
+    expect(log.map(line).sort()).toEqual([`appeared EDITED::${ical(early)}`, `appeared EDITED::${ical(late)}`]);
   });
 
   // Mutation: the next-date evidence does not need rows already held (FUTURE-NEW's first date goes quiet).
@@ -372,8 +393,8 @@ describe.skipIf(!HAS_DB)("iCloud calendar: the record holds real news and only t
     expect(log.map(line)).toEqual(["appeared PAST-TODAY"]);
   });
 
-  // Mutation: the calendar part declares no `appeared` claim (the batch is not stamped, and the 7-day
-  // history rule hides the event).
+  // Mutation: the calendar object has a history date again (`historyTime: "starts_at"` in the REGISTRY):
+  // the 7-day history rule hides the event.
   it("an event made today, dated 60 days back, on a connection made 30 days ago: recorded", async () => {
     const made = TODAY - 30 * DAY;
     const c = await connection({ createdMs: made });
@@ -385,6 +406,182 @@ describe.skipIf(!HAS_DB)("iCloud calendar: the record holds real news and only t
       TODAY + HOUR,
     );
     expect(log.map(line)).toEqual(["appeared LOGGED"]);
+  });
+
+  // B1 of the review. Mutation: an event a change report brought can be history by its own stamps
+  // (INV-FUTURE's first dates and INV-MOVED's moved date go quiet; 412bdac did that).
+  it("an invitation that arrives while Postern watches, with the organizer's old stamps: what enters the window later is recorded", async () => {
+    const c = await connection();
+    const home = obj("home", once("HOME-3", TODAY + 5 * DAY, BEFORE));
+    await sync(c, { [URL]: { changed: [home], nextToken: "t1", ctag: "c1" } });
+    await watchFrom(c);
+    const arrive = TODAY + HOUR;
+    const slot = mondayAfter(arrive + AHEAD);
+    const future = obj("inv-future", weekly("INV-FUTURE", BEFORE, { start: ical(slot), extra: INVITED }));
+    const moved = obj("inv-moved", weekly("INV-MOVED", BEFORE, { extra: INVITED, overrides: [override(slot, "Offsite (moved)", BEFORE)] }));
+    const arrival = await sync(c, { [URL]: { changed: [future, moved], nextToken: "t2", ctag: "c2" } }, arrive);
+    const movedRows = await live(c, "INV-MOVED::");
+    expect(arrival.map(line).sort()).toEqual(movedRows.map((s) => `appeared ${s}`).sort());
+    expect(await live(c, "INV-FUTURE::")).toEqual([]); // the whole series is beyond the window
+
+    const at = Math.max(await due(c, [future]), await due(c, [moved])) + DAY;
+    const log = await sync(c, { [URL]: { present: [home, future, moved], nextToken: "t2", ctag: "c2" } }, at);
+    const futureRows = await live(c, "INV-FUTURE::");
+    expect(futureRows.length).toBeGreaterThan(0);
+    expect((await live(c, "INV-MOVED::")).filter((s) => !movedRows.includes(s))).toContain(`INV-MOVED::${ical(slot)}`);
+    // INV-MOVED's plain next dates stay quiet: the agent was told of the series when it arrived.
+    expect(log.map(line).sort()).toEqual([...futureRows.map((s) => `appeared ${s}`), `appeared INV-MOVED::${ical(slot)}`].sort());
+  });
+
+  // Finding 2 of the review. Mutations: an owed read is never judged by the source's time (CUT-0 and CUT-1,
+  // history the first load could not open, are recorded when read; 412bdac did that); an owed read of an
+  // event a report brought is judged by it (REPORTED goes quiet).
+  it("a first load whose bodies came back cut short: what it could not open is history when it is read; an entry a report brought and could not open is news", async () => {
+    const c = await connection({ createdMs: TODAY - HOUR });
+    const whole = [0, 1, 2, 3].map((i) => weekly(`CUT-${i}`, BEFORE));
+    const cut = whole.map((b, i) => obj(`cut-${i}`, i < 2 ? b.slice(0, b.indexOf("END:VEVENT")) : b));
+    expect(await sync(c, { [URL]: { changed: cut, nextToken: "t1", ctag: "c1" } })).toEqual([]);
+    await watchFrom(c);
+    // After the first load a report brings a series (an invitation: old stamps) whose body is cut short too.
+    const reported = weekly("REPORTED", BEFORE, { extra: INVITED });
+    const cutReported = obj("reported", reported.slice(0, reported.indexOf("END:VEVENT")));
+    // (A one-time event comes with it, so that this run writes and its cursor is saved.)
+    const second = await sync(
+      c,
+      { [URL]: { changed: [cutReported, obj("one-c", once("ONE-C", TODAY + 3 * DAY, NOW_LM))], nextToken: "t2", ctag: "c2" } },
+      TODAY + HOUR,
+    );
+    expect(second.map(line)).toEqual(["appeared ONE-C"]);
+
+    const log = await sync(
+      c,
+      { [URL]: { present: [...whole.map((b, i) => obj(`cut-${i}`, b)), obj("reported", reported)], nextToken: "t2", ctag: "c2" } },
+      TODAY + 2 * HOUR,
+    );
+    for (const p of ["CUT-0::", "CUT-1::"]) expect((await live(c, p)).length).toBeGreaterThan(50);
+    const reportedRows = await live(c, "REPORTED::");
+    expect(reportedRows.length).toBeGreaterThan(50);
+    expect(log.map(line).sort()).toEqual(reportedRows.map((s) => `appeared ${s}`).sort());
+  });
+
+  // Finding 3 of the review. Mutation: whether a calendar is known is read from this process's memory (in the
+  // same process the next poll claims nothing, and the 60 events left unwritten are recorded; 412bdac did that).
+  for (const restartBetween of [false, true]) {
+    it(`a shared calendar whose first read fails while it is written: the next poll records nothing ${restartBetween ? "after a restart" : "in the same process"}`, async () => {
+      const c = await connection();
+      const home = obj("home", once("HOME-4", TODAY + 5 * DAY, BEFORE));
+      await sync(c, { [URL]: { changed: [home], nextToken: "t1", ctag: "c1" } });
+      await watchFrom(c);
+      relist(c, [CAL_COLLECTION, WORK]);
+      // 260 events last changed in January; the last one carries a byte the database refuses.
+      const events = (refused: boolean) =>
+        Array.from({ length: 260 }, (_, i) =>
+          obj(`w${i}`, once(`W-${String(i).padStart(3, "0")}`, TODAY + (i + 1) * DAY, BEFORE, refused && i === 259 ? "Refused\u0000" : `W ${i}`), "e1", WORK.url),
+        );
+      const failed = await attempt(
+        c,
+        { [URL]: { present: [home], nextToken: "t1", ctag: "c1" }, [WORK.url]: { changed: events(true), nextToken: "w1", ctag: "w1" } },
+        TODAY + HOUR,
+      );
+      expect(failed.ok).toBe(false);
+      expect((await live(c, "W-")).length).toBe(200); // the first batch landed, the second did not
+      if (restartBetween) restart(c);
+      const log = await sync(
+        c,
+        { [URL]: { present: [home], nextToken: "t1", ctag: "c1" }, [WORK.url]: { changed: events(false), nextToken: "w2", ctag: "w2" } },
+        TODAY + 2 * HOUR,
+      );
+      expect((await live(c, "W-")).length).toBe(260);
+      expect(log).toEqual([]);
+    });
+  }
+
+  // Mutations (the review's A3, A4, A5): the margin is 0 (JUST-BEFORE goes quiet); it is applied after the
+  // start of watching (JUST-AFTER goes quiet); an occurrence with no source time counts as history (NO-TIME
+  // goes quiet).
+  it("the first read of a shared calendar: last changed two days before watching began, quiet; within the day before, after it began, or with no time at all, recorded", async () => {
+    const c = await connection();
+    const home = obj("home", once("HOME-5", TODAY + 5 * DAY, BEFORE));
+    await sync(c, { [URL]: { changed: [home], nextToken: "t1", ctag: "c1" } });
+    await watchFrom(c); // 1 June 2026, 00:00 UTC
+    relist(c, [CAL_COLLECTION, WORK]);
+    const noTime = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Invented//Test//EN", "BEGIN:VEVENT", "UID:NO-TIME", "SUMMARY:No time",
+      `DTSTART:${ical(TODAY + 9 * DAY)}`, "DURATION:PT1H", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+    const log = await sync(
+      c,
+      {
+        [URL]: { present: [home], nextToken: "t1", ctag: "c1" },
+        [WORK.url]: {
+          changed: [
+            obj("two-days", once("TWO-DAYS-BEFORE", TODAY + 6 * DAY, "20260530T000000Z"), "e1", WORK.url),
+            obj("just-before", once("JUST-BEFORE", TODAY + 7 * DAY, "20260531T120000Z"), "e1", WORK.url),
+            obj("just-after", once("JUST-AFTER", TODAY + 8 * DAY, "20260601T120000Z"), "e1", WORK.url),
+            obj("no-time", noTime, "e1", WORK.url),
+          ],
+          nextToken: "w1",
+          ctag: "w1",
+        },
+      },
+      TODAY + HOUR,
+    );
+    expect(await live(c, "TWO-DAYS-BEFORE")).toEqual(["TWO-DAYS-BEFORE"]);
+    expect(log.map(line).sort()).toEqual(["appeared JUST-AFTER", "appeared JUST-BEFORE", "appeared NO-TIME"]);
+  });
+
+  // Mutation (the review's A7): the repair is armed by a cursor that a clock ahead wrote (the removal goes quiet).
+  it("a cursor written by a clock that was ahead: every repeating event is read once, and a row it shows is not real is recorded removed", async () => {
+    const c = await connection();
+    const s = obj("ahead", weekly("AHEAD", BEFORE));
+    const wrong = "AHEAD::20270302T090000Z"; // a Tuesday: not a date of this Monday series
+    // Before the first load: the row, as a damaged or a foreign write left it (quiet, the first load is not over).
+    await pool.query(
+      `insert into calendar_events (connection_id, user_id, source_object_id, summary, starts_at, raw)
+       values ($1, $2, $3, 'AHEAD', '2027-03-02T09:00:00Z', '{}')`,
+      [c.id, USER, wrong],
+    );
+    await sync(c, { [URL]: { changed: [s], nextToken: "t1", ctag: "c1" } });
+    const cur = await cursorOf(c);
+    const col = cur.collections[URL] as { hrefSoids: Record<string, string[]>; readAt: number };
+    col.hrefSoids[davHrefKey(s.href, URL)].push(wrong);
+    col.readAt = TODAY + 30 * DAY;
+    await setCursor(c, cur);
+    restart(c); // a process that reads the cursor a clock ahead wrote
+    await watchFrom(c);
+    const log = await sync(c, { [URL]: { present: [s], nextToken: "t1", ctag: "c1" } }, TODAY + HOUR);
+    expect(await live(c, wrong)).toEqual([]);
+    expect(log.map(line)).toEqual([`removed ${wrong}`]);
+  });
+
+  // Mutation (the review's A10): a server with no tag counts as unchanged (the next dates go quiet).
+  it("a server that gives no tag: the next dates of a known series are recorded", async () => {
+    const c = await connection();
+    const s = obj("untagged", weekly("UNTAGGED", BEFORE));
+    await sync(c, { [URL]: { changed: [s], nextToken: "t1", ctag: "c1", noTag: true } });
+    await watchFrom(c);
+    const at = await due(c, [s]);
+    const before = await live(c, "UNTAGGED::");
+    const log = await sync(c, { [URL]: { present: [s], nextToken: "t1", ctag: "c1", noTag: true } }, at);
+    const entered = (await live(c, "UNTAGGED::")).filter((x) => !before.includes(x));
+    expect(entered.length).toBeGreaterThan(0);
+    expect(log.map(line).sort()).toEqual(entered.map((x) => `appeared ${x}`).sort());
+  });
+
+  // Mutation: a cursor from an earlier build marks none of its events as met in a first read (OLD-OVR's
+  // override, from before watching, is recorded when it enters).
+  it("a cursor from an earlier build keeps no memory of how events came: each counts as met in a first read", async () => {
+    const c = await connection();
+    const early = mondayAfter(TODAY + AHEAD);
+    const s = obj("old-ovr", weekly("OLD-OVR", BEFORE, { overrides: [override(early, "Moved long ago", BEFORE)] }));
+    await sync(c, { [URL]: { changed: [s], nextToken: "t1", ctag: "c1" } });
+    const cur = await cursorOf(c);
+    expect(typeof cur.collections[URL].loaded).toBe("string");
+    delete cur.collections[URL].loaded; // as the build before this one wrote it
+    await setCursor(c, cur);
+    await watchFrom(c);
+    const at = (await due(c, [s])) + DAY;
+    const log = await sync(c, { [URL]: { present: [s], nextToken: "t1", ctag: "c1" } }, at);
+    expect(await live(c, `OLD-OVR::${ical(early)}`)).toEqual([`OLD-OVR::${ical(early)}`]);
+    expect(log).toEqual([]);
   });
 
   // ── The repair (ADR 0041): an install whose rows and cursor an older build wrote ──────────────────────
@@ -507,5 +704,25 @@ describe.skipIf(!HAS_DB)("iCloud calendar: the record holds real news and only t
     expect(log.map(line).sort()).toEqual(
       [...[...legacyD[BDAY.href], ...legacyD[REVIEW.href]].map((s) => `removed ${s}`), ...right.map((s) => `appeared ${s}`)].sort(),
     );
+  });
+
+  // Mutation (the review's A8): an event that was read never leaves the repair list (its later re-read is a
+  // repair read again, and claims the occurrence its change brought).
+  it("a repaired event that then changes while Postern watches: what its change brings beyond the window is recorded when it enters", async () => {
+    const c = await connection();
+    await olderBuild(c, [REVIEW]);
+    expect(await sync(c, { [URL]: { present: [REVIEW], nextToken: "tok-old", ctag: "ctag-old" } })).toEqual([]); // the repair
+    const slot = mondayAfter(TODAY + HOUR + AHEAD, 3, 17); // REVIEW is on Wednesdays at 17:00 UTC
+    const edited = obj(
+      "review",
+      seriesIcs("REVIEW", ["DTSTART:20200101T170000Z", "DTEND:20200101T180000Z", "RRULE:FREQ=WEEKLY", `LAST-MODIFIED:${BEFORE}`], {
+        overrides: [override(slot, "Review (moved)", NOW_LM)],
+      }),
+      "e2",
+    );
+    expect(await sync(c, { [URL]: { changed: [edited], nextToken: "t2", ctag: "c2" } }, TODAY + HOUR)).toEqual([]);
+    const at = (await due(c, [edited])) + DAY;
+    const log = await sync(c, { [URL]: { present: [edited], nextToken: "t2", ctag: "c2" } }, at);
+    expect(log.map(line)).toEqual([`appeared REVIEW::${ical(slot)}`]);
   });
 });

@@ -101,21 +101,27 @@
 // docs/specs/know-what-changed.windows.design.md, section 10). Three writes of this connector are not
 // news, though rows appear or go: the window reaching a date, history arriving, and the repair. Each
 // appearance and removal they make carries a claim, on evidence in hand at write time, and anything
-// else is recorded. There is no claim without SyncContext.watchingSince, none on a record that the
-// change report of a collection already read lists, and none on a read owed (a change not applied yet).
+// else is recorded. There is no claim without SyncContext.watchingSince, and none on a record that the
+// change report of a collection already read lists.
+// HOW AN EVENT CAME decides whether it can be history at all, and the cursor keeps it per event
+// (CalCollectionState.loaded): an event first met in a FIRST READ of its collection (the first load, or
+// a calendar new to the account) can be history; one a change report listed while Postern watched is
+// news, and so is one a report has listed since, whatever its stamps say (a client writes them, and an
+// invitation carries the organizer's). In doubt (no stored memory of how it came), news.
 //   1. The next date of a known series: a re-read of an event that this copy already tracks rows of,
 //      of a plain date of its rule (ExpandedResource.implied), in a run in which the collection's tag
-//      did not move from before its change report to after its re-read (`stable`). The body is then
-//      the one Postern last applied: every change since was listed by a report and applied, or is owed.
-//      (The gate already skips a whole collection on that tag.)
-//   2. Loaded history: the occurrence's own updated_at (its source edit time) is more than
-//      SEEN_MARGIN_MS before watching began, in such a re-read, or in the first read of a collection
-//      this connection had no state for (a calendar shared into the account).
+//      did not move from before its change report to after its re-read (`stable`; no tag, not stable).
+//      The body is then the one Postern last applied: every change since was listed by a report and
+//      applied, or is owed. (The gate already skips a whole collection on that tag.) Whichever way the
+//      event came: the agent was told of its series, or the series is history.
+//   2. Loaded history: an event met in a first read whose occurrence's own updated_at (its source edit
+//      time) is more than SEEN_MARGIN_MS before watching began: in that first read; in a stable re-read;
+//      or in the read of an entry that first read listed and could not open (owed), when it is read.
 //   3. The repair (ADR 0041): a re-read of an event a cursor from before that build tracked, in a stable
 //      run. Its new rows are claimed as appearances. A row the older build stored that the read shows was
 //      never a real occurrence is claimed as a removal, when every copy that lost the id lost it so.
-// A takeover read (ONE ID, MANY COPIES) claims nothing: it updates a row that exists. Declaring
-// `appeared` also turns the REGISTRY's 7-day history rule off for this connector's calendar writes.
+// A takeover read (ONE ID, MANY COPIES) claims nothing: it updates a row that exists. The REGISTRY's
+// calendar object has no 7-day history rule (src/core/schema.ts): these claims decide alone.
 
 // SECURITY (S1): ctx.secret is the ASP and ctx.username the Apple ID — both credentials, never
 // logged. Every failure throws a clean `apple: …` message (dav-core masks upstream detail). The one
@@ -273,7 +279,17 @@ interface CalCollectionState {
    * this build: their first re-read is the repair (CLAIMS). A key leaves the list when it is read.
    */
   repair?: string[];
+  /**
+   * Keys of the events Postern first met in a FIRST READ of this collection (the connection's first
+   * load, or the first read of a calendar new to the account), and that no change report has listed
+   * since: only these can be loaded history (CLAIMS). Stored as a bitmap over the sorted keys of
+   * `hrefSoids` (encodeKeySet). A cursor from an earlier build has none: every event it tracks then
+   * counts as met in a first read. A stored map that does not decode marks none (in doubt, news).
+   */
+  loaded?: string[];
 }
+/** A collection as it is written to the cursor: `loaded` as its bitmap. */
+type StoredCollection = Omit<CalCollectionState, "loaded"> & { loaded: string };
 interface CalCursor {
   collections: Record<string, CalCollectionState>;
   /**
@@ -1107,7 +1123,36 @@ function parseCollection(url: string, o: Record<string, unknown>): CalCollection
     owed: [...new Set(owed.map(keyOf))],
     unread,
     repair: [...new Set(repair.map(keyOf))],
+    // A cursor from an earlier build does not say how its events came: each counts as met in a first read.
+    loaded: !Object.hasOwn(o, "loaded")
+      ? Object.keys(hrefSoids)
+      : typeof o.loaded === "string"
+        ? decodeKeySet(o.loaded, Object.keys(hrefSoids))
+        : [],
   };
+}
+
+/**
+ * A subset of `keys` as `<count>:<base64 bitmap>`, one bit per key in sorted order: about one byte per
+ * eight events, where a list of the keys would cost each key's length again. Exported for the tests.
+ */
+export function encodeKeySet(keys: readonly string[], set: ReadonlySet<string>): string {
+  const sorted = [...keys].sort();
+  const bytes = new Uint8Array(Math.ceil(sorted.length / 8));
+  sorted.forEach((k, i) => {
+    if (set.has(k)) bytes[i >> 3] |= 1 << (i & 7);
+  });
+  return `${sorted.length}:${Buffer.from(bytes).toString("base64")}`;
+}
+
+/** The keys an encodeKeySet value marks among `keys`; none when it was made for another set of keys or is damaged. */
+export function decodeKeySet(value: string, keys: readonly string[]): string[] {
+  const m = /^(\d+):([A-Za-z0-9+/]*={0,2})$/.exec(value);
+  const sorted = [...keys].sort();
+  if (!m || Number(m[1]) !== sorted.length) return [];
+  const bytes = Buffer.from(m[2], "base64");
+  if (bytes.length !== Math.ceil(sorted.length / 8)) return [];
+  return sorted.filter((_k, i) => (bytes[i >> 3] & (1 << (i & 7))) !== 0);
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -1192,6 +1237,8 @@ type Remembered =
       unread: Unread | null;
       /** Still owed the repair (CLAIMS): nothing of this build has read it yet. */
       repair: boolean;
+      /** Met in a first read, and listed by no change report since (CalCollectionState.loaded). */
+      loaded: boolean;
     }
   | { kind: "retry"; notBefore: number }
   /** The href is gone, and its removal wrote nothing. */
@@ -1242,8 +1289,10 @@ interface CollectionRun {
   reportCopies: Set<string> | null;
   /** Keys owed the repair (CalCollectionState.repair). */
   repair: Set<string>;
-  /** This connection had no state for the collection: its first read is history arriving (CLAIMS). */
+  /** The stored cursor has no state for the collection: this is its first read (CLAIMS). */
   firstRead: boolean;
+  /** Keys met in a first read and listed by no report since (CalCollectionState.loaded). */
+  loaded: Set<string>;
   /** The collection's tag as this run began to read it (before its change report), or null. */
   startCtag: string | null;
   /** A re-read in this run made a claim that holds only if the collection did not change meanwhile. */
@@ -1282,9 +1331,9 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
     claims: {
       calendar_event: {
         appeared:
-          "the window reached a plain date of a series this calendar holds and that did not change; or the " +
-          "source last changed the occurrence a day or more before Postern began to watch; or the one-time " +
-          "repair of rows an older build stored with wrong dates",
+          "the window reached a plain date of a series this calendar holds and that did not change; or an " +
+          "event Postern first met in a first read of its calendar was last changed at the source a day or " +
+          "more before Postern began to watch; or the one-time repair of rows an older build stored with wrong dates",
         removed:
           "the one-time repair: the row an older build stored was never a real occurrence of the series, and " +
           "the calendar did not change during the run",
@@ -1405,13 +1454,14 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       const sendAs: Record<string, string> = { ...(stored.sendAs ?? {}) };
       const owed = new Set(stored.owed ?? []);
       const repair = new Set(stored.repair ?? []);
+      const loaded = new Set(stored.loaded ?? []);
       const unread: Record<string, Unread> = {};
       for (const [key, u] of Object.entries(stored.unread ?? {})) unread[key] = clampUnread(u, now);
       const state = { ...stored, hrefSoids, rereadAt, retryAt, sendAs, unread, readAt: now };
       const movedOn = remembered.cols.get(colKey);
-      // No state for the collection, in the cursor or in this process: its first read is history arriving.
-      const firstRead =
-        storedAs == null && movedOn == null && ![...remembered.hrefs.keys()].some((c) => splitMemKey(c)[0] === colKey);
+      // What Postern knows of a collection is what it STORED: with or without a restart since the last
+      // run, a collection the saved cursor does not hold is read for the first time.
+      const firstRead = storedAs == null;
       if (movedOn != null && movedOn.from === stored.syncToken) {
         state.syncToken = movedOn.syncToken;
         state.ctag = movedOn.ctag;
@@ -1447,6 +1497,8 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           else delete unread[key];
           if (r.repair) repair.add(key);
           else repair.delete(key);
+          if (r.loaded) loaded.add(key);
+          else loaded.delete(key);
         } else if (r.kind === "removed") {
           delete hrefSoids[key];
           delete rereadAt[key];
@@ -1455,6 +1507,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           delete unread[key];
           owed.delete(key);
           repair.delete(key);
+          loaded.delete(key);
         } else if (key in hrefSoids) {
           retryAt[key] = Math.max(retryAt[key] ?? 0, r.notBefore);
         }
@@ -1476,6 +1529,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         reportCopies: null,
         repair,
         firstRead,
+        loaded,
         startCtag: null,
         wantsStable: false,
         stable: false,
@@ -1526,6 +1580,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       owed,
       unread: run.state.unread[key] ?? null,
       repair: run.repair.has(key),
+      loaded: run.loaded.has(key),
     });
 
     /**
@@ -1559,20 +1614,27 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       const owedRead = owed.has(key);
       const writeAll = changed || owedRead;
       const heldSet = new Set(held);
-      // CLAIMS: on what evidence a new row's appearance here is not news.
+      // CLAIMS: on what evidence a new row's appearance here is not news. Only an event met in a first
+      // read can be history; one a report brought is news, but for the next plain dates of its series.
       const reread = claimsOn && !changed && !owedRead && !takeover;
+      const lateRead = claimsOn && !changed && owedRead && !takeover;
       const repairRead = reread && run.repair.has(key);
       const historyRead = claimsOn && changed && run.firstRead && !owedRead && !takeover;
+      const metFirst = run.loaded.has(key);
       const implied = new Set(x.implied);
-      const loaded = (rec: RawRecord): boolean => {
+      /** The source last changed it a margin before watching began (no usable time: not history). */
+      const oldStamp = (rec: RawRecord): boolean => {
         const ms = Date.parse((rec.raw as AppleEventInstanceRaw).updated_at ?? "");
         return Number.isFinite(ms) && ms < seenBefore;
       };
       const basisOf = (rec: RawRecord): Produced["basis"] => {
         if (heldSet.has(rec.externalId)) return null; // this copy holds its row: it is rewritten, never appears
-        if (historyRead) return loaded(rec) ? "loaded" : null;
+        if (historyRead) return oldStamp(rec) ? "loaded" : null;
+        // Owed since a first read listed it and its body did not come back: still that first read.
+        if (lateRead) return metFirst && oldStamp(rec) ? "stable" : null;
         if (!reread) return null;
-        return repairRead || (held.length > 0 && implied.has(rec.externalId)) || loaded(rec) ? "stable" : null;
+        if (repairRead || (held.length > 0 && implied.has(rec.externalId))) return "stable";
+        return metFirst && oldStamp(rec) ? "stable" : null;
       };
       for (const id of x.gone) {
         addTo(lostBy, id, copy);
@@ -1625,6 +1687,8 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       delete run.state.sendAs[key];
       delete run.state.unread[key];
       run.owed.delete(key);
+      run.repair.delete(key);
+      run.loaded.delete(key);
       removals.add(copy);
       run.reportCopies?.add(copy);
     };
@@ -1720,6 +1784,13 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         const newVersion = (key: string) => {
           if (res.fullRead !== true) delete state.unread[key];
         };
+        // How each listed event came (CLAIMS): in a first read, it is met there; otherwise the server
+        // listed it while Postern watched, so it is news, unless a read from the start lists an event
+        // Postern already tracks (that is no change), which keeps what it had.
+        const arrived = (key: string) => {
+          if (run.firstRead) run.loaded.add(key);
+          else if (res.fullRead !== true || !(key in state.hrefSoids)) run.loaded.delete(key);
+        };
         for (const obj of res.changed as DavObject[]) {
           if (!run.failingAtStart.has(keyOf(run, obj.href))) freshAsked++;
         }
@@ -1731,6 +1802,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         for (const obj of res.changed as DavObject[]) {
           const key = keyOf(run, obj.href);
           newVersion(key);
+          arrived(key);
           apply(run, key, obj.body, true);
           run.reportCopies.add(memKey(run.colKey, key));
           await breathe();
@@ -1744,6 +1816,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           const key = keyOf(run, href);
           if (run.read.has(key)) continue;
           run.read.add(key);
+          arrived(key);
           state.hrefSoids[key] ??= [];
           run.owed.add(key);
           state.rereadAt[key] = Math.min(state.rereadAt[key] ?? now, now);
@@ -1891,6 +1964,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
               owed: runByUrl.get(url)?.owed.has(key) ?? false,
               unread: null,
               repair: runByUrl.get(url)?.repair.has(key) ?? false,
+              loaded: runByUrl.get(url)?.loaded.has(key) ?? false,
             },
       );
     }
@@ -1906,7 +1980,9 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
     // 5. The next cursor.
     const holders = holdersOf();
-    const nextCursor: CalCursor = { collections: {} };
+    const nextCursor: Omit<CalCursor, "collections"> & { collections: Record<string, StoredCollection> } = {
+      collections: {},
+    };
     let unreadCount = 0;
     for (const run of runs) {
       const s = run.state;
@@ -1917,13 +1993,15 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       for (const k of run.owed) if (!(k in s.hrefSoids)) run.owed.delete(k);
       for (const k of run.repair) if (!(k in s.hrefSoids)) run.repair.delete(k);
       unreadCount += Object.keys(s.unread).length;
-      const entry: CalCollectionState = {
+      const entry: StoredCollection = {
         syncToken: s.syncToken,
         ctag: s.ctag,
         hrefSoids: s.hrefSoids,
         rereadAt: s.rereadAt,
         retryAt: s.retryAt,
         readAt: now,
+        // Always written, an empty set too: its absence means a cursor from an earlier build.
+        loaded: encodeKeySet(Object.keys(s.hrefSoids), run.loaded),
       };
       if (Object.keys(s.sendAs).length > 0) entry.sendAs = s.sendAs;
       if (run.owed.size > 0) entry.owed = [...run.owed];

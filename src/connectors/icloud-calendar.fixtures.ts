@@ -239,6 +239,8 @@ export interface CalRound {
    * objects land in the server's state, and the collection's tag reads `ctag` from then on.
    */
   changeBeforeMultiget?: { objects: DavObject[]; ctag: string };
+  /** The collection advertises no tag this round: every tag probe answers null. */
+  noTag?: boolean;
 }
 
 /** One logged transport call. `hrefs` is set for multiget, `token` for syncCollection. */
@@ -284,6 +286,7 @@ export class FakeCalTransport implements DavTransport {
   }
   async fetchCtag(url: string): Promise<string | null> {
     this.calls.push({ op: "fetchCtag", url });
+    if (this.cur(url)?.noTag) return null;
     return this.movedCtag.get(url) ?? this.cur(url)?.ctag ?? null;
   }
   async syncCollection(url: string, syncToken: string | null): Promise<SyncCollectionResult> {
