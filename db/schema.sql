@@ -51,7 +51,7 @@ create table if not exists users (
 );
 
 -- The vault. Tokens NEVER live in credential/domain rows — only an opaque ref does.
--- V0 = local AEAD envelope under a master key; hosted swaps to per-user KMS DEK behind the same ref.
+-- V0 = local AEAD envelope under a master key, behind an opaque ref.
 create table if not exists secrets (
   ref        text primary key,                       -- 'sec_<uuid>'; provider_credentials.secret_ref points here
   user_id    uuid not null references users(id) on delete cascade,
@@ -67,7 +67,7 @@ create table if not exists secrets (
 create table if not exists provider_credentials (
   id              uuid primary key default gen_random_uuid(),
   user_id         uuid not null references users(id) on delete cascade,
-  provider        text not null,                      -- simplefin | plaid | google | microsoft | whoop | apple_health | home_assistant | gmail
+  provider        text not null,                      -- simplefin | plaid | google | microsoft | whoop | apple_health | home_assistant | gmail | apple
   custody         text not null default 'static_token', -- static_token | first_party | byo_app | on_device
   secret_ref      text references secrets(ref),       -- access token / access-url / user token (purpose 'access')
   refresh_ref     text references secrets(ref),       -- OAuth refresh token (purpose 'refresh'); null for static-token custody

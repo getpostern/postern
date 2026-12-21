@@ -154,7 +154,7 @@
         <h1 class="title">One neutral surface over <span class="grad">the sectors of your life</span>.</h1>
         <p class="lede">Connect your accounts once. Any agent then <b>reads your life and acts on it</b> — finance, mail, calendar, contacts, health, home — through <b>one grant and eight verbs</b>, served from a local cache in milliseconds. The agent reasons; the gateway authenticates, normalizes, stores, serves, and dispatches. <b>No LLM on our side.</b></p>
         <div class="meta-row">
-          <span class="chip"><b>7</b>&nbsp;primitives</span>
+          <span class="chip"><b>8</b>&nbsp;primitives</span>
           <span class="chip"><b>1</b>&nbsp;grant per sector</span>
           <span class="chip">cache-first, <b>live-on-demand</b></span>
           <span class="chip">harness-agnostic <b>MCP</b></span>
@@ -255,7 +255,7 @@
   <section id="primitives">
     <h2 class="sec">The interface</h2>
     <h3 class="head">Eight primitives — discover, read, act.</h3>
-    <p>Everything an agent can do maps onto these eight functions. They are the MCP tools, and they are mirrored 1:1 by a REST surface (for non-MCP harnesses and the Console). Reads and writes are symmetric: each has a <em>discover</em> verb and a <em>do</em> verb.</p>
+    <p>Everything an agent can do maps onto these eight functions. They are the MCP tools, and a bearer-gated REST mirror serves the six reads for non-MCP harnesses (acting stays on MCP). Reads and writes are symmetric: each has a <em>discover</em> verb and a <em>do</em> verb.</p>
     <table class="tbl">
       <thead><tr><th>Primitive</th><th>Kind</th><th>What it does</th></tr></thead>
       <tbody>
@@ -376,10 +376,10 @@
         <p><code>fetch_live</code> with no id. We fan a refresh out to every active connection in the sector and wait up to <strong>30 s</strong>, skipping push-mode connections (already live). <code>timed_out: true</code> means we stopped <em>waiting</em> — not that the sync was cancelled; it continues in the background, so the agent re-checks <code>last_synced_at</code>.</p>
       </div>
     </div>
-    <p>The two modes return different shapes on purpose. A drill returns the source&rsquo;s native blob (that&rsquo;s why a TV entity comes back with <code>app_id</code>, <code>supported_features</code>, an <code>entity_picture</code> proxy token — Home Assistant&rsquo;s own attributes, not our row); a sync-now returns <code>{ synced, timed_out, last_synced_at }</code>. Typed errors keep it honest: an absent connection or unknown id is a <code>NotFoundError</code> (REST 404); a source that can&rsquo;t serve right now (e.g. the HA socket is down) is a <code>FetchLiveUnavailableError</code> (REST 502). Live fetches for footprint-limited sectors are <strong>never stored</strong>.</p>
+    <p>The two modes return different shapes on purpose. A drill returns the source&rsquo;s native blob (that&rsquo;s why a TV entity comes back with <code>app_id</code>, <code>supported_features</code>, an <code>entity_picture</code> proxy token — Home Assistant&rsquo;s own attributes, not our row); a sync-now returns <code>{ synced, timed_out, last_synced_at, connections }</code>, with each connection&rsquo;s freshness after the sync. Typed errors keep it honest: an absent connection or unknown id is a <code>NotFoundError</code> (REST 404); a source that can&rsquo;t serve right now (e.g. the HA socket is down) is a <code>FetchLiveUnavailableError</code> (REST 502). Live fetches for footprint-limited sectors are <strong>never stored</strong>.</p>
     <pre><span class="c">// the per-record drill: cache finds the id → we call the source → raw payload back</span>
 <span class="k">type</span> FetchLiveResult =
-  | { sector; mode: <span class="s">"sync"</span>;   synced; timed_out; last_synced_at; errors? }
+  | { sector; mode: <span class="s">"sync"</span>;   synced; timed_out; last_synced_at; errors?; connections }
   | { sector; mode: <span class="s">"record"</span>; id; record }  <span class="c">// record: raw payload | null = gone</span></pre>
   </section>
 
@@ -397,7 +397,7 @@
     <p>So &ldquo;the kitchen light&rdquo; is <strong>one call, not query-then-act</strong>, and one call turning off eight bulbs is us fanning out a cached area membership — not the agent enumerating entities. Two ways to target: an explicit <code>entity_id</code> the agent got from a <code>query</code>, or a structured <code>{ area / domain / name }</code> selector we expand.</p>
     <div class="call key">
       <p class="lab">The single dispatch has no retry — on purpose</p>
-      <p>The connector fires exactly one <code>call_service</code> and does <strong>not</strong> retry. For a real-world actuator (starting a car), blind auto-retry is dangerous, so an ambiguous downstream result surfaces as <code>{ ok: false }</code> rather than being hammered. The action returns immediately; the push stream (or an optimistic write) reconciles cached state off the hot path. The honest floor: that one dispatch is bounded by the source&rsquo;s own latency; everything around it is instant.</p>
+      <p>The connector fires exactly one <code>call_service</code> and does <strong>not</strong> retry. For a real-world actuator (starting a car), blind auto-retry is dangerous, so an ambiguous downstream result surfaces as <code>status: failed</code> rather than being hammered. The call waits for the source to confirm, for at most 45 s, and its <code>status</code> says which: <code>completed</code>, <code>failed</code>, or <code>unconfirmed</code> (still running when the wait ended; never re-invoke it). The push stream then reconciles cached state off the hot path. The honest floor: that one dispatch is bounded by the source&rsquo;s own latency; everything around it is instant.</p>
     </div>
   </section>
 
@@ -428,7 +428,7 @@
   <section id="connector">
     <h2 class="sec">Where the vendor knowledge lives</h2>
     <h3 class="head">The connector contract — one file per source, behind one interface.</h3>
-    <p>This is the answer to <em>&ldquo;for each connection type, do we know exactly how to act and live-fetch via its API/SDK?&rdquo;</em> &mdash; <strong>yes, and it&rsquo;s quarantined in one place.</strong> Every source-specific &ldquo;how&rdquo; — auth, the protocol, the dispatch — lives in a single <code>Connector</code> implementation and <strong>nowhere else</strong>. The seven primitives, the edges, grants, audit, the query engine are 100% source-agnostic and call this uniform interface.</p>
+    <p>This is the answer to <em>&ldquo;for each connection type, do we know exactly how to act and live-fetch via its API/SDK?&rdquo;</em> &mdash; <strong>yes, and it&rsquo;s quarantined in one place.</strong> Every source-specific &ldquo;how&rdquo; — auth, the protocol, the dispatch — lives in a single <code>Connector</code> implementation and <strong>nowhere else</strong>. The eight primitives, the edges, grants, audit, the query engine are 100% source-agnostic and call this uniform interface.</p>
     <pre><span class="k">interface</span> <span class="f">Connector</span> {
   <span class="k">readonly</span> provider, sector, objectType;
   <span class="k">readonly</span> policy:  SyncPolicy;        <span class="c">// push | poll(cadence) | on_demand</span>
@@ -443,7 +443,7 @@
 }</pre>
     <p>A new source is: implement this once + add a <code>REGISTRY</code> entry, and all eight tools light up. Four precisions worth holding:</p>
     <ul>
-      <li><strong>&ldquo;API/SDK&rdquo; is whatever the source speaks, behind one wrapper.</strong> Home Assistant is a hand-built <strong>WebSocket</strong> client; SimpleFIN, Plaid, Google, Microsoft, Whoop are <strong>REST over HTTP</strong> (+ OAuth); Gmail is <strong>IMAP</strong>. All collapse to the same shape.</li>
+      <li><strong>&ldquo;API/SDK&rdquo; is whatever the source speaks, behind one wrapper.</strong> Home Assistant is a hand-built <strong>WebSocket</strong> client; SimpleFIN, Plaid, Google, Microsoft, Whoop are <strong>REST over HTTP</strong> (+ OAuth); iCloud and Gmail speak <strong>IMAP, CalDAV and CardDAV</strong>. All collapse to the same shape.</li>
       <li><strong>Only sources that can act declare actions.</strong> Today Home Assistant is the only actor (its catalog is the dynamic <code>listActions</code> join). The rest — finance, mail, calendar, contacts, health — are read-only: <code>actions: []</code> and <code>execute()</code> throws. &ldquo;We know how to act&rdquo; is true <em>per source</em>, only where the source supports it.</li>
       <li><strong>The live drill and the push decoder are optional.</strong> A source implements <code>fetchRecordLive</code> only if it has one (HA live state; mail body-on-demand); a push source implements <code>decodePush</code>; a bounded poll source skips both.</li>
       <li><strong>Capability is bounded by the credential&rsquo;s own scopes</strong> — we never exceed the source grant. Connectors are hand-built in V0, but against a frozen contract + a <strong>conformance harness</strong> that every connector (and future agent-authored ones) must pass.</li>
@@ -512,7 +512,7 @@
       </div>
       <div class="call not" style="margin:8px 0;">
         <p class="lab">Not the account-linking UX</p>
-        <p>The gateway <strong>consumes established credentials</strong> — you link accounts at the source (a bank in SimpleFIN, a token in Home Assistant, an OAuth consent) and hand us the result. We add portability, one surface, and an audit trail on top; we never strip a capability the credential already had.</p>
+        <p>The gateway <strong>consumes established credentials</strong> — you link accounts at the source (a bank in SimpleFIN, a token in Home Assistant, an OAuth consent) and hand us the result. We add portability, one surface, and an audit trail on top; we never go beyond what the credential allows. Reading is built for every source; acting is built for Home Assistant only.</p>
       </div>
     </div>
   </section>

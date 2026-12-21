@@ -276,14 +276,14 @@ interface Connector&lt;TNormalized&gt; {
       <p>The sibling idea — an agent driving a browser to create a developer account, read the email OTP, mint tokens, and self-onboard — is deferred deliberately. It is a different, far riskier capability than authoring code:</p>
     </div>
     <ul class="tight">
-      <li><strong>The sources that matter are gated.</strong> Plaid requires an approved company application; Google sensitive scopes (Gmail) require app verification (weeks, security review). No agent clicks past those. Auto-onboarding only works on permissive, ungated APIs.</li>
+      <li><strong>The sources that matter are gated.</strong> Plaid's paid Production plan needs a request that Plaid reviews (only its free Trial, for a new US or Canada team, does not); Google sensitive scopes (Gmail) require app verification (weeks, security review). No agent clicks past those. Auto-onboarding only works on permissive, ungated APIs.</li>
       <li><strong>It inverts the security model.</strong> It needs an agent with email access + a logged-in browser + credential-creation power — by construction, account-takeover capability. Reading OTP emails / web pages is also the prime prompt-injection surface. That contradicts the "minimal, scoped, auditable custodian" identity.</li>
       <li><strong>ToS + reputation.</strong> Auto-creating accounts and accepting developer agreements violates many providers' terms, and "read the OTP and finish the flow" is the bot-takeover signature. A trusted custodian can't also be the bot farm hitting everyone's dev portals.</li>
       <li><strong>Brittleness.</strong> Long web flows break constantly (≈0.95^20 ≈ 36% success on a 20-step flow).</li>
     </ul>
     <div class="note amber">
       <div class="nt">The responsible version, if revisited</div>
-      <p>Solve the underlying dev-app friction with a <strong>hosted OAuth broker</strong> (pre-register the platform apps once → one-click consent). And if an agent assists onboarding, make it <strong>supervised</strong>: the agent drafts and pre-fills, a human approves the consequential steps (account creation, ToS, scope grants). Agent does the tedious 90%; a person owns the binding 10%.</p>
+      <p>Postern runs no hosted OAuth broker and ships no shared app (ADR 0014, ADR 0039), so the dev-app friction stays with the person. Where a provider offers a path without an app, Postern takes it (one Google app password for mail, calendar and contacts). And if an agent assists onboarding, make it <strong>supervised</strong>: the agent drafts and pre-fills, a human approves the consequential steps (account creation, ToS, scope grants). Agent does the tedious 90%; a person owns the binding 10%.</p>
     </div>
   </section>
 

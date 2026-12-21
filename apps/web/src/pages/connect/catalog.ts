@@ -92,7 +92,7 @@ export interface ProviderDef {
   /** The card's one-line descriptor under the name. */
   cardSub: string;
   /** The card's mono sector caption, beside the sector specimens ("Mail · Calendar · Contacts",
-   *  "Finance · free default", …). Named for the run, not for the dots it used to sit next to (§17.2). */
+   *  "Finance · small fee", …). Named for the run, not for the dots it used to sit next to (§17.2). */
   cardSectorRun: string;
 
   // ── Connect screen (masthead) ──
@@ -229,11 +229,11 @@ const SIMPLEFIN: ProviderDef = {
   sectors: ["finance"],
   connectSector: "finance",
   cardSub: "access URL from the Bridge",
-  cardSectorRun: "Finance · free default",
+  cardSectorRun: "Finance · small fee",
   mastheadSub: "access URL from the Bridge",
   stepsHeader: "Get your access URL",
   steps: [
-    { before: "Create a free account at bridge.simplefin.org." },
+    { before: "Create an account at bridge.simplefin.org. The Bridge charges a small fee, by the month or by the year." },
     { before: "Connect your banks in the Bridge, then request an access URL." },
     { before: "Copy the setup token — or the full access URL." },
   ],
@@ -443,9 +443,9 @@ const PLAID: ProviderDef = {
   mastheadSub: "register your app, then link banks",
   stepsHeader: "Register your app",
   steps: [
-    { before: "Sign in at dashboard.plaid.com → Team Settings → Keys." },
+    { before: "Sign in at dashboard.plaid.com → Developers → Keys." },
     { before: "Copy your client_id and the Production secret." },
-    { before: "Request Production access if you haven’t — Plaid approves it." },
+    { before: "A new US or Canada team starts on Plaid’s free Trial, which needs no Production request. An older team without Production access requests it first." },
   ],
   footnote:
     "Plaid is the paid coverage-upgrade. The secret is sealed in the vault. Banks link through Plaid's hosted flow — Postern never sees your bank login. Console defaults to Production.",

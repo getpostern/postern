@@ -2,9 +2,9 @@
 // recent-passage mini-ledger.
 //
 // The honest edges:
-//   - GRANTS toggle the SAME <SectorToggle> as Mint; a change patches immediately and applies at the
-//     agent's NEXT session (grants resolve once per session), so the copy never implies in-flight
-//     revocation. The sectors patch sends NO expiry key — see the toggle handler.
+//   - GRANTS toggle the SAME <SectorToggle> as Mint; a change patches immediately and applies from the
+//     agent's NEXT CALL: the patch ends its open sessions (a client of an older MCP revision resolves
+//     grants once per session) and a 2026-07-28 client resolves them on every request. The sectors patch sends NO expiry key — see the toggle handler.
 //   - EXPIRY is a live control now (#80): `patchAgent` takes a tri-state `expiresInDays`, so all three
 //     meanings are reachable — leave it alone (absent), move it (a number), or never expire (null).
 //   - PASSAGE is served (#89): `last_seen_at` is an aggregate over the WHOLE ledger, never reduced
@@ -144,7 +144,7 @@ export function AgentDetailPage(): JSX.Element {
     },
     onSuccess: () => {
       invalidate();
-      toast.show({ message: `Grants updated — they apply at ${agentId}'s next session.` });
+      toast.show({ message: `Grants updated. They apply from ${agentId}'s next call.` });
     },
   });
 
@@ -289,7 +289,7 @@ export function AgentDetailPage(): JSX.Element {
             ? "This key is revoked; its grants can no longer change."
             : status === "expired"
               ? "Tap to toggle — but this key has lapsed, so nothing reaches your gate with it until you rotate it."
-              : "Tap to toggle; the change applies at the agent's next session."}
+              : "Tap to toggle; the change applies from the agent's next call."}
         </p>
         <GrantsReached agent={agent} />
         <ReadActNote granted={sectors} />
@@ -386,8 +386,8 @@ export function AgentDetailPage(): JSX.Element {
                 : status === "expired"
                   ? "This key has already lapsed, and moving the deadline would let the old key back in — so Postern refuses it. Rotate to mint a fresh key with a new deadline."
                   : expirySel.kind === "custom"
-                    ? `This key lapses in ${expirySel.days} days, which isn’t one of the presets. Picking one replaces that deadline. The key itself doesn’t change, so nothing has to be re-pasted — but the agent’s current session ends, and its next one uses the same key.`
-                    : "Set when this key lapses. The key itself doesn’t change, so nothing has to be re-pasted — but the agent’s current session ends, and its next one uses the same key."}
+                    ? `This key lapses in ${expirySel.days} days, which isn’t one of the presets. Picking one replaces that deadline. The key itself doesn’t change, so nothing has to be re-pasted — but any open session of the agent ends, and the next one uses the same key.`
+                    : "Set when this key lapses. The key itself doesn’t change, so nothing has to be re-pasted — but any open session of the agent ends, and the next one uses the same key."}
           </p>
         </div>
       </section>

@@ -44,7 +44,7 @@ An agent cannot be relied on to hold a copy and compare. And an agent is not alw
 - The store now holds a short history of personal data: the old values of changed fields, for the retention period. It stays on the person's own machine. It follows the same permission as the data, and erase removes it. The retention period is stated where the person and the agent can read it.
 - The write path does more work, because it must compare before it writes. The plan asks for the cost, measured.
 - The record is not part of `export`. It is a short buffer about data that the export already holds, and the export says that it is left out.
-- A restore from a backup ends every position that was handed out before it. The agent is told that its position is too old, and reads current state again.
+- A restore from a backup ends every position that was handed out before it. The agent is told to start again, and reads current state again.
 - For finance, an entry is published when the dedup has decided which row is served, not when a provider's row is written. A join of two providers' rows is one entry that links the old id to the new one.
 - Texts that say "seven primitives" or "no `source_events`" become false and are corrected with this change: the working notes, the schema header, the README and the setup guide.
 - This record is the base for what comes next. Each of these is decided separately: entries about a connection (a source went quiet, a source came back), saved requests from an agent, and delivery to an agent that is not connected.
