@@ -14,8 +14,8 @@ vi.mock("@modelcontextprotocol/node", async (importOriginal) => {
     ...actual,
     toNodeHandler: (handler: Parameters<typeof actual.toNodeHandler>[0]) => {
       const inner = actual.toNodeHandler(handler);
-      return (req: IncomingMessage & { auth?: unknown }, res: Parameters<typeof inner>[1], body?: unknown) => {
-        handed.push(req.auth);
+      return (req: Parameters<typeof inner>[0], res: Parameters<typeof inner>[1], body?: unknown) => {
+        handed.push((req as IncomingMessage & { auth?: unknown }).auth);
         return inner(req, res, body);
       };
     },
