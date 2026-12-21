@@ -181,6 +181,15 @@ Two things bite here, in this order:
 
 Give any cloud-facing key an **expiry**. It lives on someone else's infrastructure, and an unexpiring key handed to a cloud service is a credential you can only ever end by noticing. Rotating or revoking the key kills every token derived from it, by design.
 
+### See and stop what an agent asked to be told
+
+An agent can ask your gateway to wake it when something it reads has changed. In the Console, **Agents & keys → Wake-ups** lists every such request, and each agent's page lists its own: what it asks about, the origin it is called at, when it last matched and was last delivered, and whether its calls are failing. A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when; it never carries their content. The agent reads the changes with its own key, and only what you allow. Postern tells; it does not act.
+
+- **Pause** stops the calls and keeps the request. When you resume it, the agent is told about what matched in the meantime, at the pace it chose.
+- **Remove** ends the request now: no wake-up is sent from it, and Postern tries to tell the agent's address that it ended. The agent can ask again: to stop it for good, revoke its key or take the sector away.
+
+Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, loopback, this gateway's own addresses (in a container, the container's own), and link-local and cloud metadata addresses stay refused, listed or not. Open streams (an agent holding a connection open to be told) are not listed in the Console yet; one lasts an hour at most, and revoking its key ends it at once.
+
 ## 7. Optional configuration
 
 Everything above works with the single `POSTGRES_PASSWORD` line you already wrote. For anything else, add lines to that same `.env` — `.env.example` documents every variable in place, with the trap attached, so copy the ones you need out of it rather than over the top of your password. The ones people actually reach for:

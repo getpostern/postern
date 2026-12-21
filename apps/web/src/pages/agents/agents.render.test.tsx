@@ -12,7 +12,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent, AuditRow, ExposureStatus } from "../../api/types";
+import type { Agent, AuditRow, ExposureStatus, WakeUpRequest, WakeUps } from "../../api/types";
 
 // ── mocks ──────────────────────────────────────────────────────────────────
 // `exposure` starts UNDEFINED = the query is still pending. Every page under test must render
@@ -27,9 +27,17 @@ const H = vi.hoisted(() => ({
   audit: [] as AuditRow[],
   exposure: undefined as ExposureStatus | undefined,
   exposureFailed: false,
+  wakeUps: { requests: [] } as WakeUps,
+  wakeUpsAsked: [] as (string | undefined)[],
 }));
 vi.mock("../../api/hooks", () => ({
   useAgents: () => ({ data: H.agents, isLoading: false, isError: false, error: null, refetch: () => {} }),
+  // The Wake-ups section on both agent pages (its own states are pinned in WakeUps.test.tsx).
+  useWakeUps: (agentId?: string) => {
+    H.wakeUpsAsked.push(agentId);
+    return { data: H.wakeUps, isLoading: false, isError: false, error: null, refetch: () => {} };
+  },
+  useInvalidateWakeUps: () => () => {},
   useAudit: () => ({ data: H.audit, isLoading: false }),
   useInvalidateAgents: () => () => {},
   useExposure: () => ({
@@ -109,6 +117,8 @@ function ui(children: React.ReactNode, initialEntries: string[] = ["/"]) {
 beforeEach(() => {
   H.agents = [];
   H.audit = [];
+  H.wakeUps = { requests: [] };
+  H.wakeUpsAsked = [];
   H.exposure = exposure();
   H.exposureFailed = false;
   M.createAgent.mockReset();
@@ -231,6 +241,60 @@ describe("AgentsPage register", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByRole("button", { name: "Revoke the key" })).toBeTruthy();
     expect(confirmSpy).not.toHaveBeenCalled();
+  });
+});
+
+/** One saved wake-up request, as `GET /api/wake-ups` serves it. Invented values. */
+function wakeUp(over: Partial<WakeUpRequest> = {}): WakeUpRequest {
+  return {
+    id: "sub_invented0001",
+    agentId: "myclaw",
+    via: "key",
+    delivery: { mode: "webhook", origin: "https://hooks.example.com" },
+    arguments: { sectors: ["mail"], kinds: null, intervalSeconds: 60 },
+    createdAt: "2026-01-01T00:00:00.000Z",
+    refreshedAt: null,
+    expiresAt: new Date(Date.now() + 6 * 86_400_000).toISOString(),
+    lastMatchAt: null,
+    lastDeliveryAt: null,
+    pausedAt: null,
+    suspended: false,
+    failing: null,
+    ...over,
+  };
+}
+
+describe("the Wake-ups section on both agent pages (design note §17)", () => {
+  // Mutation: leave the section off the register page, or ask for one agent's list there.
+  it("Agents & keys lists what every agent asked to be told, under the register", () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    H.wakeUps = { requests: [wakeUp(), wakeUp({ id: "sub_invented0002", agentId: "trip-planner", delivery: { mode: "webhook", origin: "https://b.hooks.example.com" } })] };
+    ui(<AgentsPage />, ["/agents"]);
+    const section = screen.getByRole("region", { name: "Wake-ups" });
+    expect(section.id).toBe("wake-ups");
+    expect(within(section).getByText("https://hooks.example.com")).toBeTruthy();
+    expect(within(section).getByRole("link", { name: "trip-planner" }).getAttribute("href")).toBe("/agents/trip-planner");
+    expect(H.wakeUpsAsked).toContain(undefined);
+    expect(H.wakeUpsAsked.filter((a) => a !== undefined)).toEqual([]);
+  });
+
+  // Mutation: drop the arrival effect (the Gatehouse's link would land at the top of the page, unannounced).
+  it("arriving at /agents#wake-ups focuses the section", () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    ui(<AgentsPage />, ["/agents#wake-ups"]);
+    expect(document.activeElement).toBe(screen.getByRole("region", { name: "Wake-ups" }));
+  });
+
+  // Mutation: render the gate-wide list on an agent's page.
+  it("an agent's page lists that agent's requests only, with the way to the whole gate's list", () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    H.wakeUps = { requests: [wakeUp()] };
+    ui(<Routes><Route path="/agents/:agentId" element={<AgentDetailPage />} /></Routes>, ["/agents/myclaw"]);
+    const section = screen.getByRole("region", { name: "Wake-ups" });
+    expect(H.wakeUpsAsked).toEqual(expect.arrayContaining(["myclaw"]));
+    expect(H.wakeUpsAsked).not.toContain(undefined);
+    expect(within(section).getByText("https://hooks.example.com")).toBeTruthy();
+    expect(within(section).getByRole("link", { name: /every agent asked/ }).getAttribute("href")).toBe("/agents#wake-ups");
   });
 });
 

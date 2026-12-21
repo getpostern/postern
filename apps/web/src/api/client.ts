@@ -59,6 +59,9 @@ import type {
   FetchLiveResult,
   SchemaResult,
   Sector,
+  WakeUpRemoved,
+  WakeUpRequest,
+  WakeUps,
 } from "./types";
 
 /**
@@ -429,6 +432,20 @@ export interface RestClient {
    *  status still carries `serving`, and no surface may read this as "private now". */
   clearExposure(): Promise<ExposureStatus>;
 
+  // ── wake-ups (design note §17): what agents asked to be told, and the person's hand on it ──
+  /** `GET /api/wake-ups[?agent=]` — every live saved request, or one agent's. Open streams are not listed yet. */
+  listWakeUps(agentId?: string): Promise<WakeUps>;
+  /** Stop delivery and keep the request. Its queued wake-up is dropped; nothing that matched is lost. */
+  pauseWakeUp(id: string): Promise<WakeUpRequest>;
+  /** Lift a pause; what matched meanwhile is told at the pace of the request's interval. */
+  resumeWakeUp(id: string): Promise<WakeUpRequest>;
+  /** End it at once; the gateway tries to tell the agent, and deletes its secrets once that is done. */
+  removeWakeUp(id: string): Promise<WakeUpRemoved>;
+  /** The private callback origins (empty by default). */
+  privateOrigins(): Promise<{ origins: string[] }>;
+  /** Replace the list. A refused entry rejects with the gateway's own sentence, which the page shows verbatim. */
+  setPrivateOrigins(origins: string[]): Promise<{ origins: string[] }>;
+
   // data-control (Phase-2 flows; design-aware in U0)
   erase(body: EraseBody): Promise<unknown>;
   exportBundle(): Promise<unknown>;
@@ -664,6 +681,26 @@ export const api: RestClient = {
   },
   clearExposure() {
     return request<ExposureStatus>("DELETE", "/api/exposure");
+  },
+
+  // ── wake-ups ──
+  listWakeUps(agentId) {
+    return request<WakeUps>("GET", `/api/wake-ups${agentId ? `?agent=${encodeURIComponent(agentId)}` : ""}`);
+  },
+  pauseWakeUp(id) {
+    return request<WakeUpRequest>("POST", `/api/wake-ups/${seg(id)}/pause`);
+  },
+  resumeWakeUp(id) {
+    return request<WakeUpRequest>("POST", `/api/wake-ups/${seg(id)}/resume`);
+  },
+  removeWakeUp(id) {
+    return request<WakeUpRemoved>("DELETE", `/api/wake-ups/${seg(id)}`);
+  },
+  privateOrigins() {
+    return request<{ origins: string[] }>("GET", "/api/private-origins");
+  },
+  setPrivateOrigins(origins) {
+    return request<{ origins: string[] }>("POST", "/api/private-origins", { origins });
   },
 
   // ── data-control (Phase-2) ──

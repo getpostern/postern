@@ -358,7 +358,7 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
   try {
     await q.query("begin");
     const r = await q.query(
-      `select secret_ref, prev_secret_ref, suspended, last_delivery_at, last_error, failing_since, position
+      `select secret_ref, prev_secret_ref, suspended, paused_at, last_delivery_at, last_error, failing_since, position
          from wake_requests where id = $1 and agent_grant_id = $2 and ended_at is null for update`,
       [id, grantId],
     );
@@ -387,8 +387,9 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
     );
     await q.query("commit");
     // The state after this refresh: a suspended request is delivering again; the last failure's category stays.
+    // A request the person paused in the Console stays paused, and says so: it is not delivering.
     const status: DeliveryStatus = {
-      active: true,
+      active: row.paused_at === null,
       lastDeliveryAt: row.last_delivery_at ? new Date(row.last_delivery_at).toISOString() : null,
       lastError: (CATEGORIES as readonly string[]).includes(row.last_error) ? (row.last_error as Category) : null,
     };
@@ -448,7 +449,11 @@ export async function deleteRequestIn(q: PoolClient, id: string, life?: string):
 
 // ── Ends ───────────────────────────────────────────────────────────────────────────────────────────
 
-export type EndReason = "revoked" | "rotated" | "expired" | "sector" | "lifetime" | "bridge";
+/** Why a life of a request ended. `removed`: the person removed it in the Console (src/wake/console.ts). */
+export type EndReason = "revoked" | "rotated" | "expired" | "sector" | "lifetime" | "bridge" | "removed";
+
+/** The words of the `terminated` that tells an agent the person removed its request in the Console. */
+export const REMOVED_MESSAGE = "Removed by the person who runs this gateway";
 
 /** The `terminated` body for an end: an Events error with plain words; nothing about the key or the data. */
 export function terminatedBody(reason: EndReason): string {
@@ -457,24 +462,29 @@ export function terminatedBody(reason: EndReason): string {
       ? { code: WAKE_CODES.notFound, message: "The subscription expired: subscribe again to go on" }
       : reason === "sector"
         ? { code: WAKE_CODES.forbidden, message: "None of the sectors this subscription named is granted any more" }
-        : { code: WAKE_CODES.forbidden, message: "The key of this subscription is no longer valid" };
+        : reason === "removed"
+          ? { code: WAKE_CODES.forbidden, message: REMOVED_MESSAGE }
+          : { code: WAKE_CODES.forbidden, message: "The key of this subscription is no longer valid" };
   return JSON.stringify({ type: "terminated", error });
 }
 
 /**
  * End a saved request: no more wake-ups (the queued one goes), and one `terminated` is queued, sent once.
- * Once it is sent, or given up, the request and its secrets are deleted (src/wake/queue.ts).
+ * Once it is sent, or given up, the request and its secrets are deleted (src/wake/queue.ts). Every end takes
+ * this one road, the person's removal included, so that `settleEndedLife` holds for each: the end of a life
+ * is told before a new life of the same id is confirmed, and an end not yet sent is cancelled when the
+ * client has moved on. `userId`: end it only if it is that user's (the Console's routes).
  */
-export async function endRequest(id: string, reason: EndReason, now = new Date()): Promise<boolean> {
+export async function endRequest(id: string, reason: EndReason, now = new Date(), scope: { userId?: string } = {}): Promise<boolean> {
   const q = await pool.connect();
   try {
     await q.query("begin");
     const r = await q.query<{ user_id: string; life: string }>(
       // A lifetime ends only if a refresh did not lengthen it meanwhile.
       `update wake_requests set ended_at = $2, end_reason = $3
-        where id = $1 and ended_at is null and ($3 <> 'lifetime' or expires_at <= $2)
+        where id = $1 and ended_at is null and ($3 <> 'lifetime' or expires_at <= $2) and ($4::uuid is null or user_id = $4::uuid)
         returning user_id, life::text as life`,
-      [id, now, reason],
+      [id, now, reason, scope.userId ?? null],
     );
     if (r.rowCount === 0) {
       await q.query("rollback");
@@ -549,6 +559,30 @@ export async function sweep(now = new Date()): Promise<{ expired: number; rotate
         and not exists (select 1 from oauth_provider_apps a where a.client_secret_ref = s.ref)
         and not exists (select 1 from plaid_app a where a.client_secret_ref = s.ref)`,
   );
+  // An ended life with no end message left: a renewal cancelled its `terminated` (settleEndedLife) and then
+  // failed to save the new life. Nothing will ever send for it, so it and its secrets go here.
+  const stranded = await pool.query<{ id: string; life: string }>(
+    `select r.id, r.life::text as life from wake_requests r
+      where r.ended_at is not null and r.ended_at < $1::timestamptz - interval '1 minute'
+        and not exists (select 1 from wake_deliveries d where d.request_id = r.id)
+      limit 500`,
+    [now],
+  );
+  for (const r of stranded.rows) {
+    const q = await pool.connect();
+    try {
+      await q.query("begin");
+      await q.query(`select 1 from wake_requests where id = $1 and life = $2::uuid for update`, [r.id, r.life]);
+      const left = await q.query(`select 1 from wake_deliveries where request_id = $1`, [r.id]);
+      if (!left.rowCount) await deleteRequestIn(q, r.id, r.life);
+      await q.query("commit");
+    } catch (e) {
+      await q.query("rollback").catch(() => {});
+      throw e;
+    } finally {
+      q.release();
+    }
+  }
   await pool.query(`delete from wake_attempts where at < now() - interval '1 day'`);
   return { expired: n, rotated, orphans: orphans.rowCount ?? 0 };
 }

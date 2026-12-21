@@ -44,7 +44,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Masthead, SectionRule } from "../../shell";
 import { ConfirmBar, Copyable, FieldError, Skeleton, useToast } from "../../kit";
 import { api, RestError, type OAuthProvider } from "../../api/client";
-import { useExposure, useInvalidateExposure } from "../../api/hooks";
+import { qk, useExposure, useInvalidateExposure, usePrivateOrigins } from "../../api/hooks";
 import { EXPOSURE_UNANSWERED, localMcpPort, reachEvidence, routeSentence } from "../../api/exposure";
 import { ago } from "../../api/format";
 import type { BridgeRouteDescriptor } from "../../api/types";
@@ -56,6 +56,11 @@ import {
   PUBLIC_ADDRESS_ROW_TITLE,
   PUBLIC_URL_PLACEHOLDER,
   PUBLIC_URL_SHAPE_NOTE,
+  PRIVATE_ORIGINS_EMPTY,
+  PRIVATE_ORIGINS_TEXT,
+  PRIVATE_ORIGIN_PLACEHOLDER,
+  privateOriginAdded,
+  privateOriginRemoved,
   REACH_NOTE,
   SETUP_COMMAND_LABEL,
   SETUP_COMMAND_NOTE,
@@ -544,6 +549,115 @@ function RemoteAccessSection(): JSX.Element {
   );
 }
 
+/**
+ * Private callback origins (design note §8, §17) — off until the person lists one. Built from this page's own
+ * row vocabulary: the listed origins are plain rows with an inline Remove, and adding one is the public
+ * address row's input and button. The gateway is the ONE validator: its refusal is shown verbatim, because it
+ * names the entry and why (plain http, a path, this machine, a metadata address…).
+ */
+function PrivateOriginsSection(): JSX.Element {
+  const toast = useToast();
+  const qc = useQueryClient();
+  const q = usePrivateOrigins();
+  const fieldId = useId();
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const origins = q.data?.origins ?? [];
+
+  async function save(next: string[], done: (saved: string[]) => void) {
+    setBusy(true);
+    setFormError(null);
+    try {
+      const saved = await api.setPrivateOrigins(next);
+      qc.setQueryData(qk.privateOrigins(), saved);
+      done(saved.origins);
+    } catch (e) {
+      setFormError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function onAdd() {
+    const entry = draft.trim();
+    if (entry.length === 0) {
+      setFormError("Enter an origin, such as https://hooks.example.com:8443.");
+      return;
+    }
+    void save([...origins, entry], (saved) => {
+      setDraft("");
+      // The origin as the gateway wrote it (lower case, no default port); an entry already listed adds nothing.
+      const added = saved.find((o) => !origins.includes(o));
+      toast.show({ message: added ? privateOriginAdded(added) : "That origin is listed already.", tone: "ok" });
+    });
+  }
+
+  function onRemove(origin: string) {
+    void save(
+      origins.filter((o) => o !== origin),
+      () => toast.show({ message: privateOriginRemoved(origin), tone: "ok" }),
+    );
+  }
+
+  return (
+    <div className={styles.section}>
+      <SectionRule label="Private callback origins" gloss="off until you list one" />
+      <p className={styles.publishSentence}>{PRIVATE_ORIGINS_TEXT}</p>
+      <div className={styles.rows}>
+        {q.isPending ? (
+          <div className={`${styles.row} ${styles.rowLast}`}>
+            <Skeleton width="260px" height={14} />
+          </div>
+        ) : q.isError ? (
+          <div className={`${styles.row} ${styles.rowLast}`}>
+            <span className={styles.notServed}>The gateway did not answer with its list of origins.</span>
+          </div>
+        ) : origins.length === 0 ? (
+          <div className={`${styles.row} ${styles.rowLast}`}>
+            <span className={styles.notServed}>{PRIVATE_ORIGINS_EMPTY}</span>
+          </div>
+        ) : (
+          origins.map((o, i) => (
+            <div key={o} className={i === origins.length - 1 ? `${styles.row} ${styles.rowLast}` : styles.row}>
+              <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
+                <code className={styles.doorPath}>{o}</code>
+              </div>
+              <span className={styles.rowActions}>
+                <button type="button" className={styles.linkAction} disabled={busy} onClick={() => onRemove(o)}>
+                  Remove
+                </button>
+              </span>
+            </div>
+          ))
+        )}
+      </div>
+      {!q.isError ? (
+        <div className={styles.rowPanel}>
+          <label className={styles.publishLabel} htmlFor={fieldId}>
+            Add an origin
+          </label>
+          <input
+            id={fieldId}
+            className={styles.publishInput}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder={PRIVATE_ORIGIN_PLACEHOLDER}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {formError != null ? <FieldError kind="shape" message={formError} /> : null}
+          <span className={styles.rowRight}>
+            <button type="button" className={styles.btn} disabled={busy || q.isPending} onClick={onAdd}>
+              {busy ? "Saving…" : "Add"}
+            </button>
+          </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function SettingsPage(): JSX.Element {
   const toast = useToast();
   const qc = useQueryClient();
@@ -632,6 +746,9 @@ export function SettingsPage(): JSX.Element {
 
       {/* ── Remote access (served: /api/exposure) ──────────────────────── */}
       <RemoteAccessSection />
+
+      {/* ── Private callback origins (served: /api/private-origins) ────── */}
+      <PrivateOriginsSection />
 
       {/* ── Provider apps (served) ─────────────────────────────────────── */}
       <div className={styles.section}>

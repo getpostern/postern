@@ -42,4 +42,4 @@ Plan: `docs/specs/tell-the-agent.md`.
 - An agent that never reads after a wake-up gets wake-ups and no data. That is by design.
 - A key that is deleted outright before Postern has told the receiver gets no end message; its client learns when its renewal is refused.
 - What Postern gave up on is told again without a new change, at the pace of the interval, until a day of failures suspends the request. A receiver that stays down therefore gets a bounded number of calls per day.
-- Until the Console page exists, a person can end a saved request only by revoking the key.
+- The person sees every saved request in the Console and can pause or remove it. Removing ends that request, on the same road as every other end. It does not forbid the agent to save the request again; only revoking the key does that.

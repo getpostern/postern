@@ -1,0 +1,178 @@
+/* Wake-ups — what agents asked to be told (design note §17). No plate exists for this section, so it is
+ * composed from the register's own rules: every value below is one already drawn in AgentsPage.module.css
+ * (the register, its cells and its key actions), AgentDetailPage.module.css (the hint and the ledger link)
+ * or SettingsPage.module.css (the status dot and word). No new colour, size or mark. */
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* The help text — the register's footnote treatment (AgentsPage `.passageNote`), at its measure. */
+.help {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 720px;
+}
+.helpLine {
+  color: var(--color-faded);
+  font-family: var(--font-body);
+  font-size: 13.5px;
+  line-height: 18px;
+}
+
+/* The agent cell — the register's `.agentCell` / `.agentName`. */
+.agentName {
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 15px;
+  line-height: 18px;
+}
+.agentName:hover {
+  color: var(--color-seal);
+}
+
+/* A cell of two or more lines: a lead, then mono sub-lines (the register's `.agentCell` / `.agentSub`). */
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.lead {
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 18px;
+}
+.sub {
+  color: var(--color-faded);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  overflow-wrap: anywhere;
+}
+/* The end of a request that has less than a day left: the same line, in ink, so it is not skimmed. */
+.sub[data-soon] {
+  color: var(--color-ink);
+}
+
+/* "every sector it is granted" — the register's `.grantEvery`. */
+.every {
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+  font-style: italic;
+  line-height: 18px;
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+/* An origin: the records mono at the register's agent size, wrapped anywhere — an origin can be long. */
+.origin {
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+/* The state — Settings' status dot and word (`.statusChip` / `.statusDot` / `.statusWord`). */
+.state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--state-idle);
+}
+.dot[data-state="delivering"] {
+  background: var(--state-ok);
+}
+.dot[data-state="failing"] {
+  background: var(--state-attention);
+}
+.dot[data-state="suspended"] {
+  background: var(--state-error);
+}
+.stateWord {
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 16px;
+}
+
+/* The key actions — the register's `.actions` / `.actionBtn` / `.actionSep`. */
+.actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.actionBtn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-seal);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 16px;
+}
+.actionBtn:disabled {
+  color: var(--color-faded);
+}
+.actionSep {
+  color: var(--color-seal);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 16px;
+}
+
+/* Small print under the list — AgentDetailPage `.hint`, and the "not served" register of Settings. */
+.hint {
+  color: var(--color-faded);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-style: italic;
+  line-height: 18px;
+  max-width: 720px;
+}
+
+/* The way to the whole gate's list, from one agent's page — AgentDetailPage `.ledgerLink`. */
+.allLink {
+  align-self: flex-start;
+  color: var(--color-seal);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 18px;
+}
+
+/* Load error — the register's `.loadError` / `.retryBtn`. */
+.loadError {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 24px 0;
+  color: var(--color-faded);
+  font-family: var(--font-body);
+  font-size: 15px;
+}
+.retryBtn {
+  padding: 8px 16px;
+  background: transparent;
+  border: 1px solid var(--color-ink-a40);
+  border-radius: var(--radius-md);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 14px;
+}
