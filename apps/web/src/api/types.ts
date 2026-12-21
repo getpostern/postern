@@ -934,8 +934,7 @@ export interface WakeUps {
   requests: WakeUpRequest[];
 }
 
-/** `DELETE /api/wake-ups/:id`. `told`: the agent's receiver accepted the end message. */
+/** `DELETE /api/wake-ups/:id`. The request has ended; the gateway tries to tell its agent, as for every end. */
 export interface WakeUpRemoved {
   removed: true;
-  told: boolean;
 }

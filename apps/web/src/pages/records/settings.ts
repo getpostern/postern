@@ -531,7 +531,7 @@ export const SETUP_WHY_443 =
  * at every call whatever the list holds (`src/wake/address.ts`).
  */
 export const PRIVATE_ORIGINS_TEXT =
-  "Your gate calls only public https addresses when it wakes an agent. An origin you list here may also be on your own network, for an agent at home that has its own https name. The list never allows plain http, this machine, or a link-local or cloud metadata address.";
+  "Your gate calls only public https addresses when it wakes an agent. An origin you list here may also be on your own network, for an agent at home that has its own https name. The list never allows plain http, loopback, this gateway’s own addresses (in a container, the container’s own), or a link-local or cloud metadata address.";
 
 export const PRIVATE_ORIGINS_EMPTY = "No origin is listed, so your gate calls only public addresses.";
 export const PRIVATE_ORIGIN_PLACEHOLDER = "https://hooks.example.com:8443";

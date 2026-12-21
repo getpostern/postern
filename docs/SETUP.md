@@ -183,12 +183,12 @@ Give any cloud-facing key an **expiry**. It lives on someone else's infrastructu
 
 ### See and stop what an agent asked to be told
 
-An agent can ask your gateway to wake it when something it reads has changed. In the Console, **Agents & keys → Wake-ups** lists every such request, and each agent's page lists its own: what it asks about, the origin it is called at, when it last matched and was last delivered, and whether its calls are failing. A wake-up carries counts and a position, never your data; the agent reads the changes with its own key, and only what you allow. Postern tells; it does not act.
+An agent can ask your gateway to wake it when something it reads has changed. In the Console, **Agents & keys → Wake-ups** lists every such request, and each agent's page lists its own: what it asks about, the origin it is called at, when it last matched and was last delivered, and whether its calls are failing. A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when; it never carries their content. The agent reads the changes with its own key, and only what you allow. Postern tells; it does not act.
 
 - **Pause** stops the calls and keeps the request. When you resume it, the agent is told about what matched in the meantime, at the pace it chose.
-- **Remove** deletes the request and its secrets now, and tells the agent's address that it ended. The agent can ask again: to stop it for good, revoke its key or take the sector away.
+- **Remove** ends the request now: no wake-up is sent from it, and Postern tries to tell the agent's address that it ended. The agent can ask again: to stop it for good, revoke its key or take the sector away.
 
-Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, this machine, and link-local and cloud metadata addresses stay refused, listed or not. Open streams (an agent holding a connection open to be told) are not listed in the Console yet; one lasts an hour at most, and revoking its key ends it at once.
+Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, loopback, this gateway's own addresses (in a container, the container's own), and link-local and cloud metadata addresses stay refused, listed or not. Open streams (an agent holding a connection open to be told) are not listed in the Console yet; one lasts an hour at most, and revoking its key ends it at once.
 
 ## 7. Optional configuration
 

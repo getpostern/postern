@@ -439,7 +439,7 @@ export interface RestClient {
   pauseWakeUp(id: string): Promise<WakeUpRequest>;
   /** Lift a pause; what matched meanwhile is told at the pace of the request's interval. */
   resumeWakeUp(id: string): Promise<WakeUpRequest>;
-  /** Remove at once, with its secrets; the agent is told once (`told`). */
+  /** End it at once; the gateway tries to tell the agent, and deletes its secrets once that is done. */
   removeWakeUp(id: string): Promise<WakeUpRemoved>;
   /** The private callback origins (empty by default). */
   privateOrigins(): Promise<{ origins: string[] }>;

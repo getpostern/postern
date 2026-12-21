@@ -40,6 +40,7 @@ import {
   lastMatchWords,
   noWakeUpsFor,
   removedToast,
+  resumedToast,
   sectorsOf,
   stateDetail,
   stateOf,
@@ -126,18 +127,18 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
   });
   const resumeMut = useMutation({
     mutationFn: (r: WakeUpRequest) => api.resumeWakeUp(r.id),
-    onSuccess: (_res, r) => {
+    onSuccess: (res) => {
       invalidate();
-      toast.show({ message: `Resumed. ${r.agentId} is told about what matched while it was paused.` });
+      toast.show({ message: resumedToast(res) });
     },
     onError: (e) => toast.show({ message: `Not resumed — ${errMsg(e)}`, tone: "error" }),
   });
   const removeMut = useMutation({
     mutationFn: (r: WakeUpRequest) => api.removeWakeUp(r.id),
-    onSuccess: (res, r) => {
+    onSuccess: (_res, r) => {
       invalidate();
       setRemoving(null);
-      toast.show({ message: removedToast(r.agentId, res.told) });
+      toast.show({ message: removedToast(r.agentId) });
     },
     onError: (e) => toast.show({ message: `Not removed — ${errMsg(e)}`, tone: "error" }),
   });
@@ -193,7 +194,7 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
 
   return (
     <section className={styles.section} aria-label="Wake-ups" id={agentId === undefined ? "wake-ups" : undefined} tabIndex={-1}>
-      <SectionRule label="Wake-ups" gloss="only counts and a position · never your data" />
+      <SectionRule label="Wake-ups" gloss="counts and kinds · never the content" />
       <div className={styles.help}>
         {WAKE_UPS_HELP.map((line) => (
           <p key={line} className={styles.helpLine}>

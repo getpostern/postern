@@ -26,6 +26,7 @@ import { ToastProvider } from "../../kit";
 import { WakeUpsSection } from "./WakeUps";
 import {
   FAILURE_WORDS,
+  resumedToast,
   NO_WAKE_UPS,
   REMOVE_BLAST,
   STREAMS_NOT_SERVED,
@@ -122,8 +123,7 @@ describe("the words of a request (wakeUpModel)", () => {
       detailLines({ sectors: ["finance"], kinds: ["appeared", "changed"], intervalSeconds: 600, object: "finance.transaction", where: { amount: { lt: -500 } }, future: [1, "two"], note: "plain text", nothing: null, weird: cyclic }),
     ).toEqual([
       "appeared, changed · at most one wake-up every 10 min",
-      "only finance.transaction records",
-      'when {"amount":{"lt":-500}}',
+      "finance.transaction where amount is below -500",
       'future: [1,"two"]',
       "note: plain text",
       "nothing: null",
@@ -131,6 +131,25 @@ describe("the words of a request (wakeUpModel)", () => {
     ]);
     expect(detailLines({})).toEqual(["every kind of change"]);
     expect(detailLines({ intervalSeconds: "x" })).toEqual(["every kind of change", 'intervalSeconds: x']);
+  });
+
+  // Mutation: print a condition as JSON, drop an operator's words, or fail on one this Console does not know.
+  it("a condition (object and where, keys sorted, as the next step stores it) in plain words", () => {
+    expect(
+      detailLines({ sectors: ["mail"], kinds: null, intervalSeconds: 60, object: "mail", where: { from_address: { eq: "someone@example.com" }, received_at: { gte: "2026-01-01" } } })[1],
+    ).toBe('mail where from_address is "someone@example.com" and received_at is at least "2026-01-01"');
+    const words = (where: unknown) => detailLines({ object: "finance.transaction", where })[1];
+    expect(words({ amount: { lt: -500 } })).toBe("finance.transaction where amount is below -500");
+    expect(words({ amount: { gt: 10, lte: 99 } })).toBe("finance.transaction where amount is above 10 and amount is at most 99");
+    expect(words({ category: { in: ["travel", "food"] } })).toBe('finance.transaction where category is one of ["travel","food"]');
+    expect(words({ merchant: { contains: "air" } })).toBe('finance.transaction where merchant contains "air"');
+    expect(words({ pending: { neq: true }, memo: null, note: { eq: null }, tag: { neq: null } })).toBe(
+      "finance.transaction where pending is not true and memo is empty and note is empty and tag is not empty",
+    );
+    expect(words({ amount: { between: [1, 2] }, flag: false, odd: [1] })).toBe("finance.transaction where amount between [1,2] and flag is false and odd [1]");
+    expect(words("not an object")).toBe("finance.transaction where not an object");
+    expect(detailLines({ object: "mail" })[1]).toBe("every mail record");
+    expect(detailLines({ where: { from_address: "a@example.com" } })[1]).toBe('where from_address is "a@example.com"');
   });
 
   // Mutation: put suspended or failing before paused (the person's own act must say so first).
@@ -156,7 +175,15 @@ describe("the words of a request (wakeUpModel)", () => {
   it("the help says what is true, to you, without the words this product never uses", () => {
     const all = [...WAKE_UPS_HELP, WAKE_UPS_ACTIONS_NOTE, STREAMS_NOT_SERVED, REMOVE_BLAST].join(" ");
     expect(all).not.toMatch(/\b(simply|just|seamless(ly)?)\b/i);
-    expect(all).toContain("never your data");
+    expect(all).toContain("It never carries their content");
+    // What a wake-up carries is said whole, not as "only counts".
+    expect(all).toContain("how many changes there are, of which kinds, in which sectors and record types, and when");
+    expect(all).not.toMatch(/only counts/);
+    // The pace is the agent's, and a failing address delays it.
+    expect(all).toContain("at the pace the agent chose, from every ten seconds to once a day, and later while the agent’s address fails");
+    // Remove TRIES to tell: an address may not answer.
+    expect(all).toContain("tries to tell");
+    expect(all).not.toMatch(/Remove ends the request now and tells the agent/);
     expect(all).toContain("it does not act");
     expect(all).toContain("It is not real time");
     expect(all).toContain("only what you allow");
@@ -262,6 +289,32 @@ describe("WakeUpsSection — what the person sees", () => {
     await waitFor(() => expect(M.listWakeUps.mock.calls.length).toBeGreaterThan(calls));
   });
 
+  // Mutation: the one resume toast for both (a suspended request is NOT told anything on resume).
+  it("resuming a request that is paused and suspended says it stays suspended until the agent renews it", async () => {
+    const r = req({ pausedAt: at(3 * MIN), suspended: true, failing: { category: "timeout", since: at(DAY + HOUR) } });
+    served([r]);
+    M.resumeWakeUp.mockResolvedValue({ ...r, pausedAt: null });
+    ui(<WakeUpsSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    expect(await screen.findByText("Resumed. It stays suspended until study-helper renews it.")).toBeTruthy();
+    expect(screen.queryByText(/is told about what matched while it was paused/)).toBeNull();
+    expect(resumedToast({ agentId: "study-helper", suspended: false })).toBe("Resumed. study-helper is told about what matched while it was paused.");
+  });
+
+  // Mutation: render the origin as a link, or as markup (it is a value the agent chose).
+  it("the origin and the arguments are text: no link, no markup, whatever they hold", async () => {
+    const html = `<img src=x onerror="window.__wake=1"><a href="javascript:window.__wake=2">x</a>`;
+    served([req({ delivery: { mode: "webhook", origin: `javascript:void(0)//${html}` }, arguments: { sectors: ["mail"], object: html, where: { [html]: { eq: html } } } })]);
+    const { container } = ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(1));
+    expect(container.querySelector("img, script, iframe")).toBeNull();
+    const links = Array.from(container.querySelectorAll("a")).map((a) => a.getAttribute("href") ?? "");
+    expect(links.filter((h) => !h.startsWith("/agents"))).toEqual([]);
+    expect(within(bodyRows()[0]).getByText(`javascript:void(0)//${html}`).tagName).not.toBe("A");
+    expect(container.textContent).toContain(`${html} where ${html} is ${JSON.stringify(html)}`);
+    expect((window as unknown as { __wake?: number }).__wake).toBeUndefined();
+  });
+
   // Mutation: pause another row's id, or show success on a refusal.
   it("Pause pauses that request; a refusal is said, with the gateway's words", async () => {
     const a = req({ agentId: "trip-planner" });
@@ -275,11 +328,11 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(await screen.findByText("Not paused — no such saved request: it may have ended or been removed")).toBeTruthy();
   });
 
-  // Mutation: remove without the ConfirmBar, remove another id, or say "told" when the gateway said not.
-  it("Remove goes through the one ConfirmBar, removes that request, and says whether the agent was told", async () => {
+  // Mutation: remove without the ConfirmBar, or remove another id.
+  it("Remove goes through the one ConfirmBar, removes that request, and says the gate tries to tell the agent", async () => {
     const r = req({ agentId: "trip-planner", delivery: { mode: "webhook", origin: "https://b.hooks.example.com:8443" } });
     served([req(), r]);
-    M.removeWakeUp.mockResolvedValue({ removed: true, told: false });
+    M.removeWakeUp.mockResolvedValue({ removed: true });
     ui(<WakeUpsSection />);
     await waitFor(() => expect(bodyRows()).toHaveLength(2));
     fireEvent.click(within(bodyRows()[1]).getByRole("button", { name: "Remove" }));
@@ -289,14 +342,15 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(within(dialog).getByText(REMOVE_BLAST)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove the request" }));
     await waitFor(() => expect(M.removeWakeUp).toHaveBeenCalledWith(r.id));
-    expect(await screen.findByText(removedToast("trip-planner", false))).toBeTruthy();
+    expect(await screen.findByText(removedToast("trip-planner"))).toBeTruthy();
+    expect(removedToast("trip-planner")).toBe("Removed. trip-planner gets no more wake-ups from this request; your gate tries to tell it that the request ended.");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("Remove, accepted: the toast says the agent was told; Cancel removes nothing", async () => {
+  it("Cancel removes nothing; a confirm removes", async () => {
     const r = req();
     served([r]);
-    M.removeWakeUp.mockResolvedValue({ removed: true, told: true });
+    M.removeWakeUp.mockResolvedValue({ removed: true });
     ui(<WakeUpsSection />);
     await waitFor(() => expect(bodyRows()).toHaveLength(1));
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
@@ -305,7 +359,7 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(M.removeWakeUp).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove the request" }));
-    expect(await screen.findByText(removedToast("study-helper", true))).toBeTruthy();
+    expect(await screen.findByText(removedToast("study-helper"))).toBeTruthy();
   });
 
   // Mutation: drop `data-soon`, or set it for every request.
@@ -321,8 +375,7 @@ describe("WakeUpsSection — what the person sees", () => {
   it("a key in the arguments this Console does not know is shown as it is stored", async () => {
     served([req({ arguments: { sectors: ["finance", "garden"], intervalSeconds: 60, object: "finance.transaction", where: { amount: { lt: -500 } }, future: { anything: [1, "two"] } } })]);
     ui(<WakeUpsSection />);
-    expect(await screen.findByText("only finance.transaction records")).toBeTruthy();
-    expect(screen.getByText('when {"amount":{"lt":-500}}')).toBeTruthy();
+    expect(await screen.findByText("finance.transaction where amount is below -500")).toBeTruthy();
     expect(screen.getByText('future: {"anything":[1,"two"]}')).toBeTruthy();
     expect(screen.getByText("garden")).toBeTruthy(); // a sector name this Console has no chip for
     expect(screen.getByText("finance")).toBeTruthy();

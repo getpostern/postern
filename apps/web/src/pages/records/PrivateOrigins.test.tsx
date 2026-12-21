@@ -53,7 +53,7 @@ describe("Settings — private callback origins", () => {
     renderSettings();
     expect(await screen.findByText(PRIVATE_ORIGINS_EMPTY)).toBeTruthy();
     expect(screen.getByText(PRIVATE_ORIGINS_TEXT)).toBeTruthy();
-    expect(PRIVATE_ORIGINS_TEXT).toMatch(/never allows plain http, this machine, or a link-local or cloud metadata address/);
+    expect(PRIVATE_ORIGINS_TEXT).toMatch(/never allows plain http, loopback, this gateway’s own addresses \(in a container, the container’s own\), or a link-local or cloud metadata address/);
     expect(PRIVATE_ORIGINS_TEXT).not.toMatch(/\b(simply|just|seamless)\b/i);
     expect(screen.getByText("off until you list one")).toBeTruthy();
   });

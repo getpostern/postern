@@ -16,13 +16,13 @@ const KNOWN = new Set(["sectors", "kinds", "intervalSeconds", "object", "where"]
  */
 export const WAKE_UPS_HELP = [
   "An agent can ask your gate to tell it when something it reads has changed. Your gate then calls an address the agent named.",
-  "A wake-up carries only counts and a position, never your data. The agent reads the changes with its own key, and sees only what you allow. Your gate tells; it does not act.",
-  "Your gate sees a change when it syncs a source, so a wake-up comes some seconds to minutes later. It is not real time.",
+  "A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when, with a position to read from. It never carries their content. The agent reads the changes with its own key, and sees only what you allow. Your gate tells; it does not act.",
+  "Your gate sees a change when it syncs a source, then tells at the pace the agent chose, from every ten seconds to once a day, and later while the agent’s address fails. It is not real time.",
 ] as const;
 
 /** What the two actions do, said once under the list. */
 export const WAKE_UPS_ACTIONS_NOTE =
-  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose. Remove ends the request now and tells the agent. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
+  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose; a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
 
 /** Open streams are not listed by this gateway (design note §17): said in the "not served" register. */
 export const STREAMS_NOT_SERVED =
@@ -32,13 +32,17 @@ export const STREAMS_NOT_SERVED =
 export const NO_WAKE_UPS = "No agent has asked to be told about a change.";
 export const noWakeUpsFor = (agentId: string): string => `${agentId} has not asked to be told about a change.`;
 
-/** The words of a removal, for the confirm and the toast. */
+/** The words of a removal, for the confirm and the toasts. Postern TRIES to tell: an address may not answer. */
 export const REMOVE_BLAST =
-  "The request and its secrets are deleted now, and a wake-up that waits is not sent. Your gate tells the agent once that the request ended. The agent can ask again.";
-export function removedToast(agentId: string, told: boolean): string {
-  return told
-    ? `Removed. ${agentId} was told that its request ended.`
-    : `Removed. ${agentId}'s address did not accept the message, so the agent was not told.`;
+  "The request ends now, and a wake-up that waits is not sent. Your gate tries to tell the agent’s address that it ended, and deletes its secrets once that is done. The agent can ask again.";
+export function removedToast(agentId: string): string {
+  return `Removed. ${agentId} gets no more wake-ups from this request; your gate tries to tell it that the request ended.`;
+}
+/** A resume says what happens next: a suspended request stays suspended until its agent renews it. */
+export function resumedToast(r: Pick<WakeUpRequest, "agentId" | "suspended">): string {
+  return r.suspended
+    ? `Resumed. It stays suspended until ${r.agentId} renews it.`
+    : `Resumed. ${r.agentId} is told about what matched while it was paused.`;
 }
 
 /** The sectors line: the granted-sector chips the page already draws, or the words for "all of them". */
@@ -75,17 +79,76 @@ export function asStored(v: unknown): string {
   }
 }
 
+/** A value inside a condition: text in quotes, so where it starts and ends is plain; anything else as stored. */
+function valueWords(v: unknown): string {
+  if (typeof v === "string") return JSON.stringify(v);
+  return asStored(v);
+}
+
+/** One operator of `query`'s grammar in words (`src/core/query.ts`); an operator it does not know, as it is. */
+function operatorWords(op: string, v: unknown): string {
+  switch (op) {
+    case "eq":
+      return v === null ? "is empty" : `is ${valueWords(v)}`;
+    case "neq":
+      return v === null ? "is not empty" : `is not ${valueWords(v)}`;
+    case "gt":
+      return `is above ${valueWords(v)}`;
+    case "gte":
+      return `is at least ${valueWords(v)}`;
+    case "lt":
+      return `is below ${valueWords(v)}`;
+    case "lte":
+      return `is at most ${valueWords(v)}`;
+    case "in":
+      return `is one of ${valueWords(v)}`;
+    case "contains":
+      return `contains ${valueWords(v)}`;
+    default:
+      return `${op} ${valueWords(v)}`;
+  }
+}
+
+/** A `where` in words: each field with each of its conditions, joined by "and". Never throws. */
+function whereWords(where: unknown): string {
+  if (where === null || typeof where !== "object" || Array.isArray(where)) return asStored(where);
+  const parts: string[] = [];
+  for (const [field, cond] of Object.entries(where as Record<string, unknown>)) {
+    if (cond === null) parts.push(`${field} is empty`);
+    else if (typeof cond === "object" && !Array.isArray(cond)) {
+      const ops = Object.entries(cond as Record<string, unknown>);
+      if (ops.length === 0) parts.push(`${field} ${asStored(cond)}`);
+      for (const [op, v] of ops) parts.push(`${field} ${operatorWords(op, v)}`);
+    } else if (Array.isArray(cond)) parts.push(`${field} ${asStored(cond)}`);
+    else parts.push(`${field} is ${valueWords(cond)}`);
+  }
+  return parts.length > 0 ? parts.join(" and ") : asStored(where);
+}
+
 /**
- * The lines under the sectors: the kinds and the interval, then a condition in words where it is one this
- * Console knows (`object`, `where`), then every other key exactly as it is stored.
+ * A condition on values (`object` and `where`, the shape the next step stores), in words: "mail where
+ * from_address is \"…\"". Only the record type, or only the condition, says just that. null: no condition.
+ */
+export function conditionWords(args: Record<string, unknown>): string | null {
+  const hasObject = args.object !== undefined && args.object !== null;
+  const hasWhere = args.where !== undefined && args.where !== null;
+  if (hasObject && hasWhere) return `${asStored(args.object)} where ${whereWords(args.where)}`;
+  if (hasObject) return `every ${asStored(args.object)} record`;
+  if (hasWhere) return `where ${whereWords(args.where)}`;
+  return null;
+}
+
+/**
+ * The lines under the sectors: the kinds and the interval, then a condition in words (`object`, `where`),
+ * then every other key exactly as it is stored.
  */
 export function detailLines(args: Record<string, unknown>): string[] {
   const out: string[] = [];
   const interval = intervalWords(args.intervalSeconds);
   out.push(interval ? `${kindsWords(args.kinds)} · ${interval}` : kindsWords(args.kinds));
   if (args.intervalSeconds !== undefined && interval === null) out.push(`intervalSeconds: ${asStored(args.intervalSeconds)}`);
-  if (args.object !== undefined && args.object !== null) out.push(`only ${asStored(args.object)} records`);
-  if (args.where !== undefined && args.where !== null) out.push(`when ${asStored(args.where)}`);
+  const condition = conditionWords(args);
+  if (condition !== null) out.push(condition);
   for (const [k, v] of Object.entries(args)) if (!KNOWN.has(k)) out.push(`${k}: ${asStored(v)}`);
   return out;
 }
