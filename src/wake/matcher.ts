@@ -13,9 +13,10 @@
 // is held across anything slow.
 
 import { pool } from "../db.js";
+import { QueryValidationError } from "../core/query.js";
 import { AccessDenied, grantKey, resolveGrants, type AuthContext } from "../auth/index.js";
 import { ALL_SECTORS } from "../auth/index.js";
-import { countChanges, examineChanges, type Examined } from "../core/changes.js";
+import { countChanges, examineChanges, resolveCondition, type Examined } from "../core/changes.js";
 import { occurrence, stillGranted, wakeOf } from "./event.js";
 import { argsOf, endRequest, insertDelivery, sweep, type EndReason } from "./requests.js";
 import { nudgeSender } from "./nudge.js";
@@ -175,8 +176,18 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
         await end(row, "sector");
         continue;
       }
-      // Paused or suspended: its ends are checked like any other's (above); nothing is matched for it.
-      if (row.paused_at !== null || row.suspended) continue;
+      // Paused or suspended: its ends are checked like any other's (above), its stored condition among them
+      // (one this build can no longer evaluate ends it, as it would a live one); nothing is matched for it.
+      if (row.paused_at !== null || row.suspended) {
+        if (args.object !== undefined) {
+          try {
+            resolveCondition(ctx, args.object, args.where);
+          } catch (e) {
+            if (e instanceof QueryValidationError) await end(row, "invalid");
+          }
+        }
+        continue;
+      }
       const list = byUser.get(row.user_id) ?? [];
       list.push({ row, ctx, sectors });
       byUser.set(row.user_id, list);
@@ -189,7 +200,13 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
   for (const [userId, list] of byUser) {
     let results;
     try {
-      results = await examineChanges(userId, list.map((l) => ({ ctx: l.ctx, cursor: l.row.examined_to, sectors: l.sectors, kinds: argsOf(l.row.arguments).kinds })));
+      results = await examineChanges(
+        userId,
+        list.map((l) => {
+          const a = argsOf(l.row.arguments);
+          return { ctx: l.ctx, cursor: l.row.examined_to, sectors: l.sectors, kinds: a.kinds, object: a.object, where: a.where };
+        }),
+      );
     } catch {
       faulted("a user's walk");
       continue;
@@ -205,6 +222,14 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
   return { requests: rows.length, queued, ended };
 }
 
+/** A failure of a request's own arguments, which no retry heals: a refusal of them, or Postgres refusing a value as data. */
+function isInvalid(e: unknown): boolean {
+  if (e instanceof QueryValidationError) return true;
+  const code = (e as { code?: unknown } | null)?.code;
+  // 22: Postgres refused a value as data; 42: a name it does not know (a condition a later build no longer has).
+  return typeof code === "string" && (code.startsWith("22") || code.startsWith("42"));
+}
+
 function faulted(what: string): void {
   process.stderr.write(`[pci-gateway] wake-ups: the tick skipped ${what} this time; it is looked at again at the next tick\n`);
 }
@@ -212,7 +237,10 @@ function faulted(what: string): void {
 /** The burst rule for one request after the walk. True when a wake-up was queued. */
 async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined, r: Examined, now: Date): Promise<boolean> {
   if (r.status === "denied") {
+    // A refusal that will not heal ends the request, told by `terminated`: the key may not read it, or its
+    // arguments are no longer valid (a value Postgres refused, a condition a later build's REGISTRY refuses).
     if (r.error instanceof AccessDenied) await endRequest(row.id, "sector", now);
+    else if (isInvalid(r.error)) await endRequest(row.id, "invalid", now);
     return false;
   }
   if (r.status === "reset") {
@@ -229,7 +257,16 @@ async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined,
   const settled = !fresh || (waitingSince !== null && now.getTime() - waitingSince.getTime() >= intervalMs);
   // After rounds given up in a row, the next round waits its back-off (src/wake/queue.ts).
   const backedOff = row.next_round_at === null || now.getTime() >= row.next_round_at.getTime();
-  if (waitingSince !== null && spaced && settled && backedOff && !row.queued && !r.more) return enqueue(row, ctx, sectors, args, r.next, now);
+  if (waitingSince !== null && spaced && settled && backedOff && !row.queued && !r.more) {
+    try {
+      return await enqueue(row, ctx, sectors, args, r.next, now);
+    } catch (e) {
+      if (e instanceof AccessDenied) await endRequest(row.id, "sector", now);
+      else if (isInvalid(e)) await endRequest(row.id, "invalid", now);
+      else throw e;
+      return false;
+    }
+  }
   // The examined position: written when the walk found entries of its own sectors past it, or passed it by
   // many entries of others, or passed it at all and it was last written a minute ago or more. An idle tick
   // writes no row; a quiet request behind a busy one is moved on at least once a minute.
@@ -246,7 +283,7 @@ async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined,
 
 /** Count the due request exactly from its position, and queue its wake-up with the mark that it was sent. */
 async function enqueue(row: Row, ctx: AuthContext, sectors: string[] | undefined, args: ReturnType<typeof argsOf>, examined: string, now: Date): Promise<boolean> {
-  const c = await countChanges(ctx, { cursor: row.position, sectors, kinds: args.kinds, widen: true });
+  const c = await countChanges(ctx, { cursor: row.position, sectors, kinds: args.kinds, object: args.object, where: args.where, widen: true });
   if (c.status === "reset") {
     await pool.query(`update wake_requests set position = $2, examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, c.cursor, now, row.life]);
     return false;

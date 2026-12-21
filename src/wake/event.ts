@@ -3,8 +3,9 @@
 
 import { createHash } from "node:crypto";
 import { AccessDenied, type AuthContext } from "../auth/index.js";
-import { summarizeGroups, type ChangesCount, type ChangesGroup } from "../core/changes.js";
+import { canonicalWhere, summarizeGroups, WHERE_BOUNDS, type ChangesCount, type ChangesGroup } from "../core/changes.js";
 import { QueryValidationError } from "../core/query.js";
+import { REGISTRY } from "../core/schema.js";
 
 export const WAKE_EVENT_NAME = "changes.matched";
 
@@ -19,9 +20,13 @@ export interface WakeArgs {
   sectors?: string[];
   kinds?: string[];
   intervalSeconds: number;
+  /** A condition on values (design note §15): one REGISTRY key; its sector is then the one sector. */
+  object?: string;
+  /** With `object`: `where` in query's grammar, keys sorted. */
+  where?: Record<string, unknown>;
 }
 
-const ARG_KEYS = new Set(["sectors", "kinds", "intervalSeconds"]);
+const ARG_KEYS = new Set(["sectors", "kinds", "intervalSeconds", "object", "where"]);
 
 /**
  * The subscription arguments, checked. Lists are bounded before anything walks them. A named sector is
@@ -33,12 +38,7 @@ export function parseArguments(raw: unknown): WakeArgs {
   const a = raw as Record<string, unknown>;
   for (const k in a) {
     if (!Object.hasOwn(a, k)) continue;
-    if (k === "object" || k === "where") {
-      throw new QueryValidationError(
-        "conditions on values (`object`, `where`) are not served yet: leave them out, and filter what get_changes returns",
-      );
-    }
-    if (!ARG_KEYS.has(k)) throw new QueryValidationError(`unknown argument: ${k.slice(0, 40)} (allowed: sectors, kinds, intervalSeconds)`);
+    if (!ARG_KEYS.has(k)) throw new QueryValidationError(`unknown argument: ${k.slice(0, 40)} (allowed: sectors, kinds, intervalSeconds, object, where)`);
   }
   const strings = (name: string, v: unknown): string[] | undefined => {
     if (v === undefined) return undefined;
@@ -56,7 +56,22 @@ export function parseArguments(raw: unknown): WakeArgs {
     }
     intervalSeconds = n;
   }
-  return { sectors: strings("sectors", a.sectors), kinds: strings("kinds", a.kinds), intervalSeconds };
+  let sectors = strings("sectors", a.sectors);
+  // A condition: its shape and bounds here; query's own validator and the grant are applied by the count,
+  // before anything is saved or opened. Its object's sector is the request's one sector.
+  if (a.where !== undefined && a.object === undefined) throw new QueryValidationError("where needs object: the REGISTRY key whose records it is about (such as finance.transaction)");
+  if (a.object === undefined) return { sectors, kinds: strings("kinds", a.kinds), intervalSeconds };
+  if (typeof a.object !== "string" || !Object.hasOwn(REGISTRY, a.object)) throw new QueryValidationError("object takes one REGISTRY key (such as finance.transaction)");
+  const sector = a.object.split(".")[0];
+  if (sectors && !sectors.includes(sector)) throw new QueryValidationError(`object ${a.object} is not in the sectors named (${sectors.join(", ")})`);
+  sectors = [sector];
+  let where: Record<string, unknown> | undefined;
+  if (a.where !== undefined) {
+    if (a.where === null || typeof a.where !== "object" || Array.isArray(a.where)) throw new QueryValidationError("where must be an object of fields, as query takes it");
+    if (JSON.stringify(a.where).length > WHERE_BOUNDS.jsonChars) throw new QueryValidationError(`where may be at most ${WHERE_BOUNDS.jsonChars} characters of JSON`);
+    where = canonicalWhere(a.where as Record<string, unknown>);
+  }
+  return { sectors, kinds: strings("kinds", a.kinds), intervalSeconds, object: a.object, ...(where ? { where } : {}) };
 }
 
 /**
@@ -126,7 +141,7 @@ export function eventIdOf(args: WakeArgs, w: Wake): string {
     .map((g) => [g.sector, g.object ?? "", g.kind, g.n, g.first, g.last])
     .sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1));
   const digest = createHash("sha256")
-    .update(JSON.stringify([WAKE_EVENT_NAME, args.sectors ?? "*", args.kinds ?? "*", groups]))
+    .update(JSON.stringify([WAKE_EVENT_NAME, args.sectors ?? "*", args.kinds ?? "*", ...(args.object ? [args.object, args.where ?? {}] : []), groups]))
     .digest("base64url");
   return `wk_${digest.slice(0, 22)}`;
 }

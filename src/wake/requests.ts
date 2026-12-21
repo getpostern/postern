@@ -57,11 +57,20 @@ export class WakeRefusal extends Error {
 }
 
 /** The arguments as stored, in one canonical form (they are part of the request's id). */
-export function canonicalArgs(a: WakeArgs): { sectors: string[] | null; kinds: string[] | null; intervalSeconds: number } {
-  return { sectors: a.sectors ?? null, kinds: a.kinds ?? null, intervalSeconds: a.intervalSeconds };
+/**
+ * The arguments as saved (and in a request's id): `object` and `where` only when there is a condition, so a
+ * request without one is saved, and named, exactly as before conditions existed.
+ */
+export function canonicalArgs(a: WakeArgs): { sectors: string[] | null; kinds: string[] | null; intervalSeconds: number; object?: string; where?: Record<string, unknown> } {
+  return { sectors: a.sectors ?? null, kinds: a.kinds ?? null, intervalSeconds: a.intervalSeconds, ...(a.object ? { object: a.object, where: a.where ?? {} } : {}) };
 }
-export function argsOf(stored: { sectors?: string[] | null; kinds?: string[] | null; intervalSeconds: number }): WakeArgs {
-  return { sectors: stored.sectors ?? undefined, kinds: stored.kinds ?? undefined, intervalSeconds: stored.intervalSeconds };
+export function argsOf(stored: { sectors?: string[] | null; kinds?: string[] | null; intervalSeconds: number; object?: string; where?: Record<string, unknown> }): WakeArgs {
+  return {
+    sectors: stored.sectors ?? undefined,
+    kinds: stored.kinds ?? undefined,
+    intervalSeconds: stored.intervalSeconds,
+    ...(stored.object ? { object: stored.object, where: stored.where ?? {} } : {}),
+  };
 }
 
 /** The wire id: one per (grant, key, callback, event, arguments), so a refresh finds its row after a restart. */
@@ -251,7 +260,7 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
   const authorization = await authorizationOf(ctx);
   const id = requestIdOf(grant, authorization, u.href, input.name, input.args);
   // The read's own rules: every named sector checked now; a cursor of this user, or start from now.
-  const c = await countChanges(ctx, { cursor: input.cursor ?? null, sectors: input.args.sectors, kinds: input.args.kinds });
+  const c = await countChanges(ctx, { cursor: input.cursor ?? null, sectors: input.args.sectors, kinds: input.args.kinds, object: input.args.object, where: input.args.where });
   const existing = await pool.query<{ ended_at: Date | null; suspended: boolean; bridge_token_id: string | null }>(
     `select ended_at, suspended, bridge_token_id::text as bridge_token_id from wake_requests where id = $1 and agent_grant_id = $2`,
     [id, grant.id],
@@ -449,8 +458,12 @@ export async function deleteRequestIn(q: PoolClient, id: string, life?: string):
 
 // ── Ends ───────────────────────────────────────────────────────────────────────────────────────────
 
-/** Why a life of a request ended. `removed`: the person removed it in the Console (src/wake/console.ts). */
-export type EndReason = "revoked" | "rotated" | "expired" | "sector" | "lifetime" | "bridge" | "removed";
+/**
+ * Why a life of a request ended. `removed`: the person removed it in the Console (src/wake/console.ts).
+ * `invalid`: its stored arguments can no longer be evaluated (a condition this build refuses, or a value
+ * or name Postgres refuses: design note §15 to §18).
+ */
+export type EndReason = "revoked" | "rotated" | "expired" | "sector" | "lifetime" | "bridge" | "removed" | "invalid";
 
 /** The words of the `terminated` that tells an agent the person removed its request in the Console. */
 export const REMOVED_MESSAGE = "Removed by the person who runs this gateway";
@@ -462,9 +475,11 @@ export function terminatedBody(reason: EndReason): string {
       ? { code: WAKE_CODES.notFound, message: "The subscription expired: subscribe again to go on" }
       : reason === "sector"
         ? { code: WAKE_CODES.forbidden, message: "None of the sectors this subscription named is granted any more" }
-        : reason === "removed"
-          ? { code: WAKE_CODES.forbidden, message: REMOVED_MESSAGE }
-          : { code: WAKE_CODES.forbidden, message: "The key of this subscription is no longer valid" };
+        : reason === "invalid"
+          ? { code: WAKE_CODES.invalidParams, message: "The arguments of this subscription are no longer valid: subscribe again with arguments this version accepts" }
+          : reason === "removed"
+            ? { code: WAKE_CODES.forbidden, message: REMOVED_MESSAGE }
+            : { code: WAKE_CODES.forbidden, message: "The key of this subscription is no longer valid" };
   return JSON.stringify({ type: "terminated", error });
 }
 

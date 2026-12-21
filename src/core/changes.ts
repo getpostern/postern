@@ -55,12 +55,13 @@
 // Finance entries come only from the finance publish step (src/changes/publish.ts), once the finance dedup
 // has decided what is served. Nothing here reads change_log_stage.
 
+import { createHmac } from "node:crypto";
 import type { PoolClient } from "pg";
 import { pool } from "../db.js";
 import { AccessDenied, assertSector, sectorOf, ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import { timed } from "../obs/duration.js";
 import { REGISTRY } from "./schema.js";
-import { QueryValidationError, buildSelect } from "./query.js";
+import { QueryValidationError, buildSelect, recordSatisfies, strictWhereProblem, unknownSectorError } from "./query.js";
 import { CursorKeyUnavailable } from "./errors.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { aeadOpen, aeadSeal } from "../secrets/aead.js";
@@ -69,6 +70,7 @@ import {
   comparePositions,
   countChangesAfter,
   currentGeneration,
+  entryMatches,
   examinePosition,
   isSeqText,
   maxXid8Text,
@@ -99,6 +101,73 @@ export interface ChangesParams {
   kinds?: string[];
   limit?: number;
   includeCurrent?: boolean;
+  /** One REGISTRY key: only changes of that object's records (design note §15). */
+  object?: string;
+  /** With `object`: only changes of records that satisfy this, in `query`'s grammar for that object. */
+  where?: Record<string, unknown>;
+}
+
+/** A condition on values: one object, and `where` in query's grammar. */
+export interface ChangeCondition {
+  key: string;
+  where: Record<string, unknown>;
+  /** A keyed digest of the condition, hex: what a cursor binds. */
+  digest: string;
+}
+
+/** The most `where` may hold: fields, and characters of its JSON. */
+export const WHERE_BOUNDS = { fields: 16, jsonChars: 2_048 } as const;
+
+/**
+ * What a condition may cost (design note §18). A read or count with a condition examines at most
+ * `readEntries` entries per call (each one record probe), then says `has_more`/`more`. The matcher's walk of
+ * one user, when the user has requests with a condition, examines at most `probesPerTick` divided among them
+ * (at least `minWalk` entries), so one tick's work for one user is bounded and the rest waits for the next.
+ */
+export const CONDITION_BOUNDS = { readEntries: 2_000, probesPerTick: 20_000, minWalk: 100 } as const;
+
+/** `where` with its keys sorted at every level: one condition, one text (a request's id, a cursor's digest). */
+export function canonicalWhere(where: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(canonicalJson(where)) as Record<string, unknown>;
+}
+
+/** A canonical JSON text: object keys sorted at every level; arrays in order. */
+function canonicalJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  if (v !== null && typeof v === "object") {
+    return `{${Object.keys(v as Record<string, unknown>).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(v);
+}
+
+/**
+ * The condition of a call, checked: `object` a REGISTRY key whose sector the key is granted now (checked
+ * first), `where` bounded and validated by query's own builder (its own messages), before any SQL runs.
+ */
+export function resolveCondition(ctx: AuthContext, object: unknown, where: unknown): ChangeCondition | undefined {
+  if (object === undefined) {
+    if (where !== undefined) throw new QueryValidationError("where needs object: the REGISTRY key whose records it is about (such as finance.transaction)");
+    return undefined;
+  }
+  if (typeof object !== "string" || object.length > 64) throw new QueryValidationError("object takes one REGISTRY key (such as finance.transaction)");
+  assertSector(ctx, object); // the permission check, first
+  if (!Object.hasOwn(REGISTRY, object)) throw unknownSectorError(object, "object");
+  let w: Record<string, unknown> = {};
+  if (where !== undefined) {
+    if (where === null || typeof where !== "object" || Array.isArray(where)) throw new QueryValidationError("where must be an object of fields, as query takes it");
+    if (Object.keys(where).length > WHERE_BOUNDS.fields) throw new QueryValidationError(`where may name at most ${WHERE_BOUNDS.fields} fields`);
+    // Fields and operators in query's own words first; then exact values only (design note §18), before
+    // anything is canonical: a non-finite number would become `null` in JSON, and so another condition.
+    recordSatisfies(object, where as Record<string, unknown>, [], "$1", "$2");
+    const problem = strictWhereProblem(object, where as Record<string, unknown>);
+    if (problem) throw new QueryValidationError(problem);
+    const text = canonicalJson(where);
+    if (text.length > WHERE_BOUNDS.jsonChars) throw new QueryValidationError(`where may be at most ${WHERE_BOUNDS.jsonChars} characters of JSON`);
+    w = JSON.parse(text) as Record<string, unknown>;
+    recordSatisfies(object, w, [], "$1", "$2"); // query's own validation; the SQL is built again where it runs
+  }
+  const digest = createHmac("sha256", conditionKey()).update(`${object}\n${canonicalJson(w)}`).digest().subarray(0, CONDITION_BYTES).toString("hex");
+  return { key: object, where: w, digest };
 }
 
 export interface ChangeOut {
@@ -184,6 +253,12 @@ const FIELDS_BYTES = 46;
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
 const SEALED_BYTES = 1 + NONCE_BYTES + FIELDS_BYTES + TAG_BYTES; // 75, a multiple of 3: no padding, no spare bits
+/** A cursor that binds a condition (design note §15): the same fields, then the condition's keyed digest. */
+const CONDITION_VERSION = 3;
+const CONDITION_BYTES = 9;
+const CONDITION_SEALED_BYTES = SEALED_BYTES + CONDITION_BYTES; // 84, a multiple of 3 too
+export const CONDITION_CURSOR_CHARS = (CONDITION_SEALED_BYTES / 3) * 4;
+const CONDITION_FLAG = 4;
 /** Every cursor's length. Below MAX_CURSOR_CHARS, the bound stated to the code that keeps cursors. */
 export const CURSOR_CHARS = (SEALED_BYTES / 3) * 4;
 export const MAX_CURSOR_CHARS = 512;
@@ -225,6 +300,8 @@ function fromBits(m: number, table: readonly string[]): string[] | null {
 export interface CursorFilter {
   sectors: string;
   kinds: string;
+  /** The condition this cursor binds: its keyed digest, hex. Absent: none. */
+  condition?: string;
 }
 
 export interface ChangeCursor {
@@ -239,6 +316,17 @@ export interface ChangeCursor {
 // agent gets one fixed sentence; the operator's log gets the cause. Re-exported here.
 export { CursorKeyUnavailable };
 
+/** The key of a condition's digest: its own purpose, never the position's seal key. */
+function conditionKey(): Buffer {
+  try {
+    return purposeKey(CONDITION_PURPOSE);
+  } catch (err) {
+    process.stderr.write(`[pci-gateway] get_changes: the vault key could not be resolved: ${err instanceof Error ? err.message : String(err)}\n`);
+    throw new CursorKeyUnavailable();
+  }
+}
+const CONDITION_PURPOSE = "get_changes condition";
+
 function cursorKey(): Buffer {
   try {
     return purposeKey(CURSOR_PURPOSE);
@@ -250,8 +338,8 @@ function cursorKey(): Buffer {
 }
 
 /** The associated data of a cursor: the form's version, and the user it opens for. */
-function cursorAad(userId: string): string {
-  return `postern ${CURSOR_PURPOSE} v${CURSOR_VERSION} user ${userId}`;
+function cursorAad(userId: string, version = CURSOR_VERSION): string {
+  return `postern ${CURSOR_PURPOSE} v${version} user ${userId}`;
 }
 
 /**
@@ -273,9 +361,14 @@ export function encodeCursor(c: ChangeCursor, userId: string, key?: Buffer): str
   f[42] = (allSectors ? ALL_SECTORS_FLAG : 0) | (allKinds ? ALL_KINDS_FLAG : 0);
   f.writeUInt16BE(allSectors ? 0 : toBits(c.filter.sectors.split(","), CURSOR_SECTOR_BITS, true), 43);
   f[45] = allKinds ? 0 : toBits(c.filter.kinds.split(","), CURSOR_KIND_BITS, true);
-  const { ciphertext, nonce } = aeadSeal(key ?? cursorKey(), f, cursorAad(userId));
-  const sealed = Buffer.concat([Buffer.of(CURSOR_VERSION), nonce, ciphertext]);
-  if (sealed.length !== SEALED_BYTES) throw new Error("change cursor: unexpected sealed length");
+  const cond = c.filter.condition;
+  if (cond !== undefined && !/^[0-9a-f]{18}$/.test(cond)) throw new Error("change cursor: the condition is not a digest");
+  const fields = cond === undefined ? f : Buffer.concat([f, Buffer.from(cond, "hex")]);
+  if (cond !== undefined) fields[42] |= CONDITION_FLAG;
+  const version = cond === undefined ? CURSOR_VERSION : CONDITION_VERSION;
+  const { ciphertext, nonce } = aeadSeal(key ?? cursorKey(), fields, cursorAad(userId, version));
+  const sealed = Buffer.concat([Buffer.of(version), nonce, ciphertext]);
+  if (sealed.length !== (cond === undefined ? SEALED_BYTES : CONDITION_SEALED_BYTES)) throw new Error("change cursor: unexpected sealed length");
   return sealed.toString("base64url");
 }
 
@@ -285,17 +378,21 @@ export function encodeCursor(c: ChangeCursor, userId: string, key?: Buffer): str
  * only spare the work; the seal decides. `key` is for tests.
  */
 export function decodeCursor(s: string, userId: string, key?: Buffer): ChangeCursor | null {
-  if (typeof s !== "string" || s.length !== CURSOR_CHARS || !CURSOR_TEXT.test(s)) return null;
+  if (typeof s !== "string" || (s.length !== CURSOR_CHARS && s.length !== CONDITION_CURSOR_CHARS) || !CURSOR_TEXT.test(s)) return null;
   const sealed = Buffer.from(s, "base64url");
-  if (sealed.length !== SEALED_BYTES || sealed[0] !== CURSOR_VERSION || sealed.toString("base64url") !== s) return null;
+  const version = s.length === CURSOR_CHARS ? CURSOR_VERSION : CONDITION_VERSION;
+  if (sealed.length !== (version === CURSOR_VERSION ? SEALED_BYTES : CONDITION_SEALED_BYTES) || sealed[0] !== version || sealed.toString("base64url") !== s) return null;
   const k = key ?? cursorKey(); // outside the try: a vault with no usable key is loud, not a reset
-  let f: Buffer;
+  let all: Buffer;
   try {
-    f = aeadOpen(k, sealed.subarray(1 + NONCE_BYTES), sealed.subarray(1, 1 + NONCE_BYTES), cursorAad(userId));
+    all = aeadOpen(k, sealed.subarray(1 + NONCE_BYTES), sealed.subarray(1, 1 + NONCE_BYTES), cursorAad(userId, version));
   } catch {
     return null; // not sealed by this key for this user: changed, made up, another user's, another key's
   }
-  if (f.length !== FIELDS_BYTES) return null;
+  if (all.length !== FIELDS_BYTES + (version === CURSOR_VERSION ? 0 : CONDITION_BYTES)) return null;
+  const f = all.subarray(0, FIELDS_BYTES);
+  const condition = version === CURSOR_VERSION ? undefined : all.subarray(FIELDS_BYTES).toString("hex");
+  if ((condition !== undefined) !== ((f[42] & CONDITION_FLAG) !== 0)) return null;
   const hex = f.subarray(0, 16).toString("hex");
   const generation = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   const seq = f.readBigUInt64BE(24).toString();
@@ -304,7 +401,7 @@ export function decodeCursor(s: string, userId: string, key?: Buffer): ChangeCur
   const flags = f[42];
   const sectorBits = f.readUInt16BE(43);
   const kindBits = f[45];
-  if (toldFor === null || (flags & ~(ALL_SECTORS_FLAG | ALL_KINDS_FLAG)) !== 0) return null;
+  if (toldFor === null || (flags & ~(ALL_SECTORS_FLAG | ALL_KINDS_FLAG | CONDITION_FLAG)) !== 0) return null;
   const named = (all: boolean, bits: number, table: readonly string[]): string | null => {
     if (all) return bits === 0 ? ALL : null;
     const names = fromBits(bits, table);
@@ -320,7 +417,7 @@ export function decodeCursor(s: string, userId: string, key?: Buffer): ChangeCur
     position: { generation, txid: f.readBigUInt64BE(16).toString(), seq },
     told: f.readBigUInt64BE(32).toString(),
     toldFor,
-    filter: { sectors, kinds },
+    filter: condition === undefined ? { sectors, kinds } : { sectors, kinds, condition },
   };
 }
 
@@ -428,6 +525,8 @@ type Start = { from: "now" } | { from: "since"; at: string } | { from: "cursor";
 interface ChangesRequest {
   sectors: string[];
   kinds?: ChangeKind[];
+  /** A condition on values: only entries of its object whose record satisfies it. */
+  condition?: ChangeCondition;
   limit: number;
   filter: CursorFilter;
   start: Start;
@@ -538,8 +637,29 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams, widen = false):
   } else if (followedKinds) {
     kinds = followedKinds;
   }
-  const filter: CursorFilter = { sectors: sectorSpec, kinds: kinds ? kinds.join(",") : ALL };
-  return { sectors, kinds, limit, filter, start, notice };
+  // A condition (design note §15). Its object's sector is the request's one sector. Under a cursor that binds
+  // a condition, the call must give the same one: the read skipped what did not match it, so any other
+  // question from there would skip changes. A cursor without one may be given one: it narrows.
+  const condition = resolveCondition(ctx, params.object, params.where);
+  const bound = cursor?.filter.condition;
+  if (bound !== undefined && condition?.digest !== bound) {
+    throw new QueryValidationError(
+      condition
+        ? "this cursor was made for another condition (object and where). Under a cursor a condition stays as it was made: give the same object and where, or start another cursor (call without cursor, or with since)."
+        : "this cursor was made for a condition: give the same object and where with it, or start another cursor for a question without one (call without cursor, or with since).",
+    );
+  }
+  if (condition) {
+    const sector = sectorOf(condition.key);
+    if (!sectors.includes(sector)) {
+      if (named) throw new QueryValidationError(`object ${condition.key} is not in the sectors this call names (${named.join(", ")})`);
+      throw widening(cursor!.filter, `sector ${sector}`, mayName);
+    }
+    sectors = [sector];
+    sectorSpec = sector;
+  }
+  const filter: CursorFilter = { sectors: sectorSpec, kinds: kinds ? kinds.join(",") : ALL, ...(condition ? { condition: condition.digest } : {}) };
+  return { sectors, kinds, limit, filter, start, notice, condition };
 }
 
 /** The refusal of a wider question under a cursor. */
@@ -691,7 +811,7 @@ async function readInOneSnapshot(
   let toldFor: string[] = sectors; // the sectors `told` speaks for in the next cursor
   let gate: string | null = null; // this snapshot's gate, read with the position: the page need not read it again
   // ONE budget of examined entries for the whole call: what the `since` start used is not the page's.
-  let budget = CHANGE_BOUNDS.readScanEntries;
+  let budget: number = CHANGE_BOUNDS.readScanEntries;
   if (start.from === "since") {
     const at = await positionAtTime(q, ctx.userId, sectors, start.at, budget);
     from = at.position;
@@ -723,7 +843,8 @@ async function readInOneSnapshot(
     }
   }
 
-  const page = await readChangesAfter(q, ctx.userId, sectors, from, limit, { kinds, gate, budget });
+  if (req.condition) budget = Math.min(budget, CONDITION_BOUNDS.readEntries);
+  const page = await readChangesAfter(q, ctx.userId, sectors, from, limit, { kinds, gate, budget, condition: req.condition });
   let current = null;
   if (params.includeCurrent === true) {
     await q.query(QUERY_PLAN);
@@ -770,6 +891,8 @@ export interface CountChangesParams {
   cursor?: string | null;
   sectors?: string[];
   kinds?: string[];
+  object?: string;
+  where?: Record<string, unknown>;
   /**
    * A named sector that the cursor does not follow is followed from the cursor's position, instead of being
    * refused as widening: a sector given back to a key is followed again (ADR 0046 decision 4). Every named
@@ -823,7 +946,7 @@ export interface ChangesCount {
  * callers time it.
  */
 export async function countChanges(ctx: AuthContext, params: CountChangesParams = {}): Promise<ChangesCount> {
-  const req = resolveRequest(ctx, { cursor: params.cursor, sectors: params.sectors, kinds: params.kinds }, params.widen === true);
+  const req = resolveRequest(ctx, { cursor: params.cursor, sectors: params.sectors, kinds: params.kinds, object: params.object, where: params.where }, params.widen === true);
   const q = await pool.connect();
   try {
     await q.query(`begin isolation level repeatable read read only; ${WALK_PLAN}`);
@@ -846,8 +969,12 @@ export async function countChanges(ctx: AuthContext, params: CountChangesParams 
  * does not take yet costs one count and loses nothing. A cursor that is not this store's (a restore, or not
  * a cursor) answers yes, so that the count says reset.
  */
-export async function changesRecordedAfter(ctx: AuthContext, params: { cursor: string; sectors?: string[]; widen?: boolean }): Promise<boolean> {
-  const req = resolveRequest(ctx, { cursor: params.cursor, sectors: params.sectors }, params.widen === true);
+export async function changesRecordedAfter(
+  ctx: AuthContext,
+  params: { cursor: string; sectors?: string[]; widen?: boolean; object?: string; where?: Record<string, unknown> },
+): Promise<boolean> {
+  // Sector by sector (a condition is not looked at here: a yes is then checked by the count, which applies it).
+  const req = resolveRequest(ctx, { cursor: params.cursor, sectors: params.sectors, object: params.object, where: params.where }, params.widen === true);
   if (req.start.from !== "cursor" || !req.start.cursor) return true;
   if (req.sectors.length === 0) return false;
   const pos = req.start.cursor.position;
@@ -907,7 +1034,12 @@ async function countInOneSnapshot(q: PoolClient, ctx: AuthContext, req: ChangesR
   // The `told` bookkeeping, exactly as the read does it (readInOneSnapshot).
   const told = tooOld.length > 0 ? maxXid8Text(cursor.told, examined.newestMove) : cursor.told;
   const toldFor = tooOld.length > 0 ? sectors : [...new Set([...covered, ...sectors])];
-  const counted = await countChangesAfter(q, ctx.userId, sectors, cursor.position, { kinds, gate: examined.gate });
+  const counted = await countChangesAfter(q, ctx.userId, sectors, cursor.position, {
+    kinds,
+    gate: examined.gate,
+    condition: req.condition,
+    ...(req.condition ? { budget: Math.min(CHANGE_BOUNDS.readScanEntries, CONDITION_BOUNDS.readEntries) } : {}),
+  });
   const groups: ChangesGroup[] = counted.groups.map((g) => ({
     sector: g.sector,
     object: g.object === null ? null : (KEY_BY_OBJECT.get(`${g.sector}\u0000${g.object}`) ?? null),
@@ -948,6 +1080,8 @@ export interface ExamineRequest {
   cursor: string;
   sectors?: string[];
   kinds?: string[];
+  object?: string;
+  where?: Record<string, unknown>;
 }
 
 export type Examined =
@@ -969,7 +1103,7 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
       return;
     }
     try {
-      const req = resolveRequest(r.ctx, { cursor: r.cursor, sectors: r.sectors, kinds: r.kinds }, true);
+      const req = resolveRequest(r.ctx, { cursor: r.cursor, sectors: r.sectors, kinds: r.kinds, object: r.object, where: r.where }, true);
       if (req.start.from !== "cursor" || !req.start.cursor) resets.push(i);
       else live.push({ i, req, cursor: req.start.cursor });
       if (req.start.from === "cursor" && req.start.cursor) out[i] = { status: "ok", matched: 0, seen: 0, passed: 0, more: false, next: r.cursor };
@@ -988,26 +1122,56 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
     for (const l of live) if (l.cursor.position.generation !== generation) resets.push(l.i);
     for (const i of resets) {
       const r = requests[i];
-      const req = resolveRequest(r.ctx, { sectors: r.sectors, kinds: r.kinds });
+      const req = resolveRequest(r.ctx, { sectors: r.sectors, kinds: r.kinds, object: r.object, where: r.where });
       out[i] = { status: "reset", next: await fresh(req.filter, req.sectors) };
     }
     if (usable.length > 0) {
       let from = usable[0].cursor.position;
       for (const l of usable) if (comparePositions(l.cursor.position, from) < 0) from = l.cursor.position;
       const sectors = [...new Set(usable.flatMap((l) => l.req.sectors))].sort();
-      const walk = await walkEntries(q, userId, sectors, from);
+      const conditioned = usable.filter((l) => l.req.condition).length;
+      const walk = await walkEntries(q, userId, sectors, from, conditioned > 0 ? { budget: Math.max(CONDITION_BOUNDS.minWalk, Math.floor(CONDITION_BOUNDS.probesPerTick / conditioned)) } : {});
       for (const l of usable) {
         const own = l.cursor.position;
         let matched = 0;
         let seen = 0;
         let passed = 0;
+        const named: string[] = []; // a condition's: the rows its candidate entries name, and their kinds
+        const namedKinds: string[] = [];
+        const object = l.req.condition ? REGISTRY[l.req.condition.key].object : null;
         for (const e of walk.entries) {
           if (comparePositions({ generation: own.generation, txid: e.txid, seq: e.seq }, own) <= 0) continue;
           passed++;
           if (!l.req.sectors.includes(e.sector)) continue;
           seen++;
           if (l.req.kinds && !l.req.kinds.includes(e.kind as ChangeKind)) continue;
+          if (object !== null) {
+            if (e.object === object && e.rowId) {
+              named.push(e.rowId);
+              namedKinds.push(e.kind);
+            }
+            continue;
+          }
           matched++;
+        }
+        if (l.req.condition && named.length > 0) {
+          // One statement per request with a condition, in the walk's snapshot, under its own savepoint: how
+          // many of the entries' records match it, each read by its primary key (design note §18). A failure
+          // is this request's alone: the others of this user go on (and the matcher ends this one).
+          const values: unknown[] = [userId, named, namedKinds];
+          await q.query("savepoint wake_condition");
+          try {
+            const r = await q.query<{ n: number }>(
+              `select count(*)::int as n from unnest($2::uuid[], $3::text[]) as e(row_id, kind) where ${entryMatches(l.req.condition, values, "e.kind", "e.row_id")}`,
+              values,
+            );
+            await q.query("release savepoint wake_condition");
+            matched = r.rows[0].n;
+          } catch (err) {
+            await q.query("rollback to savepoint wake_condition");
+            out[l.i] = { status: "denied", error: err };
+            continue;
+          }
         }
         const next = comparePositions(walk.next, own) > 0 ? walk.next : own;
         out[l.i] = {

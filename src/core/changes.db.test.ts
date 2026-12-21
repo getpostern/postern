@@ -632,9 +632,9 @@ describe.skipIf(!HAS_DB)("get_changes: the MCP tool and the REST mirror", () => 
     const [ct, st] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "t", version: "0" });
     await Promise.all([server.connect(st), client.connect(ct)]);
-    const viaMcpOnce = async () =>
-      JSON.parse(((await client.callTool({ name: "get_changes", arguments: args })).content as Array<{ text: string }>)[0].text);
-    const viaRestOnce = async () => {
+    const viaMcpOnce = async (a: Record<string, unknown> = args) =>
+      JSON.parse(((await client.callTool({ name: "get_changes", arguments: a })).content as Array<{ text: string }>)[0].text);
+    const viaRestOnce = async (a: Record<string, unknown> = args) => {
       let status = 0;
       let body = "";
       const res = {
@@ -650,7 +650,7 @@ describe.skipIf(!HAS_DB)("get_changes: the MCP tool and the REST mirror", () => 
       } as unknown as ServerResponse;
       const req = new EventEmitter() as unknown as IncomingMessage;
       req.headers = { authorization: `Bearer ${key}` };
-      await mirrorChanges({ req, res, params: {}, query: new URLSearchParams() }, args);
+      await mirrorChanges({ req, res, params: {}, query: new URLSearchParams() }, a);
       expect(status).toBe(200);
       return JSON.parse(body);
     };
@@ -673,6 +673,23 @@ describe.skipIf(!HAS_DB)("get_changes: the MCP tool and the REST mirror", () => 
     expect(restRest).toEqual(mcpRest);
     expect(decodeCursor(restCursor, u)).toEqual(decodeCursor(mcpCursor, u));
     expect(decodeCursor(mcpCursor, u)).not.toBeNull();
+    // A read with a condition (design note §18): the same answer through both, and the cursor it gives is
+    // read again, with its condition, through both (no dead end).
+    const cond = { cursor: start, limit: 5, includeCurrent: true, kinds, object: "contacts", where: { display_name: { contains: "Pia" } } };
+    let m2 = await viaMcpOnce(cond);
+    let r2 = await viaRestOnce(cond);
+    for (let i = 0; i < 300 && (m2.held_back || r2.held_back); i++) {
+      await sleep(100);
+      m2 = await viaMcpOnce(cond);
+      r2 = await viaRestOnce(cond);
+    }
+    expect(m2.changes.map((x: { kind: string }) => x.kind)).toEqual(["appeared", "changed"]);
+    const { cursor: m2Cursor, ...m2Rest } = m2;
+    const { cursor: r2Cursor, ...r2Rest } = r2;
+    expect(r2Rest).toEqual(m2Rest);
+    expect(decodeCursor(r2Cursor, u)).toEqual(decodeCursor(m2Cursor, u));
+    const again = { ...cond, cursor: r2Cursor };
+    expect((await viaRestOnce(again)).changes).toEqual((await viaMcpOnce({ ...cond, cursor: m2Cursor })).changes);
     await client.close();
   });
 });

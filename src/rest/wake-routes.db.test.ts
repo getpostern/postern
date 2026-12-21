@@ -325,6 +325,47 @@ describe.skipIf(!HAS_DB)("GET /api/wake-ups lists what agents asked for, and not
     expect(r.arguments).toEqual({ sectors: ["finance"], kinds: null, intervalSeconds: 60, object: "finance.transaction", where: { amount: { lt: -500 } }, future: [1, "two"] });
   });
 
+  it("a request saved with a condition is listed with its arguments as saved; no value of where is logged or audited by the route", async () => {
+    const g = await localGrant(["mail"]);
+    const where = { from_address: "watched-xq7@example.test", subject: { contains: "invoice-zk3" } };
+    const id = await saved(g.key, { args: { object: "mail", where, intervalSeconds: 20 } });
+    const logged: string[] = [];
+    const realWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
+      logged.push(String(chunk));
+      return (realWrite as (c: unknown, ...r: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof process.stderr.write;
+    let r: WakeUpRequest | undefined;
+    try {
+      r = (await list(g.agentId)).find((x) => x.id === id);
+    } finally {
+      process.stderr.write = realWrite;
+    }
+    expect(r?.arguments).toEqual({ sectors: ["mail"], kinds: null, intervalSeconds: 20, object: "mail", where: { from_address: "watched-xq7@example.test", subject: { contains: "invoice-zk3" } } });
+    await sleep(300); // the audit writer's flush
+    const audits = await pool.query(`select args::text as a, deny_reason from audit_log where user_id = $1 and agent_id in ('operator', $2) and created_at > now() - interval '1 minute' and tool not in ('events_subscribe')`, [LOCAL_USER_ID, g.agentId]);
+    for (const row of audits.rows) expect(`${row.a} ${row.deny_reason ?? ""}`).not.toMatch(/watched-xq7|invoice-zk3/);
+    expect(logged.join("")).not.toMatch(/watched-xq7|invoice-zk3/);
+  });
+
+  it("paused, then its condition is one this build refuses, then its agent renews: ended with terminated, and the renewal saves a new life", async () => {
+    const g = await localGrant(["mail"]);
+    const args = { object: "mail", where: { from_address: "watched@example.test" }, intervalSeconds: 20 };
+    const id = await saved(g.key, { args });
+    expect((await call("POST", `/api/wake-ups/${encodeURIComponent(id)}/pause`)).status).toBe(200);
+    // As if saved by another build: a value this one refuses.
+    await pool.query(`update wake_requests set arguments = jsonb_set(arguments, '{where}', '{"received_at": {"gt": "2026-02-30T00:00:00Z"}}') where id = $1`, [id]);
+    const clock = new Clock();
+    await clock.until(() => receiver.seen.some((x) => x.body.includes('"terminated"')));
+    const ended = receiver.seen.find((x) => x.body.includes('"terminated"'));
+    expect(JSON.parse(ended!.body).error.code).toBe(-32602);
+    const renewed = await subscribe(g.key, { args });
+    expect(renewed.error).toBeUndefined();
+    expect(renewed.result?.id).toBe(id);
+    const row = (await pool.query(`select arguments, paused_at, ended_at from wake_requests where id = $1`, [id])).rows[0];
+    expect(row).toMatchObject({ ended_at: null, paused_at: null, arguments: { object: "mail", where: { from_address: "watched@example.test" } } });
+  });
+
   it("failing: the category and since when, from the real sender's failure; never a status or a message", async () => {
     const g = await localGrant(["mail"]);
     const conn = await localMail();

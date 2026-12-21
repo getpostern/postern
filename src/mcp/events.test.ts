@@ -265,11 +265,13 @@ describe("events/poll", () => {
     expect(err.message).toContain("goes on without contacts");
   });
 
-  it("refuses conditions, unknown arguments, an interval out of bounds and oversized lists plainly, before any read", async () => {
+  it("refuses a malformed condition, unknown arguments, an interval out of bounds and oversized lists plainly, before any read", async () => {
     const many = Array.from({ length: 17 }, (_v, i) => `s${i}`);
     for (const [args, text] of [
-      [{ object: "mail", where: { from_address: "x@example.test" } }, "not served yet"],
-      [{ where: {} }, "not served yet"],
+      [{ object: "mail.message", where: { from_address: "x@example.test" } }, "object takes one REGISTRY key"],
+      [{ where: {} }, "where needs object"],
+      [{ object: "mail", where: [] }, "where must be an object"],
+      [{ object: "mail", sectors: ["home"] }, "is not in the sectors named"],
       [{ sector: ["mail"] }, "unknown argument: sector"],
       [{ intervalSeconds: 9 }, "intervalSeconds must be an integer from 10 to 86400"],
       [{ intervalSeconds: 86_401 }, "intervalSeconds"],

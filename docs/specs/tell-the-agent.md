@@ -110,6 +110,17 @@ Two reviews blocked the first build on seven points. Five were about what one ke
 - **The texts say what is true.** Postern tries once to tell the agent; it does not promise that the agent heard. A wake-up carries how many changes, of which kinds, in which sectors and record types, and when; never their content. Removing a request does not stop the agent from saving it again.
 - **Open streams are not listed yet.** That needs the stream registry to keep an id and the arguments for each stream. It follows as a small piece of its own.
 
+### After the review of conditions on values
+
+- **A change matches when its record meets the condition as the record is now.** One rule for every kind of change. A record that left the condition is not told. So a condition on a state hears one direction only; to hear both, the agent names the record. The descriptions say this.
+- **A condition takes exact values.** A number, a true or false, a real date and time with a zone, text. Nothing that the database could refuse is ever saved. The first build accepted an impossible date, and from then on every wake-up of that user failed, for all their agents.
+- **One request's failure never costs another.** Each request with a condition is checked on its own. A request that can no longer be checked ends, and the agent is told; it never fails quietly for ever.
+- **`query` did not change.** It answers what it answered before for every input it answered. The exact values are for conditions only.
+- **A count is a read at the moment it is sent**, for a stream too.
+- **What a read with a condition returns is always part of what the same read without one returns.** And when Postern cannot check a removed record against the condition, because its values are gone, it tells. That tells a little too much. It never hides a removal.
+- **A tick's work for one user has a bound**, so that one user's backlog cannot delay another user's wake-ups by more than one tick.
+- The REST mirror of the read takes the same conditions.
+
 ## Limits that bind
 
 - The invariants in `CLAUDE.md`. No model on Postern's side. `AuthContext` first; a match is a read and is authorized like one. Permission is at the level of a sector: no per-request approval by the person is added (a client may ask its own user, and some do). Audit is async. Postgres is the cache and the queue: no second store.
