@@ -1,6 +1,6 @@
 import { PassThrough, Writable, type Readable } from "node:stream";
-import { ReadBuffer, isJSONRPCRequest, isJSONRPCResponse, type JSONRPCMessage } from "@modelcontextprotocol/server";
-import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { ReadBuffer, isJSONRPCRequest, isJSONRPCResponse, type JSONRPCMessage, type Transport } from "@modelcontextprotocol/server";
+import { StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
 import { resolveLocal } from "../auth/index.js";
 import { audit } from "../audit/index.js";
 import { buildServer } from "./server.js";
@@ -23,6 +23,15 @@ import { buildServer } from "./server.js";
  * answer is counted when its line has been handed to the real stdout. A request the server never
  * answers would hold the transport open, as the 1.x transport always stayed open; every request this
  * server serves is answered (tool calls within their own bounded waits).
+ *
+ * BOTH ERAS. The connection is served by the package's `serveStdio`: its opening message decides the
+ * era and pins one instance from the same factory for the connection's life. A client of an older
+ * revision opens with `initialize` (or any message without the 2026-07-28 envelope) and is served
+ * exactly as a hand-wired stdio server serves it; a 2026-07-28 client opens with `server/discover`.
+ * Both get the same eight tools as the operator. Modern instances advertise no list changes; a listen is
+ * acknowledged with nothing to deliver, but on stdio the package keeps it registered until the
+ * connection ends (it does not close it at once as its HTTP entry does). That is per connection, local,
+ * and the operator's own — no revoke applies to it — and bounded by the package's per-connection cap.
  *
  * `closed` settles when the transport ends, for whoever needs to know (a test); nothing in the boot
  * path waits on it.
@@ -56,7 +65,10 @@ export async function startStdioEdge(
           continue; // a line the transport rejects too; it dispatches nothing for it
         }
         if (message === null) break;
-        if (isJSONRPCRequest(message)) {
+        // A listen is the one request whose result comes only when the connection is torn down (on
+        // stdio the package keeps it open even with nothing to deliver): waiting for it would hold the
+        // end of input forever. Its acknowledgement goes out at once, which is all a client waits for.
+        if (isJSONRPCRequest(message) && message.method !== "subscriptions/listen") {
           const k = idKey(message.id);
           unanswered.set(k, (unanswered.get(k) ?? 0) + 1);
         }
@@ -106,24 +118,54 @@ export async function startStdioEdge(
   };
   sink.on("error", onSinkError);
 
-  const server = buildServer({ resolveCtx: () => resolveLocal(), audit });
   const transport = new StdioServerTransport(input, output);
+  // serveStdio REPLACES the close hook of the transport it is given (it does not chain it), so it is
+  // given a thin wire that forwards everything to the real transport and keeps the close hook here.
+  let entryOnClose: (() => void) | undefined;
+  let markClosed: () => void = () => {};
   const closed = new Promise<void>((resolve) => {
-    // Set BEFORE connect: connect chains the hook it finds, so the server's own teardown still runs.
-    transport.onclose = () => {
-      // Stop reading the real input, as the transport stops reading its own.
-      source.off("data", onData);
-      source.off("end", onEnd);
-      source.off("close", onEnd);
-      sink.off("error", onSinkError);
-      if (source.listenerCount("data") === 0) source.pause();
-      resolve();
-    };
+    markClosed = resolve;
   });
-  await server.connect(transport);
+  transport.onclose = () => {
+    // Stop reading the real input, as the transport stops reading its own.
+    source.off("data", onData);
+    source.off("end", onEnd);
+    source.off("close", onEnd);
+    sink.off("error", onSinkError);
+    if (source.listenerCount("data") === 0) source.pause();
+    entryOnClose?.();
+    markClosed();
+  };
+  const wire: Transport = {
+    start: () => transport.start(),
+    send: (message) => transport.send(message),
+    close: () => transport.close(),
+    get onclose() {
+      return entryOnClose;
+    },
+    set onclose(handler) {
+      entryOnClose = handler;
+    },
+    get onerror() {
+      return transport.onerror;
+    },
+    set onerror(handler) {
+      transport.onerror = handler;
+    },
+    get onmessage() {
+      return transport.onmessage;
+    },
+    set onmessage(handler) {
+      transport.onmessage = handler;
+    },
+  };
+  const handle = serveStdio(({ era }) => buildServer({ resolveCtx: () => resolveLocal(), audit, era }), {
+    legacy: "serve",
+    transport: wire,
+  });
   source.on("data", onData);
   source.on("end", onEnd);
   source.on("close", onEnd);
   if (source.readableEnded || source.destroyed) onEnd();
-  return { close: () => server.close(), closed };
+  return { close: () => handle.close(), closed };
 }

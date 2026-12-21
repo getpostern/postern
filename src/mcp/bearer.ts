@@ -76,6 +76,8 @@ export interface SessionAuth extends SessionEvictor {
   resolver(): (ctx: SessionCtx) => Promise<AuthContext>;
   /** Drop a session's cached ctx (on session close / DELETE). */
   drop(sessionId: string): void;
+  /** How many session contexts are bound right now (diagnostics: the stateless edge must add none). */
+  boundCount(): number;
 }
 
 /** The one field of the package's tool-handler context the session resolver reads. */
@@ -135,6 +137,11 @@ export function endAgentSessions(userId: string, agentId: string): number {
     }
   }
   return ended;
+}
+
+/** Test-only: the sizes of the process-wide registry and fence (the stateless edge must add to neither). */
+export function __registrySizesForTests(): { stores: number; fences: number } {
+  return { stores: liveStores.size, fences: revokeFence.size };
 }
 
 /** Test-only: clear the process-wide registry + fence between suites. */
@@ -231,6 +238,10 @@ export function sessionAuth(opts?: { onEvict?: (sessionId: string) => void }): S
 
     drop(sessionId: string): void {
       sessions.delete(sessionId);
+    },
+
+    boundCount(): number {
+      return sessions.size;
     },
   };
 }

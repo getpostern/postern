@@ -34,7 +34,8 @@ export type EdgeAudit = (e: {
     | "fetch_live"
     | "list_actions"
     | "invoke_action"
-    | "initialize"; // session-init denials at the HTTP edge (mcp-auth-bridge; throttled there)
+    | "initialize" // session-init denials at the HTTP edge (mcp-auth-bridge; throttled there)
+    | "mcp_request"; // stateless-edge (2026-07-28) bearer denials: no initialize exists there (throttled)
   sector?: string | null;
   decision: "allow" | "deny";
   denyReason?: string | null;
@@ -246,13 +247,26 @@ const TASK_REFUSED_METHODS = ["initialize", "ping", "tools/list", "tools/call"] 
  * bearer→grants over HTTP) instead of a hardcoded resolveLocal(), and (2) the audit-at-the-edge
  * wrapper, so every tool call is logged (allow/deny/outcome).
  */
-export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit }): McpServer {
+export function buildServer(deps: {
+  resolveCtx: CtxResolver;
+  audit: EdgeAudit;
+  /**
+   * Which protocol era this instance serves. `modern` (2026-07-28) instances advertise
+   * `tools.listChanged: false`: Postern's tool list never changes, so they offer no standing
+   * notification stream, and a `subscriptions/listen` is acknowledged and closed at once (ADR 0045,
+   * decision 7) — an open stream would be state per client, and would outlive a revoke. Legacy
+   * instances keep exactly what they advertised before (`listChanged: true`). Default: legacy.
+   */
+  era?: "legacy" | "modern";
+}): McpServer {
   // `name` is the wire identity an MCP client displays (serverInfo in the initialize result). It is
   // display-only — clients key their config by a user-chosen alias — so this is the ONE place the
   // pre-Postern codename had to go; package.json, the export manifest and the log prefixes stay.
   const server = new McpServer(
     { name: "postern", version: "0.0.1" },
-    { instructions: POSTERN_INSTRUCTIONS },
+    deps.era === "modern"
+      ? { instructions: POSTERN_INSTRUCTIONS, capabilities: { tools: { listChanged: false } } }
+      : { instructions: POSTERN_INSTRUCTIONS },
   );
   for (const method of TASK_REFUSED_METHODS) {
     server.server.use(method, (request, ctx, next) => {
