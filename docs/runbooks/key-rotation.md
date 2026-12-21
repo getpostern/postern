@@ -91,6 +91,8 @@ curl -fsS http://localhost:8787/healthz                     # {"status":"ok"}
 
 Then open the Console at <http://localhost:8787>, pick a connection, and **sync it now** — a sync opens that connection's sealed credential, which is the only end-to-end proof that the swapped key and the re-sealed vault agree. Every connection returning to `ok` is the real green light. A wrong-key failure here means the id or the bytes you set do not match what step 3 wrote.
 
+A `get_changes` position is sealed under a key derived from the master key, so every position handed out before the rotation now answers `status: reset`. An agent that follows changes reads the current state again and goes on from the new position; nothing is lost from the cache.
+
 **6. Destroy the old key — only after verifying.** Once every connection is green, remove the retired key material: the staged file is now redundant (its bytes live in `.env`), and the old active key file must not be left lying in the volume.
 
 ```bash

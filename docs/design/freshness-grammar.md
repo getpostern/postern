@@ -31,7 +31,7 @@ Served identically by `GET /api/connectors`, `describe_context` (agents see the 
 
 | model            | examples                                        | "last synced"     | "when next"                                                                   | failure looks like                                             |
 | ---------------- | ----------------------------------------------- | ----------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| **poll**         | Plaid, SimpleFIN, Whoop, Outlook, Gmail, Google | end of each pull  | a real timestamp (`next_expected_at`)                                         | pull fails → `error`; overdue → `stale`                        |
+| **poll**         | Plaid, SimpleFIN, Whoop, Microsoft, iCloud, Gmail, Google | end of each pull  | a real timestamp (`next_expected_at`)                                         | pull fails → `error`; overdue → `stale`                        |
 | **push-stream**  | Home Assistant                                  | every event       | **"Instant"** — no next; while connected, updates arrive as the world changes | socket down, retrying → `unreachable` (since _t_)              |
 | **push-webhook** | Apple Health (your phone POSTs)                 | every device push | **"Device controlled"** — the phone decides; never predict it                 | silence → advisory `stale`, never an alarm; we can't reach out |
 | **on_demand**    | (none shipped)                                  | on use            | on use                                                                        | —                                                              |

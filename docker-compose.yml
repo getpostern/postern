@@ -87,9 +87,10 @@ services:
       # REST_HOST is.
       MCP_HTTP_PORT: "${MCP_HTTP_PORT:-8788}"
       MCP_HTTP_HOST: "0.0.0.0"
-      # The MCP OAuth bridge — the ONE switch. Set MCP_PUBLIC_URL to the gateway's public https
-      # origin to enable same-origin OAuth discovery for hosted MCP clients; empty/unset = off, and
-      # the edge stays static-bearer-only. See docs/runbooks/remote-access.md.
+      # The MCP OAuth bridge, headless switch. Set MCP_PUBLIC_URL to the gateway's public https
+      # origin to enable same-origin OAuth discovery for hosted MCP clients. The other switch is the
+      # Console (Settings → Remote access); this one, when set, wins. With neither, the bridge is off
+      # and the edge stays static-bearer-only. See docs/runbooks/remote-access.md.
       MCP_PUBLIC_URL: "${MCP_PUBLIC_URL:-}"
       # Reverse proxies the MCP edge should trust in front of it. Unset = none.
       MCP_TRUSTED_PROXIES: "${MCP_TRUSTED_PROXIES:-}"
@@ -117,9 +118,10 @@ services:
       # — point this outside that directory and the key stops surviving restarts, which orphans every
       # sealed credential. Leave it unset unless you are moving the mount too.
       PCI_MASTER_KEY_PATH: "${PCI_MASTER_KEY_PATH:-}"
-      # Home Assistant instance URL — the push connector's websocket target. Per-instance, so it
-      # comes from .env. Use a LAN IP, not an mDNS `.local` name (which will not resolve inside a
-      # container). Empty/unset = the HA connector skips.
+      # Home Assistant instance URL — the headless fallback for the push connector's websocket
+      # target. The Instance URL entered on the Console's Home Assistant screen wins over it. Use a
+      # LAN IP, not an mDNS `.local` name (which will not resolve inside a container). With neither
+      # set, the Home Assistant connection is skipped.
       HA_URL: "${HA_URL:-}"
       # Provider OAuth app credentials — YOUR apps; this gateway ships no shared client. The Console
       # is the first-class way to supply them (stored in the database, sealed in the vault) and what
@@ -163,8 +165,10 @@ services:
       # for doing it.
       #
       # TO REACH THE CONSOLE FROM ANOTHER MACHINE, do not move this address. Terminate an
-      # AUTHENTICATED tunnel or reverse proxy on loopback — `tailscale serve`, an SSH tunnel, a proxy
-      # that authenticates before it forwards. The port stays local; the tunnel carries the identity.
+      # AUTHENTICATED tunnel or reverse proxy on loopback — an SSH tunnel, or a proxy that
+      # authenticates before it forwards and passes on the original Host header with its port. The
+      # port stays local; the tunnel carries the identity. `tailscale serve` does not reach the
+      # Console: it passes on the tailnet name, which the Host allowlist refuses.
       #
       # Published 1:1 (same port outside and in) so the address in your browser IS REST_PORT — the
       # OAuth redirect default derives from it, and a rewrite here would silently break consent.
