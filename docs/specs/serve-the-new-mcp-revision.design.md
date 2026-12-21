@@ -138,3 +138,42 @@ All on a development machine under heavy load from other work (load average 30 t
 - **stdio at end of input.** The 2.x transport aborts what is in flight when its input ends. Postern's stdio edge now holds the end of the input back until every request it has read is answered on stdout, then lets the transport close as before. Pinned by a test that pipes `initialize`, `tools/list` and a slow `tools/call` and closes stdin at once.
 - **A forgotten session is always closed.** A `DELETE` that the transport refuses (a bad `MCP-Protocol-Version` header) made the edge forget the session but left its transport and standing stream open (on `main` too). The edge now closes the transport on that path too. The mirror case stays: an authorized `initialize` that the transport then refuses (415, 406) can still reclaim one idle session at the cap. Avoiding it would mean either repeating the transport's own request checks before the cap (a second validator that can drift and refuse a valid client) or reclaiming from inside the transport's callback, where a refusal can no longer be answered. The cost is the class ADR 0037 already accepts: only an authenticated caller, one session idle for at least an hour, and it recovers by re-initializing.
 - **Accepted wire differences for clients of older revisions**, each pinned by a test: (1) each tool's `$schema` is draft 2020-12, not draft-07; (2) each tool's `execution: {"taskSupport":"forbidden"}` is absent (same meaning); (3) a call to a tool that does not exist is a JSON-RPC error -32602 `Tool <name> not found`, not a tool result marked `isError`; (4) the text that explains a wrong argument changed (still a tool result marked `isError`); (5) a `tools/call` with no `params` or with `arguments: null` is -32602 `Invalid tools/call request: …`, not -32603; (6) a malformed `initialize` on an open session is -32602 `Invalid params for initialize: …`, not -32603; (7) a `params.task` that is not an object gets the task refusal instead of a -32603 validation dump; (8) on stdio the transport closes once the input ends and every request read has its answer.
+
+## 12. The stateless edge as built
+
+**Routing.** For a `POST`, the edge reads the body under its 4 MiB cap; a body over the cap or not JSON gets the 500 it always got, before any era is decided. A request is modern when the package's own predicate (`isLegacyRequest`, given that body) says it is not legacy AND it names the new revision somewhere: an `MCP-Protocol-Version` header of `2026-07-28` or later, or the envelope claim on the message or on any element of a batch. This second condition differs from section 2: shapes the package sends to its modern path only to reject them (`{}`, `null`, an empty or invalid batch) carry no sign of the new revision, so they stay on the session edge and get exactly the answer they got before. The seven accepted differences of the plan stay the whole list for a client of an older revision. Every session-edge test passes without an edit, except the cells that pull request 1 pinned as "refused until the stateless edge exists" (now served) and the one about an `initialize` naming `2026-07-28` (below). `GET`, `DELETE` and an empty body are always legacy. A modern request is answered 401 unless `authorize()` (the session edge's own check) accepts its bearer. Only then does it reach `createMcpHandler(factory, { legacy: "reject" })`, with an auth info that Postern builds after its check: `{ token: "", clientId, scopes: [] }`, its identity held in a WeakMap that only Postern's resolver reads.
+
+**An `initialize` that names `2026-07-28` without the envelope** (reviewer note N5) still opens a legacy session, answered at `2025-11-25`. That is right: the revision has no `initialize`, so an `initialize` is a legacy client's opening, and the legacy rule proposes the newest legacy revision. The package's own predicate routes it the same way. Sent with the modern header, it is the stateless edge's to refuse (401, or 400 after the bearer; no session).
+
+**What the stateless edge answers by itself.** Postern registers the eight tools only. With no bearer, every method gets 401 and no read. With a bearer:
+
+| Method | Answer |
+|---|---|
+| `server/discover` | `supportedVersions: ["2026-07-28"]`, `tools.listChanged: false`, the same instructions as `initialize` |
+| `subscriptions/listen` | acknowledged with nothing to deliver, then closed at once |
+| `tools/list`, `tools/call` | the eight tools, the same list as the session edge, inside the revision's envelope (`resultType`, server identity in `_meta`, and on the list `ttlMs: 0`, `cacheScope: "private"`) |
+| `ping`, `initialize`, `resources/*` lists, `prompts/list`, `completion/complete`, `logging/setLevel`, `tasks/list`, any unknown method | -32601, HTTP 404 |
+| `resources/read`, `prompts/get`, `tasks/get` without their `Mcp-Name` header | -32020, HTTP 400 |
+| a notification | 202 |
+
+**stdio.** It is served by `serveStdio` through Postern's own streams, so a client of an older revision gets byte-identical answers to pull request 1, including the reviewer's odd-order sequence and "every request read before the end of input is answered". A 2026-07-28 client opens with `server/discover`. One difference from HTTP: on stdio the package keeps a `subscriptions/listen` registered until the connection ends, even with nothing to deliver. Its stdio entry answers a listen before any middleware, so Postern cannot close it. That subscription belongs to one local connection, is the operator's own (no revoke applies), and is capped by the package per connection. The end of input does not wait for a listen.
+
+**Revision counts.** The HTTP edge counts a legacy `initialize` and a modern request, only after the bearer check passes, by the revision they name, in fixed keys: the five legacy revisions, `2026-07-28`, and one `other` per era. A self-hoster sees one stderr line an hour, only when something was counted, and one at shutdown, beside the session-capacity lines in `docker compose logs`: `[pci-gateway] mcp_revisions over the last 60 min: legacy 2024-10-07=0 … 2025-11-25=3 other=0; modern 2026-07-28=5 other=0`. stdio is not counted.
+
+**Tests.** All 22 rows of the guard table (rows 2 to 23) have a stateless-edge test, or a test that the thing a row guards against cannot happen. For example, 5,000 mixed stateless requests leave no session, bound context, registry entry, fence, timer or process listener. Every lie from section 2 is a test: the answer is 401 without a key, and with a key it is served as the key's agent or refused with 400, never a 500 and never more than one lookup. A 2.x client (pinned and `auto`) runs end to end over HTTP and stdio, interleaved with a 1.x client, and one revoke ends both. A 2.x client also completes the whole OAuth flow through the bridge, in a database test. Mutations: 21, each removing one guard; all went red. One stayed green at first because a test put the spoofed identity in the tool's arguments instead of the request's `_meta`; the test was fixed and the mutation then went red.
+
+**Measured** (a development machine, load average 20 to 60; medians of 2,000 calls unless stated):
+
+| What | Cost |
+|---|---|
+| Session tool call over HTTP | 0.16 to 0.18 ms (p95 about 0.7) |
+| Stateless tool call over HTTP, real `authorize()` against the test database | 1.8 to 2.2 ms (p95 3.2 to 3.7) |
+| The same, resolver mocked (protocol work only) | 0.44 to 0.79 ms |
+| Stateless `tools/list`, resolver mocked | 1.3 to 1.4 ms (each request builds and converts the eight schemas) |
+| Denied, no bearer | 0.10 ms, no read |
+| Denied, unknown static key | 0.89 ms, one read |
+| Denied, unknown `pcgat_` token, bridge on | 1.42 ms, two reads |
+| Heap after GC over 300,000 stateless calls | between 0.2 and 1.4 MiB above the start, with no slope |
+| A valid call during a flood of 10,000 bad bearers, 100 at a time | median 12 ms, p95 20 ms (idle: 0.9 ms); the audit rows stay at the cap plus one |
+
+So a stateless tool call costs about 1.7 ms more than a session call: about 0.5 to 1.3 ms is the database round trip (it depends on load) and 0.3 to 0.6 ms is the per-request server. Against a core read of 2 to 12 ms, that is small at the high end and comparable at the low end. ADR 0045 rejects a cache by default, and nothing here adds one.
