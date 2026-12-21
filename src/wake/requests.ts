@@ -457,7 +457,7 @@ export async function deleteRequestIn(q: PoolClient, id: string, life?: string):
 
 // ── Ends ───────────────────────────────────────────────────────────────────────────────────────────
 
-export type EndReason = "revoked" | "rotated" | "expired" | "sector" | "lifetime" | "bridge";
+export type EndReason = "revoked" | "rotated" | "expired" | "sector" | "lifetime" | "bridge" | "invalid";
 
 /** The `terminated` body for an end: an Events error with plain words; nothing about the key or the data. */
 export function terminatedBody(reason: EndReason): string {
@@ -466,6 +466,8 @@ export function terminatedBody(reason: EndReason): string {
       ? { code: WAKE_CODES.notFound, message: "The subscription expired: subscribe again to go on" }
       : reason === "sector"
         ? { code: WAKE_CODES.forbidden, message: "None of the sectors this subscription named is granted any more" }
+        : reason === "invalid"
+          ? { code: WAKE_CODES.invalidParams, message: "The arguments of this subscription are no longer valid: subscribe again with arguments this version accepts" }
         : { code: WAKE_CODES.forbidden, message: "The key of this subscription is no longer valid" };
   return JSON.stringify({ type: "terminated", error });
 }

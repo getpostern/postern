@@ -252,15 +252,19 @@ describe.skipIf(!HAS_DB)("refused before any SQL runs, in query's own words", ()
       [{ object: "mail", where: { subject: { lower: "x" } } }, /unsupported operator: lower/],
       [{ object: "mail", where: { subject: { in: Array.from({ length: 201 }, (_, i) => `s${i}`) } } }, /at most 200 elements/],
       [{ object: "mail", where: { subject: { in: [["nested"]] } } }, /scalar elements only/],
-      [{ object: "mail", where: { subject: { eq: { nested: { deeper: 1 } } } } }, /"subject" takes a string; got an object/],
+      [{ object: "mail", where: { subject: { eq: { nested: { deeper: 1 } } } } }, /"subject" takes one value of its type in a condition, not an object/],
+      [{ object: "home", where: { state: { gt: 1 } } }, /"state" takes a string with no NUL character in a condition/],
+      [{ object: "mail", where: { subject: "a\u0000b" } }, /no NUL character/],
+      [{ object: "finance.transaction", where: JSON.parse('{"amount": 1e400}') as Record<string, unknown> }, /takes a finite number/],
+      [{ object: "finance.transaction", where: JSON.parse('{"amount": {"neq": -1e999}}') as Record<string, unknown> }, /takes a finite number/],
       [{ object: "mail", where: { subject: ["a"] } }, /bare array value/],
       [{ object: "mail", where: { subject: { contains: 5 } } }, /requires a string/],
       [{ object: "mail", where: { is_read: "yes" } }, /"is_read" takes true or false/],
-      [{ object: "mail", where: { received_at: { gt: "yesterday" } } }, /takes an ISO time/],
-      [{ object: "finance.transaction", where: { amount: { gt: "500 or 1=1" } } }, /"amount" takes a number/],
+      [{ object: "mail", where: { received_at: { gt: "yesterday" } } }, /takes an ISO 8601 date-time/],
+      [{ object: "finance.transaction", where: { amount: { gt: "500 or 1=1" } } }, /"amount" takes a finite number/],
       [{ object: "finance.transaction", where: { amount: { gt: null } } }, /cannot take null/],
       [{ object: "finance.transaction", where: { amount: [1, 2] } }, /bare array value/],
-      [{ object: "finance.transaction", where: { amount: { gt: true } } }, /"amount" takes a number/],
+      [{ object: "finance.transaction", where: { amount: { gt: true } } }, /"amount" takes a finite number/],
       [{ object: "finance.transaction", where: { id: "not-a-uuid" } }, /takes a uuid/],
       [{ object: "home", where: { state: { gt: 1, contains: 2 } } }, /requires a string/],
       [{ object: "mail", where: many }, /at most 16 fields/],
@@ -445,4 +449,187 @@ describe.skipIf(!HAS_DB)("the record's own rules hold with a condition", () => {
     await forgetChanges(pool, u, { kind: "connection", connectionId: mc, sector: "mail" });
     expect((await changes.countChanges(ctx, { cursor: s4, ...cond })).count).toBe(0);
   }, 60_000);
+});
+
+describe.skipIf(!HAS_DB)("conditions take exact values: nothing reaches Postgres that it could refuse", () => {
+  // Mutations: let numeric text, a calendar-impossible date, a non-finite number or a NUL character through.
+  it("every field of every object, with every kind of value: refused before SQL, or answered without a driver error", async () => {
+    const { REGISTRY } = await import("./schema.js");
+    const { QueryValidationError } = await import("./query.js");
+    const u = await newUser();
+    const all = ["finance", "health", "mail", "contacts", "calendar", "home"];
+    const ctx = ctxFor(u, all);
+    const plain = await startNow(ctx);
+    const values: unknown[] = [
+      0, 1, -0.5, 1e308, -1e308, Number.MAX_SAFE_INTEGER, Infinity, -Infinity, NaN,
+      true, false, "true", "t", "yes", "1", "0", "", " 5 ", "5", "1e999999", "a\u0000b", "plain text",
+      "2026-01-31T09:00:00Z", "2026-01-31T09:00:00.123456+05:30", "2026-02-29T00:00:00Z", "2024-02-29T00:00:00Z", "2026-02-30T00:00:00Z",
+      "2026-04-31T00:00:00Z", "0000-01-01T00:00:00Z", "1899-12-31T23:59:59Z", "9999-12-31T23:59:59Z", "2026-01-02T00:00:00Z -- comment",
+      "2026-01-02T00:00:00 GMT+0900", "2026-01-02T24:00:00Z", "2026-01-02T00:00:60Z", "2026-01-02T00:00:00+15:00", "now", "yesterday",
+      "2026/01/02", "Jan 2 2026", "20260102", "2026-01-02", randomUUID(), "not-a-uuid", null,
+    ];
+    let accepted = 0;
+    let refused = 0;
+    for (const [key, schema] of Object.entries(REGISTRY)) {
+      for (const [field, type] of Object.entries(schema.fields)) {
+        for (const v of values) {
+          const ops = type === "numeric" || type === "timestamptz" ? ["eq", "gt"] : ["eq"];
+          for (const op of ops) {
+            const where = { [field]: { [op]: v } };
+            try {
+              await changes.getChanges(ctx, { cursor: plain, object: key, where, limit: 1 });
+              accepted++;
+            } catch (e) {
+              expect(e, `${key}.${field} ${op} ${String(v)}: ${(e as Error).message}`).toBeInstanceOf(QueryValidationError);
+              refused++;
+            }
+          }
+        }
+      }
+    }
+    expect(accepted).toBeGreaterThan(100);
+    expect(refused).toBeGreaterThan(1000);
+  }, 120_000);
+});
+
+describe.skipIf(!HAS_DB)("a removal: checked by the values its row still holds, and told when it cannot be checked", () => {
+  // Mutations: a removal matches whatever `where` says; a removal whose row is gone is not told.
+  it("a removed record that holds a non-matching value is not told, one that matches is, and one whose row is gone is told", async () => {
+    const u = await newUser();
+    const mc = await conn(u, "mail");
+    const ctx = ctxFor(u, ["mail"]);
+    const cond = { object: "mail", where: { from_address: "watched@example.test" } };
+    const mail = async (from: string) =>
+      (await pool.query(`insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, raw) values ($1, $2, $3, 'x', $4, now(), '{}') returning id`, [mc, u, `m-${randomUUID()}`, from])).rows[0].id as string;
+    const [hit, miss, gone] = [await mail("watched@example.test"), await mail("other@example.test"), await mail("other@example.test")];
+    const start = await startNow(ctx, cond);
+    const plain = await startNow(ctx);
+    for (const id of [hit, miss, gone]) await pool.query(`update mail_messages set deleted_at = now() where id = $1`, [id]);
+    await countSettled(ctx, { cursor: plain }, 3);
+    await pool.query(`delete from mail_messages where id = $1`, [gone]); // the row itself goes: it cannot be checked
+    const counted = await changes.countChanges(ctx, { cursor: start, ...cond });
+    expect(counted.kinds).toEqual({ removed: 2 });
+    const read = await readAll(ctx, counted.from, cond);
+    expect(new Set(read.map((x) => x.record_id))).toEqual(new Set([hit, gone]));
+  });
+
+  // The subset property: a conditioned read never returns an entry the plain read does not, over a real join.
+  it("finance: a join, then both copies removed: the condition's entries are always among the plain read's, and the removal of the merged record is told", async () => {
+    const u = await newUser();
+    const ctx = ctxFor(u, ["finance"]);
+    const [plaid, sfin] = [await conn(u, "finance", "plaid"), await conn(u, "finance", "simplefin")];
+    const account = (c: string, soid: string, domain: string | null) =>
+      pool.query(
+        `insert into finance_accounts (connection_id, user_id, source_object_id, name, account_type, current_balance, currency, balance_at, institution_name, mask, org_domain, raw)
+         values ($1, $2, $3, 'Example Account', 'credit', '-40.00', 'USD', '2026-11-01T00:00:00Z', 'Example Bank', '0777', $4, '{}')`,
+        [c, u, soid, domain],
+      );
+    const txn = (c: string, soid: string, acct: string, merchant: string) =>
+      pool.query(
+        `insert into finance_transactions (connection_id, user_id, source_object_id, account_source_id, posted_at, amount, currency, description, merchant, pending, raw)
+         values ($1, $2, $3, $4, now() - interval '4 days', '-750.00', 'USD', $5, $5, false, '{}')`,
+        [c, u, soid, acct, merchant],
+      );
+    await account(plaid, "p-acct", null);
+    await account(sfin, "s-acct", "examplebank.test");
+    await reconcileFinance(u);
+    const cond = { object: "finance.transaction", where: { amount: { lt: -500 } } };
+    const start = await startNow(ctx, cond);
+    const plain = await startNow(ctx);
+    const subset = async () => {
+      const all = new Set((await readAll(ctx, plain)).map((x) => x.change_id));
+      const some = await readAll(ctx, start, cond);
+      for (const x of some) expect(all.has(x.change_id), `${x.kind} ${x.record_id}`).toBe(true);
+      return some;
+    };
+    await txn(sfin, "s-1", "s-acct", "SFIN SHOP");
+    await reconcileFinance(u);
+    await txn(plaid, "p-1", "p-acct", "Plaid Shop");
+    await reconcileFinance(u);
+    await subset();
+    await pool.query(`update finance_transactions set deleted_at = now() where user_id = $1 and source_object_id in ('s-1', 'p-1')`, [u]);
+    await reconcileFinance(u);
+    const plainRemoved = (await readAll(ctx, plain)).filter((x) => x.kind === "removed").length;
+    expect(plainRemoved).toBeGreaterThan(0);
+    const told = await subset();
+    expect(told.filter((x) => x.kind === "removed").length).toBeGreaterThan(0); // the removal is never hidden
+  }, 60_000);
+});
+
+describe.skipIf(!HAS_DB)("query answers what it answered before; only a value Postgres refuses becomes a typed refusal", () => {
+  // Mutations: run the conditions' exact-value rule inside query; let a refused value reach the caller as a driver error.
+  it("text for a boolean, numeric text with spaces, words for a time still work; an impossible date names its field", async () => {
+    const { query } = await import("./query.js");
+    const u = await newUser();
+    const mc = await conn(u, "mail");
+    await pool.query(`insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, is_read, raw) values ($1, $2, 'q-1', 'x', 'a@example.test', now() - interval '1 day', true, '{}')`, [mc, u]);
+    const ctx = ctxFor(u, ["mail"]);
+    for (const where of [{ is_read: "true" }, { is_read: "t" }, { is_read: "yes" }, { received_at: { lt: "now" } }, { received_at: { gt: "2020/01/02" } }, { received_at: { gt: "Jan 2 2020" } }]) {
+      const r = (await query(ctx, { sector: "mail", where })) as { count: number };
+      expect(r.count, JSON.stringify(where)).toBe(1);
+    }
+    for (const [where, field] of [[{ received_at: { gt: "2026-02-30" } }, "received_at"], [{ is_read: "maybe" }, "is_read"]] as const) {
+      const err = await query(ctx, { sector: "mail", where }).then(() => null, (e: unknown) => e);
+      expect((err as Error).name, JSON.stringify(where)).toBe("QueryValidationError");
+      expect((err as Error).message).toContain(`"${field}" takes`);
+      expect((err as Error).message).not.toMatch(/invalid input|syntax|out of range/);
+    }
+  });
+});
+
+describe.skipIf(!HAS_DB)("a tick's work for one user is bounded under conditions", () => {
+  // Mutation: walk the whole budget whatever the number of requests with a condition.
+  it("with requests with a condition, the matcher's walk examines its share of the probes, and says more", async () => {
+    const u = await newUser();
+    const mc = await conn(u, "mail");
+    const ctx = ctxFor(u, ["mail"]);
+    const cond = { object: "mail", where: { from_address: "watched@example.test" } };
+    const start = await startNow(ctx, cond);
+    const plain = await startNow(ctx);
+    await pool.query(`insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, raw) select $1, $2, 'b-' || g || '-' || gen_random_uuid(), 'x', 'other@example.test', now(), '{}' from generate_series(1, 30) g`, [mc, u]);
+    await countSettled(ctx, { cursor: plain }, 30);
+    const b = changes.CONDITION_BOUNDS as { probesPerTick: number; minWalk: number; readEntries: number };
+    const was = { ...b };
+    b.probesPerTick = 20;
+    b.minWalk = 5;
+    b.readEntries = 5;
+    try {
+      const out = await changes.examineChanges(u, [{ ctx, cursor: start, ...cond }, { ctx, cursor: start, ...cond }]);
+      for (const r of out) expect(r).toMatchObject({ status: "ok", more: true, seen: 10 });
+      // A read with a condition examines at most its share, then says has_more.
+      const page = await changes.getChanges(ctx, { cursor: start, ...cond });
+      expect(page.changes).toHaveLength(0);
+      expect(page.has_more).toBe(true);
+      expect((await changes.countChanges(ctx, { cursor: start, ...cond })).more).toBe(true);
+    } finally {
+      Object.assign(b, was);
+    }
+  });
+});
+
+describe.skipIf(!HAS_DB)("one request's failed probe is its own", () => {
+  // Mutation: run the probes without their savepoints (one failure then fails every request after it).
+  it("in one examine of a user, a probe that fails in Postgres leaves the next request's answer whole", async () => {
+    const { REGISTRY } = await import("./schema.js");
+    const u = await newUser();
+    const mc = await conn(u, "mail");
+    const ctx = ctxFor(u, ["mail"]);
+    const good = { object: "mail", where: { from_address: "watched@example.test" } };
+    const start = await startNow(ctx); // a cursor without a condition: either condition may narrow it
+    await pool.query(`insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, raw) values ($1, $2, $3, 'x', 'watched@example.test', now(), '{}')`, [mc, u, `m-${randomUUID()}`]);
+    await countSettled(ctx, { cursor: start, ...good }, 1);
+    const fields = REGISTRY.mail.fields as Record<string, string>;
+    fields.zz_gone = "text"; // known to this REGISTRY, not to the table
+    try {
+      const [bad, ok] = await changes.examineChanges(u, [
+        { ctx, cursor: start, object: "mail", where: { zz_gone: "x" } },
+        { ctx, cursor: start, ...good },
+      ]);
+      expect(bad.status).toBe("denied");
+      expect((bad as { error?: { code?: string } }).error?.code).toBe("42703"); // its probe failed in Postgres
+      expect(ok).toMatchObject({ status: "ok", matched: 1 });
+    } finally {
+      delete fields.zz_gone;
+    }
+  });
 });

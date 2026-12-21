@@ -13,6 +13,7 @@
 // is held across anything slow.
 
 import { pool } from "../db.js";
+import { QueryValidationError } from "../core/query.js";
 import { AccessDenied, grantKey, resolveGrants, type AuthContext } from "../auth/index.js";
 import { ALL_SECTORS } from "../auth/index.js";
 import { countChanges, examineChanges, type Examined } from "../core/changes.js";
@@ -211,6 +212,14 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
   return { requests: rows.length, queued, ended };
 }
 
+/** A failure of a request's own arguments, which no retry heals: a refusal of them, or Postgres refusing a value as data. */
+function isInvalid(e: unknown): boolean {
+  if (e instanceof QueryValidationError) return true;
+  const code = (e as { code?: unknown } | null)?.code;
+  // 22: Postgres refused a value as data; 42: a name it does not know (a condition a later build no longer has).
+  return typeof code === "string" && (code.startsWith("22") || code.startsWith("42"));
+}
+
 function faulted(what: string): void {
   process.stderr.write(`[pci-gateway] wake-ups: the tick skipped ${what} this time; it is looked at again at the next tick\n`);
 }
@@ -218,7 +227,10 @@ function faulted(what: string): void {
 /** The burst rule for one request after the walk. True when a wake-up was queued. */
 async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined, r: Examined, now: Date): Promise<boolean> {
   if (r.status === "denied") {
+    // A refusal that will not heal ends the request, told by `terminated`: the key may not read it, or its
+    // arguments are no longer valid (a value Postgres refused, a condition a later build's REGISTRY refuses).
     if (r.error instanceof AccessDenied) await endRequest(row.id, "sector", now);
+    else if (isInvalid(r.error)) await endRequest(row.id, "invalid", now);
     return false;
   }
   if (r.status === "reset") {
@@ -235,7 +247,16 @@ async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined,
   const settled = !fresh || (waitingSince !== null && now.getTime() - waitingSince.getTime() >= intervalMs);
   // After rounds given up in a row, the next round waits its back-off (src/wake/queue.ts).
   const backedOff = row.next_round_at === null || now.getTime() >= row.next_round_at.getTime();
-  if (waitingSince !== null && spaced && settled && backedOff && !row.queued && !r.more) return enqueue(row, ctx, sectors, args, r.next, now);
+  if (waitingSince !== null && spaced && settled && backedOff && !row.queued && !r.more) {
+    try {
+      return await enqueue(row, ctx, sectors, args, r.next, now);
+    } catch (e) {
+      if (e instanceof AccessDenied) await endRequest(row.id, "sector", now);
+      else if (isInvalid(e)) await endRequest(row.id, "invalid", now);
+      else throw e;
+      return false;
+    }
+  }
   // The examined position: written when the walk found entries of its own sectors past it, or passed it by
   // many entries of others, or passed it at all and it was last written a minute ago or more. An idle tick
   // writes no row; a quiet request behind a busy one is moved on at least once a minute.

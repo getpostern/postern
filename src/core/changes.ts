@@ -61,7 +61,7 @@ import { pool } from "../db.js";
 import { AccessDenied, assertSector, sectorOf, ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import { timed } from "../obs/duration.js";
 import { REGISTRY } from "./schema.js";
-import { QueryValidationError, buildSelect, recordSatisfies, unknownSectorError } from "./query.js";
+import { QueryValidationError, buildSelect, recordSatisfies, strictWhereProblem, unknownSectorError } from "./query.js";
 import { CursorKeyUnavailable } from "./errors.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { aeadOpen, aeadSeal } from "../secrets/aead.js";
@@ -70,6 +70,7 @@ import {
   comparePositions,
   countChangesAfter,
   currentGeneration,
+  entryMatches,
   examinePosition,
   isSeqText,
   maxXid8Text,
@@ -117,6 +118,14 @@ export interface ChangeCondition {
 /** The most `where` may hold: fields, and characters of its JSON. */
 export const WHERE_BOUNDS = { fields: 16, jsonChars: 2_048 } as const;
 
+/**
+ * What a condition may cost (design note §17). A read or count with a condition examines at most
+ * `readEntries` entries per call (each one record probe), then says `has_more`/`more`. The matcher's walk of
+ * one user, when the user has requests with a condition, examines at most `probesPerTick` divided among them
+ * (at least `minWalk` entries), so one tick's work for one user is bounded and the rest waits for the next.
+ */
+export const CONDITION_BOUNDS = { readEntries: 2_000, probesPerTick: 20_000, minWalk: 100 } as const;
+
 /** `where` with its keys sorted at every level: one condition, one text (a request's id, a cursor's digest). */
 export function canonicalWhere(where: Record<string, unknown>): Record<string, unknown> {
   return JSON.parse(canonicalJson(where)) as Record<string, unknown>;
@@ -146,13 +155,18 @@ export function resolveCondition(ctx: AuthContext, object: unknown, where: unkno
   let w: Record<string, unknown> = {};
   if (where !== undefined) {
     if (where === null || typeof where !== "object" || Array.isArray(where)) throw new QueryValidationError("where must be an object of fields, as query takes it");
+    if (Object.keys(where).length > WHERE_BOUNDS.fields) throw new QueryValidationError(`where may name at most ${WHERE_BOUNDS.fields} fields`);
+    // Fields and operators in query's own words first; then exact values only (design note §17), before
+    // anything is canonical: a non-finite number would become `null` in JSON, and so another condition.
+    recordSatisfies(object, where as Record<string, unknown>, [], "$1", "$2");
+    const problem = strictWhereProblem(object, where as Record<string, unknown>);
+    if (problem) throw new QueryValidationError(problem);
     const text = canonicalJson(where);
     if (text.length > WHERE_BOUNDS.jsonChars) throw new QueryValidationError(`where may be at most ${WHERE_BOUNDS.jsonChars} characters of JSON`);
-    if (Object.keys(where).length > WHERE_BOUNDS.fields) throw new QueryValidationError(`where may name at most ${WHERE_BOUNDS.fields} fields`);
     w = JSON.parse(text) as Record<string, unknown>;
     recordSatisfies(object, w, [], "$1", "$2"); // query's own validation; the SQL is built again where it runs
   }
-  const digest = createHmac("sha256", cursorKey()).update(`${object}\n${canonicalJson(w)}`).digest().subarray(0, CONDITION_BYTES).toString("hex");
+  const digest = createHmac("sha256", conditionKey()).update(`${object}\n${canonicalJson(w)}`).digest().subarray(0, CONDITION_BYTES).toString("hex");
   return { key: object, where: w, digest };
 }
 
@@ -301,6 +315,17 @@ export interface ChangeCursor {
 // The cursor key's failure is CursorKeyUnavailable (errors.ts, the closed list of the caller's errors): an
 // agent gets one fixed sentence; the operator's log gets the cause. Re-exported here.
 export { CursorKeyUnavailable };
+
+/** The key of a condition's digest: its own purpose, never the position's seal key. */
+function conditionKey(): Buffer {
+  try {
+    return purposeKey(CONDITION_PURPOSE);
+  } catch (err) {
+    process.stderr.write(`[pci-gateway] get_changes: the vault key could not be resolved: ${err instanceof Error ? err.message : String(err)}\n`);
+    throw new CursorKeyUnavailable();
+  }
+}
+const CONDITION_PURPOSE = "get_changes condition";
 
 function cursorKey(): Buffer {
   try {
@@ -786,7 +811,7 @@ async function readInOneSnapshot(
   let toldFor: string[] = sectors; // the sectors `told` speaks for in the next cursor
   let gate: string | null = null; // this snapshot's gate, read with the position: the page need not read it again
   // ONE budget of examined entries for the whole call: what the `since` start used is not the page's.
-  let budget = CHANGE_BOUNDS.readScanEntries;
+  let budget: number = CHANGE_BOUNDS.readScanEntries;
   if (start.from === "since") {
     const at = await positionAtTime(q, ctx.userId, sectors, start.at, budget);
     from = at.position;
@@ -818,6 +843,7 @@ async function readInOneSnapshot(
     }
   }
 
+  if (req.condition) budget = Math.min(budget, CONDITION_BOUNDS.readEntries);
   const page = await readChangesAfter(q, ctx.userId, sectors, from, limit, { kinds, gate, budget, condition: req.condition });
   let current = null;
   if (params.includeCurrent === true) {
@@ -1008,7 +1034,12 @@ async function countInOneSnapshot(q: PoolClient, ctx: AuthContext, req: ChangesR
   // The `told` bookkeeping, exactly as the read does it (readInOneSnapshot).
   const told = tooOld.length > 0 ? maxXid8Text(cursor.told, examined.newestMove) : cursor.told;
   const toldFor = tooOld.length > 0 ? sectors : [...new Set([...covered, ...sectors])];
-  const counted = await countChangesAfter(q, ctx.userId, sectors, cursor.position, { kinds, gate: examined.gate, condition: req.condition });
+  const counted = await countChangesAfter(q, ctx.userId, sectors, cursor.position, {
+    kinds,
+    gate: examined.gate,
+    condition: req.condition,
+    ...(req.condition ? { budget: Math.min(CHANGE_BOUNDS.readScanEntries, CONDITION_BOUNDS.readEntries) } : {}),
+  });
   const groups: ChangesGroup[] = counted.groups.map((g) => ({
     sector: g.sector,
     object: g.object === null ? null : (KEY_BY_OBJECT.get(`${g.sector}\u0000${g.object}`) ?? null),
@@ -1098,13 +1129,15 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
       let from = usable[0].cursor.position;
       for (const l of usable) if (comparePositions(l.cursor.position, from) < 0) from = l.cursor.position;
       const sectors = [...new Set(usable.flatMap((l) => l.req.sectors))].sort();
-      const walk = await walkEntries(q, userId, sectors, from);
+      const conditioned = usable.filter((l) => l.req.condition).length;
+      const walk = await walkEntries(q, userId, sectors, from, conditioned > 0 ? { budget: Math.max(CONDITION_BOUNDS.minWalk, Math.floor(CONDITION_BOUNDS.probesPerTick / conditioned)) } : {});
       for (const l of usable) {
         const own = l.cursor.position;
         let matched = 0;
         let seen = 0;
         let passed = 0;
-        const named: string[] = []; // a condition's: the rows its candidate entries name
+        const named: string[] = []; // a condition's: the rows its candidate entries name, and their kinds
+        const namedKinds: string[] = [];
         const object = l.req.condition ? REGISTRY[l.req.condition.key].object : null;
         for (const e of walk.entries) {
           if (comparePositions({ generation: own.generation, txid: e.txid, seq: e.seq }, own) <= 0) continue;
@@ -1113,20 +1146,32 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
           seen++;
           if (l.req.kinds && !l.req.kinds.includes(e.kind as ChangeKind)) continue;
           if (object !== null) {
-            if (e.object === object && e.rowId) named.push(e.rowId);
+            if (e.object === object && e.rowId) {
+              named.push(e.rowId);
+              namedKinds.push(e.kind);
+            }
             continue;
           }
           matched++;
         }
         if (l.req.condition && named.length > 0) {
-          // One statement per request with a condition, in the walk's snapshot: how many of the entries'
-          // records satisfy it, each read by its primary key (design note §15).
-          const values: unknown[] = [userId, named];
-          const r = await q.query<{ n: number }>(
-            `select count(*)::int as n from unnest($2::uuid[]) as e(row_id) where ${recordSatisfies(l.req.condition.key, l.req.condition.where, values, "$1", "e.row_id")}`,
-            values,
-          );
-          matched = r.rows[0].n;
+          // One statement per request with a condition, in the walk's snapshot, under its own savepoint: how
+          // many of the entries' records match it, each read by its primary key (design note §17). A failure
+          // is this request's alone: the others of this user go on (and the matcher ends this one).
+          const values: unknown[] = [userId, named, namedKinds];
+          await q.query("savepoint wake_condition");
+          try {
+            const r = await q.query<{ n: number }>(
+              `select count(*)::int as n from unnest($2::uuid[], $3::text[]) as e(row_id, kind) where ${entryMatches(l.req.condition, values, "e.kind", "e.row_id")}`,
+              values,
+            );
+            await q.query("release savepoint wake_condition");
+            matched = r.rows[0].n;
+          } catch (err) {
+            await q.query("rollback to savepoint wake_condition");
+            out[l.i] = { status: "denied", error: err };
+            continue;
+          }
         }
         const next = comparePositions(walk.next, own) > 0 ? walk.next : own;
         out[l.i] = {

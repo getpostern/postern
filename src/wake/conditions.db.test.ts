@@ -156,3 +156,113 @@ describe.skipIf(!HAS_DB)("a poll with a condition", () => {
     expect(plain.error?.message).toMatch(/made for a condition/);
   });
 });
+
+describe.skipIf(!HAS_DB)("one request's failure never costs another; a request that cannot be evaluated ends", () => {
+  // Mutations: run a condition's probe without its savepoint; leave an invalid request alive and silent.
+  it("a stored condition that no longer validates, and one whose SQL fails, end with terminated; the user's other request is still woken", async () => {
+    const { REGISTRY } = await import("../core/schema.js");
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const [a, b, c, d] = [await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"])];
+    const stale = await subscribe(b.key, { object: "mail", where: { subject: "x" }, intervalSeconds: 10 }, "https://hooks.test/stale");
+    const failing = await subscribe(c.key, { object: "mail", where: { from_address: "x@example.test" }, intervalSeconds: 10 }, "https://hooks.test/failing");
+    // Saved after the failing one, so its probe runs after it, in the same snapshot.
+    expect((await subscribe(d.key, { object: "mail", where: { from_address: "someone@example.test" }, intervalSeconds: 10 }, "https://hooks.test/conditioned")).error).toBeUndefined();
+    expect((await subscribe(a.key, { sectors: ["mail"], intervalSeconds: 10 }, "https://hooks.test/plain")).error).toBeUndefined();
+    // As if saved by another build: a value this one refuses, and a field whose column the database lacks.
+    await pool.query(`update wake_requests set arguments = jsonb_set(arguments, '{where}', '{"received_at": {"gt": "2026-02-30T00:00:00Z"}}') where id = $1`, [stale.result?.id]);
+    await pool.query(`update wake_requests set arguments = jsonb_set(arguments, '{where}', '{"zz_gone": "x"}') where id = $1`, [failing.result?.id]);
+    const fields = REGISTRY.mail.fields as Record<string, string>;
+    fields.zz_gone = "text"; // the REGISTRY of this build knows it; the table does not
+    try {
+      await mail(u, mc, "someone@example.test");
+      let t = Date.now();
+      for (let i = 0; i < 40 && (events(receiver).length < 2 || receiver.seen.filter((x) => x.body.includes('"terminated"')).length < 2); i++) {
+        t += 5_000;
+        await tick(new Date(t));
+        await sendDue(new Date(t));
+        await sleep(30);
+      }
+    } finally {
+      delete fields.zz_gone;
+    }
+    expect(events(receiver).map((x) => x.url).sort()).toEqual(["/conditioned", "/plain"]);
+    const ended = receiver.seen.filter((x) => x.body.includes('"terminated"'));
+    expect(ended.map((x) => x.url).sort()).toEqual(["/failing", "/stale"]);
+    for (const x of ended) expect(JSON.parse(x.body).error.code).toBe(-32602);
+  });
+});
+
+describe.skipIf(!HAS_DB)("a stream with a condition counts once, from its position, when it sends", () => {
+  // Mutation: the stream adds up its checks' counts under a condition (it then says what no read returns).
+  it("a record that enters the condition between two checks, and one that leaves it: each wake-up equals the read from data.from", async () => {
+    const { __setStreamTimingForTests } = await import("../mcp/events.js");
+    __setStreamTimingForTests({ checkMs: 100, heartbeatMinMs: 300, heartbeatMaxMs: 1_000, secondMs: 50 });
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    const ac = new AbortController();
+    const frames: Record<string, unknown>[] = [];
+    try {
+      const r = await fetch(`${base}/mcp`, {
+        method: "POST",
+        signal: ac.signal,
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": "events/stream", "mcp-name": NAME, authorization: `Bearer ${grant.key}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "s1",
+          method: "events/stream",
+          params: { name: NAME, arguments: { ...WATCHED, intervalSeconds: 10 }, cursor: null, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": { name: "modern", version: "0" }, "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } } } },
+        }),
+      });
+      void (async () => {
+        const reader = r.body!.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        try {
+          for (;;) {
+            const x = await reader.read();
+            if (x.done) break;
+            buf += dec.decode(x.value, { stream: true });
+            let i: number;
+            while ((i = buf.indexOf("\n")) >= 0) {
+              const line = buf.slice(0, i);
+              buf = buf.slice(i + 1);
+              if (line.startsWith("data: ")) frames.push(JSON.parse(line.slice(6)) as Record<string, unknown>);
+            }
+          }
+        } catch {
+          // aborted
+        }
+      })();
+      const wakeups = () => frames.filter((f) => f.method === "notifications/events/event");
+      const waitFor = async (pred: () => boolean, ms = 8_000) => {
+        const end = Date.now() + ms;
+        while (!pred() && Date.now() < end) await sleep(20);
+      };
+      await waitFor(() => frames.some((f) => f.method === "notifications/events/active"));
+      const id = (await pool.query(`insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, raw) values ($1, $2, 'm-enter', 'x', 'someone@example.test', now(), '{}') returning id`, [mc, u])).rows[0].id;
+      await sleep(400); // counted as not matching at a check
+      await pool.query(`update mail_messages set from_address = 'watched@example.test' where id = $1`, [id]); // now it matches
+      await mail(u, mc, "watched@example.test");
+      await waitFor(() => wakeups().length > 0);
+      expect(wakeups().length, JSON.stringify(frames.map((f) => [f.method, JSON.stringify(f.params ?? f.result ?? f.error).slice(0, 160)]))).toBeGreaterThan(0);
+      const ctx = await resolveBearer(grant.key);
+      const first = (wakeups()[0].params as { data: { count: number; from: string } }).data;
+      expect(first.count).toBe((await getChanges(ctx, { cursor: first.from, ...WATCHED, limit: 500 })).changes.length);
+      // A record that leaves the condition before the next wake-up is sent.
+      const leaving = (await pool.query(`insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, raw) values ($1, $2, 'm-leave', 'x', 'watched@example.test', now(), '{}') returning id`, [mc, u])).rows[0].id;
+      await sleep(150);
+      await pool.query(`update mail_messages set from_address = 'gone@example.test' where id = $1`, [leaving]);
+      await sleep(1_500);
+      for (const w of wakeups().slice(1)) {
+        const d = (w.params as { data: { count: number; from: string } }).data;
+        expect(d.count).toBe((await getChanges(ctx, { cursor: d.from, ...WATCHED, limit: 500 })).changes.length);
+      }
+    } finally {
+      ac.abort();
+      __setStreamTimingForTests(null);
+      await sleep(200);
+    }
+  }, 30_000);
+});

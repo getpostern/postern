@@ -117,9 +117,12 @@ export const WAKE_EVENT_DESCRIPTION =
   "(default: every sector you are granted at each look), `kinds` (appeared, changed, removed, returned, " +
   `replaced; default: all), \`intervalSeconds\` (at most one wake-up per this many seconds, ${INTERVAL_SECONDS.min} ` +
   `to ${INTERVAL_SECONDS.max}, default ${INTERVAL_SECONDS.default}), \`object\` (one record type, such as ` +
-  "finance.transaction) with `where` in query's grammar: a change matches when its record satisfies `where` as the " +
-  "record is now (a removed one, as it was last served), so a record that left the condition is not told; read " +
-  "with the same `object` and `where`. Postern sees a change when it syncs, so nothing here is real time.";
+  "finance.transaction) with `where` in query's grammar. Conditions take exact values: a JSON number, a JSON " +
+  "boolean, an ISO 8601 time with a zone, text with no NUL. A change matches when its record satisfies `where` as " +
+  "the record is now (a removed one as it was last served; a removal that can no longer be checked is told). A " +
+  "record that leaves the condition is not told, so a condition on a state misses the change back: to hear both " +
+  "directions, name the record (such as `entity_id`), not its state. Read with the same `object` and `where`. " +
+  "Postern sees a change when it syncs, so nothing here is real time.";
 
 /** The published JSON Schema of the arguments (events/list). */
 export const WAKE_INPUT_SCHEMA = {
@@ -737,8 +740,14 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
       const intervalMs = a.intervalSeconds * timing.secondMs;
       const spaced = lastSentAt === null || now - lastSentAt >= intervalMs;
       const settled = now - lastNewAt >= timing.checkMs || now - waitingSince >= intervalMs;
-      if (spaced && settled) send();
+      if (!spaced || !settled) return;
+      // With a condition, the counts so far were taken at different moments of records that may have moved:
+      // it is counted once more, from its position, at the moment it is sent, as a poll and a saved request
+      // count (design note §17). Without one, the counts add up to the read.
+      if (a.object) recountDue = true;
+      else send();
     };
+    let recountDue = false;
 
     const check = async (): Promise<void> => {
       checkTimer = undefined;
@@ -801,6 +810,26 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
             if (lost) write("notifications/events/active", { cursor: probe, truncated: true, heartbeatMs });
           } else {
             burst(now);
+          }
+        }
+        if (recountDue && !done) {
+          recountDue = false;
+          const r = await countChanges(ctx, { cursor: from, sectors, kinds: a.kinds, object: a.object, where: a.where, widen: true });
+          if (done) return;
+          clearWaiting();
+          probe = r.cursor;
+          if (r.status === "reset") {
+            from = r.cursor;
+            write("notifications/events/active", { cursor: probe, truncated: true, heartbeatMs });
+          } else if (r.count === 0) {
+            from = r.cursor; // nothing matches now: nothing is said, and the position moves past what was looked at
+          } else {
+            from = r.from;
+            addGroups(r.groups);
+            more = r.more;
+            for (const s of r.too_old ?? []) tooOld.add(s);
+            firstSeen = r.first_seen_at;
+            send();
           }
         }
       } catch (e) {

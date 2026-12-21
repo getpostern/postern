@@ -225,7 +225,10 @@ export const GET_CHANGES_DESCRIPTION =
   "cursor was changed): read the current state, then continue from the new cursor. A cursor is opaque: pass it " +
   "back exactly as you got it. " +
   "`object` (one key, such as finance.transaction) with `where` in query's grammar gives only the changes of records " +
-  "that satisfy it as they are now (a removed one as it was last served); a cursor made so binds them: pass the same. " +
+  "that satisfy it as they are now (a removed one as it was last served; a removal that can no longer be checked is " +
+  "told); a cursor made so binds them: pass the same. Conditions take exact values: a JSON number, a JSON boolean, " +
+  "an ISO 8601 time with a zone, text with no NUL. A record that leaves the condition is not told, so a condition on " +
+  "a state misses the change back: to hear both directions, name the record (such as `entity_id`), not its state. " +
   "`appeared` and `removed` carry identity only; `includeCurrent: true` adds each record's current values as query " +
   "serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: " +
   "archived and deleted look the same. In finance, a bank that gives old transactions new ids looks like removals " +

@@ -35,7 +35,7 @@
 import type { ClientBase, Pool } from "pg";
 import { CHANGE_BOUNDS } from "./bounds.js";
 import { REGISTRY } from "../core/schema.js";
-import { recordSatisfies } from "../core/query.js";
+import { recordGone, recordSatisfies } from "../core/query.js";
 
 type Queryable = Pool | ClientBase;
 
@@ -195,7 +195,18 @@ export interface EntryCondition {
 export function conditionSql(c: EntryCondition, params: unknown[], e: string): string {
   params.push(REGISTRY[c.key].object);
   const object = `$${params.length}`;
-  return `(${e}.object = ${object} and ${recordSatisfies(c.key, c.where, params, "$1", `${e}.row_id`)})`;
+  return `(${e}.object = ${object} and ${entryMatches(c, params, `${e}.kind`, `${e}.row_id`)})`;
+}
+
+/**
+ * Whether an entry (its kind and row id as SQL references) matches a condition: for a removal, the record as
+ * its row still holds it, or, when the row is gone and cannot be checked, yes (a removal is never hidden;
+ * design note §17); for every other kind, the record as query serves it now.
+ */
+export function entryMatches(c: EntryCondition, params: unknown[], kindRef: string, rowIdRef: string): string {
+  const removed = `(${recordGone(c.key, rowIdRef)} or ${recordSatisfies(c.key, c.where, params, "$1", rowIdRef, { served: false })})`;
+  const served = recordSatisfies(c.key, c.where, params, "$1", rowIdRef);
+  return `(case when ${kindRef} = 'removed' then ${removed} else ${served} end)`;
 }
 
 function mergedWalk(

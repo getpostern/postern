@@ -175,35 +175,6 @@ function assertUuidValue(field: string, val: unknown): void {
   }
 }
 
-const NUMERIC_TEXT = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
-
-/**
- * A value must fit its field's type, so that a wrong one is a typed refusal here and never a failure inside
- * Postgres: a number (or the text of one) for a numeric field, a time Postgres reads for a timestamp, a
- * boolean for a bool, a uuid for a uuid. Text takes a string, a number or a boolean (it is compared as
- * text). Never an object or an array (an array only through `in`, element by element).
- */
-function assertTypedValue(field: string, fieldType: string, val: unknown): void {
-  if (val === null) return;
-  const say = (what: string) => new QueryValidationError(`"${field}" takes ${what}; got ${Array.isArray(val) ? "an array" : typeof val === "object" ? "an object" : `'${String(val).slice(0, 40)}'`}`);
-  switch (fieldType) {
-    case "uuid":
-      return assertUuidValue(field, val);
-    case "numeric":
-      if (typeof val === "number" ? Number.isFinite(val) : typeof val === "string" && NUMERIC_TEXT.test(val)) return;
-      throw say("a number");
-    case "timestamptz":
-      if (typeof val === "string" && val.length <= 64 && /^\d{4}-\d{2}-\d{2}/.test(val) && !Number.isNaN(Date.parse(val))) return;
-      throw say("an ISO time (such as 2026-01-31T09:00:00Z)");
-    case "bool":
-      if (typeof val === "boolean") return;
-      throw say("true or false");
-    default:
-      if (isScalar(val)) return;
-      throw say("a string");
-  }
-}
-
 /** One where condition -> a parameterized SQL clause. `op` resolves through the OPS whitelist only. */
 function buildCondition(
   field: string,
@@ -212,17 +183,18 @@ function buildCondition(
   val: unknown,
   values: unknown[],
 ): string {
+  const isUuid = fieldType === "uuid";
   switch (op) {
     case "eq":
       if (val === null) return `"${field}" is null`;
-      assertTypedValue(field, fieldType, val);
+      if (isUuid) assertUuidValue(field, val);
       values.push(val);
       return `"${field}" = $${values.length}`;
     case "neq":
       // Null-INCLUSIVE inequality: rows where the column is null DO match `neq: 'X'` — the
       // agent-friendly reading (SimpleFIN's null categories must not vanish from "spend outside food").
       if (val === null) return `"${field}" is not null`;
-      assertTypedValue(field, fieldType, val);
+      if (isUuid) assertUuidValue(field, val);
       values.push(val);
       return `"${field}" is distinct from $${values.length}`;
     case "gt":
@@ -235,7 +207,7 @@ function buildCondition(
       if (val === null) {
         throw new QueryValidationError(`operator ${op} on "${field}" cannot take null (use {eq: null} or {neq: null})`);
       }
-      assertTypedValue(field, fieldType, val);
+      if (isUuid) assertUuidValue(field, val);
       if (!Object.hasOwn(OPS, op)) {
         // Unreachable behind the switch literals, but every whitelist read is hasOwn-guarded uniformly.
         throw new QueryValidationError(`unsupported operator: ${op} (allowed: eq, neq, gt, gte, lt, lte, in, contains)`);
@@ -253,7 +225,7 @@ function buildCondition(
         if (!isScalar(el)) {
           throw new QueryValidationError(`operator in on "${field}" takes scalar elements only (no null/object/array)`);
         }
-        assertTypedValue(field, fieldType, el);
+        if (isUuid) assertUuidValue(field, el);
       }
       values.push(val); // the whole array is ONE parameter; [] is legal and matches nothing
       return `"${field}" = any($${values.length})`;
@@ -289,9 +261,9 @@ function buildWhere(schema: SectorSchema, where: Record<string, unknown> | undef
     } else if (cond === null) {
       clauses.push(`"${field}" is null`); // bare null === {eq: null}
     } else {
-      // Bare scalar === {eq: value}; it bypasses buildCondition, so the value guard is repeated here on
-      // purpose — the bare form is the one an agent actually writes for an id.
-      assertTypedValue(field, fieldType, cond);
+      // Bare scalar === {eq: value}; it bypasses buildCondition, so the uuid value guard is repeated
+      // here on purpose — the bare form is the one an agent actually writes for an id.
+      if (fieldType === "uuid") assertUuidValue(field, cond);
       values.push(cond);
       clauses.push(`"${field}" = $${values.length}`);
     }
@@ -307,16 +279,93 @@ function buildWhere(schema: SectorSchema, where: Record<string, unknown> | undef
  * values its row holds (no tombstone predicate). Values are pushed onto `values`; only the REGISTRY's
  * table and column names reach the SQL. Throws query's own QueryValidationError before any SQL runs.
  */
-export function recordSatisfies(key: string, where: Record<string, unknown> | undefined, values: unknown[], userRef: string, rowIdRef: string): string {
+export function recordSatisfies(
+  key: string,
+  where: Record<string, unknown> | undefined,
+  values: unknown[],
+  userRef: string,
+  rowIdRef: string,
+  opts: { served?: boolean } = {},
+): string {
   if (!Object.hasOwn(REGISTRY, key)) throw unknownSectorError(key);
   const schema = REGISTRY[key];
   const clauses = buildWhere(schema, where, values);
-  if (schema.serveDeduped) clauses.push(`"shadowed_by_id" is null`);
+  if (schema.serveDeduped && opts.served !== false) clauses.push(`"shadowed_by_id" is null`);
   // The record's columns are unqualified, as query writes them: every REGISTRY field is a column of this
   // table, so inside this subquery a name resolves to the record, never to the entry outside it. The record
   // is found by its primary key only: the user check is written so that no index can serve it (`is not
   // distinct from`), or a planner may walk the user's whole table once per entry (measured: 0.2 ms an entry).
   return `exists (select 1 from "${schema.table}" r where r."id" = ${rowIdRef} and r."user_id" is not distinct from ${userRef}${clauses.map((c) => ` and ${c}`).join("")})`;
+}
+
+/**
+ * CONDITIONS TAKE EXACT VALUES (wake-ups and get_changes, design note §17): stricter than `query`, which
+ * passes a value to Postgres to read. A number is a finite JSON number; a boolean a JSON boolean; a time an
+ * ISO 8601 date-time with a zone, a real date from 1900 to 9999; a uuid a uuid; text a string with no NUL
+ * character. Nothing Postgres could refuse is saved or bound. Returns what is wrong, or null.
+ * `query` itself never refuses with it: it only names the field when Postgres refused a value.
+ */
+export function strictValueProblem(fieldType: string, val: unknown): string | null {
+  if (val === null) return null;
+  switch (fieldType) {
+    case "numeric":
+      return typeof val === "number" && Number.isFinite(val) ? null : "a finite number (a JSON number, not text)";
+    case "bool":
+      return typeof val === "boolean" ? null : "true or false (a JSON boolean)";
+    case "uuid":
+      return typeof val === "string" && UUID_RE.test(val) ? null : "a uuid";
+    case "timestamptz":
+      return typeof val === "string" && isExactTime(val) ? null : "an ISO 8601 date-time with a zone, such as 2026-01-31T09:00:00Z (a real date, years 1900 to 9999)";
+    default:
+      return typeof val === "string" && !val.includes("\u0000") ? null : "a string with no NUL character";
+  }
+}
+
+const EXACT_TIME = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+function isExactTime(s: string): boolean {
+  const m = EXACT_TIME.exec(s);
+  if (!m) return false;
+  const [y, mo, d, h, mi, se] = [m[1], m[2], m[3], m[4], m[5], m[6] ?? "0"].map(Number);
+  if (y < 1900 || y > 9999 || mo < 1 || mo > 12 || h > 23 || mi > 59 || se > 59) return false;
+  const days = [31, y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  if (d < 1 || d > days) return false;
+  if (m[8] !== undefined && (Number(m[9]) > 14 || Number(m[10]) > 59)) return false;
+  return true;
+}
+
+/**
+ * Every value in `where` checked by `strictValueProblem` against its field's type: the first problem, as a
+ * typed message naming the field, or null. Shapes (operators, fields) are left to `buildWhere`.
+ */
+export function strictWhereProblem(key: string, where: Record<string, unknown>): string | null {
+  const fields = Object.hasOwn(REGISTRY, key) ? REGISTRY[key].fields : {};
+  for (const [field, cond] of Object.entries(where)) {
+    if (!Object.hasOwn(fields, field)) continue; // buildWhere refuses it, in its own words
+    const type = fields[field];
+    const vals: unknown[] = [];
+    if (cond !== null && typeof cond === "object" && !Array.isArray(cond)) {
+      for (const [op, v] of Object.entries(cond as Record<string, unknown>)) {
+        if (op === "in" && Array.isArray(v)) vals.push(...v.filter((x) => x === null || typeof x !== "object"));
+        else if (op === "contains") vals.push(typeof v === "string" ? v : 0);
+        else vals.push(v);
+      }
+    } else if (!Array.isArray(cond)) vals.push(cond);
+    for (const v of vals) {
+      if (v !== null && typeof v === "object") {
+        if (Array.isArray(cond) || (cond !== null && typeof cond === "object" && Array.isArray((cond as Record<string, unknown>).in) && (cond as Record<string, unknown>).in === v)) continue; // buildWhere's own refusal
+        return `"${field}" takes one value of its type in a condition, not ${Array.isArray(v) ? "an array" : "an object"}`;
+      }
+      const p = typeof v === "string" && v.includes("\u0000") ? "a string with no NUL character" : strictValueProblem(type, v);
+      if (p) return `"${field}" takes ${p} in a condition; got ${typeof v === "string" ? `'${v.slice(0, 40)}'` : String(v)}`;
+    }
+  }
+  return null;
+}
+
+/** The record an entry names (`rowIdRef`) is no longer there at all: it cannot be checked against a condition. */
+export function recordGone(key: string, rowIdRef: string): string {
+  if (!Object.hasOwn(REGISTRY, key)) throw unknownSectorError(key);
+  return `not exists (select 1 from "${REGISTRY[key].table}" r where r."id" = ${rowIdRef})`;
 }
 
 /** Rows mode: projected columns, deterministic ordering (default primaryTime desc), limit/offset. */
@@ -612,6 +661,27 @@ async function attachProvenance(
  * `has_more: true` means the cap trimmed the answer: it is derived from the probe row buildSelect
  * asked for, NOT from `count === limit` (an exactly-full final page must read has_more: false).
  */
+/**
+ * Postgres refused a value as data (SQLSTATE class 22: an impossible date, a number out of range, text that
+ * is not a number): a typed refusal that names the field and the type it takes, with no driver text. Any
+ * other error goes on as it was.
+ */
+function valueRefused(err: unknown, schema: SectorSchema, where: Record<string, unknown> | undefined): unknown {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code !== "string" || !code.startsWith("22")) return err;
+  for (const [field, cond] of Object.entries(where ?? {})) {
+    if (!Object.hasOwn(schema.fields, field)) continue;
+    const vals = cond !== null && typeof cond === "object" && !Array.isArray(cond) ? Object.values(cond as Record<string, unknown>).flat() : [cond];
+    if (vals.some((v) => v !== null && typeof v !== "object" && strictValueProblem(schema.fields[field], v) !== null)) {
+      return new QueryValidationError(`"${field}" takes ${typeLabel(schema.fields[field])}: the value given could not be read as one`);
+    }
+  }
+  return new QueryValidationError("a value in where could not be read as its field's type");
+}
+
+const typeLabel = (t: string): string =>
+  t === "numeric" ? "a number" : t === "timestamptz" ? "a time (such as 2026-01-31T09:00:00Z)" : t === "bool" ? "true or false" : t === "uuid" ? "a uuid" : "text";
+
 export async function query(ctx: AuthContext, params: QueryParams) {
   assertSector(ctx, params.sector);
   if (!Object.hasOwn(REGISTRY, params.sector)) {
@@ -628,7 +698,12 @@ export async function query(ctx: AuthContext, params: QueryParams) {
   };
   return timed("query", meta, async () => {
     const { sql, values, rowLimit } = buildSelect(ctx, params);
-    const res = await pool.query(sql, values);
+    let res;
+    try {
+      res = await pool.query(sql, values);
+    } catch (err) {
+      throw valueRefused(err, schema, params.where);
+    }
     // The probe: SQL asked for rowLimit + 1, so anything beyond the cap means there IS more. Trim it
     // off before anything else touches the rows — the caller must never see the probe row.
     const hasMore = res.rows.length > rowLimit;
