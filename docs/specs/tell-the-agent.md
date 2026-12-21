@@ -82,6 +82,14 @@ The design note (`docs/specs/tell-the-agent.design.md`) is accepted. It changed 
 - Postern serves the extension's wire itself and uses none of the server package's Events engine. That engine keeps poll state in memory, loses the position of a saved request at a restart, and its switch for private addresses also allows plain HTTP.
 - One client that people use documents wake-ups on a session of an older revision too. Whether it uses the new revision against Postern is not known. If a live check shows that it does not, the same event methods are served to its session, and ADR 0046 records it. Build the methods so that this is a registration, not a rewrite.
 
+### After the reviews of asking and streaming
+
+- **A sector that is taken away and given back.** The first build went silent for good: the stream kept sending errors, and a poll was refused for ever. A stream now narrows while the sector is away and follows it again when it is back. A check that fails for a reason that will not heal ends the stream with a stated reason; it never sits in an error loop.
+- **The agent keeps its own position.** The first description told the agent to read from the position in each wake-up, and offered "the time of your last turn" as a fallback. The first made an agent read changes twice on a busy record, and the second could miss a change. The description now teaches one model (ADR 0046 decision 10), and a test follows it word for word, as an agent would, under concurrent writes.
+- **A wake-up, like a position, tells nothing about what the key may not read** (`docs/specs/know-what-changed.md`). The id of a wake-up is made from what the caller may read, never from a position's text.
+- **Streams cannot be used to lock anyone out.** At a key's own limit, its least recently active stream is ended for the new one. A stream has a lifetime of an hour, and a client that stops reading is cut.
+- **An idle stream is cheap.** A check first asks one small question and counts only what is new.
+
 ## Limits that bind
 
 - The invariants in `CLAUDE.md`. No model on Postern's side. `AuthContext` first; a match is a read and is authorized like one. Permission is at the level of a sector: no per-request approval by the person is added (a client may ask its own user, and some do). Audit is async. Postgres is the cache and the queue: no second store.
