@@ -13,7 +13,7 @@ vi.mock("../db.js", () => ({ pool: { query: (...a: unknown[]) => (query as (...x
 
 const firstLoadDone = vi.fn(async () => true);
 vi.mock("../changes/first-load.js", () => ({
-  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: "1970-01-01T00:00:00.000000Z" }),
+  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: new Date(0), startedAtExact: "1970-01-01T00:00:00.000000Z", watchingSince: null }),
   finishFullRead: async () => {},
   firstLoadDone: (...a: unknown[]) => (firstLoadDone as (...x: unknown[]) => unknown)(...a),
 }));

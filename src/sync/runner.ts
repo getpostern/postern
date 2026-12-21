@@ -14,6 +14,7 @@ import { resolveAccessToken } from "../oauth/refresh.js";
 import { classifySyncError, type SyncErrorClass } from "./retryability.js";
 import { getConnector } from "./registry.js";
 import { finishFullRead, startFullRead } from "../changes/first-load.js";
+import { claimRefusal, declaresAppeared, registryEntryOf, writeClaimed, type ClaimWriter } from "../changes/claim.js";
 
 /**
  * Cross-provider finance dedup (#34b) — the final, awaited step of a finance sync/ingest, OFF the
@@ -319,11 +320,19 @@ export function buildUpsert(table: string, row: Record<string, unknown>): { sql:
   return buildBatchUpsert(table, [row]);
 }
 
-/** A buffered write waiting to be flushed as ONE statement. Upserts and tombstones never mix. */
+/**
+ * A buffered write waiting to be flushed as ONE statement. Upserts and tombstones never mix. A claim
+ * (src/changes/claim.ts) does not split a batch: it names its own rows, so a claimed and an unclaimed
+ * record share one statement and keep their order. `claimed` holds the soids whose EVERY write in the
+ * batch claimed (in doubt, record): one unclaimed write of a soid makes the batch's write of it unclaimed.
+ */
 type PendingWrite =
   | {
       kind: "upsert";
       table: string;
+      claimed: Set<string>;
+      /** The writer declared `appeared` on this object and its history date: its claims decide alone. */
+      stamp: boolean;
       /** The column set this batch is bound to — a change flushes (see buildBatchUpsert). */
       signature: string;
       maxRows: number;
@@ -331,7 +340,7 @@ type PendingWrite =
       /** source_object_id → index in `rows`, for intra-batch last-writer-wins dedupe. */
       at: Map<string, number>;
     }
-  | { kind: "tombstone"; table: string; ids: string[]; seen: Set<string> };
+  | { kind: "tombstone"; table: string; claimed: Set<string>; ids: string[]; seen: Set<string> };
 
 /**
  * The write buffer behind applyRecords: turns a stream of per-record writes into one statement per
@@ -359,8 +368,9 @@ type PendingWrite =
  * EXPORTED so a SELF-MANAGED writer can reuse it instead of growing a twin: Home Assistant's
  * (re)connect snapshot writes hundreds of entities the same way and now feeds them through this
  * (cursor left null — HA holds no runner cursor). One dedupe, one chunker, one param-cap. Home
- * Assistant passes `opts`: its own Postgres session (`db`, the one its single writer holds the
- * connection's lock on) and the condition of its conflict arm (`updateWhere`, see buildBatchUpsert).
+ * Assistant passes no claim writer and `opts`: its own Postgres session (`db`, the one its single
+ * writer holds the connection's lock on; every statement of an unclaimed batch runs there) and the
+ * condition of its conflict arm (`updateWhere`, see buildBatchUpsert).
  */
 export class IngestBatcher {
   upserted = 0;
@@ -368,25 +378,54 @@ export class IngestBatcher {
   private pending: PendingWrite | null = null;
   private pendingCursor: string | null = null;
 
+  /**
+   * `writer` is who makes the claims: the connector, whose declaration (`policy.claims`) every claim is
+   * checked against. A writer that passes none (a self-managed writer like Home Assistant) can claim
+   * nothing: a claim from it fails.
+   */
   constructor(
     private readonly connectionId: string,
     private readonly batchRows: number,
+    private readonly writer?: ClaimWriter,
     private readonly opts?: {
       updateWhere?: string;
       db?: { query(sql: string, values?: unknown[]): Promise<{ rowCount: number | null }> };
     },
   ) {}
 
-  /** Buffer one live record; `cursor` is the committed-through cursor it carries (or null). */
-  async addUpsert(table: string, row: Record<string, unknown>, cursor: string | null): Promise<void> {
+  /** The one check, before a claimed record can enter a batch: throws on any claim the writer may not make. */
+  private checkClaim(table: string, claim: unknown, deleted: boolean): void {
+    const entry = registryEntryOf(table);
+    if (!entry) throw new Error(`a claim on '${table}', which is not a REGISTRY table`);
+    if (!this.writer) throw new Error(`a claim on '${entry.object}' from a writer that declares no claims`);
+    const refused = claimRefusal(this.writer, entry, claim, deleted);
+    if (refused) throw new Error(refused);
+  }
+
+  /**
+   * Buffer one live record; `cursor` is the committed-through cursor it carries (or null). `claim` is
+   * the record's own claim, if any (RawRecord.claim): checked here, against the writer's declaration.
+   */
+  async addUpsert(
+    table: string,
+    row: Record<string, unknown>,
+    cursor: string | null,
+    claim: unknown = null,
+  ): Promise<void> {
+    if (claim != null) this.checkClaim(table, claim, false);
     const cols = Object.keys(row);
     const signature = cols.join(",");
     const p = this.pending;
-    if (p && (p.kind !== "upsert" || p.table !== table || p.signature !== signature)) await this.flush();
+    if (p && (p.kind !== "upsert" || p.table !== table || p.signature !== signature)) {
+      await this.flush();
+    }
     if (!this.pending) {
+      const entry = this.writer?.policy.claims != null ? registryEntryOf(table) : undefined;
       this.pending = {
         kind: "upsert",
         table,
+        claimed: new Set(),
+        stamp: entry?.changes?.historyTime != null && declaresAppeared(this.writer, entry),
         signature,
         // Never let a wide table cross the wire protocol's bind-parameter cap.
         maxRows: Math.max(1, Math.min(this.batchRows, Math.floor(MAX_BIND_PARAMS / cols.length))),
@@ -400,8 +439,10 @@ export class IngestBatcher {
     if (seen === undefined) {
       batch.at.set(soid, batch.rows.length);
       batch.rows.push(row);
+      if (claim != null) batch.claimed.add(soid);
     } else {
       batch.rows[seen] = row; // last writer wins, exactly like two successive single-row upserts
+      if (claim == null) batch.claimed.delete(soid); // one unclaimed write: recorded
     }
     this.upserted++;
     if (cursor != null) {
@@ -415,14 +456,23 @@ export class IngestBatcher {
   }
 
   /** Buffer one deletion record (ADR 0004) — the dedicated tombstone UPDATE, never the upsert. */
-  async addTombstone(table: string, sourceObjectId: string, cursor: string | null): Promise<void> {
+  async addTombstone(
+    table: string,
+    sourceObjectId: string,
+    cursor: string | null,
+    claim: unknown = null,
+  ): Promise<void> {
+    if (claim != null) this.checkClaim(table, claim, true);
     const p = this.pending;
     if (p && (p.kind !== "tombstone" || p.table !== table)) await this.flush();
-    if (!this.pending) this.pending = { kind: "tombstone", table, ids: [], seen: new Set() };
+    if (!this.pending) this.pending = { kind: "tombstone", table, claimed: new Set(), ids: [], seen: new Set() };
     const batch = this.pending as Extract<PendingWrite, { kind: "tombstone" }>;
     if (!batch.seen.has(sourceObjectId)) {
       batch.seen.add(sourceObjectId);
       batch.ids.push(sourceObjectId);
+      if (claim != null) batch.claimed.add(sourceObjectId);
+    } else if (claim == null) {
+      batch.claimed.delete(sourceObjectId); // one unclaimed write: recorded
     }
     if (cursor != null) {
       this.pendingCursor = cursor; // a checkpoint closes the batch — see addUpsert
@@ -442,13 +492,24 @@ export class IngestBatcher {
     this.pendingCursor = null;
     const db = this.opts?.db ?? pool;
     if (batch) {
+      // A batch that claims nothing is one statement on the pool, exactly as before claims existed. One
+      // that claims rows (or whose writer owns the object's history, `stamp`) is the same ONE statement
+      // in its own transaction, stamped for exactly the rows it claims (src/changes/claim.ts).
+      const writer = this.writer;
+      const run = (kind: "appeared" | "removed", claimed: Set<string>, stamp: boolean, sql: string, values: unknown[]) =>
+        writer !== undefined && (claimed.size > 0 || stamp)
+          ? writeClaimed(pool, writer, { kind, table: batch.table, connectionId: this.connectionId, sourceObjectIds: claimed }, { sql, values })
+          : db.query(sql, values);
       if (batch.kind === "upsert") {
         const { sql, values } = buildBatchUpsert(batch.table, batch.rows, this.opts);
-        await db.query(sql, values);
+        await run("appeared", batch.claimed, batch.stamp, sql, values);
       } else {
         // Table name is REGISTRY-derived; both values parameterized (the SQL-safety invariant is
         // unchanged). `deleted_at is null` keeps the original tombstone timestamp on re-delivery.
-        const res = await db.query(
+        const res = await run(
+          "removed",
+          batch.claimed,
+          false,
           `update ${quoteIdent(batch.table)} set deleted_at = now() where connection_id = $1 and source_object_id = any($2) and deleted_at is null`,
           [this.connectionId, batch.ids],
         );
@@ -503,6 +564,7 @@ async function applyRecords(
   const batcher = new IngestBatcher(
     connectionId,
     Math.max(1, Math.floor(batchRows ?? DEFAULT_INGEST_BATCH_ROWS)),
+    connector,
   );
   let lastCursor: string | null = null;
   // Mid-stream cursor persistence is OPT-IN (ADR 0016): only a connector that declares its cursor
@@ -515,6 +577,9 @@ async function applyRecords(
       const objectType = rec.object ?? connector.objectType;
       // Throws (fail-closed) for an unknown (sector, object) — the caller's catch flips status='error'.
       const { table, fields } = tableForObject(sector, objectType);
+      // A claim (src/changes/claim.ts) is checked by the batcher, against this connector's declaration,
+      // before the record can enter a batch: one it may not make fails the run.
+      const claim: unknown = rec.claim ?? null;
 
       if (rec.deleted === true) {
         // Deletion record (ADR 0004): skip normalize() entirely and take a dedicated UPDATE —
@@ -539,7 +604,7 @@ async function applyRecords(
         // a mid-enumeration failure resumes from the last DURABLE flush instead of restarting from
         // zero. Connectors that emit a batch/window-END cursor on every record (Plaid/SimpleFIN/Whoop)
         // don't set the flag → cursor written once at cycle end on success.
-        await batcher.addTombstone(table, rec.externalId, committedThrough ? (rec.cursor ?? null) : null);
+        await batcher.addTombstone(table, rec.externalId, committedThrough ? (rec.cursor ?? null) : null, claim);
         continue;
       }
 
@@ -573,7 +638,7 @@ async function applyRecords(
       if (rec.cursor != null) lastCursor = rec.cursor;
       // See the deletion branch: the committed-through cursor rides this record's batch and is
       // persisted only once that batch has committed.
-      await batcher.addUpsert(table, insertRow, committedThrough ? (rec.cursor ?? null) : null);
+      await batcher.addUpsert(table, insertRow, committedThrough ? (rec.cursor ?? null) : null, claim);
     }
     await batcher.flush(); // the tail batch — nothing is durable until it lands
   } finally {
@@ -716,6 +781,9 @@ async function attemptSync(
       secret: resolved.token,
       cursor: row.cursor ?? undefined,
       since: row.last_synced_at ?? undefined,
+      // When Postern began to watch this connection (src/changes/first-load.ts): the one anchor for a
+      // claim's evidence. Null while the first load is not over.
+      watchingSince: read.watchingSince ?? null,
       sector,
       username: row.username ?? null,
       // wave 12a: a recency window for MAIL-sector connections of mail providers only (default 180d
@@ -908,7 +976,7 @@ export async function ingestRecords(
     // The record of changes: the first push that wrote a live record ends the first load. A push carries
     // no list, so one that wrote nothing ends nothing. From then on, an appearance dated before this push
     // started is the rest of the same export (one export can arrive as several pushes), not news.
-    if (upserted > 0) await finishFullRead(pool, read, { historyBefore: read.startedAt });
+    if (upserted > 0) await finishFullRead(pool, read, { historyBefore: read.startedAtExact });
 
     return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor };
   } catch (err) {

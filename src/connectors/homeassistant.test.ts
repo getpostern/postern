@@ -20,7 +20,7 @@ vi.mock("../db.js", () => ({ pool: { query: (...a: unknown[]) => (query as (...x
 // The record of changes' first-load bookkeeping: kept out of the observed pool calls (it has its own
 // Postgres-backed tests in src/changes/first-load.db.test.ts).
 vi.mock("../changes/first-load.js", () => ({
-  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: "1970-01-01T00:00:00.000000Z" }),
+  startFullRead: async (_q: unknown, connectionId: string) => ({ connectionId, epoch: "0", loaded: true, startedAt: new Date(0), startedAtExact: "1970-01-01T00:00:00.000000Z", watchingSince: null }),
   finishFullRead: async () => {},
 }));
 

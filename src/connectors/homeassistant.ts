@@ -980,7 +980,8 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     running: boolean,
   ): Promise<void> {
     // No cursor: HA is self-managed and holds none, so nothing is ever written to `connectors` here.
-    const batch = new IngestBatcher(connectionId, DEFAULT_INGEST_BATCH_ROWS, {
+    // No claim writer: Home Assistant claims nothing (its order is the one writer's, see claim.ts).
+    const batch = new IngestBatcher(connectionId, DEFAULT_INGEST_BATCH_ROWS, undefined, {
       db,
       updateWhere: running ? undefined : NOT_A_PLACEHOLDER,
     });

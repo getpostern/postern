@@ -1,3 +1,10 @@
+/**
+ * What a connector may say about its own write (ADR 0042, src/changes/claim.ts): `appeared` = "this
+ * appearance is not news", `removed` = "this removal is not news". Nothing can silence a change to a
+ * record or a record that came back.
+ */
+export type ClaimKind = "appeared" | "removed";
+
 /** A single raw record pulled from a source, before normalization. */
 export interface RawRecord {
   externalId: string;
@@ -11,6 +18,16 @@ export interface RawRecord {
   object?: string;
   /** Deletion record: the source removed this object. The runner tombstones instead of upserting. */
   deleted?: boolean;
+  /**
+   * The connector's claim that this write is not news (src/changes/claim.ts): `appeared` on a live
+   * record, `removed` on a deletion. It covers this one write of this one record, nothing beside it.
+   * Set it only when the SOURCE says the record has not changed since before Postern began to watch
+   * (SyncContext.watchingSince), and only for a claim the policy declares for this object
+   * (SyncPolicy.claims) — anything else fails the run. It silences only the one kind it names; a real
+   * difference or a return is still recorded. In doubt (no source time, a time near the start of
+   * watching): no claim.
+   */
+  claim?: ClaimKind;
 }
 
 export interface SyncContext {
@@ -20,7 +37,17 @@ export interface SyncContext {
   /** Resolved credential plaintext, populated by the runner from `secretRef` (never logged). */
   secret?: string | null;
   cursor?: string;
+  /** When Postern last read this connection successfully. Never claim evidence: see `watchingSince`. */
   since?: Date;
+  /**
+   * When Postern began to watch this connection: the start of the full read that ended its first load
+   * (after an erase, the first load after it), on the database clock. Undefined/null while the first
+   * load is not over: nothing written then is news, so there is nothing to claim. The one anchor for a
+   * claim (RawRecord.claim): a record the source says it last changed before this, less a margin, is
+   * loaded history; anything made or changed after it is news, also when a window only now reaches it.
+   * `since` proves nothing here: the last read may have covered another range of the source.
+   */
+  watchingSince?: Date | null;
   /**
    * The CONNECTION's sector (from the connectors row). One connector instance can serve multiple
    * sectors (google: calendar + contacts); a multi-sector connector branches on this. Optional —
@@ -74,6 +101,15 @@ export interface SyncPolicy {
    * NOT set this.
    */
   cursorCommittedThrough?: boolean;
+  /**
+   * The claims this connector may put on a record (RawRecord.claim), per object, each with the reason
+   * it is not news — e.g. `{ calendar_event: { appeared: "…" } }`. A claim not declared here, or
+   * declared with an empty reason, fails the run. Undefined = no claims: every write is recorded.
+   * Declaring `appeared` on an object that has a history date (REGISTRY `changes.historyTime`) also
+   * takes that object's loaded history over from the 7-day history rule for this connector's writes:
+   * its claims then decide alone, so cover every window and repair the connector has.
+   */
+  claims?: Readonly<Record<string, Readonly<Partial<Record<ClaimKind, string>>>>>;
 }
 
 /** A typed parameter of an action — the schema-as-contract for writes. */

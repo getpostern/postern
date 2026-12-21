@@ -55,6 +55,17 @@ All of this is in the code on `main`.
 - The read is one function in `src/core/`. Each adapter that serves reads serves it (MCP and the bearer REST mirror), and no adapter decides anything. Its description tells an agent, in a few lines, what a change is, what the position is, and what to do when the position is too old.
 - The read is in the audit log like the other reads, and the audit write is not awaited.
 
+#### After the reviews of the read
+
+Two reviews added these. Each was a gap in the list above.
+
+- **No input makes the read fail.** A position that is damaged, forged or out of range is answered as "start again". A time that is not a real time is refused with a message that says what is accepted. Neither is a server error.
+- **The cost of one call has a stated bound, whatever the filter.** A filter that matches little must not make the read examine the whole record. One call examines at most one stated budget of entries. It can then answer with few or no changes, say that there is more, and give a position that has moved. An agent that follows it reaches the end in a small number of calls.
+- **A position belongs to the question it was made with.** Under a position, a call may leave the filter out or ask for less; asking for more is refused, because it would skip changes.
+- **Taking a sector away never strands a position.** The agent goes on with the sectors it still has and misses nothing in them, and the answer says which sector is gone.
+- **When the read is not sure that it already said "too old", it says it again.** A repeat is harmless. Silence is not.
+- **A hold says how long it has lasted.** Past a few minutes it says that a database session holds the changes back, so that the person can look.
+
 ### It stays fast
 
 - A poll that changes nothing adds no write to the record.
@@ -112,6 +123,18 @@ Two builds tried to make any order of several writers come out right, first with
 - The calendar window: the next date of a repeating event that comes inside the window is not news. An event that was changed at the source is. The same holds for a calendar that moves its window forward (Microsoft).
 - The one-time repair of wrong dates (ADR 0041) is not news. It corrects Postern's own mistake, and no agent holds a position from before this record existed. If the same event also changed at the source in that run, the agent sees removals and appearances. Say so; do not guess.
 - With claims in place, the 7-day history rule is no longer needed for a connector that claims. Remove it there, because what it hides is real (an event made today for a past date).
+
+#### After the review of the first claims build
+
+A review blocked the first build on two points. Both were gaps in this plan and in the design note.
+
+- **What "not news" means, exactly.** An appearance is not news only when the source itself says that the record has not changed since before Postern began to watch that connection. That is loaded history, the same thing that a first load is. Everything that was made or changed at the source while Postern watched is news, also when Postern sees it late because its window of dates only now reached it. The first build compared with the time of the last sync. A review showed a meeting made 3 days ago for a date 250 days ahead that was stored with no entry, ever: the last sync read another range of dates, so it proves nothing about this one. No agent was told, and "nothing important slips past" was broken by the very rule that was meant to stop noise.
+- **When in doubt, record.** The evidence comes from the source (its own "last changed" time), never from Postern's bookkeeping about another range. If the source gives no such time, or the time is within the clock margin of the start of watching, the appearance is recorded. A claim may report too little noise reduction; it may never hide a change.
+- **The contract gives the connector the time that watching began.** A connector cannot derive it from `since`.
+- **A claim covers one write of one record, on every path.** There is no way to claim for a whole transaction, and no exported way to claim without the declaration check. A review showed a repair helper that silenced another user's new event in another table. A path with no user yet is removed, not left for the next author to find.
+- **Repeating events from Microsoft are not verified.** Whether an occurrence carries the series' "last changed" time is not known. Either answer only reports more; neither hides a change. It stays a stated limit until someone checks it on a real account.
+
+- **As built, and what it changes for the next parts.** The 7-day history rule sits on a REGISTRY object that several connectors share, so it is switched off per writer that claims, not per object. Mail needs the same switch. Calendar rows already hold the source's own "last changed" time, so the rule "unchanged since before watching began" could be applied to every calendar by the record itself, with no claim from the connector. That is the first thing to weigh when the iCloud and Google calendars are done.
 
 ### Mail (pull request 3c)
 

@@ -322,7 +322,7 @@ describe.skipIf(!HAS_DB)("first load: the start of the read keeps its microsecon
         await client.query("begin");
         const read = await startFullRead(client, conn);
         real = (await client.query<{ t: string }>(`select to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as t`)).rows[0].t;
-        await finishFullRead(client, read, { historyBefore: read.startedAt });
+        await finishFullRead(client, read, { historyBefore: read.startedAtExact });
         await client.query("commit");
       } finally {
         await client.end();

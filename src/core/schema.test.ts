@@ -175,7 +175,8 @@ describe("get_schema — the duration line", () => {
 
   it("no argument reports the whole REGISTRY; an unknown sector still throws, with no line", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(getSchema()).toBe(REGISTRY);
+    const all = getSchema();
+    expect(Object.keys(all)).toEqual(Object.keys(REGISTRY));
     expect(JSON.parse(spy.mock.calls[0][0] as string)).toMatchObject({
       label: "getSchema",
       sector: null,
@@ -185,5 +186,23 @@ describe("get_schema — the duration line", () => {
     spy.mockClear();
     expect(() => getSchema("banana")).toThrow(/unknown sector/);
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+describe("get_schema does not publish the record of changes' internal rules", () => {
+  // Mutation: serve REGISTRY itself again (resolveSchema returns REGISTRY) — the `changes` block reaches
+  // every agent's get_schema answer and this goes red.
+  it("no object in any get_schema answer carries `changes`, and every other property is the REGISTRY's", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const answers = [getSchema(), getSchema("finance"), getSchema("mail"), getSchema("health.sample")];
+    for (const a of answers) {
+      for (const [key, entry] of Object.entries(a)) {
+        expect(entry, key).not.toHaveProperty("changes");
+        const { changes: _c, ...rest } = REGISTRY[key];
+        expect(entry, key).toEqual(rest);
+      }
+    }
+    expect(REGISTRY["mail"].changes).toBeDefined(); // the rules still exist, for the capture generator
+    expect(getSchema()).toBe(getSchema()); // built once, not copied per call
   });
 });

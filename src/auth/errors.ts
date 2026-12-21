@@ -4,15 +4,20 @@
  *  - `sector` — set only when the denial is per-sector (assertSector / sectorOf).
  *  - `reason` — the credential-failure vocabulary ("unknown agent" | "revoked" | "expired"),
  *    threaded into audit `deny_reason` so the sector column stays clean on both audit paths.
+ *  - `hint` — optional: one sentence on what the caller can do instead (get_changes: how a cursor goes on
+ *    without a sector taken away). It names nothing the caller did not ask for, so both edges show it.
  * The single-arg constructor stays backward-compatible (sector-position callers unchanged).
  */
 export class AccessDenied extends Error {
   readonly sector?: string;
   readonly reason?: string;
-  constructor(sector?: string, reason?: string) {
-    super(reason ? `access denied: ${reason}` : sector ? `access denied: ${sector}` : "access denied");
+  readonly hint?: string;
+  constructor(sector?: string, reason?: string, hint?: string) {
+    const base = reason ? `access denied: ${reason}` : sector ? `access denied: ${sector}` : "access denied";
+    super(hint ? `${base}. ${hint}` : base);
     this.name = "AccessDenied";
     this.sector = sector;
     this.reason = reason;
+    this.hint = hint;
   }
 }
