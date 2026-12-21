@@ -66,6 +66,16 @@ Two reviews added these. Each was a gap in the list above.
 - **When the read is not sure that it already said "too old", it says it again.** A repeat is harmless. Silence is not.
 - **A hold says how long it has lasted.** Past a few minutes it says that a database session holds the changes back, so that the person can look.
 
+#### A position tells nothing about what the caller may not read
+
+A security review of a later change found this in the read as merged. It is a defect against the line above ("A position gives no access"), which did not go far enough.
+
+- **The defect.** A position is text that the agent holds, and it carried the database's own counters in the clear: the transaction counter of the whole Postgres server and the entry counter of the whole record. A key that is granted one sector could read those numbers from each fresh position, and could also send positions that it made up and learn from the answer ("start again" or not) exactly how many entries had been recorded. Both numbers move with every user's and every sector's activity. A key granted only contacts could watch how busy the home, the mail or the bank feed was, and when. Shown on `main` with about 40 requests: exact counts of another sector's and another user's changes.
+- **What must hold.** Nothing that a caller can observe tells it anything about entries that it may not read: not the text of a position, not the answer to a position that it changed or made up, not which of two refusals it gets, not a count, a flag or a time. This holds for another user's data and for a sector that the key is not granted.
+- **A position that Postern did not give to this caller is answered as "start again"**, in one way, whatever is wrong with it.
+- **The honest cases keep working**: a position from before a restore is still answered as too old or start again; a position narrows and never widens; a prune is said once; nothing is skipped and nothing comes twice; the cost bound of one call holds.
+- **Positions already handed out** by the unreleased build may all become "start again". No released version served the read.
+
 ### It stays fast
 
 - A poll that changes nothing adds no write to the record.
