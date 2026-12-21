@@ -873,6 +873,8 @@ export const MAX_SYNC_WINDOW_DAYS = 36500;
  * keeps the old narrow range). Clearing the cursor makes the next sync issue a FRESH windowed delta with
  * the new filter — grow backfills the wider range, shrink re-pulls the narrower range — both reconcile via
  * the idempotent upsert. The cursor reset deletes NO domain rows, so shrink KEEPS already-cached older rows.
+ * The one exception: a connector that says its cursor survives (Connector.keepsCursorOnWindowChange — the
+ * IMAP mail connectors, which compare the window themselves and keep their watch line in the cursor).
  */
 export async function setSyncWindow(
   ctx: AuthContext,
@@ -892,9 +894,22 @@ export async function setSyncWindow(
       );
     }
   }
+  // The record of changes (ADR 0042): a connector may keep its cursor across the change, when it notices
+  // the change itself and the cursor holds what tells loaded history from news (the IMAP watch line).
+  // Asked per cursor, so a cursor written before that build is still cleared. A sync that writes its
+  // cursor between the read and the update is safe either way: a kept cursor still names its window, and
+  // a cleared one only reads the window again.
+  const cur = await pool.query(`select provider, sector, cursor from connectors where id = $1 and user_id = $2`, [
+    connectionId,
+    ctx.userId,
+  ]);
+  const row = cur.rows[0] as { provider: string; sector: string; cursor: string | null } | undefined;
+  if (!row) throw new NotFoundError(`no connection with id '${connectionId}'`);
+  const keep = row.cursor != null && getConnector(row.provider)?.keepsCursorOnWindowChange?.(row.cursor, row.sector) === true;
   const res = await pool.query(
-    `update connectors set sync_window_days = $3, cursor = null where id = $1 and user_id = $2 returning id`,
-    [connectionId, ctx.userId, days],
+    `update connectors set sync_window_days = $3, cursor = case when $4::boolean then cursor end
+      where id = $1 and user_id = $2 returning id`,
+    [connectionId, ctx.userId, days, keep],
   );
   if (!res.rows[0]) throw new NotFoundError(`no connection with id '${connectionId}'`);
   return { connectionId, sync_window_days: days };

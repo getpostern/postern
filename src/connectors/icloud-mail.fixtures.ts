@@ -432,14 +432,27 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
           throw new Error(`FAKE-IMAP search failed [pass=${options.auth?.pass ?? ""}]`);
         }
         if (f?.searchFails) return false;
-        return f?.searchUids ?? (f?.messages ?? []).map((m) => m.uid);
+        if (f?.searchUids) return f.searchUids;
+        // SINCE (RFC 3501) is honoured: a message whose INTERNALDATE falls on or after the given DATE (the
+        // time of day is ignored; days are counted in UTC here). A message with no INTERNALDATE matches.
+        const since = query.since instanceof Date ? query.since : typeof query.since === "string" ? new Date(query.since) : null;
+        const day = since == null ? null : Date.UTC(since.getUTCFullYear(), since.getUTCMonth(), since.getUTCDate());
+        return (f?.messages ?? [])
+          .filter((m) => day == null || m.internalDate == null || new Date(m.internalDate).getTime() >= day)
+          .map((m) => m.uid);
       },
       fetch(range: string, _query, fetchOpts?: FetchOptions) {
         const f = current;
         handle.fetches.push({ path: f?.path ?? null, range, changedSince: fetchOpts?.changedSince });
         // Production-realistic: yield only the messages whose uid falls inside the requested range
         // ("1:*" matches everything), so exact-UID-set windowed fetches are meaningfully asserted.
-        const msgs = (f?.messages ?? []).filter((m) => uidInRange(m.uid, range));
+        // CHANGEDSINCE (RFC 7162) is honoured for a message that carries a MODSEQ: only one changed after
+        // the given value is returned. A message without one is returned as before, so fixtures written
+        // before MODSEQ mattered keep their meaning (the round lists what changed).
+        const since = fetchOpts?.changedSince;
+        const msgs = (f?.messages ?? []).filter(
+          (m) => uidInRange(m.uid, range) && (since == null || m.modseq == null || m.modseq > since),
+        );
         return (async function* () {
           for (const m of msgs) yield m;
         })();

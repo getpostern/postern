@@ -164,6 +164,13 @@ A review blocked the first build on two points. Both were gaps in this plan and 
 - iCloud mail: a reset of one folder must not leave the old rows and the new rows both live.
 - The 7-day history rule hides an old mail that is moved back into the inbox. Remove the rule for mail when the claims cover its cases.
 
+#### After the review of the mail build
+
+- **A reset never leaves a connection that cannot sync.** The first build moved rows onto their new ids in one step and stored the folder's new state in another. A run that failed between the two collided with its own parked rows on every later run. The move is now safe to repeat from any point, and a run that yields no record still stores what it learned.
+- **A mail is matched to its old row only when its id is unique on both sides.** Two mails can share a Message-ID (a direct mail and its copy from a list). Anything else is not matched: the old row is removed and the mail appears, both recorded. When in doubt, record.
+- **An erase clears the sync position, for every connector.** An erase kept the position, so the next run read only what changed after it, and the erased rows did not come back until they changed at the source. This was in the cache before the record of changes existed, for mail, calendars and contacts. The erase now clears the position in the same transaction as it removes the rows, and the next run is a full read, quiet.
+- **As built.** Gmail matches by `X-GM-MSGID`, iCloud by Message-ID, Microsoft keeps its ids. A wider window is quiet for Gmail and iCloud mail that the first load's state shows was there; Microsoft cannot tell, so it records every mail that a wider window brings in. An iCloud mail without a Message-ID in a reset shows as removed and appeared. The 7-day rule is gone for mail.
+
 ### Not now
 
 - Gmail labels are stored but are not in the REGISTRY, so an agent cannot query them and a label change is not recorded. Recording a change to a field that agents cannot read helps nobody. Labels come back as their own plan: first in the REGISTRY, then in the record.

@@ -869,6 +869,11 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
     // Per-RUN count of by-id envelope re-reads (#138), shared across folders. See MAX_HYDRATIONS_PER_RUN.
     let hydrations = 0;
 
+    // The record of changes (ADR 0042; design note section 11): mail claims nothing. Graph says when a
+    // mail was received and last modified, never when it came into a folder, so a mail a wider window
+    // brings in may have been moved in while Postern watched. It is recorded. (After an erase the cursor
+    // is cleared with the rows, src/changes/first-load.ts, so the next run is a fresh delta.)
+
     for (const folder of FOLDERS) {
       // The fresh-delta URL (WITH $select + the window filter) — both the cold-start path and the
       // 410-resync target. The window filter rides ONLY this initial request (Graph bakes it into the

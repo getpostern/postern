@@ -732,20 +732,40 @@ describe.skipIf(!HAS_DB)("change record: first load and history", () => {
   });
 
   // Mutations: drop the history rule; widen it (compare with created_at + grace instead of minus).
+  // (A workout, not a mail: mail has no history date any more, see the next test.)
   it("history: an appearance dated before the connection (minus the grace) is not news; a late arrival is", async () => {
-    const conn = await makeConn("mail", "chg_mail_history", { loaded: true, createdDaysAgo: 30 });
-    const src = await mailSource(conn, "chg_mail_history");
-    src.set([
-      mailRec("old", { subject: "From the wider window", received_at: ago(60) }), // 30 days before the connection
-      mailRec("late", { subject: "Arrived late", received_at: ago(33) }), // 3 days before it: inside the grace
-      mailRec("now", { subject: "Today", received_at: ago(0) }),
-    ]);
-    await src.sync();
+    const conn = await makeConn("health", "chg_workout_history", { loaded: true, createdDaysAgo: 30 });
+    const { registerConnector, syncConnection } = await import("../sync/index.js");
+    let feed: RawRecord[] = [];
+    const workout = (id: string, sport: string, at: string): RawRecord => ({ object: "workout", externalId: id, raw: { sport, at } });
+    registerConnector(
+      fakeConnector("chg_workout_history", "health", "workout", () => feed, (r) => {
+        const w = r.raw as { sport: string; at: string };
+        return { source_object_id: r.externalId, sport: w.sport, started_at: w.at };
+      }),
+    );
+    const sync = async () => expect((await syncConnection(conn, { attempts: 1 })).ok).toBe(true);
+    feed = [
+      workout("old", "run", ago(60)), // 30 days before the connection
+      workout("late", "swim", ago(33)), // 3 days before it: inside the grace
+      workout("now", "ride", ago(0)),
+    ];
+    await sync();
     expect((await entries(conn)).map((e) => e.source_object_id).sort()).toEqual(["late", "now"]);
     // The old one changes later: that IS news (the rule is for appearances only).
-    src.set([mailRec("old", { subject: "From the wider window", received_at: ago(60), is_read: true })]);
-    await src.sync();
+    feed = [workout("old", "trail run", ago(60))];
+    await sync();
     expect((await entries(conn)).map((e) => `${e.kind}:${e.source_object_id}`)).toContain("changed:old");
+  });
+
+  // Mutation: put `historyTime: "received_at"` back on the REGISTRY mail entry. The rule hid an old mail
+  // moved back into the inbox; the mail connectors now tell loaded history themselves (section 11).
+  it("mail has no 7-day rule: an old mail that appears on a connection made long after it is news", async () => {
+    const conn = await makeConn("mail", "chg_mail_history", { loaded: true, createdDaysAgo: 30 });
+    const src = await mailSource(conn, "chg_mail_history");
+    src.set([mailRec("old", { subject: "Moved back into the inbox", received_at: ago(400) })]);
+    await src.sync();
+    expect((await entries(conn)).map((e) => `${e.kind}:${e.source_object_id}`)).toEqual(["appeared:old"]);
   });
 
   // Mutation: the erase's wipe without resetFirstLoad.
@@ -1123,6 +1143,41 @@ describe.skipIf(!HAS_DB)("change record: start-up", () => {
     }
     await set(`labels = array['home']`);
     expect((await kinds()).length).toBe(4); // labels is not compared again
+  });
+
+  // Mutation: the merge keeps v4 or v5 as the stamp (a database that ran that build would keep its bodies,
+  // and the 7-day rule would stay on mail or on calendar events).
+  it("a database that ran main at 76e5542 (v3), the mail build (v4) or the calendar build (v5) gets this build's bodies once", async () => {
+    const { runMigrations } = await import("../db/migrate.js");
+    const { captureHelpers, captureTables, planChangeCapture } = await import("./capture.js");
+    const all = [...captureHelpers(), ...captureTables().map((t) => t.fn)];
+    const stamp = /-- postern change capture v[0-9]+:/;
+    expect(all.every((f) => f.body.includes("-- postern change capture v6:"))).toBe(true);
+    const plan = async () => {
+      const c = await pool.connect();
+      try {
+        return await planChangeCapture(c);
+      } finally {
+        c.release();
+      }
+    };
+    const tag = "$postern$"; // the generator's own dollar quote (capture.ts createFunctionSql)
+    for (const old of ["v3", "v4", "v5"]) {
+      // Every owned function as that build left it, as far as its stamp goes.
+      for (const f of all) {
+        const vol = f.volatility === "i" ? "IMMUTABLE" : "VOLATILE";
+        const body = f.body.replace(stamp, `-- postern change capture ${old}:`);
+        await pool.query(`CREATE OR REPLACE FUNCTION "${f.name}"(${f.args}) RETURNS ${f.returns} LANGUAGE ${f.language} ${vol} AS ${tag}${body}${tag}`);
+      }
+      expect((await plan()).length, old).toBe(all.length); // every body is replaced, once
+      await runMigrations();
+      expect(await plan(), old).toEqual([]); // and the next start changes nothing
+    }
+    const bodies = await pool.query(
+      `select proname, prosrc from pg_proc where proname in ('postern_capture_mail_messages', 'postern_capture_calendar_events')`,
+    );
+    expect(bodies.rows).toHaveLength(2);
+    for (const r of bodies.rows) expect(r.prosrc as string, r.proname as string).not.toContain("interval '7 days'");
   });
 
   // Mutation: remove the migrator's advisory lock.

@@ -86,6 +86,11 @@ export class AppleConnector implements Connector {
     return this.mail;
   }
 
+  /** Only a mail cursor can survive a window change (the window is a mail concept). */
+  keepsCursorOnWindowChange(cursor: string, sector: string): boolean {
+    return sector === "mail" && this.mail.keepsCursorOnWindowChange?.(cursor, sector) === true;
+  }
+
   /** Delegate the sync stream to the sub-connector for the connection's sector. */
   sync(ctx: SyncContext): AsyncIterable<RawRecord> {
     return this.forSector(ctx.sector).sync(ctx);

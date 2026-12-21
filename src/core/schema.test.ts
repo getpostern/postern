@@ -202,7 +202,7 @@ describe("get_schema does not publish the record of changes' internal rules", ()
         expect(entry, key).toEqual(rest);
       }
     }
-    expect(REGISTRY["mail"].changes).toBeDefined(); // the rules still exist, for the capture generator
+    expect(REGISTRY["home"].changes).toBeDefined(); // the rules still exist, for the capture generator
     expect(getSchema()).toBe(getSchema()); // built once, not copied per call
   });
 });

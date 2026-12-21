@@ -506,7 +506,7 @@ describe.skipIf(!HAS_DB)("Gmail recency window — daily census sweep (Sent-less
     expect(Math.abs(Date.parse(map1._census.at) - Date.now())).toBeLessThan(TOL_MS);
   });
 
-  it("round 3: a UIDVALIDITY reset's windowed re-backfill sweeps stale-generation in-window rows", async () => {
+  it("round 3: a UIDVALIDITY reset removes the stale generation's in-window rows; out-of-window rows stay live", async () => {
     const { pool } = await import("../db.js");
     const { syncConnection } = await import("../sync/index.js");
 
@@ -518,18 +518,22 @@ describe.skipIf(!HAS_DB)("Gmail recency window — daily census sweep (Sent-less
       `select source_object_id, deleted_at from mail_messages where connection_id = $1`,
       [connectionId],
     );
-    const byId = new Map(rows.rows.map((r) => [r.source_object_id as string, r.deleted_at]));
+    // The re-key (src/sync/rekey.ts) parks the old generation under `<key>@<old UIDVALIDITY>.<xid>`; no
+    // mail of the new generation has their X-GM-MSGID, so none takes a new key. (The xid is dropped here.)
+    const byId = new Map(rows.rows.map((r) => [(r.source_object_id as string).replace(/\.[0-9]+$/, ""), r.deleted_at]));
     expect(byId.get("inbox:7")).toBeNull(); // new generation → live
-    expect(byId.get("inbox:102")).not.toBeNull(); // stale generation, in-window → swept
-    expect(byId.get("inbox:999")).toBeNull(); // out-of-window → still untouched
-    expect(byId.get("inbox:101")).not.toBeNull(); // keeps its earlier tombstone
+    expect(byId.get("inbox:102@10000")).not.toBeNull(); // stale generation, in-window → removed
+    expect(byId.get("inbox:999@10000")).toBeNull(); // out-of-window, no identity → still live (its mail may be there)
+    expect(byId.get("inbox:101@10000")).not.toBeNull(); // keeps its earlier tombstone
+    expect(rows.rows).toHaveLength(4);
   });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────
-// Recency window — setSyncWindow grow/shrink end-to-end (ADR 0017's cursor-null contract):
-// grow → wider SEARCH backfill (idempotent, no dupes); shrink → narrower SEARCH; cached
-// older rows KEPT both ways.
+// Recency window — setSyncWindow grow/shrink end-to-end: grow → the kept cursor says the old window,
+// so the next run does a wider SEARCH backfill (idempotent, no dupes); shrink → nothing is read again;
+// cached older rows KEPT both ways. (ADR 0017's cursor-null contract now holds only for a cursor of an
+// older build; design note section 11.)
 // ─────────────────────────────────────────────────────────────────────────────────────
 
 describe.skipIf(!HAS_DB)("Gmail recency window — setSyncWindow grow/shrink e2e", () => {
@@ -585,7 +589,7 @@ describe.skipIf(!HAS_DB)("Gmail recency window — setSyncWindow grow/shrink e2e
     expect(n.rows[0].n).toBe(2);
   });
 
-  it("GROW to 365: setSyncWindow nulls the cursor; the wider SEARCH backfills with NO dupes", async () => {
+  it("GROW to 365: setSyncWindow keeps this build's cursor; the wider SEARCH backfills with NO dupes", async () => {
     const { pool } = await import("../db.js");
     const { syncConnection } = await import("../sync/index.js");
     const { setSyncWindow } = await import("../core/lifecycle.js");
@@ -598,7 +602,10 @@ describe.skipIf(!HAS_DB)("Gmail recency window — setSyncWindow grow/shrink e2e
     const cur = await pool.query(`select cursor, sync_window_days from connectors where id = $1`, [
       connectionId,
     ]);
-    expect(cur.rows[0].cursor).toBeNull(); // ADR 0017: a window change funnels into the full-resync branch
+    // The record of changes (design note section 11): the cursor names the window it was read with and
+    // holds the first load's watch line, so it is kept; the next run sees 365 > 90 and reads every folder
+    // again over the wider window (a cursor of an older build, without `_window`, is still cleared).
+    expect((JSON.parse(cur.rows[0].cursor) as { _window?: number })._window).toBe(90);
     expect(cur.rows[0].sync_window_days).toBe(365);
 
     const res = await syncConnection(connectionId);
@@ -616,7 +623,7 @@ describe.skipIf(!HAS_DB)("Gmail recency window — setSyncWindow grow/shrink e2e
     expect(rows.rows.map((r) => r.source_object_id)).toEqual(["inbox:501", "inbox:502", "inbox:503"]);
   });
 
-  it("SHRINK to 30: the narrower SEARCH re-pulls the narrow range; cached OLDER rows are KEPT", async () => {
+  it("SHRINK to 30: nothing is read again (an incremental run); cached OLDER rows are KEPT", async () => {
     const { pool } = await import("../db.js");
     const { syncConnection } = await import("../sync/index.js");
     const { setSyncWindow } = await import("../core/lifecycle.js");
@@ -630,8 +637,11 @@ describe.skipIf(!HAS_DB)("Gmail recency window — setSyncWindow grow/shrink e2e
     const res = await syncConnection(connectionId);
     expect(res.ok).toBe(true);
 
-    const since = (handle.searches[2].query as { since: Date }).since;
-    expect(Math.abs(since.getTime() - (Date.now() - 31 * DAY_MS))).toBeLessThan(TOL_MS);
+    // A narrower window holds nothing that is not held already: no SEARCH (the census is not due either),
+    // and the cursor now says the narrower window.
+    expect(handle.searches).toHaveLength(2);
+    const cur = await pool.query(`select cursor from connectors where id = $1`, [connectionId]);
+    expect((JSON.parse(cur.rows[0].cursor) as { _window?: number })._window).toBe(30);
 
     // Shrink is non-destructive: the 60d and 300d rows sit OUTSIDE the new sweep scope and stay live.
     const rows = await pool.query(
@@ -719,7 +729,7 @@ describe.skipIf(!HAS_DB)("Gmail folder-vanish sweep guard e2e (BLOCK fold #1 + #
 
     const cur = await pool.query(`select cursor from connectors where id = $1`, [connectionId]);
     const map = JSON.parse(cur.rows[0].cursor) as Record<string, unknown>;
-    expect(Object.keys(map).sort()).toEqual(["_census", "inbox", "sent"]);
+    expect(Object.keys(map).sort()).toEqual(["_census", "_watch", "_window", "inbox", "sent"]);
   });
 
   it("round 2: LIST omits Sent with a census due → NO sweep, sent rows stay LIVE, clock unadvanced", async () => {

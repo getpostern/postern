@@ -47,8 +47,8 @@ describe("change capture generator", () => {
   });
 
   it("bakes the stated bounds into the SQL, from the one constants module", () => {
-    const mail = captureTables().find((t) => t.key === "mail")!;
-    expect(mail.fn.body).toContain(`interval '${CHANGE_BOUNDS.historyGraceDays} days'`);
+    const workout = captureTables().find((t) => t.key === "health.workout")!;
+    expect(workout.fn.body).toContain(`interval '${CHANGE_BOUNDS.historyGraceDays} days'`);
     expect(captureHelpers().find((h) => h.name === "postern_change_value")!.body).toContain(
       `> ${CHANGE_BOUNDS.maxValueBytes} THEN`,
     );

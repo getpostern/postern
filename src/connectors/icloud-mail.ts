@@ -16,12 +16,14 @@
 // `SELECT ... (QRESYNC (uidvalidity highestmodseq))` open yields both MODSEQ flag-deltas AND
 // `VANISHED (EARLIER)` expunge deltas. VANISHED UIDs become ADR-0004 tombstones directly — no census
 // clock, no periodic full-UID diff. A later live sighting resurrects (the runner's upsert always
-// writes deleted_at = null). The ONE place a census is still needed is a UIDVALIDITY reset (the whole
-// generation's UIDs are invalidated): the windowed full-resync SEARCH is a COMPLETE windowed
-// enumeration, so — only on a run where EVERY discovered folder took that complete branch — the stale
-// generation is swept via the window-scoped reconcileObjectSnapshot (resurrectPresent: a census
-// sighting clears a stale tombstone). A mixed run (any incremental/unwindowed folder) NEVER sweeps —
-// an incremental fetch is not a complete enumeration, so sweeping would falsely mass-tombstone.
+// writes deleted_at = null). A UIDVALIDITY reset (the whole generation's UIDs are invalidated) is
+// handled before the folder's new generation is written: the rows Postern holds for it are re-keyed in
+// place by Message-ID (src/sync/rekey.ts), so the same mail keeps its row, nothing false is recorded,
+// and the old generation is never left live beside the new one (it used to be, until every folder
+// reset in one run). On a run where EVERY discovered folder took the windowed full branch, the
+// window-scoped reconcileObjectSnapshot still sweeps what that complete enumeration did not see
+// (resurrectPresent: a census sighting clears a stale tombstone). A mixed run (any
+// incremental/unwindowed folder) NEVER sweeps — an incremental fetch is not a complete enumeration.
 //
 // RECENCY WINDOW (ADR 0017): when ctx.windowDays is set (runner: mail-sector default 180 — the runner
 // gates "apple" into MAIL_PROVIDERS), the full-resync branch bounds the backfill with a server-side
@@ -56,6 +58,7 @@ import type {
   SearchObject,
 } from "imapflow";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { heldInFolder, rekeyFolder } from "../sync/rekey.js";
 import {
   credentialFingerprint,
   warmImap,
@@ -232,22 +235,68 @@ function hasUsableUid(msg: FetchMessageObject): boolean {
   return typeof msg.uid === "number" && Number.isInteger(msg.uid) && msg.uid > 0;
 }
 
+// ── The record of changes (ADR 0042; docs/specs/know-what-changed.windows.design.md, section 11) ──
+// Two reserved cursor keys (iCloud has no census clock; VANISHED is the deletion path):
+//   `_window` — the window, in days, for which the folder state in this cursor is complete. A window that
+//     grows past it makes every folder read again over the new window (a backfill). Its presence is also
+//     what lets a window change keep this cursor (keepsCursorOnWindowChange): a cursor without it was
+//     written before this build and is cleared, exactly as before.
+//   `_watch` — per folder, the UIDVALIDITY and HIGHESTMODSEQ that the FIRST LOAD read: the watch line.
+//     It is set by every run while the first load is not over (ctx.watchingSince === null, also after an
+//     erase), kept after it, and dropped for a folder whose UIDVALIDITY changes.
+// A mail that a backfill brings in is loaded history only when the SOURCE says it was in this folder,
+// unchanged, when the first load read the folder: its MODSEQ is at or below the folder's watch line, in
+// the same UIDVALIDITY. RFC 7162 gives a mail delivered, copied or moved into a folder a MODSEQ above
+// every earlier one, and any flag change raises it, so a mail moved in or changed while Postern watched is
+// above the line and is recorded. No watch line, no MODSEQ, another UIDVALIDITY: no claim (recorded).
+const WINDOW_KEY = "_window";
+const WATCH_KEY = "_watch";
+
+/** The claim's declared reason (SyncPolicy.claims; the Apple composite declares it for its mail part). */
+export const ICLOUD_MAIL_BACKFILL_CLAIM =
+  "the mail window grew: the source says the mail was in this folder, unchanged, when the first load read " +
+  "it (its MODSEQ is at or below the folder's highest MODSEQ at the first load, in the same UIDVALIDITY)";
+
+interface ParsedCursor {
+  folders: Record<string, FolderCursor>;
+  /** `_window`: the window (days) the folder state is complete for; null in a cursor from before it. */
+  windowDays: number | null;
+  /** `_watch`: per folder, what the first load read. */
+  watch: Record<string, FolderCursor>;
+}
+
+/** `{folder: {uidValidity, modseq}}` from untrusted JSON; anything else is dropped. */
+function folderStates(v: unknown): Record<string, FolderCursor> {
+  const out: Record<string, FolderCursor> = {};
+  if (v == null || typeof v !== "object" || Array.isArray(v)) return out;
+  for (const [k, f] of Object.entries(v as Record<string, unknown>)) {
+    if (f == null || typeof f !== "object" || Array.isArray(f)) continue;
+    const o = f as Record<string, unknown>;
+    if (typeof o.uidValidity === "string" && typeof o.modseq === "string" && /^[0-9]+$/.test(o.modseq)) {
+      out[k] = { uidValidity: o.uidValidity, modseq: o.modseq };
+    }
+  }
+  return out;
+}
+
 /**
  * Parse the per-folder CONDSTORE cursor map; a missing/garbled cursor starts fresh (full resync).
- * (No reserved keys — iCloud has no daily census clock; VANISHED is the deletion path.)
+ * Keys starting with `_` are reserved, never folders (folder keys come from FOLDER_ENUM).
  */
-function parseCursor(cursor: string | undefined): Record<string, FolderCursor> {
-  const out: Record<string, FolderCursor> = {};
+function parseCursor(cursor: string | undefined): ParsedCursor {
+  const out: ParsedCursor = { folders: {}, windowDays: null, watch: {} };
   if (!cursor) return out;
   try {
     const parsed: unknown = JSON.parse(cursor);
     if (parsed != null && typeof parsed === "object" && !Array.isArray(parsed)) {
       for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-        if (v != null && typeof v === "object" && !Array.isArray(v)) {
-          const o = v as Record<string, unknown>;
-          if (typeof o.uidValidity === "string" && typeof o.modseq === "string") {
-            out[k] = { uidValidity: o.uidValidity, modseq: o.modseq };
-          }
+        if (k === WINDOW_KEY) {
+          if (typeof v === "number" && Number.isInteger(v) && v > 0) out.windowDays = v;
+        } else if (k === WATCH_KEY) {
+          out.watch = folderStates(v);
+        } else if (!k.startsWith("_")) {
+          const one = folderStates({ [k]: v });
+          if (one[k]) out.folders[k] = one[k];
         }
       }
     }
@@ -420,6 +469,8 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
     minIntervalSec: 300,
     freshnessToleranceSec: 600,
     supportsIncremental: true,
+    // The record of changes: the one claim, made only by a backfill of a grown window (see WATCH_KEY).
+    claims: { message: { appeared: ICLOUD_MAIL_BACKFILL_CLAIM } },
   };
 
   // Read-only this wave (send/flag/move would trigger the read|act split first).
@@ -446,17 +497,20 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
    * { folderEnum: {uidValidity, modseq} }.
    * Per folder, sequentially:
    *   - open with QRESYNC params when a cursor exists (→ VANISHED EARLIER on open);
-   *   - UIDVALIDITY mismatch (or first run) → FULL resync — windowed (ctx.windowDays > 0): UID SEARCH
-   *     SINCE (windowStart − 1d pad) then fetch EXACTLY that UID set (range-compacted, ≤1000 UIDs per
-   *     sequential fetch command); unwindowed: the historical `1:*` fetch;
+   *   - UIDVALIDITY mismatch → re-key the held rows to the new UIDs first (rekeyAfterReset), then a
+   *     FULL read; a first run (an erase clears the cursor, so also the first run after it) and a window
+   *     grown past `_window` are FULL reads too — windowed (ctx.windowDays > 0): UID SEARCH SINCE (windowStart − 1d pad) then fetch
+   *     EXACTLY that UID set (range-compacted, ≤1000 UIDs per sequential fetch command); unwindowed: the
+   *     historical `1:*` fetch. A mail a grown window brings in is claimed as loaded history only below
+   *     the folder's watch line (`_watch`);
    *   - else INCREMENTAL: fetch("1:*", …, changedSince:<storedModseq>) — one pass catches new messages
-   *     AND flag changes (\Seen → is_read); out-of-window messages are skipped client-side.
-   * UIDVALIDITY-reset stale-generation cleanup: ONLY on a run where EVERY discovered folder took the
-   * windowed full-resync branch (a complete windowed enumeration across the connection), the stale
-   * generation is swept via the window-scoped reconcileObjectSnapshot (resurrectPresent: a census
-   * sighting clears a stale tombstone). A mixed run (any incremental/unwindowed folder, or a folder
-   * present in the stored cursor but missing from discovery) NEVER sweeps — an incremental fetch is
-   * not a complete enumeration, and a mass-tombstone off a partial enumeration is the hazard.
+   *     AND flag changes (\Seen → is_read); messages older than the kept window are skipped client-side.
+   * The sweep: ONLY on a run where EVERY discovered folder took the windowed full branch (a complete
+   * windowed enumeration across the connection), rows that enumeration did not see are swept via the
+   * window-scoped reconcileObjectSnapshot (resurrectPresent: a census sighting clears a stale
+   * tombstone). A mixed run (any incremental/unwindowed folder, or a folder present in the stored
+   * cursor but missing from discovery) NEVER sweeps — an incremental fetch is not a complete
+   * enumeration, and a mass-tombstone off a partial enumeration is the hazard.
    * The cursor map rides the LAST record (one-record look-behind; O(1) buffer). ONE short-lived
    * connection per run, logout() in finally; no IDLE.
    */
@@ -489,8 +543,18 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
       });
 
       const folders = await this.discoverFolders(client);
-      const cursorMap = parseCursor(ctx.cursor);
+      const { folders: cursorMap, windowDays: keptDays, watch } = parseCursor(ctx.cursor);
       const nextMap: Record<string, FolderCursor> = { ...cursorMap };
+      // The record of changes (section 11 of the design note). The runner says `null` while the first
+      // load is not over (a Date after it; undefined only for a caller that is not the runner).
+      const firstLoad = ctx.watchingSince === null;
+      const watching = ctx.watchingSince instanceof Date;
+      // The window grew past what the folder state is complete for: read every folder again over it.
+      const grown = windowed && keptDays != null && windowDays > keptDays;
+      // The incremental pass keeps the larger of the two windows fresh while the cursor still says the
+      // larger one, so a window shrunk and grown back with no cursor write in between misses nothing.
+      const keepFromMs = windowed ? runStartedAt.getTime() - Math.max(windowDays, keptDays ?? 0) * DAY_MS : 0;
+      const nextWatch: Record<string, FolderCursor> = { ...watch };
       // One-record look-behind so the final, fully-built cursor map rides the LAST yielded record.
       let pending: RawRecord | null = null;
 
@@ -521,11 +585,49 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
           : await client.mailboxOpen(folder.path, { readOnly: true });
 
         const liveUidValidity = mbox.uidValidity.toString();
-        const reset = stored == null || stored.uidValidity !== liveUidValidity;
+        // A reset: the folder's UIDs were renumbered (UIDVALIDITY moved). Not a folder of new mail.
+        const reset = stored != null && stored.uidValidity !== liveUidValidity;
+        // A FULL read of the folder over the window: its first read (also the first after an erase, which
+        // clears the cursor: src/changes/first-load.ts), a reset, a window that grew.
+        const full = stored == null || reset || grown;
+
+        // The watch line: what the first load reads; dropped when the folder's UIDVALIDITY moves.
+        if (firstLoad) {
+          if (mbox.highestModseq != null) {
+            nextWatch[folder.enum] = { uidValidity: liveUidValidity, modseq: mbox.highestModseq.toString() };
+          } else {
+            delete nextWatch[folder.enum];
+          }
+        } else if (Object.hasOwn(nextWatch, folder.enum) && nextWatch[folder.enum].uidValidity !== liveUidValidity) {
+          delete nextWatch[folder.enum];
+        }
+        const line =
+          watching && full && !reset && Object.hasOwn(nextWatch, folder.enum)
+            ? BigInt(nextWatch[folder.enum].modseq)
+            : null;
+        /** The record for one fetched mail, claimed only as loaded history below the watch line. */
+        const record = (msg: FetchMessageObject): RawRecord => {
+          const rec = toRawRecord(msg, folder.enum);
+          if (line != null && typeof msg.modseq === "bigint" && msg.modseq <= line) rec.claim = "appeared";
+          return rec;
+        };
+
+        // Re-key the rows Postern holds for a reset folder BEFORE its new generation is written, so each
+        // mail keeps its own row (src/sync/rekey.ts). Matched by a Message-ID unique in the folder.
+        if (reset) {
+          await this.rekeyAfterReset(
+            client,
+            ctx.connectionId,
+            folder.enum,
+            stored.uidValidity,
+            windowed ? searchSince : null,
+            typeof mbox.exists === "number" ? mbox.exists : null,
+          );
+        }
 
         // VANISHED → tombstones, but only when UIDVALIDITY is stable (on a reset the old UIDs are
         // meaningless; the server sends no VANISHED for a mismatched UIDVALIDITY anyway).
-        if (!reset) {
+        if (stored != null && !reset) {
           for (const uid of vanishedByPath.get(folder.path) ?? []) {
             const del: RawRecord = {
               object: "message",
@@ -538,8 +640,8 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
           }
         }
 
-        if (reset && windowed) {
-          // WINDOWED FULL RESYNC (first run / UIDVALIDITY reset): UID SEARCH SINCE (window − 1d pad),
+        if (full && windowed) {
+          // WINDOWED FULL RESYNC (first run / UIDVALIDITY reset / first load / a grown window): UID SEARCH SINCE (window − 1d pad),
           // then fetch EXACTLY the returned set — never 1:*. A `false` result means the search itself
           // failed: the backfill can't proceed (throw; the catch masks it secret-free). An EMPTY
           // array is a complete, legitimate enumeration (zero in-window messages).
@@ -551,18 +653,18 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
             // Sequential chunks: each fetch generator fully drains before the next IMAP command.
             for await (const msg of client.fetch(range, ENVELOPE_QUERY, { uid: true })) {
               if (!hasUsableUid(msg)) continue; // iCloud illegal-seq -1 guard
-              const rec = toRawRecord(msg, folder.enum);
+              const rec = record(msg);
               if (pending) yield pending;
               pending = rec;
             }
           }
-        } else if (reset) {
+        } else if (full) {
           // UNWINDOWED FULL RESYNC — the historical all-history behaviour: one 1:* fetch, no SEARCH.
           // No complete windowed enumeration ⇒ no sweep this run.
           completeEnumeration = false;
           for await (const msg of client.fetch("1:*", ENVELOPE_QUERY, { uid: true })) {
             if (!hasUsableUid(msg)) continue;
-            const rec = toRawRecord(msg, folder.enum);
+            const rec = record(msg);
             if (pending) yield pending;
             pending = rec;
           }
@@ -579,9 +681,9 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
             if (!hasUsableUid(msg)) continue;
             if (windowed) {
               const ms = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN;
-              // Skip only when provably older than windowStart − 1d (same pad as the search);
+              // Skip only when provably older than the kept window − 1d (same pad as the search);
               // a missing/garbled INTERNALDATE flows (fail-open — never silently drop data).
-              if (Number.isFinite(ms) && ms < windowStartMs - DAY_MS) continue;
+              if (Number.isFinite(ms) && ms < keepFromMs - DAY_MS) continue;
             }
             const rec = toRawRecord(msg, folder.enum);
             if (pending) yield pending;
@@ -594,8 +696,8 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
         nextMap[folder.enum] = { uidValidity: liveUidValidity, modseq: newModseq };
       }
 
-      // UIDVALIDITY-reset stale-generation sweep — only on a fully-enumerated run (every discovered
-      // folder took the windowed full-resync branch). Runs before the final `pending` yield, and
+      // The complete-enumeration sweep — only on a fully-enumerated run (every discovered folder took
+      // the windowed full branch). A reset's old generation is already re-keyed or removed by then. Runs before the final `pending` yield, and
       // reconcileObjectSnapshot FLUSHES the runner's open write buffer for this connection before it
       // sweeps (perf-ingest-batching), so every earlier record of this run is on disk with
       // ingested_at ≥ runStartedAt — inside the fence. A live `pending` is in censusSoids (its fetch
@@ -619,11 +721,18 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
         );
       }
 
+      const cursorOut: Record<string, unknown> = { ...nextMap };
+      if (windowed) cursorOut[WINDOW_KEY] = windowDays;
+      if (Object.keys(nextWatch).length > 0) cursorOut[WATCH_KEY] = nextWatch;
       if (pending) {
-        pending.cursor = JSON.stringify(nextMap);
+        pending.cursor = JSON.stringify(cursorOut);
         yield pending;
+      } else {
+        // Zero-record run: no record to carry the cursor, and we never invent one. What the run learned
+        // (a new UIDVALIDITY after a reset, the window) is still stored, through the runner
+        // (SyncContext.keepCursor): without it every later run would be a reset again.
+        ctx.keepCursor?.(JSON.stringify(cursorOut));
       }
-      // Zero-record run: the cursor stays untouched — we never invent a cursor-only record.
     } catch (err) {
       // Keep our own clean guards; mask any IMAP/library error to a secret-free message.
       if (err instanceof Error && err.message.startsWith("icloud-mail:")) throw err;
@@ -695,9 +804,17 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
     const sep = sourceObjectId.indexOf(":");
     if (sep <= 0) throw new Error("icloud-mail: malformed record id");
     const folderEnum = sourceObjectId.slice(0, sep);
+    if (!Object.hasOwn(FOLDER_ENUM, folderEnum)) throw new Error("icloud-mail: unknown folder");
+    // A parked key (`folder:uid@<old UIDVALIDITY>.<n>`, src/sync/rekey.ts): the folder's ids were reset
+    // and no mail of the new generation could be named for this row. Its UID means nothing now: asking for
+    // it would serve another mail's body. The mail may still be in the folder (no Message-ID, or one that
+    // mails share), so the honest answer is "cannot be read by this id", not "gone". A parked row whose mail
+    // is provably gone was already marked removed by the re-key.
+    if (/^[0-9]+@/.test(sourceObjectId.slice(sep + 1))) {
+      throw new Error("icloud-mail: this mail's folder was renumbered by the server; it can no longer be read by this id");
+    }
     const uid = Number(sourceObjectId.slice(sep + 1));
     if (!Number.isInteger(uid) || uid <= 0) throw new Error("icloud-mail: malformed record id");
-    if (!Object.hasOwn(FOLDER_ENUM, folderEnum)) throw new Error("icloud-mail: unknown folder");
 
     try {
       return await this.warm.use<ImapClient, unknown>({
@@ -741,6 +858,77 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
   /** Read-only: no actions on the source side (IMAP read path only). */
   async execute(): Promise<ActionResult> {
     throw new Error("IcloudMailConnector has no actions (mail is read-only this wave)");
+  }
+
+  /**
+   * A window change keeps a cursor of this build (it carries `_window`): the next run compares the
+   * window and reads the folders again itself, and the watch line survives. A cursor from before is
+   * cleared, exactly as before (it holds no watch line and does not say its window).
+   */
+  keepsCursorOnWindowChange(cursor: string): boolean {
+    return parseCursor(cursor).windowDays != null;
+  }
+
+  /**
+   * A folder's UIDVALIDITY moved: move the rows Postern holds for it to the new UIDs of the same mails
+   * (src/sync/rekey.ts) before the new generation is written. The identity is the Message-ID, read with
+   * the ENVELOPE (the same parse that filled `message_id_header`), over the dates Postern holds for the
+   * folder, or the window when that reaches back further. A Message-ID that two mails of the new
+   * generation share matches nothing; a mail without one matches nothing. `windowSince` is the window's
+   * search date (null: unwindowed, the whole folder). Commands run one after another.
+   */
+  private async rekeyAfterReset(
+    client: ImapClient,
+    connectionId: string,
+    folderEnum: string,
+    oldUidValidity: string,
+    windowSince: Date | null,
+    exists: number | null,
+  ): Promise<void> {
+    const prefix = `${folderEnum}:`;
+    const held = await heldInFolder({ connectionId, sector: "mail", object: "message", prefix, dateColumn: "received_at" });
+    if (held.rows === 0) return;
+    let ranges = ["1:*"];
+    // How many mails the scan must see to be complete: the SEARCH's count, or the folder's size.
+    let expected = exists;
+    if (windowSince != null && held.oldest != null) {
+      const since = new Date(Math.min(windowSince.getTime(), held.oldest.getTime() - DAY_MS));
+      const found = await client.search({ since }, { uid: true });
+      if (found === false) throw new Error("icloud-mail: sync failed");
+      const uids = [...new Set(found)].sort((a, b) => a - b);
+      expected = uids.length;
+      ranges = compactUidRanges(uids, MAX_UIDS_PER_FETCH);
+    }
+    // identity → key; null when two mails of the new generation share one (then neither is matched).
+    const seen = new Map<string, string | null>();
+    let fetched = 0;
+    for (const range of ranges) {
+      for await (const msg of client.fetch(range, { uid: true, envelope: true }, { uid: true })) {
+        if (!hasUsableUid(msg)) continue;
+        fetched++;
+        const id = msg.envelope?.messageId;
+        if (typeof id !== "string" || id === "") continue;
+        seen.set(id, seen.has(id) ? null : `${prefix}${msg.uid}`);
+      }
+    }
+    const found = new Map<string, string>();
+    for (const [id, key] of seen) if (key != null) found.set(id, key);
+    await rekeyFolder({
+      connectionId,
+      sector: "mail",
+      object: "message",
+      prefix,
+      generation: oldUidValidity,
+      identity: { column: "message_id_header" },
+      found,
+      // Every identity the folder holds, over every date Postern holds for it, only when the scan saw
+      // every mail it asked for: then a held row whose identity is not among them is provably gone. A
+      // scan that came back short proves nothing, and nothing is removed for its absence.
+      present: expected != null && fetched >= expected ? new Set(seen.keys()) : null,
+      // The span this run reads again: an unmatched row dated inside it is gone, or comes back as new.
+      removeFrom: windowSince ?? new Date(0),
+      dateColumn: "received_at",
+    });
   }
 
   /**
