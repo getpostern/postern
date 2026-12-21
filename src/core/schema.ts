@@ -448,8 +448,11 @@ export const REGISTRY: Record<string, SectorSchema> = {
       updated_at: "timestamptz",
     },
     jsonb: ["attendees", "raw"],
-    // updated_at is the source's edit stamp (see contacts).
-    changes: { datesOnly: ["updated_at"], historyTime: "starts_at" },
+    // updated_at is the source's edit stamp (see contacts). No history date: every writer of calendar
+    // events decides loaded history itself (the iCloud and Google CalDAV connector and Microsoft claim;
+    // Google by sign-in reads the same year back on every full read, so after its first load, which is
+    // quiet, an old-dated appearance is a real arrival). The 7-day rule only hid news here.
+    changes: { datesOnly: ["updated_at"] },
   },
 
   // ── HOME (Home Assistant; SmartThings/Matter reserved) ──

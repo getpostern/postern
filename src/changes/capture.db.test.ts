@@ -1145,6 +1145,41 @@ describe.skipIf(!HAS_DB)("change record: start-up", () => {
     expect((await kinds()).length).toBe(4); // labels is not compared again
   });
 
+  // Mutation: the merge keeps v4 or v5 as the stamp (a database that ran that build would keep its bodies,
+  // and the 7-day rule would stay on mail or on calendar events).
+  it("a database that ran main at 76e5542 (v3), the mail build (v4) or the calendar build (v5) gets this build's bodies once", async () => {
+    const { runMigrations } = await import("../db/migrate.js");
+    const { captureHelpers, captureTables, planChangeCapture } = await import("./capture.js");
+    const all = [...captureHelpers(), ...captureTables().map((t) => t.fn)];
+    const stamp = /-- postern change capture v[0-9]+:/;
+    expect(all.every((f) => f.body.includes("-- postern change capture v6:"))).toBe(true);
+    const plan = async () => {
+      const c = await pool.connect();
+      try {
+        return await planChangeCapture(c);
+      } finally {
+        c.release();
+      }
+    };
+    const tag = "$postern$"; // the generator's own dollar quote (capture.ts createFunctionSql)
+    for (const old of ["v3", "v4", "v5"]) {
+      // Every owned function as that build left it, as far as its stamp goes.
+      for (const f of all) {
+        const vol = f.volatility === "i" ? "IMMUTABLE" : "VOLATILE";
+        const body = f.body.replace(stamp, `-- postern change capture ${old}:`);
+        await pool.query(`CREATE OR REPLACE FUNCTION "${f.name}"(${f.args}) RETURNS ${f.returns} LANGUAGE ${f.language} ${vol} AS ${tag}${body}${tag}`);
+      }
+      expect((await plan()).length, old).toBe(all.length); // every body is replaced, once
+      await runMigrations();
+      expect(await plan(), old).toEqual([]); // and the next start changes nothing
+    }
+    const bodies = await pool.query(
+      `select proname, prosrc from pg_proc where proname in ('postern_capture_mail_messages', 'postern_capture_calendar_events')`,
+    );
+    expect(bodies.rows).toHaveLength(2);
+    for (const r of bodies.rows) expect(r.prosrc as string, r.proname as string).not.toContain("interval '7 days'");
+  });
+
   // Mutation: remove the migrator's advisory lock.
   it("four processes starting together after an upgrade: all succeed, the triggers exist exactly once", async () => {
     const { runMigrations } = await import("../db/migrate.js");

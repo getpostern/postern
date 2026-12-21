@@ -156,6 +156,12 @@ describe.skipIf(!HAS_DB)("an erase clears the cursor: the DAV calendar and conta
       expect(await log()).toEqual([]); // quietly: the reload is the first load
       const load = (await pool.query(`select loaded from change_log_load where connection_id = $1`, [id])).rows[0];
       expect(load?.loaded).toBe(true);
+      // An unchanged run after it: still nothing recorded, the rows still there (a calendar the reload met
+      // in its first read is not new at the next run: its memory is in the cursor the reload wrote).
+      clock += DAY;
+      expect((await syncConnection(id, { attempts: 1 })).ok).toBe(true);
+      expect(await log()).toEqual([]);
+      expect(await live()).toBe(2);
 
       clock += DAY;
       server.put(collection, sector === "calendar" ? "c.ics" : "c.vcf", entry("c"));

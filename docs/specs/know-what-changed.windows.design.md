@@ -154,6 +154,57 @@ The plan's section "After two reviews of the Home Assistant build" replaces the 
 
 **Not verified, stated as limits:** that Home Assistant sends results and events on the socket in the order it handles them (its websocket code has one send queue; not checked live); that a registry removal is always followed by the entity's null state (if not, the next list taken while running removes the row); a process of an older build writes without the lock until it is restarted.
 
+## 10. iCloud and Google calendars (pull request 3b, second half)
+
+One connector writes both: `src/connectors/icloud-calendar.ts`, used by the Apple composite and, with the Google DAV profile, by the Google app-password composite (several calendars per account). Read from `main` at `76e5542`; rebuilt after the review of `412bdac`.
+
+**What `updated_at` holds.** This connector: the `LAST-MODIFIED` of the component the occurrence takes its details from (the override for a moved or edited occurrence, the series otherwise), else its `DTSTAMP`, else null (`updatedAtOf`, `icloud-calendar.ts:354`, set at `:432`). Microsoft: Graph's `lastModifiedDateTime` (`microsoft.ts:705`). Google by sign-in: the API's `updated` (`google.ts:389`). None is the sync time. Each is written by whoever wrote the event: a client, a server, or the organizer of an invitation, whose stamps the invitation keeps. So a stamp says when the event's content changed, never that the event was there before Postern watched.
+
+**The choice: claims by the connector (a), not a rule in the record (b).** (b) cannot quiet the next date of a series made while watching, and it would trust the stamp of every arrival. Only the connector knows how an event first reached Postern, and that is the proof. No change to the claim contract.
+
+**How an event came, kept per event.** The cursor keeps, per collection, the events Postern first met in a FIRST READ of that collection (the first load, or the first read of a calendar new to the account) and that no change report has listed since: a bitmap over the sorted keys, about 850 bytes for 5,000 events (`encodeKeySet`, `:1139`). Whether a collection is new is read from the stored cursor only (`:1464`), so a run gives the same result with or without a restart before it. A cursor from an earlier build counts every event it tracks as met in a first read; a bitmap that does not fit its keys counts none (in doubt, news). A read from the start of a known calendar keeps what each tracked event had.
+
+**The rule as built** (`basisOf`, `:1630`). No claim without `watchingSince`, none on a record that the change report of a known calendar lists, none on a takeover read. An appearance is claimed on one of three pieces of evidence:
+1. *Next date of a known series.* A re-read of an event this copy already tracks rows of, of a plain date of its rule (not a moved or edited occurrence, not an `RDATE`), and the calendar's tag did not move from before its change report to after its re-read (`:1858`; no tag, no claim). Whichever way the event came: the agent was told of the series when it arrived, or the series is history.
+2. *Loaded history.* An event met in a first read, whose occurrence's `updated_at` is more than a day before watching began: in that first read, in such a re-read, or when an entry that first read listed and could not open is read later. An event a report brought is never judged by its stamps.
+3. *The repair.* A re-read of an event a cursor from before ADR 0041 tracked (a `repair` list in the cursor until it is read), under the same tag condition: its new rows `appeared`, and its wrong rows `removed` when every calendar that lost the id lost it so.
+
+A reported change whose body cannot be read is owed, so the read that opens it writes every row.
+
+**The 7-day rule left the object.** `historyTime` is gone from `calendar_event` (`schema.ts:452`), and the capture stamp is `v5` (`v6` since the mail piece merged: both objects lost the rule). No writer needs it: this connector and Microsoft claim, and Google by sign-in reads the same year back on its first load (quiet) and on every token expiry, so after its first load an old-dated appearance is a real arrival (a wider back window in a later release would need its own answer). Only a batch that carries a claimed row is stamped. History after the first load comes in four ways, each covered: a calendar new to the account (2), dates the window reaches (1, 2), the repair (3), and entries the first read could not open (2).
+
+**Refines ADR 0043** ("an entry that is read late is recorded as new"): an entry read late is recorded as new, unless Postern first met it in a first read of its calendar; then it is history like the rest of that read, and its source's time decides.
+
+**What the agent sees** (rows marked * changed in this round).
+
+| what happened at the source | entries |
+|---|---|
+| new event made while watching, any date (past included) | `appeared` per row |
+| * invitation arriving with the organizer's old stamps | `appeared` per row, and later for each date or moved occurrence it brings into the window, but its series' plain next dates |
+| event met in a first read, last changed before watching, that the window reaches | nothing |
+| next date of a known series, body unchanged | nothing |
+| edited series | `changed` per row that differs; `appeared` for a date only the new body has, or that entered since the last read; `removed` for a date it lost |
+| * an edited event's part beyond the window (an override, an `RDATE`, its first dates), when it enters | `appeared`, also for a part with old stamps |
+| cancelled occurrence | `EXDATE`: `removed`; a cancelled override: `changed` |
+| deleted series | `removed` per tracked row |
+| event made today for a past date | `appeared` |
+| a calendar new to the account | nothing for events last changed a day or more before watching; `appeared` for the rest |
+| * the first read of such a calendar, interrupted and read again | the same as one read, with or without a restart |
+| the repair | nothing |
+| the repair, and the event also changed at the source in that run | `removed` for its wrong rows, `appeared` for its right rows |
+| the calendar changed during the run, or gives no tag | that run's next dates are `appeared`: noise |
+| the shown copy goes and another copy takes over | `changed`, never `removed` and `appeared` |
+| * an entry read late that the first load listed | nothing when last changed before watching, else `appeared` |
+| an entry read late that a report listed | `appeared` |
+
+**Decided, not guessed.** A series whose end was moved further out while beyond the window: its later dates come quietly (plain dates of a known series). An `EXDATE` beyond the window removes a date that has no row: nothing is recorded. A calendar new to the account whose first read writes nothing stays new until a run writes (the runner saves a cursor only from a record), so an event added to it before that is judged by its stamps.
+
+**Attack it.** Each is a test in `icloud-calendar.changes.db.test.ts` or `icloud-calendar.google-changes.db.test.ts`: a next date quiet while a change, a deletion and an excluded date in that run are recorded; a change between the report and the re-read; old and new overrides beyond the window, of an event that changed and of one that did not; a series beyond the window, old and new; a reported change that cannot be read; a calendar new to the account; stamps two days before, hours before and after watching began, and none; an invitation with old stamps; a first load cut short; an interrupted first read, with and without a restart; a cursor a clock ahead wrote; a server with no tag; a cursor from an earlier build; the repair with changes in its run, after a failed request and a restart, with the tag moving, and an event changed after its repair; two Google calendars and a takeover.
+
+**As built** (`c9dca21`). Cost on the throwaway Postgres against `main`, three runs each (`icloud-calendar.cost.db.test.ts`): a first load of 5,000 events, 30 statements and 30 commits both, 6.5 to 7.6 s; a weekly re-read of 200 series (400 rows), 7 statements and 7 commits and 400 entries on `main`, 13 statements and 7 commits and none here (its two batches carry claims), plus one tag request per calendar; a report of 100 new series (7,300 rows), 42 statements and 42 commits both, 6,600 entries on `main` (the 7-day rule hid 700) and 7,300 here.
+
+**Not verified, stated as limits.** That Google's CalDAV keeps `LAST-MODIFIED` as the edit time and moves its tag on every change (the gate already depends on that); that every iCloud client moves `LAST-MODIFIED` on an edit.
+
 ## 11. Mail (pull request 3c)
 
 Checked against `main` at `76e5542`. Mail is written only by the three mail connectors, so every rule below is the whole story for `mail_messages`.
@@ -210,6 +261,6 @@ Checked against `main` at `76e5542`. Mail is written only by the three mail conn
 13. Upgrade: an old-shape cursor polls with nothing recorded; a window change clears it as before; `setSyncWindow` keeps a new-shape IMAP cursor and clears Microsoft's.
 14. Microsoft: after an erase, the next run starts a fresh delta, not the stored deltaLink; a `410` then records nothing.
 
-**Upgrade.** No key scheme changes, so no row of an existing installation is touched until its folder is reset; then it is re-keyed in place and keeps its uuid. Parked keys are new, and only `fetch_live` reads keys (it answers "cannot be read by this id" for them). The mail trigger body changes once at start (the capture version moves to v4) and records nothing. An existing cursor has no watch line, so a wider window on that connection records what it brings in until the connection is erased (released versions never had the record of changes, so this touches only installs that ran unreleased `main`); a window change on an old-shape cursor clears it, exactly as on `main`.
+**Upgrade.** No key scheme changes, so no row of an existing installation is touched until its folder is reset; then it is re-keyed in place and keeps its uuid. Parked keys are new, and only `fetch_live` reads keys (it answers "cannot be read by this id" for them). The mail trigger body changes once at start (the capture version is v6 since the calendar piece merged: a database that ran `76e5542`, the calendar build or this build gets the new bodies once) and records nothing. An existing cursor has no watch line, so a wider window on that connection records what it brings in until the connection is erased (released versions never had the record of changes, so this touches only installs that ran unreleased `main`); a window change on an old-shape cursor clears it, exactly as on `main`.
 
 **Not checked against a real server:** that Gmail and iCloud raise MODSEQ for a mail moved or labelled into a folder (RFC 7162 says so; the incremental sync already depends on it); that Gmail keeps X-GM-MSGID across a UIDVALIDITY reset; whether iCloud offers OBJECTID (then its EMAILID would be a better identity than Message-ID).

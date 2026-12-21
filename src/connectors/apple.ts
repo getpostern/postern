@@ -21,9 +21,10 @@ import type {
   ActionSpec,
   ActionResult,
 } from "./types.js";
-import { ICLOUD_MAIL_BACKFILL_CLAIM, IcloudMailConnector } from "./icloud-mail.js";
+import { IcloudMailConnector } from "./icloud-mail.js";
 import { IcloudCalendarConnector } from "./icloud-calendar.js";
 import { IcloudContactsConnector } from "./icloud-contacts.js";
+import { withPartClaims } from "./composite-claims.js";
 
 /** The three sub-connectors (injectable for tests; production defaults to the real classes). */
 export interface AppleSubConnectors {
@@ -49,16 +50,10 @@ export class AppleConnector implements Connector {
   // poll: a 300s FLOOR (all three sub-connectors declared minIntervalSec 300, so the floor is exact)
   // and a 600s default (mail's authored cadence; calendar/contacts authored a 900s default — 600s is
   // still far above the floor, and cadence is per-connection overridable via ADR 0025). ctag-gating
-  // (DAV) and QRESYNC (mail) keep an unchanged collection a single cheap probe per poll.
-  readonly policy: SyncPolicy = {
-    mode: "poll",
-    defaultIntervalSec: 600,
-    minIntervalSec: 300,
-    freshnessToleranceSec: 600,
-    supportsIncremental: true,
-    // The record of changes: the mail part's one claim (src/connectors/icloud-mail.ts, WATCH_KEY).
-    claims: { message: { appeared: ICLOUD_MAIL_BACKFILL_CLAIM } },
-  };
+  // (DAV) and QRESYNC (mail) keep an unchanged collection a single cheap probe per poll. Its claims
+  // (the record of changes) are the ones its parts declare: the runner checks them against this
+  // policy, and the parts are what write (composite-claims.ts).
+  readonly policy: SyncPolicy;
 
   // Read-only across all three sectors (CalDAV/CardDAV writes + SMTP send are deferred follow-ons).
   readonly actions: ActionSpec[] = [];
@@ -71,6 +66,10 @@ export class AppleConnector implements Connector {
     this.mail = subs.mail ?? new IcloudMailConnector();
     this.calendar = subs.calendar ?? new IcloudCalendarConnector();
     this.contacts = subs.contacts ?? new IcloudContactsConnector();
+    this.policy = withPartClaims(
+      { mode: "poll", defaultIntervalSec: 600, minIntervalSec: 300, freshnessToleranceSec: 600, supportsIncremental: true },
+      [this.mail, this.calendar, this.contacts],
+    );
   }
 
   /** Route on the CONNECTION's sector (sync + fetchRecordLive). Mail is the default. */
