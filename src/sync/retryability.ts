@@ -71,6 +71,12 @@ export interface ProviderRetryability {
    * the scheduler does not send the refused credential again until the person acts.
    */
   readonly refused?: readonly RegExp[];
+  /**
+   * How every sentence this provider's connector writes for the person begins (its own name), the line
+   * between "the connector told the person something about the source" and anything else a sync can
+   * throw (the database, the vault, a bug) — small-debts item 3, review B3; read by src/sync/recorded.ts.
+   */
+  readonly sentence: RegExp;
   /** Why this provider's vocabulary is what it is (throw-site citations). Non-empty. */
   readonly note: string;
 }
@@ -87,6 +93,7 @@ export interface ProviderRetryability {
 export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   {
     provider: "plaid",
+    sentence: /^plaid[ :]/,
     transient: [/^plaid .+ failed: network error$/],
     note:
       "The fetch network catch is the only non-status failure shape, and it has exactly two sites " +
@@ -95,6 +102,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "simplefin",
+    sentence: /^simplefin[ :]/,
     transient: [],
     note:
       "Status-bearing failures are covered by the universal `returned <status>` rule " +
@@ -106,6 +114,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "whoop",
+    sentence: /^whoop: /,
     transient: [/^whoop: fetch .+ failed$/],
     note:
       "Network catch, sole site whoop.ts:262-264 (`whoop: fetch ${path} failed`). Status-bearing " +
@@ -113,6 +122,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "google",
+    sentence: /^google: /,
     transient: [/^google: request failed$/, /^google: rate limited \(429\) after retries$/],
     terminal: [/^google: (calendar|people) fetch returned 403 — the .+ is not enabled\b/],
     note:
@@ -126,6 +136,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "microsoft",
+    sentence: /^microsoft: /,
     transient: [],
     note:
       "Declares its OWN transients as RetryableError (microsoft.ts:386,390,417,457,705,809,904,928), " +
@@ -135,6 +146,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "gmail",
+    sentence: /^gmail: /,
     transient: [],
     refused: [/^gmail: sign-in refused\b/, /^gmail: (calendar|contacts) sign-in refused\b/],
     terminal: [
@@ -164,6 +176,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "apple",
+    sentence: /^(apple|icloud-mail): /,
     transient: [],
     note:
       "The composite iCloud connector's DAV errors (dav-core.ts defaultDavTransportFactory: `apple: DAV " +
@@ -176,6 +189,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "home_assistant",
+    sentence: /^home assistant: /,
     transient: [],
     note:
       "push/stream mode — never runs through syncConnection's poll path at all; its transport health " +
@@ -183,6 +197,7 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   },
   {
     provider: "apple_health",
+    sentence: /^apple_health: /,
     transient: [],
     note:
       "push/webhook mode — data arrives via ingestRecords (runner.ts:447), which by design NEVER " +

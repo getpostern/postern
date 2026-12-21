@@ -473,10 +473,12 @@ describe.skipIf(!HAS_DB)("lifecycle DB round-trips", () => {
       expect(row.status).toBe("error");
       expect(row.last_error).toBeTruthy();
       expect(row.last_error_at).not.toBeNull();
-      // No secret material leaks into the durable column.
+      // No secret material leaks into the durable column. Since small-debts item 3 (review B3) an undeclared
+      // provider's text is not a sentence for the person at all: the column holds the fixed sentence.
       expect(row.last_error).not.toContain("sup3rsecret");
       expect(row.last_error).not.toContain("abcd1234TOKEN");
-      expect(row.last_error).toContain("//***@");
+      const { INTERNAL_ERROR_MESSAGE } = await import("./errors.js");
+      expect(row.last_error).toBe(INTERNAL_ERROR_MESSAGE);
     });
 
     it("a later successful sync CLEARS last_error and flips back to active", async () => {

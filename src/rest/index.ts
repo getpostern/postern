@@ -33,6 +33,7 @@ import {
 import { localOnly } from "./host-allowlist.js";
 import { assertNotCrossSite, CrossSiteRequestError, isFramedByAnotherSite, refuseFraming } from "./cross-site.js";
 import { serveStatic } from "./static.js";
+import { logInternalError } from "../core/errors.js";
 import { pool } from "../db.js";
 import {
   mintAgentKey,
@@ -452,8 +453,10 @@ function gate(router: Router, req: IncomingMessage, res: ServerResponse): Admitt
   return { url, isApi, matched };
 }
 
-function sendError(res: ServerResponse, err: unknown): void {
+function sendError(res: ServerResponse, err: unknown, call?: string): void {
   const { status, body } = errorToStatus(err);
+  // A 500 answers with the fixed sentence only (src/core/errors.ts); its detail goes to stderr here.
+  if (status === 500) logInternalError("rest", call ?? "request", null, err);
   if (!res.headersSent) {
     sendJson(res, status, body);
   } else {
@@ -496,7 +499,7 @@ async function dispatch(
     };
     await matched.handler(ctx);
   } catch (err) {
-    sendError(res, err);
+    sendError(res, err, `${(req.method ?? "GET").toUpperCase()} ${url.pathname}`);
   }
 }
 

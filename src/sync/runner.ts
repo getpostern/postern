@@ -12,6 +12,7 @@ import { reconcileFinance } from "../core/finance-dedup.js";
 import { pool } from "../db.js";
 import { resolveAccessToken } from "../oauth/refresh.js";
 import { classifySyncError, explainSyncError, type SyncErrorClass } from "./retryability.js";
+import { recordedMessage } from "./recorded.js";
 import { getConnector } from "./registry.js";
 import { finishFullRead, startFullRead } from "../changes/first-load.js";
 import { claimRefusal, declaresAppeared, registryEntryOf, writeClaimed, type ClaimWriter } from "../changes/claim.js";
@@ -943,7 +944,10 @@ export async function syncConnection(connectionId: string, opts?: SyncOptions): 
   // the reason. TERMINAL stays status='error' (today's behaviour) so the Console offers Reconnect.
   // A terminal failure that is the source REFUSING the credential also stamps refused_at, and the
   // scheduler then stops sending it (src/sync/scheduler.ts) until the person acts.
-  const error = lastErr instanceof Error ? lastErr.message : String(lastErr);
+  // What is RECORDED (and returned: fetch_live's errors[], "Sync now") is the connector's own sentence about
+  // the source, or the one fixed sentence for anything else (src/sync/recorded.ts, the closed list), with
+  // the detail in the log: a database driver's message carries a host and a port.
+  const error = recordedMessage(ctxOut.provider, connectionId, lastErr);
   const verdict = explainSyncError(ctxOut.provider, lastErr);
   const errorClass = verdict.class;
   if (errorClass === "transient") {
