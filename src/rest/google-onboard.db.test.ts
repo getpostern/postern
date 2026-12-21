@@ -116,7 +116,17 @@ const sent = (over: Partial<FakeRound["folders"][number]> = {}): FakeRound["fold
   highestModseq: 77n,
   ...over,
 });
-const MAIL_ROUND: FakeRound = { folders: [inbox({ messages: [INBOX_MSG_1] }), sent({ messages: [SENT_MSG_1] })] };
+
+/**
+ * A message dated a day ago. The fake's SEARCH honours SINCE, as a server does, and the fixture messages
+ * carry fixed dates from June 2026 that the 180-day window has since passed; this sync only needs mail.
+ */
+function recent<M extends typeof INBOX_MSG_1>(msg: M): M {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return { ...msg, internalDate: d, envelope: { ...msg.envelope, date: d } };
+}
+
+const MAIL_ROUND: FakeRound = { folders: [inbox({ messages: [recent(INBOX_MSG_1)] }), sent({ messages: [recent(SENT_MSG_1)] })] };
 
 let server: FakeGoogle;
 let imap: FakeImapHandle;
