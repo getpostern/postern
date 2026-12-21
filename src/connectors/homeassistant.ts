@@ -721,14 +721,15 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
 
   /**
    * The writer's queue: one write at a time, in the order handed in, which is the socket's frame order
-   * (onEvent at an event's frame, takeList at a list answer's frame). A write runs only on its term's
-   * session while that term lasts: not at all in a process that is not the writer; after the answer
-   * when the claim is still asked; never once the term ended (the next term's first list repairs it).
+   * (onEvent at an event's frame, takeList at a list answer's frame). A write runs only on the session
+   * of the term it was handed in under: not at all in a process that is not the writer, after the
+   * answer while the claim is asked, and on a session that ended it fails (the next term's first list
+   * repairs it). It is never sent through another session.
    */
   private enqueue(conn: Connection, write: (db: pg.Client) => Promise<void>, term: Term = conn.term): Promise<void> {
     const run = conn.tail.then(async () => {
       const db = await term.session;
-      if (db && conn.term === term) await write(db);
+      if (db) await write(db);
     });
     conn.tail = run.catch(() => {}); // a failed write never stops the queue
     return run;
