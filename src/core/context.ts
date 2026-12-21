@@ -99,6 +99,12 @@ export type DescribeContextConnection = {
   mode: "poll" | "push" | "on_demand" | null;
   health: { status: string; consentExpiresAt: string | null } | null;
   freshness: Freshness;
+  /**
+   * The record of changes still treats what this connection brings in as its history, not as news: its
+   * first load is not over, or its source said more of its history is still arriving (Plaid, for at most
+   * CHANGE_BOUNDS.historyLoadingDays). Read from the first-load fact (src/changes/first-load.ts).
+   */
+  history_loading: boolean;
 };
 
 // One collator, built once: `localeCompare(b, "en", …)` builds a new one on EVERY comparison, which
@@ -212,6 +218,29 @@ async function institutionLabels(userId: string, connectionIds: string[]): Promi
 }
 
 /**
+ * The connections whose history is still loading (`DescribeContextConnection.history_loading`). A
+ * connection with no first-load row has not had its first load. One query per call.
+ */
+async function historyLoading(userId: string, connectionIds: string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (connectionIds.length === 0) return out;
+  try {
+    const r = await pool.query<{ id: string }>(
+      `select c.id
+         from connectors c
+         left join change_log_load l on l.connection_id = c.id
+        where c.user_id = $1 and c.id = any($2::uuid[])
+          and (l.loaded is not true or l.history_loading_until > now())`,
+      [userId, connectionIds],
+    );
+    for (const row of r.rows) out.add(row.id);
+  } catch {
+    // A fact about the record of changes; the connection list is the product. Never let it blank it.
+  }
+  return out;
+}
+
+/**
  * What this caller can see: the sectors it's granted, and only its own user's connectors in those
  * sectors. An agent never sees another user's connections, nor sectors it wasn't granted. Non-active
  * connections (error/syncing/paused) ARE listed — cached reads still serve for them, and hiding a
@@ -265,6 +294,10 @@ async function describeContextInner(
     // connection is actually present. Everything else falls back to the credential username.
     const financeIds = rows.filter((r) => r.sector === "finance").map((r) => r.id);
     const labels = await institutionLabels(ctx.userId, financeIds);
+    const loading = await historyLoading(
+      ctx.userId,
+      rows.map((r) => r.id),
+    );
     /** Deterministic fallback chain: cached institution name → credential username → null. */
     const labelFor = (row: { id: string; username: string | null }): string | null =>
       labels.get(row.id) ?? (row.username || null);
@@ -293,6 +326,7 @@ async function describeContextInner(
           mode: getConnector(provider)?.policy.mode ?? null,
           health,
           freshness: await freshnessForRow(ctx.userId, row),
+          history_loading: loading.has(row.id),
         });
       } catch {
         // #41 item 4: a throwing per-row derivation (a broken connector policy, a bad count table)
@@ -318,6 +352,7 @@ async function describeContextInner(
           mode: null,
           health: null,
           freshness: degraded,
+          history_loading: loading.has(row.id),
         });
       }
     }

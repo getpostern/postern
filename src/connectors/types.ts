@@ -65,6 +65,16 @@ export interface SyncContext {
    */
   windowDays?: number | null;
   /**
+   * The record of changes (ADR 0042): call it when the SOURCE says that more of its past is still on
+   * the way, so this run has not read the whole history (Plaid: `transactions_update_status` before
+   * HISTORICAL_UPDATE_COMPLETE). The run still ends the connection's first load; from then on only an
+   * appearance dated before that first load is history, while the source keeps saying so and for at
+   * most CHANGE_BOUNDS.historyLoadingDays (src/changes/first-load.ts). Call it only on the source's own
+   * word: a run that does not call it ends that state, which can report too much but never silences.
+   * Set by the runner on every poll and on-demand run; absent elsewhere (call it as `?.()`).
+   */
+  historyStillLoading?: () => void;
+  /**
    * Set BY THE CONNECTOR during sync(): what this run could not read, in words with no data in them
    * ("2 changed events could not be read; …"). The records it did yield are written and its cursor
    * saved, but the run is not reported as a plain success: the connection is left `syncing` with this

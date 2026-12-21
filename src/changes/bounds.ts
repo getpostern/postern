@@ -28,6 +28,19 @@ export const CHANGE_BOUNDS = {
   /** How often one process tries to prune. Several processes may share a database; one prune runs at a time. */
   pruneEveryMs: 10 * 60_000,
   /**
+   * Records one finance publish takes (src/changes/publish.ts), plus the records joined to them. A larger
+   * stage is published in several transactions, each after its own dedup pass, so the per-user lock is
+   * never held for the whole stage. Measured: about 0.3 s and 20 MB for this many on the throwaway database.
+   */
+  publishBatchRecords: 5_000,
+  /**
+   * How long a source's word that more of its history is still arriving is believed (Plaid, until it
+   * reports HISTORICAL_UPDATE_COMPLETE). While it is, a transaction dated before the first load started
+   * is history; after it, the grace rule above is the only one. Ends at the first run past this, whatever
+   * the source says, so a source that never sends the word cannot keep anything quiet for ever.
+   */
+  historyLoadingDays: 7,
+  /**
    * THE READ'S COST BOUND, chosen from a time budget. One call of the read examines at most this many
    * entries past its start, over all its sectors and all its walks together, whatever its filters: a
    * `since` start, the page and the held-back check share this ONE budget. A `kinds` filter that matches

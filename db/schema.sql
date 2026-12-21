@@ -206,6 +206,7 @@ create table if not exists finance_transactions (
   authorized_at     timestamptz,                     -- enrichment; Plaid authorized_date(time); SimpleFIN null
   location_city     text,                            -- enrichment; Plaid location.city
   location_region   text,                            -- enrichment; Plaid location.region
+  pending_source_id text,                            -- a posted txn's pending one (same connection), as the source links them: Plaid pending_transaction_id; SimpleFIN null (migration 0022)
   shadowed_by_id    uuid references finance_transactions(id) on delete set null,  -- #34b: → the synthetic winner (null = served); ON DELETE SET NULL auto-un-shadows
   dedup_status      text,                            -- #34b: winner | shadow | pending | ambiguous (core-applied)
   raw               jsonb,                           -- full payload: counterparties, logo_url, website, PFC.detailed; SimpleFIN memo/transacted_at/extra
@@ -223,6 +224,9 @@ create index if not exists finance_transactions_user_conn_live on finance_transa
 -- Sort and no filter walk (migration 0017).
 create index if not exists finance_transactions_user_account on finance_transactions (user_id, account_source_id, posted_at desc, id)
   where deleted_at is null and shadowed_by_id is null;
+-- The publish follows a removed pending transaction to its posted one (migration 0022).
+create index if not exists finance_transactions_pending_link on finance_transactions (connection_id, pending_source_id)
+  where pending_source_id is not null;
 
 -- Investment holdings (#36, migration 0010) — a SNAPSHOT store (every sync upserts current positions
 -- and tombstones absentees per connection). Prices are deliberately NOT floor columns (no honest shared
@@ -636,15 +640,21 @@ create table if not exists change_log (
   source_object_id text,
   kind             text not null check (kind in ('appeared', 'changed', 'removed', 'returned', 'replaced')),
   fields           jsonb,           -- {field: [before, after]}; a jsonb column diffs by top-level key
-  seen_at          timestamptz not null default now()
+  seen_at          timestamptz not null default now(),
+  members          uuid[]           -- an entry about a merged finance row: every connection whose data it may hold (0022)
 );
 create index if not exists change_log_position_idx on change_log (user_id, sector, txid, seq);
+-- The finance publish finds an earlier `replaced` from a pending transaction's id (0022).
+create index if not exists change_log_replaced_from_idx on change_log (user_id, (fields -> 'id' ->> 0))
+  where kind = 'replaced';
 
 -- Finance writes are STAGED here: the agent hears about the served (deduplicated) view, which only the
--- finance dedup decides, after the rows are written. Nothing reads this table in this migration's
--- release; the publish step comes with the next change. No foreign key on connection_id on purpose: a
--- connector cascade that deletes a merged row fires a staging insert naming that same connector, and a
--- foreign key would fail that delete. Orphans are swept by the prune.
+-- finance dedup decides, after the rows are written. The dedup publishes them at the end of its own
+-- transaction (src/changes/publish.ts, migration 0022). A provider row is staged only when it is news
+-- (its connection's first load is over, and it is not loaded history); a merged row is always staged and
+-- judged by its members. No foreign key on connection_id on purpose: a connector cascade that deletes a
+-- merged row fires a staging insert naming that same connector, and a foreign key would fail that
+-- delete. Orphans are swept by the prune, which also bounds the table (src/changes/prune.ts).
 create table if not exists change_log_stage (
   seq              bigint generated always as identity,
   txid             xid8 not null default pg_current_xact_id(),
@@ -657,9 +667,18 @@ create table if not exists change_log_stage (
   served_before    boolean,          -- null for an insert
   served_after     boolean not null,
   fields           jsonb,
-  seen_at          timestamptz not null default now()
+  seen_at          timestamptz not null default now(),
+  shadowed_before  uuid,             -- the merged row that hid it before the write (migration 0022)
+  shadowed_after   uuid              -- and after it
 );
 create index if not exists change_log_stage_position_idx on change_log_stage (user_id, txid, seq);
+-- One publish's work is bounded by its batch (0022): the oldest rows, a record's rows, a merged row's members.
+create index if not exists change_log_stage_user_seq_idx on change_log_stage (user_id, seq);
+create index if not exists change_log_stage_row_idx on change_log_stage (row_id);
+create index if not exists change_log_stage_shadowed_before_idx on change_log_stage (shadowed_before)
+  where shadowed_before is not null;
+create index if not exists change_log_stage_shadowed_after_idx on change_log_stage (shadowed_after)
+  where shadowed_after is not null;
 
 -- The newest pruned position per (user, sector): a reader behind it is told "too old".
 create table if not exists change_log_horizon (
@@ -683,7 +702,8 @@ create table if not exists change_log_load (
   connection_id  uuid primary key references connectors(id) on delete cascade,
   epoch          bigint not null default 0,
   loaded         boolean not null default false,
-  history_before timestamptz,  -- push sources: an appearance dated before this is loaded history
+  history_before timestamptz,  -- an appearance dated before this is loaded history (push sources; a source still sending its history)
+  history_loading_until timestamptz,  -- the source said more history is coming; believed until this (0022)
   watching_since timestamptz   -- when the full read that ended the first load started (0023)
 );
 

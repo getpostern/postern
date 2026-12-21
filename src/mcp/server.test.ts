@@ -392,6 +392,14 @@ describe("the published MCP surface introduces Postern and teaches its traps", (
     expect(desc).toContain("connection_id");
   });
 
+  // Mutation: drop either sentence from the description (the unreadable count, the history still loading).
+  it("describe_context's description names both per-connection facts: unreadable entries and history still loading", async () => {
+    const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
+    const desc = (await descriptions(client)).describe_context;
+    expect(desc).toMatch(/unreadable is null, or \{count, message\}: that many entries in the source could not be read/);
+    expect(desc).toMatch(/history_loading: true while the record of changes \(get_changes\) treats what the connection brings in as history, not news/);
+  });
+
   it("describe_context's description says a multi-institution label lists every institution, count first", async () => {
     // An agent read a one-issuer label on an aggregator connection as "no brokerage connected". The
     // description is where it learns the label can be a list, and that the whole list must be read.
@@ -555,7 +563,7 @@ describe("get_changes at the MCP edge", () => {
   const ANSWER = { status: "ok", truncated: false, count: 0, changes: [], cursor: "c1.x", has_more: false, held_back: false };
 
   // Mutation: delete any one of the description's sentences (the held-back one, the too-old one, the mail
-  // one, the kinds, the cursor's question and how it narrows, labels and stars, a start under a hold) — the matching
+  // one, the finance ones, the kinds, the cursor's question and how it narrows, labels and stars, a start under a hold) — the matching
   // expectation goes red. The numbers must come from CHANGE_BOUNDS.
   it("the description teaches the kinds, the cursor, now, too old, reset, held back and mail removals", async () => {
     const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
@@ -578,6 +586,9 @@ describe("get_changes at the MCP edge", () => {
     expect(d).toMatch(/status: reset`/);
     expect(d).toContain(`keeps ${CHANGE_BOUNDS.maxAgeDays} days and at most ${CHANGE_BOUNDS.maxEntriesPerSector} changes per sector`);
     expect(d).toMatch(/In mail, `removed` means no longer in the folders Postern syncs: archived and deleted look the same/);
+    // Finance: an id change only is not bank news; a bridge's re-id cannot be told from removals.
+    expect(d).toMatch(/A `replaced` whose `fields` hold only `id` is a change of id only .*not news from the bank/);
+    expect(d).toMatch(/In finance, a bank that gives old transactions new ids looks like removals and appearances/);
     const props = tools.find((t) => t.name === "get_changes")!.inputSchema.properties as Record<string, unknown>;
     expect(Object.keys(props).sort()).toEqual(["cursor", "includeCurrent", "kinds", "limit", "sectors", "since"]);
   });

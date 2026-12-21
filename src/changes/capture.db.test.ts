@@ -199,9 +199,10 @@ describe.skipIf(!HAS_DB)("change record: nothing different records nothing", () 
   });
 
   // Mutation: `balance_at` removed from finance.account's datesOnly.
-  it("Plaid moving only balance_at stages nothing; a real balance change carries balance_at with it", async () => {
+  it("Plaid moving only balance_at records nothing; a real balance change carries balance_at with it", async () => {
     // Plaid's own normalizer (it stamps balance_at with the sync time), through the real runner, which
-    // also runs the finance dedup after the sync. Only the transport is fake.
+    // also runs the finance dedup after the sync, and the dedup publishes the stage. Only the transport
+    // is fake. The connection's first load is over (loaded: true), so the account is news.
     const { PlaidConnector } = await import("../connectors/plaid.js");
     const { registerConnector, syncConnection } = await import("../sync/index.js");
     const plaid = new PlaidConnector();
@@ -222,19 +223,21 @@ describe.skipIf(!HAS_DB)("change record: nothing different records nothing", () 
       expect(r.ok, r.error).toBe(true);
     };
     await sync();
-    expect((await staged(conn)).map((x) => x.op)).toEqual(["insert"]);
+    expect((await entries(conn)).map((x) => x.kind)).toEqual(["appeared"]);
+    expect(await staged(conn)).toEqual([]); // the dedup published it
     const at1 = await pool.query(`select balance_at from finance_accounts where connection_id = $1`, [conn]);
     await new Promise((r) => setTimeout(r, 20));
     await sync(); // same balance, new balance_at
     const at2 = await pool.query(`select balance_at from finance_accounts where connection_id = $1`, [conn]);
     expect(at2.rows[0].balance_at.getTime()).toBeGreaterThan(at1.rows[0].balance_at.getTime());
-    expect((await staged(conn)).map((x) => x.op)).toEqual(["insert"]);
+    expect((await entries(conn)).map((x) => x.kind)).toEqual(["appeared"]);
     current = 95.5;
     await sync();
-    const s = await staged(conn);
-    expect(s.map((x) => x.op)).toEqual(["insert", "update"]);
-    expect(Object.keys(s[1].fields as object).sort()).toEqual(["balance_at", "current_balance"]);
-    expect((s[1].fields as Record<string, unknown[]>).current_balance).toEqual([120, 95.5]);
+    const e = await entries(conn);
+    expect(e.map((x) => x.kind)).toEqual(["appeared", "changed"]);
+    expect(Object.keys(e[1].fields as object).sort()).toEqual(["balance_at", "current_balance"]);
+    expect((e[1].fields as Record<string, unknown[]>).current_balance).toEqual([120, 95.5]);
+    expect(await staged(conn)).toEqual([]);
   });
 
   // Mutation: compare the values as text (`::text IS DISTINCT FROM`).
@@ -408,7 +411,7 @@ describe.skipIf(!HAS_DB)("change record: every write and remove path records", (
   });
 
   // Mutations: drop the trigger on finance_accounts; or stage without the served-ness columns.
-  it("finance: the dedup and the shadowed_by_id foreign key both stage, nothing reaches the log", async () => {
+  it("finance: the dedup publishes one merged account; the shadowed_by_id foreign key stages on its own", async () => {
     const { reconcileFinance } = await import("../core/finance-dedup.js");
     const plaid = await makeConn("finance", "plaid", { loaded: true });
     const sfin = await makeConn("finance", "simplefin", { loaded: true });
@@ -423,19 +426,19 @@ describe.skipIf(!HAS_DB)("change record: every write and remove path records", (
     await acct(sfin, "s-0042", "examplebank.test");
     await reconcileFinance(USER);
     const union = await pool.query(
-      `select id, connection_id from finance_accounts where user_id = $1 and source_object_id like 'union:%'`,
+      `select id, connection_id, source_object_id from finance_accounts where user_id = $1 and source_object_id like 'union:%'`,
       [USER],
     );
     expect(union.rows).toHaveLength(1);
     const anchor = union.rows[0].connection_id as string;
-    const all = [...(await staged(plaid)), ...(await staged(sfin))];
-    expect(all.some((s) => s.op === "insert" && String(s.source_object_id).startsWith("union:"))).toBe(true);
-    // Both real rows went from served to hidden behind the merged row.
-    const hidden = all.filter((s) => s.op === "update" && s.served_before === true && s.served_after === false);
-    expect(hidden.map((s) => s.source_object_id).sort()).toEqual(["p-0042", "s-0042"]);
+    // One account, seen by both providers in one publish: one entry, under the id the agent reads.
+    const published = [...(await entries(plaid)), ...(await entries(sfin))];
+    expect(published.map((x) => `${x.kind}:${x.source_object_id}`)).toEqual([`appeared:${union.rows[0].source_object_id}`]);
+    expect([...(await staged(plaid)), ...(await staged(sfin))]).toEqual([]);
 
-    // The merged row is hard-deleted: the foreign key un-hides both members, with no statement of ours.
-    await pool.query(`delete from change_log_stage where user_id = $1`, [USER]);
+    // The merged row is hard-deleted outside a reconcile: the foreign key un-hides both members, with
+    // no statement of ours, and the stage holds it for the next reconcile.
+    await pool.query(`delete from change_log where user_id = $1`, [USER]);
     await pool.query(`delete from finance_accounts where id = $1`, [union.rows[0].id]);
     const after = [...(await staged(plaid)), ...(await staged(sfin))];
     expect(after.find((s) => s.op === "delete")?.served_before).toBe(true);
@@ -811,9 +814,27 @@ describe.skipIf(!HAS_DB)("change record: erase and disconnect", () => {
     );
     expect(u.rows).toHaveLength(1);
     const anchor = u.rows[0].connection_id as string;
-    expect((await staged(anchor)).length).toBeGreaterThan(0);
+    // The merged account was published, under the anchor connection.
+    expect((await entries(anchor)).map((x) => x.kind)).toEqual(["appeared"]);
     return { anchor, other: anchor === plaid ? sfin : plaid };
   }
+  /**
+   * After the erase or disconnect: nothing about it was recorded, and nothing waits in the stage that
+   * a later reconcile would publish. The later reconcile is a normal (not quiet) one, as a sync runs.
+   */
+  async function silentAfter(survivor: string): Promise<void> {
+    const { reconcileFinance } = await import("../core/finance-dedup.js");
+    expect(await staged(survivor)).toEqual([]);
+    expect(await unionStaged()).toBe(0);
+    await reconcileFinance(USER);
+    expect(await entries(survivor)).toEqual([]);
+    expect(await unionEntries()).toBe(0);
+  }
+  const unionEntries = async () =>
+    (await pool.query(
+      `select count(*)::int as n from change_log where user_id = $1 and source_object_id like 'union:%'`,
+      [USER],
+    )).rows[0].n as number;
   const unionStaged = async () =>
     (await pool.query(
       `select count(*)::int as n from change_log_stage where user_id = $1 and source_object_id like 'union:%'`,
@@ -821,51 +842,52 @@ describe.skipIf(!HAS_DB)("change record: erase and disconnect", () => {
     )).rows[0].n as number;
 
   // Mutations: wipe without the quiet switch (the foreign key un-hides the survivor); skip forgetChanges.
-  it("erasing the finance connection that anchors a merged row stages nothing and forgets the merged row", async () => {
+  it("erasing the finance connection that anchors a merged row records nothing and forgets the merged row", async () => {
     const { eraseData } = await import("../core/erase.js");
     const { anchor, other } = await mergedPair("0077");
-    await pool.query(`delete from change_log_stage where user_id = $1 and connection_id = $2`, [USER, other]);
     await eraseData(ctx(), { scope: "connection", connectionId: anchor });
     expect(await staged(anchor)).toEqual([]);
-    expect(await staged(other)).toEqual([]); // the survivor's un-hiding is not recorded
-    expect(await unionStaged()).toBe(0);
+    expect(await entries(anchor)).toEqual([]);
+    await silentAfter(other); // the survivor's un-hiding is not news, now or at the next reconcile
   });
 
-  // Mutation: the erase's finance reconcile without { quiet: true }.
-  it("erasing the other finance connection: the reconcile that dissolves the merged row stages nothing", async () => {
+  // Mutation: skip forgetChanges in eraseData. (The erase's reconcile without { quiet: true } stays green
+  // here: the forget after it deletes what it would tell. publish.db.test.ts holds that one, with an erase
+  // whose last step fails.)
+  it("erasing the other finance connection: the reconcile that dissolves the merged row records nothing", async () => {
     const { eraseData } = await import("../core/erase.js");
     const { anchor, other } = await mergedPair("0078");
-    await pool.query(`delete from change_log_stage where user_id = $1 and connection_id = $2`, [USER, anchor]);
     await eraseData(ctx(), { scope: "connection", connectionId: other });
     expect(await staged(other)).toEqual([]);
-    expect(await staged(anchor)).toEqual([]);
-    expect(await unionStaged()).toBe(0);
+    await silentAfter(anchor);
   });
 
   // Mutation: skip forgetChanges in disconnectConnection. (Entries in change_log would go anyway with
-  // the connector's cascade; staged finance rows have no foreign key, so only forgetChanges removes them.)
+  // the connector's cascade; staged finance rows have no foreign key, so only forgetChanges removes them.
+  // The reconcile publishes the stage, so the test leaves one change unpublished first.)
   it("disconnect leaves no entry and no staged change, and running it again finds nothing", async () => {
     const { disconnectConnection } = await import("../core/lifecycle.js");
     const { anchor, other } = await mergedPair("0079");
-    await pool.query(`delete from change_log_stage where user_id = $1 and connection_id = $2`, [USER, other]);
+    await pool.query(
+      `update finance_accounts set current_balance = '310.00' where connection_id = $1 and source_object_id not like 'union:%'`,
+      [anchor],
+    ); // a change no reconcile has published yet
+    expect(await staged(anchor)).toHaveLength(1);
     await disconnectConnection(ctx(), anchor, { confirmToken: anchor });
     expect(await staged(anchor)).toEqual([]);
-    expect(await staged(other)).toEqual([]);
-    expect(await unionStaged()).toBe(0);
     expect(await entries(anchor)).toEqual([]);
+    await silentAfter(other);
     await expect(disconnectConnection(ctx(), anchor, { confirmToken: anchor })).rejects.toThrow();
     expect(await staged(anchor)).toEqual([]);
   });
 
   // Mutation: disconnect's finance reconcile without { quiet: true }.
-  it("disconnecting the other finance connection: the reconcile that dissolves the merged row stages nothing", async () => {
+  it("disconnecting the other finance connection: the reconcile that dissolves the merged row records nothing", async () => {
     const { disconnectConnection } = await import("../core/lifecycle.js");
     const { anchor, other } = await mergedPair("0080");
-    await pool.query(`delete from change_log_stage where user_id = $1 and connection_id = $2`, [USER, anchor]);
     await disconnectConnection(ctx(), other, { confirmToken: other });
     expect(await staged(other)).toEqual([]);
-    expect(await staged(anchor)).toEqual([]);
-    expect(await unionStaged()).toBe(0);
+    await silentAfter(anchor);
   });
 });
 
