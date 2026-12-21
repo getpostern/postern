@@ -43,7 +43,10 @@ export type AuditTool =
   | "initialize"
   | "mcp_request"
   | "events_poll"
-  | "events_stream";
+  | "events_stream"
+  | "events_subscribe"
+  | "events_unsubscribe"
+  | "events_deliver";
 
 /** One audit line. `args` is redacted + size-capped on enqueue (callers pass raw args). */
 export interface AuditEntry {

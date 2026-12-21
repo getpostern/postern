@@ -356,7 +356,7 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
   // thousand interleaved entries are enough for any walk that is not bounded to show it, and keep the record
   // small). Mutations: the count walks every sector of the user and filters after; the cheap question asks
   // outside the walks' plan.
-  it("the count and the cheap question examine the same entries beside 1,500 unreadable ones of another sector and 1,500 of another user, under every plan", async () => {
+  it("the count, the cheap question and the matcher's walk examine the same entries beside 1,500 unreadable ones of another sector and 1,500 of another user, under every plan", async () => {
     const u = await newUser();
     const other = await newUser();
     const contacts = await conn(u, "contacts");
@@ -381,6 +381,9 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
       ["a count with nothing new", () => changes.countChanges(ctx, { cursor: atEnd })],
       ["the cheap question, yes", () => changes.changesRecordedAfter(ctx, { cursor: start })],
       ["the cheap question, no", () => changes.changesRecordedAfter(ctx, { cursor: atEnd })],
+      // The matcher's shared walk for saved requests (src/wake/matcher.ts): two requests of this key.
+      ["the matcher's walk", () => changes.examineChanges(u, [{ ctx, cursor: start }, { ctx, cursor: start, kinds: ["changed"] }])],
+      ["the matcher's walk with nothing new", () => changes.examineChanges(u, [{ ctx, cursor: atEnd }])],
     ];
     const examined = async () => {
       const out: number[] = [];
@@ -416,6 +419,39 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     expect(busy, shapes.map(([l], i) => `${l}: ${quiet[i]} -> ${busy[i]}`).join("; ")).toEqual(quiet);
     // And the answers are the same answers: nothing of the others is counted.
     expect((await changes.countChanges(ctx, { cursor: start })).count).toBe(100);
+    expect((await changes.examineChanges(u, [{ ctx, cursor: start }, { ctx, cursor: start, kinds: ["changed"] }])).map((e) => e.status === "ok" && e.matched)).toEqual([100, 25]);
     expect(await changes.changesRecordedAfter(ctx, { cursor: atEnd })).toBe(false);
   }, 60_000);
+});
+
+describe.skipIf(!HAS_DB)("the matcher's walk gives each request only its own", () => {
+  // Mutations: drop the per-request sector filter of the walk; drop its kind filter; count entries at or
+  // before the request's own position.
+  it("one walk for several requests of a user: each counts only its sectors, its kinds and what is past its own position", async () => {
+    const u = await newUser();
+    const [cc, mc] = [await conn(u, "contacts"), await conn(u, "mail")];
+    const ctx = ctxFor(u, ["contacts", "mail"]);
+    const start = await startNow(ctx);
+    await addMail(u, mc, "invented subject 1");
+    const a = await addContact(u, cc, "Ada");
+    const middle = (await countSettled(ctx, { cursor: start }, 2)).cursor;
+    await renameContact(a, "Ada B.");
+    await addMail(u, mc, "invented subject 2");
+    await countSettled(ctx, { cursor: middle }, 2);
+    const walk = await changes.examineChanges(u, [
+      { ctx, cursor: start, sectors: ["mail"] },
+      { ctx, cursor: start, sectors: ["contacts"] },
+      { ctx, cursor: start, sectors: ["contacts"], kinds: ["changed"] },
+      { ctx, cursor: middle, sectors: ["mail"] },
+      { ctx, cursor: middle },
+    ]);
+    const got = walk.map((e) => (e.status === "ok" ? [e.matched, e.seen, e.passed] : e.status));
+    expect(got).toEqual([
+      [2, 2, 4],
+      [2, 2, 4],
+      [1, 2, 4],
+      [1, 1, 2],
+      [2, 2, 2],
+    ]);
+  });
 });

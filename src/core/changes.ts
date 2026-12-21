@@ -66,13 +66,16 @@ import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { aeadOpen, aeadSeal } from "../secrets/aead.js";
 import { purposeKey } from "../secrets/key.js";
 import {
+  comparePositions,
   countChangesAfter,
+  currentGeneration,
   examinePosition,
   isSeqText,
   maxXid8Text,
   positionAtTime,
   positionNow,
   readChangesAfter,
+  walkEntries,
   type ChangeEntry,
   type ChangePosition,
 } from "../changes/position.js";
@@ -927,6 +930,104 @@ async function countInOneSnapshot(q: PoolClient, ctx: AuthContext, req: ChangesR
   };
   if (tooOld.length > 0) result.too_old = tooOld;
   return result;
+}
+
+// ── Examining for many saved requests at once (the matcher's tick, ADR 0046) ──────────────────────────
+//
+// One user's saved requests each keep a position up to which the matcher has examined the record. A tick
+// asks, for all of them at once, how many matching entries are past each one's position: ONE bounded walk
+// of the user's record from the oldest of those positions to the gate, over the sectors the requests ask for
+// (each a sector its key may read now), and each request is given only the entries past its own position,
+// in its own sectors and kinds. It tells only whether there is something to tell; the wake-up itself is
+// counted by `countChanges` from the request's position, so that it equals what get_changes returns.
+
+export interface ExamineRequest {
+  /** The request's key as it is NOW (its grant re-read at this tick). */
+  ctx: AuthContext;
+  /** How far this request has been examined: a cursor of this user. */
+  cursor: string;
+  sectors?: string[];
+  kinds?: string[];
+}
+
+export type Examined =
+  /**
+   * `matched`: entries past its position in its sectors and kinds; `seen`: in its sectors, of any kind;
+   * `passed`: of any sector the walk read (the walk went past it: a reason to move its position on).
+   */
+  | { status: "ok"; matched: number; seen: number; passed: number; more: boolean; next: string }
+  | { status: "reset"; next: string }
+  | { status: "denied"; error: unknown };
+
+export async function examineChanges(userId: string, requests: ExamineRequest[]): Promise<Examined[]> {
+  const out: Examined[] = new Array(requests.length);
+  const live: { i: number; req: ChangesRequest; cursor: ChangeCursor }[] = [];
+  const resets: number[] = [];
+  requests.forEach((r, i) => {
+    if (r.ctx.userId !== userId) {
+      out[i] = { status: "denied", error: new AccessDenied(undefined, undefined, "another user's request") };
+      return;
+    }
+    try {
+      const req = resolveRequest(r.ctx, { cursor: r.cursor, sectors: r.sectors, kinds: r.kinds }, true);
+      if (req.start.from !== "cursor" || !req.start.cursor) resets.push(i);
+      else live.push({ i, req, cursor: req.start.cursor });
+      if (req.start.from === "cursor" && req.start.cursor) out[i] = { status: "ok", matched: 0, seen: 0, passed: 0, more: false, next: r.cursor };
+    } catch (e) {
+      out[i] = { status: "denied", error: e };
+    }
+  });
+  if (live.length === 0 && resets.length === 0) return out;
+  const q = await pool.connect();
+  try {
+    await q.query(`begin isolation level repeatable read read only; ${WALK_PLAN}`);
+    const generation = await currentGeneration(q);
+    const fresh = async (filter: CursorFilter, sectors: string[]): Promise<string> =>
+      encodeCursor({ position: await positionNow(q), told: "0", toldFor: sectors, filter }, userId);
+    const usable = live.filter((l) => l.cursor.position.generation === generation);
+    for (const l of live) if (l.cursor.position.generation !== generation) resets.push(l.i);
+    for (const i of resets) {
+      const r = requests[i];
+      const req = resolveRequest(r.ctx, { sectors: r.sectors, kinds: r.kinds });
+      out[i] = { status: "reset", next: await fresh(req.filter, req.sectors) };
+    }
+    if (usable.length > 0) {
+      let from = usable[0].cursor.position;
+      for (const l of usable) if (comparePositions(l.cursor.position, from) < 0) from = l.cursor.position;
+      const sectors = [...new Set(usable.flatMap((l) => l.req.sectors))].sort();
+      const walk = await walkEntries(q, userId, sectors, from);
+      for (const l of usable) {
+        const own = l.cursor.position;
+        let matched = 0;
+        let seen = 0;
+        let passed = 0;
+        for (const e of walk.entries) {
+          if (comparePositions({ generation: own.generation, txid: e.txid, seq: e.seq }, own) <= 0) continue;
+          passed++;
+          if (!l.req.sectors.includes(e.sector)) continue;
+          seen++;
+          if (l.req.kinds && !l.req.kinds.includes(e.kind as ChangeKind)) continue;
+          matched++;
+        }
+        const next = comparePositions(walk.next, own) > 0 ? walk.next : own;
+        out[l.i] = {
+          status: "ok",
+          matched,
+          seen,
+          passed,
+          more: walk.more,
+          next: encodeCursor({ position: next, told: l.cursor.told, toldFor: l.cursor.toldFor, filter: l.req.filter }, userId),
+        };
+      }
+    }
+    await q.query("commit");
+    return out;
+  } catch (err) {
+    await q.query("rollback").catch(() => {});
+    throw err;
+  } finally {
+    q.release();
+  }
 }
 
 /** Count, kinds, sectors and record types of a set of groups (a wake-up's figures). */

@@ -134,7 +134,7 @@ describe("the Events methods keep the same order (ADR 0045 decision 8): the bear
     ["events/stream", { "mcp-method": "events/stream", "mcp-name": "changes.matched" }, claimed("events/stream", { name: "changes.matched", cursor: null })],
     ["events/poll without Mcp-Method and Mcp-Name", {}, claimed("events/poll", { name: "changes.matched", cursor: null })],
     ["events/stream without Mcp-Name", { "mcp-method": "events/stream" }, claimed("events/stream", { name: "changes.matched", cursor: null })],
-    ["events/subscribe (not offered)", { "mcp-method": "events/subscribe", "mcp-name": "changes.matched" }, claimed("events/subscribe", { name: "changes.matched" })],
+    ["events/subscribe", { "mcp-method": "events/subscribe", "mcp-name": "changes.matched" }, claimed("events/subscribe", { name: "changes.matched" })],
   ];
 
   it("without a bearer, or with a refused one: 401 for every shape, nothing of the package runs, at most one lookup each", async () => {
@@ -162,7 +162,10 @@ describe("the Events methods keep the same order (ADR 0045 decision 8): the bear
     expect(ok.status).toBe(200);
     expect(await ok.text()).toContain("changes.matched");
     const sub = await post({ "mcp-protocol-version": "2026-07-28", "mcp-method": "events/subscribe", "mcp-name": "changes.matched", authorization: `Bearer ${ALICE}` }, claimed("events/subscribe", { name: "changes.matched" }));
-    expect(sub.status).toBe(404); // an unknown method, as any other
-    expect(((await sub.json()) as { error: { code: number } }).error.code).toBe(-32601);
+    // Served now (the webhook way): after the bearer, the package judges the params; this shape has no delivery.
+    expect(sub.status).toBe(200);
+    const text = await sub.text();
+    const line = text.split("\n").filter((l) => l.startsWith("data: ")).pop() ?? text;
+    expect((JSON.parse(line.replace(/^data: /, "")) as { error: { code: number } }).error.code).toBe(-32602);
   });
 });

@@ -582,3 +582,53 @@ export async function countChangesAfter(
   }
   return { groups, firstSeen, next: atGateOrFrom(gate), more: false };
 }
+
+/** One entry the matcher's shared walk examined: its position, sector and kind, and nothing else. */
+export interface WalkedEntry {
+  txid: string;
+  seq: string;
+  sector: string;
+  kind: string;
+}
+
+/**
+ * THE MATCHER'S SHARED WALK (ADR 0046; design note §3): one bounded walk of one user's record from `from`
+ * to the gate, merged across `sectors` (each sector its own ordered index walk, bounded to this user and
+ * that sector, as the read walks), at most `budget` entries. The matcher then gives each saved request the
+ * entries past its own position, in its own sectors and kinds. `next`: where the next walk starts (the last
+ * entry examined when the window filled, else the gate or `from`, if that is later).
+ */
+export async function walkEntries(
+  q: Queryable,
+  userId: string,
+  sectors: string[],
+  from: ChangePosition,
+  opts: { gate?: string | null; budget?: number } = {},
+): Promise<{ entries: WalkedEntry[]; next: ChangePosition; more: boolean; gate: string }> {
+  const gate =
+    opts.gate ??
+    (await q.query<{ gate: string }>(`select pg_snapshot_xmin(pg_current_snapshot())::text as gate`)).rows[0].gate;
+  const atGateOrFrom = (): ChangePosition => {
+    const g: ChangePosition = { generation: from.generation, txid: gate, seq: "0" };
+    return comparePositions(g, from) > 0 ? g : from;
+  };
+  if (sectors.length === 0) return { entries: [], next: atGateOrFrom(), more: false, gate };
+  const budget = Math.max(1, opts.budget ?? CHANGE_BOUNDS.readScanEntries);
+  // $1 user, $2 $3 from, $4 gate, $5 walk length (one past the budget), $6.. sectors.
+  const params: unknown[] = [userId, from.txid, from.seq, gate, budget + 1];
+  const first = params.length + 1;
+  for (const s of sectors) params.push(s);
+  const rows = (
+    await q.query<{ txid: string; seq: string; sector: string; kind: string }>(
+      `select v.txid::text as txid, v.seq::text as seq, v.sector, v.kind
+         from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.kind", ["$2", "$3"], "$4::xid8", "$5")}) v`,
+      params,
+    )
+  ).rows;
+  if (rows.length > budget) {
+    const kept = rows.slice(0, budget);
+    const end = kept[kept.length - 1];
+    return { entries: kept, next: { generation: from.generation, txid: end.txid, seq: end.seq }, more: true, gate };
+  }
+  return { entries: rows, next: atGateOrFrom(), more: false, gate };
+}

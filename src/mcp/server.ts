@@ -39,7 +39,9 @@ export type EdgeAudit = (e: {
     | "initialize" // session-init denials at the HTTP edge (mcp-auth-bridge; throttled there)
     | "mcp_request" // stateless-edge (2026-07-28) bearer denials: no initialize exists there (throttled)
     | "events_poll" // an Events poll (events.ts): audited like a get_changes call
-    | "events_stream"; // an Events stream: its open and its end (events.ts)
+    | "events_stream" // an Events stream: its open and its end (events.ts)
+    | "events_subscribe" // a webhook subscription saved or refreshed (events.ts, src/wake/)
+    | "events_unsubscribe";
   sector?: string | null;
   decision: "allow" | "deny";
   denyReason?: string | null;
