@@ -296,6 +296,14 @@ export async function oauthAppSet(ctx: RouteContext): Promise<void> {
     throw new ValidationError("clientSecret must be a string");
   }
   await setProviderApp(provider, body.clientId, body.clientSecret ?? null);
+  // The provider's app is set again: a connection held because the token endpoint refused the app
+  // (`invalid_client` / `unauthorized_client`, src/sync/retryability.ts) has its hold ended, and the
+  // scheduler polls it at its next scan (src/sync/scheduler.ts pollable). A hold for the person's own
+  // grant ends too: one attempt, and a grant that is still refused is held again.
+  await pool.query(
+    `update connectors set refused_at = null where provider = $1 and status = 'error' and refused_at is not null`,
+    [provider],
+  );
   sendJson(ctx.res, 200, { ok: true });
 }
 

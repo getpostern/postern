@@ -25,11 +25,13 @@ beforeAll(async () => {
 // ── fetch mock: route Plaid endpoints (no module mocking — the routes run the REAL client) ──
 const consumed = new Set<string>(); // public_tokens already exchanged (the idempotency model)
 let pollTokens: string[] = []; // what /link/token/get returns this test
+let pollFinished = true; // whether /link/token/get reports the session finished
 let lastCreateBody: Record<string, unknown> | undefined;
 
 function installPlaidFetchMock() {
   consumed.clear();
   pollTokens = [];
+  pollFinished = true;
   lastCreateBody = undefined;
   globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const u = String(url);
@@ -43,7 +45,7 @@ function installPlaidFetchMock() {
     }
     if (u.includes("/link/token/get")) {
       return new Response(
-        JSON.stringify({ link_sessions: [{ finished_at: "2026-06-21T20:00:00Z", results: { item_add_results: pollTokens.map((pt) => ({ public_token: pt })) } }] }),
+        JSON.stringify({ link_sessions: [{ finished_at: pollFinished ? "2026-06-21T20:00:00Z" : null, results: { item_add_results: pollTokens.map((pt) => ({ public_token: pt })) } }] }),
         { status: 200 },
       );
     }
@@ -317,6 +319,52 @@ describe.skipIf(!HAS_DB)("Plaid routes (DB; fetch mocked)", () => {
     expect(r.body).not.toContain("access-relink-secret");
     // The minted link carried the stored access token (update mode).
     expect(lastCreateBody?.access_token).toBe("access-relink-secret");
+  });
+
+  // ── small-debts item 1, review B2: the re-approval's completion ends the hold ──
+  // Mutation: relink/poll writes nothing on completion → the held bank is never polled until its daily attempt.
+  it("relink/poll: a held bank's hold ends when Plaid reports the re-approval finished, and not before", async () => {
+    const { postPlaidRelink, postPlaidRelinkPoll } = await import("./plaid-routes.js");
+    const { pollable } = await import("../sync/scheduler.js");
+    const { seal } = await import("../secrets/index.js");
+    const { pool } = await import("../db.js");
+    const secretRef = await seal({ userId: LOCAL_USER, provider: "plaid", purpose: "access" }, "access-held-secret");
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody, secret_ref, external_item_id, item_status, status)
+       values ($1, 'plaid', 'byo_app', $2, 'item-held', 'action_required', 'active') returning id`,
+      [LOCAL_USER, secretRef],
+    );
+    const conn = await pool.query(
+      `insert into connectors (user_id, credential_id, sector, provider, status, last_error, refused_at)
+       values ($1, $2, 'finance', 'plaid', 'error', 'plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED', now()) returning id`,
+      [LOCAL_USER, cred.rows[0].id],
+    );
+    const id = conn.rows[0].id as string;
+    const row = async () => (await pool.query(`select status, refused_at from connectors where id = $1`, [id])).rows[0];
+
+    const minted = ctxFor({ connectionId: id });
+    await postPlaidRelink(minted.ctx);
+    const { linkToken } = JSON.parse(minted.r.body) as { linkToken: string };
+
+    pollFinished = false; // the person has not finished at the bank yet
+    const waiting = ctxFor({ linkToken });
+    await postPlaidRelinkPoll(waiting.ctx);
+    expect(JSON.parse(waiting.r.body)).toEqual({ complete: false });
+    expect(pollable(await row())).toBe(false);
+
+    pollFinished = true;
+    const done = ctxFor({ linkToken });
+    await postPlaidRelinkPoll(done.ctx);
+    expect(JSON.parse(done.r.body)).toEqual({ complete: true });
+    const after = await row();
+    expect(after.status).toBe("error"); // its message stands until the sync proves otherwise…
+    expect(pollable(after)).toBe(true); // …and the scheduler's next scan runs one sync
+  });
+
+  it("relink/poll refuses a link token this process did not mint (no hold of any row can be ended with it)", async () => {
+    const { postPlaidRelinkPoll } = await import("./plaid-routes.js");
+    const { ctx } = ctxFor({ linkToken: "link-tok-not-minted-here" });
+    await expect(postPlaidRelinkPoll(ctx)).rejects.toThrow(/unknown or expired re-approval/);
   });
 
   // ── plaid_app mutations are audited (#32): set + delete + error outcomes; NEVER the secret ──

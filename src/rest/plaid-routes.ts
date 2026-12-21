@@ -7,6 +7,7 @@
 //   POST /api/plaid/hosted-link       -> mint a hosted multi-Item Link session ({ linkToken, hostedLinkUrl }).
 //   POST /api/plaid/poll {linkToken}  -> capture: exchange EACH item_add_results public_token per-Item.
 //   POST /api/plaid/relink {connectionId} -> update-mode re-link mint (carries the stored access_token).
+//   POST /api/plaid/relink/poll {linkToken} -> the re-link's completion: ends the connection's hold.
 //   POST /api/plaid/link-token        -> legacy single-Item link_token (kept).
 //   POST /api/plaid/exchange {public_token} -> legacy single exchange (now delegates to exchangeAndStore).
 
@@ -34,6 +35,24 @@ const appBody = z.object({
 // The Console client sends camelCase bodies (`{ linkToken }`, `{ connectionId }`) — the frozen contract.
 const pollBody = z.object({ linkToken: z.string().min(1) });
 const relinkBody = z.object({ connectionId: z.string().uuid() });
+const relinkPollBody = z.object({ linkToken: z.string().min(1) });
+
+/**
+ * The update-mode sessions this process minted: link token → the connection it re-approves. In memory,
+ * bounded and short-lived like the tokens themselves (Plaid's update-mode link lives 30 minutes): a
+ * restart forgets them, and the daily attempt of a held connection (src/sync/scheduler.ts) is the net
+ * under that. Only a token minted here can end a hold, and only for its own connection.
+ */
+const RELINK_TTL_MS = 30 * 60 * 1000;
+const RELINK_MAX = 100;
+const relinks = new Map<string, { connectionId: string; at: number }>();
+
+function rememberRelink(linkToken: string, connectionId: string): void {
+  const now = Date.now();
+  for (const [t, r] of relinks) if (now - r.at > RELINK_TTL_MS) relinks.delete(t);
+  while (relinks.size >= RELINK_MAX) relinks.delete(relinks.keys().next().value as string);
+  relinks.set(linkToken, { connectionId, at: now });
+}
 
 /** One connected Plaid Item (bank) in the poll response — the frozen Console contract shape. */
 interface PlaidConnectionView {
@@ -170,7 +189,10 @@ export async function postPlaidPoll(ctx: RouteContext): Promise<void> {
  * POST /api/plaid/relink { connectionId } — mint an UPDATE-mode hosted Link carrying the connection's
  * stored access_token (re-consent for a broken Item). The access_token/external_item_id are UNCHANGED
  * across update mode, so there is NO row repointing: on success the next sync clears the error and
- * resumes the cursor. The access token is opened from the vault, handed to Plaid, and NEVER echoed.
+ * resumes the cursor. A login that Plaid refused (ITEM_LOGIN_REQUIRED) holds the connection from polling
+ * (src/sync/scheduler.ts `pollable`), so the Console polls POST /api/plaid/relink/poll with this link token,
+ * which ends the hold once Plaid reports the session finished; the next scan then runs one sync. The access
+ * token is opened from the vault, handed to Plaid, and NEVER echoed.
  */
 export async function postPlaidRelink(ctx: RouteContext): Promise<void> {
   const raw = await readJson(ctx.req);
@@ -194,8 +216,35 @@ export async function postPlaidRelink(ctx: RouteContext): Promise<void> {
   ).toString("utf8");
 
   const { linkToken, hostedLinkUrl } = await relinkTokenCreate(accessToken);
+  rememberRelink(linkToken, parsed.data.connectionId);
   // access token NEVER echoed. Frozen Console contract: { linkToken, hostedLinkUrl }.
   sendJson(ctx.res, 200, { linkToken, hostedLinkUrl });
+}
+
+/**
+ * POST /api/plaid/relink/poll { linkToken } — has the person finished the re-approval minted by
+ * POST /api/plaid/relink? The same completion signal as a new connection's /api/plaid/poll (Plaid's
+ * /link/token/get: a session finished). When it has, the connection's hold ends (refused_at cleared, the
+ * row left in 'error' with its message until the sync proves otherwise) and the scheduler's next scan runs
+ * one sync, as it runs a new connection's first: overdue, so within its jitter. A token this process did
+ * not mint (or one past its life) is refused with a 400. Returns { complete }; no token is echoed.
+ */
+export async function postPlaidRelinkPoll(ctx: RouteContext): Promise<void> {
+  const raw = await readJson(ctx.req);
+  const parsed = relinkPollBody.safeParse(raw);
+  if (!parsed.success) throw new ValidationError("invalid request body: linkToken required");
+  const minted = relinks.get(parsed.data.linkToken);
+  if (!minted || Date.now() - minted.at > RELINK_TTL_MS) {
+    throw new ValidationError("unknown or expired re-approval: start it again from the connection's page");
+  }
+  const { complete } = await linkTokenGet(parsed.data.linkToken);
+  if (complete) {
+    await pool.query(`update connectors set refused_at = null where id = $1 and provider = 'plaid' and status = 'error'`, [
+      minted.connectionId,
+    ]);
+    relinks.delete(parsed.data.linkToken);
+  }
+  sendJson(ctx.res, 200, { complete });
 }
 
 // ── Legacy single-Item routes (kept; exchange now delegates to exchangeAndStore) ──

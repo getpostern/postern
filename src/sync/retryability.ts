@@ -37,6 +37,24 @@ import { RetryableError } from "./errors.js";
 export type SyncErrorClass = "transient" | "terminal";
 
 /**
+ * The classification, with the one fact the scheduler needs beside it: whether the terminal rule that
+ * fired is one that RECOGNIZES the source refusing the credential for good (a rejected app password, a
+ * dead OAuth grant, a bank login that needs the person). It is not a second classification: it is
+ * computed by the same walk, in the same order, and is true only when `class` is "terminal".
+ *
+ * Why the scheduler cannot simply stop on every terminal error: unknown is terminal by design (ADR 0034
+ * D3), and that default rests on the next poll to clear a false "needs you". A provider whose messages
+ * cannot tell a dead credential from a blip (iCloud's DAV strings, Gmail mail's "sync failed",
+ * SimpleFIN's "account fetch failed") reaches terminal only through that default, so it is never
+ * `refused`, and it keeps polling. Only a positive recognition of a refusal stops the polling.
+ */
+export interface SyncErrorVerdict {
+  readonly class: SyncErrorClass;
+  /** The source refused the credential for good: the scheduler stops polling until the person acts. */
+  readonly refused: boolean;
+}
+
+/**
  * One provider's DECLARED retryability. Every provider registered by `registerConnectors()`
  * (src/bootstrap.ts:33-45) MUST have exactly one entry — a new connector cannot inherit
  * "terminal" by silence; `note` is mandatory and non-empty so the declaration is an act.
@@ -47,6 +65,12 @@ export interface ProviderRetryability {
   readonly transient: readonly RegExp[];
   /** Patterns that are TERMINAL even when a universal transient rule would otherwise match. */
   readonly terminal?: readonly RegExp[];
+  /**
+   * Terminal patterns that say the SOURCE REFUSED THE CREDENTIAL (a rejected password, a closed
+   * account). Checked at the same step as `terminal` (they are terminal too) and marked `refused`, so
+   * the scheduler does not send the refused credential again until the person acts.
+   */
+  readonly refused?: readonly RegExp[];
   /** Why this provider's vocabulary is what it is (throw-site citations). Non-empty. */
   readonly note: string;
 }
@@ -112,16 +136,17 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
   {
     provider: "gmail",
     transient: [],
+    refused: [/^gmail: sign-in refused\b/, /^gmail: (calendar|contacts) sign-in refused\b/],
     terminal: [
-      /^gmail: sign-in refused\b/,
-      /^gmail: (calendar|contacts) sign-in refused\b/,
+      /^gmail: (calendar|contacts) access denied by Google\b/,
       /^gmail: (calendar|contacts) stopped\b/,
       /^gmail: (calendar|contacts) answer could not be read$/,
       /^gmail: (calendar|contacts) list of changes too long\b/,
     ],
     note:
       "MAIL: an IMAP auth refusal names itself (`gmail: sign-in refused — …`, gmail.ts " +
-      "AUTH_REFUSED_MESSAGE, #121) and is DECLARED terminal: a rejected app password needs a human. " +
+      "AUTH_REFUSED_MESSAGE, #121) and is DECLARED a refusal (terminal, and the scheduler stops " +
+      "sending it): a rejected app password needs a human. " +
       "Everything else still collapses to `gmail: sync failed` at both the search-failure site and " +
       "the catch-all — ambiguous between a blip and some other credential death ⇒ stays terminal " +
       "by the unknown default. Residual: the mail connector should throw RetryableError for its own " +
@@ -129,9 +154,11 @@ export const PROVIDER_RETRYABILITY: readonly ProviderRetryability[] = [
       "googleFailure): the Google DAV transport works out each failure from what the call saw and " +
       "throws its own transients as RetryableError (a network failure, a timeout, 408/425/429/5xx), " +
       "so no transient vocabulary is needed. A 401/403 is `gmail: <sector> sign-in refused — …` " +
-      "(a dead or closed credential), a redirect off Google's listed hosts is `gmail: <sector> " +
-      "stopped — …`, and any other answer that is not the multistatus asked for is `gmail: <sector> " +
-      "answer could not be read`: all three DECLARED terminal, because a human must act. So is " +
+      "(a 401: the credential is not valid, DECLARED a refusal); a 403 is `gmail: <sector> access denied " +
+      "by Google (403) — …` (DECLARED terminal, NOT a refusal: Google also answers 403 for a usage limit); " +
+      "a redirect off Google's listed hosts is " +
+      "`gmail: <sector> stopped — …`, and any other answer that is not the multistatus asked for is " +
+      "`gmail: <sector> answer could not be read`: all three DECLARED terminal, because a human must act. So is " +
       "`gmail: <sector> list of changes too long — …` (more parts than one sync reads; nothing " +
       "carries over between polls, so it fails the same way every poll until a human acts).",
   },
@@ -181,6 +208,14 @@ const UNIVERSAL_TERMINAL =
   /\b(unauthorized|forbidden|invalid[_ -]grant|revoked|ITEM_LOGIN_REQUIRED|INVALID_ACCESS_TOKEN|credential not found)\b/i;
 
 /**
+ * The part of that vocabulary that is the SOURCE saying THIS credential is not valid: Plaid's error codes
+ * for an Item whose login or token is no longer good. The other words are generic (a 401 or 403 in some
+ * text, "revoked" in a library's message, a credential row gone from Postern's own database) and stay a
+ * plain terminal: when in doubt it is not a refusal (small-debts item 1, review B1).
+ */
+const UNIVERSAL_REFUSED = /\b(ITEM_LOGIN_REQUIRED|INVALID_ACCESS_TOKEN)\b/;
+
+/**
  * The two anchored status-bearing message shapes the fleet actually emits (both verified 2026-07-25):
  *   `… returned <status>` — simplefin.ts:214, whoop.ts:265, google.ts:417,:478, microsoft.ts:419,:464,:906,:1074
  *   `… failed: <status>`  — plaid.ts:249
@@ -203,6 +238,17 @@ const NETWORK_CODES: ReadonlySet<string> = new Set([
   "UND_ERR_BODY_TIMEOUT",
   "UND_ERR_SOCKET",
 ]);
+
+/**
+ * The OAuth codes that hold the connection (SyncErrorVerdict.refused). `invalid_grant` is the person's
+ * grant, and counts only once the refresh path has re-read the stored credential and seen that the
+ * refresh token it traded is still the one stored (`storedCredentialChecked`, src/oauth/refresh.ts):
+ * another process that refreshed first and rotated it makes the loser see `invalid_grant` for a token that
+ * is no longer current. `invalid_client` and `unauthorized_client` are the operator's app, not the
+ * person's credential, but polling a token endpoint with a wrong client is the same hammering, so they
+ * hold too; setting the provider's app again ends those holds (src/rest/oauth-routes.ts oauthAppSet).
+ */
+const HOLDING_OAUTH_APP_CODES: ReadonlySet<string> = new Set(["invalid_client", "unauthorized_client"]);
 
 /** OAuth error codes that mean the grant itself is dead — terminal even inside a 5xx response. */
 const TERMINAL_OAUTH_CODES: ReadonlySet<string> = new Set([
@@ -285,43 +331,69 @@ function codesOf(err: unknown): string[] {
  *    in a 503 still reads "reconnect me" rather than "retry me".
  */
 export function classifySyncError(provider: string, err: unknown): SyncErrorClass {
+  return explainSyncError(provider, err).class;
+}
+
+const TRANSIENT: SyncErrorVerdict = { class: "transient", refused: false };
+const TERMINAL: SyncErrorVerdict = { class: "terminal", refused: false };
+const REFUSED: SyncErrorVerdict = { class: "terminal", refused: true };
+
+/**
+ * The same walk as classifySyncError, also saying whether the terminal rule that fired recognizes the
+ * source saying that THIS credential is not valid (SyncErrorVerdict). Three rules do: a TokenEndpointError
+ * with `invalid_grant` that the refresh path checked against the stored token, or with the operator's app
+ * codes (step 4, HOLDING_OAUTH_APP_CODES); a provider's declared `refused` pattern (step 5: the server's own
+ * refusal of the credential, e.g. IMAP AUTHENTICATIONFAILED, DAV 401); and Plaid's two codes for a login or
+ * token that is no longer good (step 6, UNIVERSAL_REFUSED). Every other terminal is not a refusal: a vault
+ * that will not open and an unconfigured app never reach the source, and the unknown default (step 10) is a
+ * guess that the next poll must be free to correct. When in doubt it is not a refusal. Never throws.
+ */
+export function explainSyncError(provider: string, err: unknown): SyncErrorVerdict {
   try {
     // 1. The connector said so. This is how `microsoft` already works.
-    if (err instanceof RetryableError) return "transient";
+    if (err instanceof RetryableError) return TRANSIENT;
 
     // Both the `name` property and the constructor name — see namesOf(). Either alone is insufficient:
     // a flattened literal has no constructor, and a class with no `override name` has no useful `name`.
     const names = namesOf(err);
     // 2. A vault that will not open is a dead credential (src/secrets/index.ts:42).
-    if (names.includes("SecretAuthError")) return "terminal";
+    if (names.includes("SecretAuthError")) return TERMINAL;
     // 3. Provider app not configured (src/oauth/providers.ts:27) — a human must act.
-    if (names.includes("ConfigError")) return "terminal";
+    if (names.includes("ConfigError")) return TERMINAL;
     // 4. Token endpoint (src/oauth/exchange.ts:40-55): the OAuth error CODE outranks the status.
     if (names.includes("TokenEndpointError")) {
       const code = (err as { code?: unknown }).code;
-      if (typeof code === "string" && TERMINAL_OAUTH_CODES.has(code)) return "terminal";
+      if (typeof code === "string" && TERMINAL_OAUTH_CODES.has(code)) {
+        if (HOLDING_OAUTH_APP_CODES.has(code)) return REFUSED;
+        const checked = (err as { storedCredentialChecked?: unknown }).storedCredentialChecked === true;
+        return code === "invalid_grant" && checked ? REFUSED : TERMINAL;
+      }
       const status = (err as { status?: unknown }).status;
-      if (typeof status === "number") return isTransientHttpStatus(status) ? "transient" : "terminal";
+      if (typeof status === "number") return isTransientHttpStatus(status) ? TRANSIENT : TERMINAL;
     }
 
     const message = messageOf(err);
     const declared = provider ? BY_PROVIDER.get(provider) : undefined;
 
-    // 5. The provider's own terminal overrides.
-    for (const re of declared?.terminal ?? []) {
-      if (re.test(message)) return "terminal";
+    // 5. The provider's own terminal overrides: its refusals first, then its other terminal causes.
+    for (const re of declared?.refused ?? []) {
+      if (re.test(message)) return REFUSED;
     }
-    // 6. Universal terminal vocabulary — checked before any status parsing.
-    if (UNIVERSAL_TERMINAL.test(message)) return "terminal";
+    for (const re of declared?.terminal ?? []) {
+      if (re.test(message)) return TERMINAL;
+    }
+    // 6. Universal terminal vocabulary — checked before any status parsing. Only Plaid's two codes for a
+    //    login or token that is no longer good are a refusal; the rest is a plain terminal.
+    if (UNIVERSAL_TERMINAL.test(message)) return UNIVERSAL_REFUSED.test(message) ? REFUSED : TERMINAL;
     // 7. Transport codes (today's connectors discard the cause; a future one, or the refresh path,
     //    may not) plus the two abort/timeout error names.
     for (const code of codesOf(err)) {
-      if (NETWORK_CODES.has(code)) return "transient";
+      if (NETWORK_CODES.has(code)) return TRANSIENT;
     }
-    if (names.includes("AbortError") || names.includes("TimeoutError")) return "transient";
+    if (names.includes("AbortError") || names.includes("TimeoutError")) return TRANSIENT;
     // 8. The provider's declared transient vocabulary.
     for (const re of declared?.transient ?? []) {
-      if (re.test(message)) return "transient";
+      if (re.test(message)) return TRANSIENT;
     }
     // 9. Universal status vocabulary: a valid HTTP status that is itself transient.
     for (const shape of UNIVERSAL_STATUS_SHAPES) {
@@ -329,12 +401,12 @@ export function classifySyncError(provider: string, err: unknown): SyncErrorClas
       if (!m) continue;
       const status = Number(m[1]);
       if (!Number.isFinite(status) || status < 100 || status > 599) continue;
-      if (isTransientHttpStatus(status)) return "transient";
+      if (isTransientHttpStatus(status)) return TRANSIENT;
     }
     // 10. Unknown ⇒ terminal, so a genuine connector bug stays loud.
-    return "terminal";
+    return TERMINAL;
   } catch {
     // The classifier must never be the thing that breaks a sync run.
-    return "terminal";
+    return TERMINAL;
   }
 }

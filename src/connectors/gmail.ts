@@ -417,26 +417,29 @@ export const AUTH_REFUSED_MESSAGE =
   "fresh app password at myaccount.google.com/apppasswords and reconnect with it.";
 
 /**
- * Did the IMAP server REFUSE the presented credentials — as opposed to any other auth-adjacent
- * failure? `authenticationFailed: true` alone is NOT that signal: it is a CLASS FIELD on
- * imapflow's `AuthenticationFailure` (lib/tools.js:47), which is also thrown for "Already logged
- * out", "Please configure the login", "Login is disabled", "No password configured" and "No
- * matching authentication method" (lib/imap-flow.js:1441,1450,1472,1477,1491) — none of which mean
- * the app password is bad, and telling the user to rotate a WORKING app password would revoke it
- * at Google. A real server rejection goes through commands/login.js:38 / authenticate.js
- * handleAuthError, which ALSO attach `serverResponseCode` (e.g. "AUTHENTICATIONFAILED") and/or a
- * string `response` (the server's refusal text; `getErrorText` yields `false`, not a string, when
- * there was no server response). So the predicate requires the class field PLUS server evidence.
- * Duck-typed by property, never `instanceof`/name (prototypes do not survive every boundary, and
- * the bare class NAME is exactly the over-match).
+ * Did the IMAP server say that THIS credential is not valid — as opposed to any other failed login?
+ *
+ * Only the server's own response code says so: `AUTHENTICATIONFAILED` (RFC 5530), which is what Gmail
+ * and iCloud answer for a wrong or revoked app password (docs/specs/google-by-one-app-password.design.md,
+ * the "Wrong or revoked" row: "IMAP AUTHENTICATIONFAILED"; ADR 0030 point 6 for iCloud; the captured shape
+ * in gmail.fixtures.ts failConnectAuth: `NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)`).
+ *
+ * Everything else is NOT a refusal of the credential, and takes the generic path (small-debts item 1,
+ * review B1): imapflow sets `authenticationFailed` on EVERY `NO` or `BAD` answer to LOGIN/AUTHENTICATE,
+ * and Gmail also answers LOGIN with `NO [ALERT] Too many simultaneous connections`, `NO [ALERT] Account
+ * exceeded command or bandwidth limits`, `NO [UNAVAILABLE] Temporary System Error` and `NO [WEBALERT …]
+ * Web login required` — limits, outages and a sign-in check, none of which mean the app password is bad.
+ * Telling the person to rotate a working app password would revoke it at Google, and the scheduler stops
+ * polling a refused credential, so a misread answer here would stop a working connection. The class
+ * field alone ("Login is disabled" and the others imapflow throws itself, lib/imap-flow.js:1441-1491)
+ * carries no code at all. When in doubt it is not a refusal. Duck-typed by property, never
+ * `instanceof`/name (prototypes do not survive every boundary).
  */
 function isImapAuthRefusal(err: unknown): boolean {
   if (err == null || typeof err !== "object") return false;
   if ((err as { authenticationFailed?: unknown }).authenticationFailed !== true) return false;
   const code = (err as { serverResponseCode?: unknown }).serverResponseCode;
-  if (typeof code === "string" && code.toUpperCase() === "AUTHENTICATIONFAILED") return true;
-  const response = (err as { response?: unknown }).response;
-  return typeof response === "string" && response.length > 0;
+  return typeof code === "string" && code.toUpperCase() === "AUTHENTICATIONFAILED";
 }
 
 /** Cut the socket at once (no round trip); best effort, for a check that ran out of time. */

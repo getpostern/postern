@@ -5,7 +5,7 @@
 // from `freshnessDisplay`, never recomputed. The broken state (§1.5) raises the kit AttentionBanner
 // and suppresses the section's own reconnect affordance.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { Masthead, SectionRule } from "../../shell";
@@ -242,6 +242,9 @@ function DetailBody({
   // other (#96 §6).
   const disconnected = d.state === "disconnected";
   const broken = isUnhealthy(d) || disconnected;
+  // The served `error` state: the last run failed and needs the person. Its Sync now stays live (see
+  // StateControls): when the source refused the sign-in, Postern stops polling, and that click is the way back.
+  const failed = d.state === "error";
   const mode = middleMode(c);
   // "Shared" is a claim about the blast radius, so it must be PROVEN, never assumed while the sibling
   // credentialIds are still resolving. An unresolved sibling set could understate what a revoke
@@ -307,10 +310,30 @@ function DetailBody({
     onError: (e) => toast.show({ tone: "error", message: e instanceof Error ? e.message : "Window rejected." }),
   });
 
+  // The re-approval in flight: its link token, polled until Plaid says it is finished. Its completion is
+  // what ends the bank's hold (a login Plaid refused is not polled again until then; small-debts item 1).
+  const [relinkToken, setRelinkToken] = useState<string | null>(null);
+  useEffect(() => {
+    if (!relinkToken) return;
+    const id = setInterval(async () => {
+      try {
+        const res = await api.plaidRelinkPoll(relinkToken);
+        if (!res.complete) return;
+        setRelinkToken(null);
+        refresh();
+        toast.show({ tone: "ok", message: "Plaid re-approval finished. Postern syncs this bank within a minute or two." });
+      } catch {
+        setRelinkToken(null); // expired or unknown: the bank still gets its daily attempt
+      }
+    }, 2500);
+    return () => clearInterval(id);
+  }, [relinkToken]); // the token alone restarts the poll
+
   const relinkMutation = useMutation({
     mutationFn: () => api.plaidRelink(c.connectionId),
     onSuccess: (r) => {
       window.open(r.hostedLinkUrl, "_blank", "noopener,noreferrer");
+      setRelinkToken(r.linkToken);
       toast.show({ tone: "ok", message: "Opened Plaid's re-approval page in a new tab." });
     },
     onError: (e) => toast.show({ tone: "error", message: e instanceof Error ? e.message : "Could not start Plaid re-approval." }),
@@ -444,6 +467,7 @@ function DetailBody({
         <PollMiddle
           c={c}
           broken={broken}
+          failed={failed}
           disconnected={disconnected}
           onInterval={(sec) => intervalMutation.mutate(sec)}
           onWindow={(days) => windowMutation.mutate(days)}
@@ -457,6 +481,7 @@ function DetailBody({
         <PlaidMiddle
           c={c}
           broken={broken}
+          failed={failed}
           disconnected={disconnected}
           onReconnect={() => relinkMutation.mutate()}
           onSync={() => syncMutation.mutate()}
@@ -583,6 +608,7 @@ function DetailBody({
 function PollMiddle({
   c,
   broken,
+  failed,
   disconnected,
   onInterval,
   onWindow,
@@ -594,6 +620,7 @@ function PollMiddle({
 }: {
   c: ConnectorDetail;
   broken: boolean;
+  failed: boolean;
   disconnected: boolean;
   onInterval: (sec: number) => void;
   onWindow: (days: number) => void;
@@ -651,6 +678,7 @@ function PollMiddle({
 
         <StateControls
           broken={broken}
+          failed={failed}
           disconnected={disconnected}
           paused={c.status === "paused"}
           held={held}
@@ -667,6 +695,7 @@ function PollMiddle({
 function PlaidMiddle({
   c,
   broken,
+  failed,
   disconnected,
   onReconnect,
   onSync,
@@ -675,6 +704,7 @@ function PlaidMiddle({
 }: {
   c: ConnectorDetail;
   broken: boolean;
+  failed: boolean;
   disconnected: boolean;
   onReconnect: () => void;
   onSync: () => void;
@@ -720,6 +750,7 @@ function PlaidMiddle({
 
         <StateControls
           broken={broken}
+          failed={failed}
           disconnected={disconnected}
           paused={c.status === "paused"}
           onSync={onSync}
@@ -883,6 +914,7 @@ function DeliveryMiddle({
 
 function StateControls({
   broken,
+  failed = false,
   disconnected,
   paused,
   held = false,
@@ -892,6 +924,10 @@ function StateControls({
   busy,
 }: {
   broken: boolean;
+  /** The served state is `error`: the last run failed and needs the person. When the source refused the
+   *  sign-in, Postern tries on its own only once a day (src/sync/scheduler.ts), so Sync now is the way back
+   *  and stays live. Read off the served state word, never derived here. */
+  failed?: boolean;
   /** The credential is GONE from the vault (a revoked connection). Nothing here resumes on its own,
    *  and pausing a revoked connector is a no-op — so both claims have to change (#96 §6). */
   disconnected: boolean;
@@ -913,8 +949,8 @@ function StateControls({
           type="button"
           className={styles.btnPrimary}
           onClick={onSync}
-          disabled={busy || broken || held}
-          aria-disabled={broken || held || undefined}
+          disabled={busy || (broken && !failed) || held}
+          aria-disabled={(broken && !failed) || held || undefined}
         >
           Sync now
         </button>
@@ -934,6 +970,11 @@ function StateControls({
         <div className={styles.disabledReason}>
           This connection was removed — its credential is gone from the vault. Syncing will not
           resume on its own; re-add the source to start a new connection.
+        </div>
+      ) : failed ? (
+        <div className={styles.disabledReason}>
+          If the source refused the sign-in, Postern tries again on its own only once a day. Once it is
+          fixed at the source, Sync now tries once, right away.
         </div>
       ) : broken ? (
         <div className={styles.disabledReason}>

@@ -92,6 +92,32 @@ interface Handles {
   lastKickedAt: Date | null;
 }
 
+/**
+ * How long a refused credential is held before the scheduler makes its one automatic attempt: a day. THE
+ * one place this cadence is stated (small-debts item 1, review B1 rule 2). A hold is never for ever: the
+ * attempt heals every false hold by itself (a misread answer, a repair at the source, a bank that came
+ * back), and a credential that is still refused is stamped again and held another day, so it costs a
+ * handful of failed sign-ins a day where polling cost hundreds.
+ */
+export const HELD_RETRY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * May the scheduler poll this row? Not while the source's refusal of its credential is fresh: the runner
+ * then leaves status 'error' with refused_at set (markError, src/sync/retryability.ts explainSyncError), and
+ * each poll would send the refused credential again (one Google app password is three sign-ins a poll).
+ * Once refused_at is HELD_RETRY_MS old the row is pollable again, for one attempt: a refusal re-stamps it.
+ * The hold is read from the row on every scan, never remembered: a start-up does not poll it early, and a
+ * write that moves the row out of 'error' (a good "Sync now", a reconnect, a resume) or clears refused_at
+ * (the provider's app set again, a Plaid re-approval completed) ends it at once. Every other 'error' keeps
+ * its cadence: unknown is terminal by design (ADR 0034 D3), and its next poll is what clears a false "needs
+ * you". "Sync now" never passes here: it is one deliberate attempt.
+ */
+export function pollable(row: { status?: unknown; refused_at?: unknown }, nowMs: number = Date.now()): boolean {
+  if (row.status !== "error" || row.refused_at == null) return true;
+  const at = row.refused_at instanceof Date ? row.refused_at.getTime() : new Date(row.refused_at as string).getTime();
+  return !Number.isFinite(at) || nowMs - at >= HELD_RETRY_MS;
+}
+
 /** True when the connection is stale enough to warrant a sync (or has never synced). */
 export function isStale(lastSyncedAt: Date | null, toleranceSec: number | undefined): boolean {
   return !lastSyncedAt || Date.now() - lastSyncedAt.getTime() >= (toleranceSec ?? 0) * 1000;
@@ -113,7 +139,8 @@ function clearHandles(h: Handles): void {
  * the connection is still fresh (!isStale). syncConnection swallows its own errors, so a timer can
  * never throw. The table is re-scanned every 60s: rows new since the last scan get a timer; rows no
  * longer `status in ('active','error','syncing')` lose theirs ('syncing' is a RESUMABLE mid-sync —
- * it must keep being re-polled so it resumes from connectors.cursor and converges); a row whose
+ * it must keep being re-polled so it resumes from connectors.cursor and converges), and so does a row
+ * whose credential the source refused (`pollable`: 'error' with refused_at set); a row whose
  * EFFECTIVE cadence drifted from the installed one (sync_interval_sec changed, ADR 0025) gets its
  * timers reinstalled aligned on the new cadence — otherwise existing per-connection timers are
  * untouched by a re-scan. Returns a
@@ -126,13 +153,16 @@ export async function startScheduler(): Promise<() => void> {
   /** One pass over the connectors table: schedule new rows, drop departed ones, reinstall drifted ones. */
   async function scan(): Promise<void> {
     const res = await pool.query(
-      `select id, provider, last_synced_at, sync_interval_sec from connectors where status in ('active', 'error', 'syncing')`,
+      `select id, provider, status, refused_at, last_synced_at, sync_interval_sec from connectors where status in ('active', 'error', 'syncing')`,
     );
 
     const seen = new Set<string>();
     for (const row of res.rows) {
       const connector = getConnector(row.provider as string);
       if (!connector || connector.policy.mode !== "poll") continue; // push/on_demand are not scheduled
+      // A refused credential is not polled until the person acts (pollable): it is left out of `seen`, so
+      // an installed timer is cleared below, at this re-scan, before its next tick.
+      if (!pollable(row)) continue;
       const connectionId = row.id as string;
       seen.add(connectionId);
 
@@ -201,7 +231,7 @@ export async function startScheduler(): Promise<() => void> {
       scheduled.set(connectionId, handles);
     }
 
-    // Rows no longer active/error/syncing (revoked/deleted/paused) lose their timer(s).
+    // Rows no longer active/error/syncing (revoked/deleted/paused), or held by a refusal, lose their timer(s).
     for (const [connectionId, handles] of scheduled) {
       if (seen.has(connectionId)) continue;
       clearHandles(handles);

@@ -78,6 +78,7 @@ import {
   postPlaidHostedLink,
   postPlaidPoll,
   postPlaidRelink,
+  postPlaidRelinkPoll,
 } from "./plaid-routes.js";
 import { getExposureRoute, setExposureRoute, clearExposureRoute } from "./exposure-routes.js";
 import { ingestPush } from "./ingest.js";
@@ -331,6 +332,7 @@ function buildRouter(deps: RestDeps): Router {
   router.post("/api/plaid/hosted-link", localOnly(postPlaidHostedLink));
   router.post("/api/plaid/poll", localOnly(postPlaidPoll));
   router.post("/api/plaid/relink", localOnly(postPlaidRelink));
+  router.post("/api/plaid/relink/poll", localOnly(postPlaidRelinkPoll));
   router.post("/api/plaid/link-token", localOnly(postPlaidLinkToken));
   router.post("/api/plaid/exchange", localOnly(postPlaidExchange));
 

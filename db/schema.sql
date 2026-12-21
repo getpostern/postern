@@ -565,6 +565,13 @@ alter table connectors add column if not exists sync_interval_sec int;
 -- Keep in sync with migration 0019. Idempotent. ──
 alter table connectors add column if not exists unreadable_count int;
 
+-- ── A credential the source refused for good (migration 0025_connector_refused_at.sql). Stamped by the
+-- runner's markError when the failure is a refusal (src/sync/retryability.ts), NULL for any other failure;
+-- read only with status: the scheduler holds a row that is 'error' with it set for a day, then tries once
+-- (src/sync/scheduler.ts HELD_RETRY_MS). Not served.
+-- Keep in sync with migration 0025. Idempotent. ──
+alter table connectors add column if not exists refused_at timestamptz;
+
 -- ── MCP OAuth bridge + bearer-key expiry (mcp-auth-bridge, migration 0014, ADR 0029) ─────────────
 -- The opt-in same-origin OAuth 2.1 bridge on the MCP HTTP edge (MCP_PUBLIC_URL is the switch).
 -- HASHES ONLY (sha256 of the full prefixed pcgac_/pcgat_/pcgrt_ value); every table FK-cascades

@@ -391,6 +391,9 @@ export interface RestClient {
   plaidPoll(linkToken: string): Promise<PlaidPollResult>;
   /** Update-mode re-link for a broken Item — mints a link carrying the stored token (no row repointing). */
   plaidRelink(connectionId: string): Promise<PlaidHostedLinkResult>;
+  /** Poll a re-approval minted by plaidRelink: `complete` once the person finished it at Plaid. Its
+   *  completion ends the connection's hold, and the gateway's next scan syncs it. */
+  plaidRelinkPoll(linkToken: string): Promise<{ complete: boolean }>;
   mintIngestSecret(connectorId: string): Promise<MintIngestSecretResult>;
   // agents
   listAgents(): Promise<Agent[]>;
@@ -612,6 +615,9 @@ export const api: RestClient = {
   },
   plaidRelink(connectionId) {
     return request<PlaidHostedLinkResult>("POST", "/api/plaid/relink", { connectionId });
+  },
+  plaidRelinkPoll(linkToken) {
+    return request<{ complete: boolean }>("POST", "/api/plaid/relink/poll", { linkToken });
   },
   mintIngestSecret(connectorId) {
     return request<MintIngestSecretResult>("POST", `/api/connectors/${seg(connectorId)}/webhook`);
