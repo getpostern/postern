@@ -34,6 +34,12 @@ vi.mock("../core/actions.js", async (importActual) => {
   };
 });
 const { ACTION_DISPATCH_WAIT_MS } = await import("../core/actions.js");
+const getChangesMock = vi.fn();
+vi.mock("../core/changes.js", async (importActual) => {
+  const actual = await importActual<typeof import("../core/changes.js")>();
+  return { ...actual, getChanges: (...a: unknown[]) => getChangesMock(...a) };
+});
+const { CHANGE_BOUNDS } = await import("../changes/bounds.js");
 
 const { buildServer } = await import("./server.js");
 type EdgeAuditEvent = Parameters<import("./server.js").EdgeAudit>[0];
@@ -316,7 +322,7 @@ describe("the published MCP surface introduces Postern and teaches its traps", (
   it("every tool tells the agent that unknown arguments do not exist, in a form any harness accepts", async () => {
     const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
     for (const t of tools) expect(t.inputSchema.additionalProperties, t.name).toBe(false);
 
     const props = tools.find((t) => t.name === "query")!.inputSchema.properties as Record<string, never>;
@@ -542,5 +548,61 @@ describe("AccessDenied at the edge → audit deny then the error propagates", ()
     expect(e.decision).toBe("deny");
     expect(e.denyReason).toContain("home");
     expect(e.sector).toBe("home");
+  });
+});
+
+describe("get_changes at the MCP edge", () => {
+  const ANSWER = { status: "ok", truncated: false, count: 0, changes: [], cursor: "c1.x", has_more: false, held_back: false };
+
+  // Mutation: delete any one of the description's sentences (the held-back one, the too-old one, the mail
+  // one, the kinds, the cursor's question and how it narrows, labels and stars, a start under a hold) — the matching
+  // expectation goes red. The numbers must come from CHANGE_BOUNDS.
+  it("the description teaches the kinds, the cursor, now, too old, reset, held back and mail removals", async () => {
+    const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
+    const { tools } = await client.listTools();
+    const d = tools.find((t) => t.name === "get_changes")!.description ?? "";
+    for (const kind of ["appeared", "changed", "removed", "returned", "replaced"]) expect(d).toContain(`\`${kind}\``);
+    expect(d).toMatch(/keeps no state for you/);
+    expect(d).toMatch(/no cursor to start from now/);
+    expect(d).toMatch(/held_back: true` = .*wait some seconds, do not call again at once/);
+    expect(d).toMatch(/has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches/);
+    expect(d).toMatch(/Under a filter, an empty page with `has_more: true` is normal: call again with the new cursor/);
+    // A cursor belongs to its question; labels and stars are not recorded; a start under a hold can repeat.
+    expect(d).toMatch(/A cursor follows the `sectors` and `kinds` it was made with\. Under a cursor, leave them out to keep them, or name fewer to narrow it/);
+    expect(d).toMatch(/naming more is refused, because it would skip changes: start another cursor for a wider question/);
+    expect(d).toMatch(/If a sector is taken away, the cursor goes on with the sectors still granted/);
+    expect(d).toMatch(/Changes to Gmail labels and stars are not recorded/);
+    expect(d).toMatch(/While changes are held back, a start from now begins before the open write, so it can repeat changes/);
+    expect(d).toMatch(/`held_since` says since when, and a `message` says when that is too long to be a sync/);
+    expect(d).toMatch(/status: too_old` = .*read their current state with query, then keep following the cursor/);
+    expect(d).toMatch(/status: reset`/);
+    expect(d).toContain(`keeps ${CHANGE_BOUNDS.maxAgeDays} days and at most ${CHANGE_BOUNDS.maxEntriesPerSector} changes per sector`);
+    expect(d).toMatch(/In mail, `removed` means no longer in the folders Postern syncs: archived and deleted look the same/);
+    const props = tools.find((t) => t.name === "get_changes")!.inputSchema.properties as Record<string, unknown>;
+    expect(Object.keys(props).sort()).toEqual(["cursor", "includeCurrent", "kinds", "limit", "sectors", "since"]);
+  });
+
+  // Mutation: `await deps.audit(...)` in withEdge — this call then never returns and the race goes red.
+  it("answers without waiting for the audit write, and audits the call as get_changes", async () => {
+    getChangesMock.mockResolvedValue(ANSWER);
+    const audit = vi.fn(() => new Promise<void>(() => {})); // a sink that never finishes
+    const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: audit as unknown as (e: EdgeAuditEvent) => void });
+    const call = client.callTool({ name: "get_changes", arguments: { sectors: ["finance"], kinds: ["changed"] } });
+    const outcome = await Promise.race([call.then(() => "answered"), new Promise((r) => setTimeout(() => r("waited"), 2000))]);
+    expect(outcome).toBe("answered");
+    expect(getChangesMock.mock.calls[0][0]).toBe(FAKE_CTX);
+    expect(getChangesMock.mock.calls[0][1]).toEqual({ sectors: ["finance"], kinds: ["changed"] });
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({ tool: "get_changes", decision: "allow", sector: "finance", resultCount: 0 }),
+    );
+  });
+
+  it("an ungranted sector is audited as a deny and reaches the agent as an error", async () => {
+    getChangesMock.mockRejectedValue(new AccessDenied("mail"));
+    const audit = vi.fn();
+    const client = await connect({ resolveCtx: async () => FAKE_CTX, audit });
+    const res = await client.callTool({ name: "get_changes", arguments: { sectors: ["mail"] } });
+    expect(res.isError).toBe(true);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ tool: "get_changes", decision: "deny", sector: "mail" }));
   });
 });

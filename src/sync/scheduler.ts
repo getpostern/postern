@@ -8,6 +8,7 @@ import { getConnector } from "./registry.js";
 import { syncConnection } from "./runner.js";
 import type { SyncPolicy } from "../connectors/types.js";
 import { pruneChangeLog } from "../changes/prune.js";
+import { markChangeClock } from "../changes/clock.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 
 /** Re-scan cadence: connections onboarded AFTER boot get scheduled without a restart. */
@@ -210,10 +211,17 @@ export async function startScheduler(): Promise<() => void> {
 
   await scan(); // initial pass — a DB failure here propagates (index.ts logs and continues)
 
+  // The record's clock (src/changes/clock.ts) rides the re-scan tick: one small row a minute, none while the
+  // cluster is idle, and no wake-up of its own. A start from a time begins at the newest clock row at or
+  // before it, so this cadence bounds how far before `since` the bounded scan starts (a minute holds about
+  // 240 entries of a home that reports every 5 s per sensor). Best-effort: a missed row only makes a start
+  // coarser.
+  void markChangeClock().catch(() => {});
   const rescan = setInterval(() => {
     void scan().catch(() => {
       // best-effort: a flaky DB read must not kill the re-scan loop — the next tick retries
     });
+    void markChangeClock().catch(() => {});
   }, RESCAN_INTERVAL_MS);
 
   // Keep the record of changes inside its bounds (ADR 0042). Best-effort like the re-scan; one prune at

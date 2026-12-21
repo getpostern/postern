@@ -53,7 +53,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SYNC_NOW_WAIT_MS = 30_000;
 
 /** The admin verbs recorded in audit_log.tool. The column is free text; the AuditTool union only
- *  enumerates the seven read/act primitives, so these widen the recorded vocabulary via a cast. */
+ *  enumerates the eight read/act primitives, so these widen the recorded vocabulary via a cast. */
 export type AdminAuditTool =
   | "pause"
   | "resume"
