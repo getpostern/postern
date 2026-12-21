@@ -339,12 +339,20 @@ describe("WakeUpsSection — what the person sees", () => {
   });
 
   // Mutation: key rows by agent (two rows of one agent collide), or cap the list.
-  it("fifty requests: fifty rows, each with its own actions", async () => {
-    served(Array.from({ length: 50 }, (_, i) => req({ agentId: `agent-${String(i % 7).padStart(2, "0")}`, delivery: { mode: "webhook", origin: `https://h${i}.hooks.example.com` } })));
+  it("fifty requests: fifty rows, each with its own actions, each its own row to React", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const many = Array.from({ length: 50 }, (_, i) => req({ agentId: `agent-${String(i % 7).padStart(2, "0")}`, delivery: { mode: "webhook", origin: `https://h${i}.hooks.example.com` } }));
+    served(many);
+    M.pauseWakeUp.mockResolvedValue(many[49]);
     ui(<WakeUpsSection />);
     await waitFor(() => expect(bodyRows()).toHaveLength(50));
     expect(screen.getAllByRole("button", { name: "Remove" })).toHaveLength(50);
     expect(screen.getByText("https://h49.hooks.example.com")).toBeTruthy();
+    fireEvent.click(within(bodyRows()[49]).getByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(M.pauseWakeUp).toHaveBeenCalledWith(many[49].id));
+    // Seven agents share fifty rows: a row is keyed by its request, never by its agent.
+    expect(errors.mock.calls.map((c) => String(c[0])).filter((m) => /same key/i.test(m))).toEqual([]);
+    errors.mockRestore();
   });
 
   // Mutation: render an empty list (or "no agent asked") when the read failed.
