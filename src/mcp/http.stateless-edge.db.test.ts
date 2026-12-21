@@ -90,7 +90,10 @@ function modern(edgeBase: string, token: string | null, method: string, params: 
   return fetch(`${edgeBase}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: ENVELOPE } }) });
 }
 async function toolText(r: Response): Promise<{ isError: boolean; text: string }> {
-  const m = (await r.json()) as { result: { isError?: boolean; content: { text: string }[] } };
+  // The stateless edge streams its answers (`responseMode: "sse"`): the message is the last `data:` line.
+  const raw = await r.text();
+  const body = (r.headers.get("content-type") ?? "").includes("text/event-stream") ? raw.split("\n").filter((l) => l.startsWith("data: ")).pop()!.slice("data: ".length) : raw;
+  const m = JSON.parse(body) as { result: { isError?: boolean; content: { text: string }[] } };
   return { isError: !!m.result.isError, text: m.result.content[0].text };
 }
 
