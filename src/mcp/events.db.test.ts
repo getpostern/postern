@@ -244,8 +244,11 @@ afterEach(() => {
 afterAll(async () => {
   if (!HAS_DB) return;
   __setStreamTimingForTests(null);
-  await edge.close();
-  const left = openStreamCount(); // said after the cleanup, so that a failing run still leaves no rows behind
+  // The rows go first, and the edge's close is bounded: a run that fails with streams still held must leave
+  // no user behind (every user left makes the record's prune, which walks every user, slower for every suite).
+  const closing = edge.close();
+  const closed = await Promise.race([closing.then(() => true), sleep(10_000).then(() => false)]);
+  const left = openStreamCount(); // said after the cleanup
   await pool.query(`delete from agent_grants where agent_id like $1`, [`events-${RUN}-%`]);
   await pool.query(`delete from oauth_bridge_clients where client_name = 'events test client'`);
   for (const u of users) {
@@ -258,6 +261,7 @@ afterAll(async () => {
   for (const c of localConnectors) await pool.query(`delete from connectors where id = $1`, [c]);
   delete process.env.MCP_PUBLIC_URL;
   await releaseClientsLock?.();
+  expect(closed).toBe(true);
   expect(left).toBe(0);
 }, 60_000);
 

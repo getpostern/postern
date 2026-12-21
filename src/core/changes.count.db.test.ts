@@ -36,7 +36,7 @@ afterAll(async () => {
     await pool.query(`delete from users where id = $1`, [u]);
   }
   await pool.end();
-});
+}, 120_000);
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const ctxFor = (userId: string, sectors: string[]): AuthContext => ({ userId, agentId: "count-test", grantedSectors: new Set(sectors) });
