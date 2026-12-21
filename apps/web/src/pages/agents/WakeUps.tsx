@@ -11,8 +11,9 @@
 //     this Console does not know is printed as it is stored, never dropped (`detailLines`).
 //   - The delivery is an ORIGIN. The full callback address can carry the receiver's token, so the gateway
 //     never sends it, and nothing here could show it.
-//   - Open streams are not listed (design note §17): the section says so in the "not served" register
-//     beside the list, so that an empty list never reads as "no agent holds a stream".
+//   - Open streams are the ones THIS gateway process holds (design note §19): a stream lives in the memory of
+//     the one process that serves it. The section says so beside the list (`STREAMS_SCOPE`), so that the list
+//     never reads as every stream there is.
 
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -20,7 +21,7 @@ import { useMutation } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { useInvalidateWakeUps, useWakeUps } from "../../api/hooks";
 import { useTick } from "../../api/format";
-import type { WakeUpRequest } from "../../api/types";
+import type { WakeUpRequest, WakeUpStream } from "../../api/types";
 import { SectionRule } from "../../shell";
 import { ConfirmBar, LedgerTable, useToast, type LedgerColumn } from "../../kit";
 import { GrantChip } from "./SectorToggle";
@@ -30,11 +31,13 @@ import {
   NO_WAKE_UPS,
   REMOVE_BLAST,
   STATE_WORD,
-  STREAMS_NOT_SERVED,
+  STREAMS_SCOPE,
   WAKE_UPS_ACTIONS_NOTE,
   WAKE_UPS_HELP,
   deliveryWords,
   detailLines,
+  endStreamBlast,
+  endedToast,
   endsWords,
   lastDeliveryWords,
   lastMatchWords,
@@ -44,12 +47,19 @@ import {
   sectorsOf,
   stateDetail,
   stateOf,
+  streamDeliveryWords,
+  streamMatchWords,
+  streamTimesWords,
+  streamWakeWords,
 } from "./wakeUpModel";
 import styles from "./WakeUps.module.css";
 
-/** What a request asks for: the sectors (the register's chips), then the kinds, the interval and the rest. */
-function AsksFor({ r }: { r: WakeUpRequest }): JSX.Element {
-  const s = sectorsOf(r.arguments);
+/** One row of the list: a saved request, or an open stream this process holds. */
+type Row = { kind: "request"; r: WakeUpRequest } | { kind: "stream"; s: WakeUpStream };
+
+/** What it asks for: the sectors (the register's chips), then the kinds, the interval, a condition and the rest. */
+function AsksFor({ args }: { args: Record<string, unknown> }): JSX.Element {
+  const s = sectorsOf(args);
   return (
     <span className={styles.stack}>
       {s.all ? (
@@ -66,7 +76,7 @@ function AsksFor({ r }: { r: WakeUpRequest }): JSX.Element {
           ))}
         </span>
       )}
-      {detailLines(r.arguments).map((line, i) => (
+      {detailLines(args).map((line, i) => (
         <span key={i} className={styles.sub}>
           {line}
         </span>
@@ -110,12 +120,63 @@ function State({ r }: { r: WakeUpRequest }): JSX.Element {
   );
 }
 
+/** A stream's own cells: it is held open by the agent, so it has no origin, no failure and no pause. */
+function StreamDelivery({ s }: { s: WakeUpStream }): JSX.Element {
+  return (
+    <span className={styles.stack}>
+      <span className={styles.lead}>a stream it holds open</span>
+      <span className={styles.sub}>{streamDeliveryWords(s)}</span>
+    </span>
+  );
+}
+
+function StreamActivity({ s }: { s: WakeUpStream }): JSX.Element {
+  return (
+    <span className={styles.stack}>
+      <span className={styles.sub}>{streamMatchWords(s)}</span>
+      <span className={styles.sub}>{streamWakeWords(s)}</span>
+    </span>
+  );
+}
+
+function StreamState({ s }: { s: WakeUpStream }): JSX.Element {
+  const [opened, ends] = streamTimesWords(s);
+  return (
+    <span className={styles.stack}>
+      <span className={styles.state}>
+        <span className={styles.dot} data-state="delivering" aria-hidden="true" />
+        <span className={styles.stateWord}>Open</span>
+      </span>
+      <span className={styles.sub}>{opened}</span>
+      <span className={styles.sub}>{ends}</span>
+    </span>
+  );
+}
+
+/** The agent of a row: a link to its page; the operator over stdio has no page, so its name is text. */
+function Agent({ id, local }: { id: string; local: boolean }): JSX.Element {
+  if (local) {
+    return (
+      <span className={styles.stack}>
+        <span className={styles.agentName}>{id}</span>
+        <span className={styles.sub}>over stdio</span>
+      </span>
+    );
+  }
+  return (
+    <Link className={styles.agentName} to={`/agents/${encodeURIComponent(id)}`}>
+      {id}
+    </Link>
+  );
+}
+
 export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
   useTick(30); // the relative labels advance without a refetch (#62)
   const q = useWakeUps(agentId);
   const invalidate = useInvalidateWakeUps();
   const toast = useToast();
   const [removing, setRemoving] = useState<WakeUpRequest | null>(null);
+  const [ending, setEnding] = useState<WakeUpStream | null>(null);
 
   const pauseMut = useMutation({
     mutationFn: (r: WakeUpRequest) => api.pauseWakeUp(r.id),
@@ -142,33 +203,55 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
     },
     onError: (e) => toast.show({ message: `Not removed — ${errMsg(e)}`, tone: "error" }),
   });
-  const busy = pauseMut.isPending || resumeMut.isPending || removeMut.isPending;
+  const endMut = useMutation({
+    mutationFn: (s: WakeUpStream) => api.endWakeUpStream(s.id),
+    onSuccess: (_res, s) => {
+      invalidate();
+      setEnding(null);
+      toast.show({ message: endedToast(s.agentId) });
+    },
+    onError: (e) => {
+      invalidate();
+      toast.show({ message: `Not ended — ${errMsg(e)}`, tone: "error" });
+    },
+  });
+  const busy = pauseMut.isPending || resumeMut.isPending || removeMut.isPending || endMut.isPending;
 
-  const columns: LedgerColumn<WakeUpRequest>[] = [
+  const columns: LedgerColumn<Row>[] = [
     ...(agentId === undefined
       ? [
           {
             field: "agent",
             header: "Agent",
             width: "180px",
-            render: (r: WakeUpRequest) => (
-              <Link className={styles.agentName} to={`/agents/${encodeURIComponent(r.agentId)}`}>
-                {r.agentId}
-              </Link>
-            ),
+            render: (x: Row) => (x.kind === "request" ? <Agent id={x.r.agentId} local={false} /> : <Agent id={x.s.agentId} local={x.s.via === "local"} />),
           },
         ]
       : []),
-    { field: "asks", header: "Asks to be told about", render: (r) => <AsksFor r={r} /> },
-    { field: "delivery", header: "Delivered by", width: "220px", render: (r) => <Delivery r={r} /> },
-    { field: "activity", header: "Last", width: "160px", render: (r) => <Activity r={r} /> },
-    { field: "state", header: "State", width: "220px", render: (r) => <State r={r} /> },
+    { field: "asks", header: "Asks to be told about", render: (x) => <AsksFor args={x.kind === "request" ? x.r.arguments : x.s.arguments} /> },
+    { field: "delivery", header: "Delivered by", width: "220px", render: (x) => (x.kind === "request" ? <Delivery r={x.r} /> : <StreamDelivery s={x.s} />) },
+    { field: "activity", header: "Last", width: "160px", render: (x) => (x.kind === "request" ? <Activity r={x.r} /> : <StreamActivity s={x.s} />) },
+    { field: "state", header: "State", width: "220px", render: (x) => (x.kind === "request" ? <State r={x.r} /> : <StreamState s={x.s} />) },
     {
       field: "actions",
       header: "",
       width: "120px",
       align: "right",
-      render: (r) => (
+      render: (x) =>
+        x.kind === "stream" ? (
+          <span className={styles.actions}>
+            <button type="button" className={styles.actionBtn} disabled={busy} onClick={() => setEnding(x.s)}>
+              End
+            </button>
+          </span>
+        ) : (
+          requestActions(x.r)
+        ),
+    },
+  ];
+
+  function requestActions(r: WakeUpRequest): JSX.Element {
+    return (
         <span className={styles.actions}>
           {r.pausedAt !== null ? (
             <button type="button" className={styles.actionBtn} disabled={busy} onClick={() => resumeMut.mutate(r)}>
@@ -186,11 +269,13 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
             Remove
           </button>
         </span>
-      ),
-    },
-  ];
+    );
+  }
 
-  const rows = q.data?.requests ?? [];
+  const rows: Row[] = [
+    ...(q.data?.requests ?? []).map((r): Row => ({ kind: "request", r })),
+    ...(q.data?.streams ?? []).map((s): Row => ({ kind: "stream", s })),
+  ];
 
   return (
     <section className={styles.section} aria-label="Wake-ups" id={agentId === undefined ? "wake-ups" : undefined} tabIndex={-1}>
@@ -211,17 +296,17 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
           </button>
         </div>
       ) : (
-        <LedgerTable<WakeUpRequest>
+        <LedgerTable<Row>
           columns={columns}
           rows={rows}
-          rowKey={(r) => r.id}
+          rowKey={(x) => (x.kind === "request" ? `request:${x.r.id}` : `stream:${x.s.id}`)}
           loading={q.isLoading}
           empty={<p className={styles.hint}>{agentId === undefined ? NO_WAKE_UPS : noWakeUpsFor(agentId)}</p>}
         />
       )}
 
       {rows.length > 0 ? <p className={styles.hint}>{WAKE_UPS_ACTIONS_NOTE}</p> : null}
-      {q.data !== undefined ? <p className={styles.hint}>{STREAMS_NOT_SERVED}</p> : null}
+      {q.data !== undefined ? <p className={styles.hint}>{STREAMS_SCOPE}</p> : null}
       {agentId !== undefined ? (
         <Link className={styles.allLink} to="/agents#wake-ups">
           See what every agent asked to be told →
@@ -241,6 +326,19 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
             busy={removeMut.isPending}
             onConfirm={() => removeMut.mutate(removing)}
             onCancel={() => setRemoving(null)}
+          />
+        </ConfirmOverlay>
+      ) : null}
+
+      {ending ? (
+        <ConfirmOverlay title={`End an open stream of ${ending.agentId}`} onCancel={() => setEnding(null)}>
+          <ConfirmBar
+            verb="End the stream"
+            consequence={<>End {ending.agentId}'s open stream?</>}
+            blastRadius={endStreamBlast(ending)}
+            busy={endMut.isPending}
+            onConfirm={() => endMut.mutate(ending)}
+            onCancel={() => setEnding(null)}
           />
         </ConfirmOverlay>
       ) : null}

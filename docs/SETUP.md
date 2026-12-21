@@ -188,7 +188,7 @@ An agent can ask your gateway to wake it when something it reads has changed. In
 - **Pause** stops the calls and keeps the request. When you resume it, the agent is told about what matched in the meantime, at the pace it chose.
 - **Remove** ends the request now: no wake-up is sent from it, and Postern tries to tell the agent's address that it ended. The agent can ask again: to stop it for good, revoke its key or take the sector away.
 
-Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, loopback, this gateway's own addresses (in a container, the container's own), and link-local and cloud metadata addresses stay refused, listed or not. Open streams (an agent holding a connection open to be told) are not listed in the Console yet; one lasts an hour at most, and revoking its key ends it at once.
+Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, loopback, this gateway's own addresses (in a container, the container's own), and link-local and cloud metadata addresses stay refused, listed or not. The same list shows the open streams (an agent holding a connection open to be told) that this gateway process holds, each with **End**; the agent can open another. A stream held by another Postern process, such as one an agent started over stdio, is not shown: revoking the agent's key ends it within five seconds, and a stream over stdio, which has no key, ends when the agent closes it or its process stops.
 
 ## 7. Optional configuration
 

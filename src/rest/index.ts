@@ -87,6 +87,7 @@ import {
   pauseWakeUpRoute,
   resumeWakeUpRoute,
   removeWakeUpRoute,
+  endStreamRoute,
   getPrivateOriginsRoute,
   setPrivateOriginsRoute,
 } from "./wake-routes.js";
@@ -359,6 +360,7 @@ function buildRouter(deps: RestDeps): Router {
   router.post("/api/wake-ups/:id/pause", localOnly(pauseWakeUpRoute));
   router.post("/api/wake-ups/:id/resume", localOnly(resumeWakeUpRoute));
   router.delete("/api/wake-ups/:id", localOnly(removeWakeUpRoute));
+  router.delete("/api/wake-ups/streams/:id", localOnly(endStreamRoute));
   router.get("/api/private-origins", localOnly(getPrivateOriginsRoute));
   router.post("/api/private-origins", localOnly((ctx) => withBody(ctx, setPrivateOriginsRoute)));
 

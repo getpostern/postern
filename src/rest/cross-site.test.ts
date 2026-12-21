@@ -266,6 +266,7 @@ describe("route table walk — exemptions are written down and each one has its 
       "POST /api/wake-ups/:id/pause — guarded",
       "POST /api/wake-ups/:id/resume — guarded",
       "DELETE /api/wake-ups/:id — guarded",
+      "DELETE /api/wake-ups/streams/:id — guarded",
       "GET /api/private-origins — guarded",
       "POST /api/private-origins — guarded",
     ]);
