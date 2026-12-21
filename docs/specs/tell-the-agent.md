@@ -23,7 +23,7 @@ Postern's direction is one sentence: nothing important slips past your agent. St
 
 - An agent says what it wants to hear about, once: which sectors, which kinds of change, and, for one kind of record, conditions on its values. The conditions are the ones that `query` already accepts for that record, checked against the same schema. "Transactions over 500", "mail from this sender", "this lock".
 - Postern decides a match from facts in its own data, with the same deterministic checks as a read. There is no model on Postern's side, and no judging of meaning.
-- A saved request belongs to the agent key that made it. It can never reach more than that key may read at the moment of each match: sectors granted now, for that user. Taking a sector away, revoking the key, or erasing the data ends what the request can see at once.
+- A saved request belongs to the authorization that made it: the agent key, or, for an app that signed in through Postern's own sign-in flow, that sign-in (it outlives the short-lived token of each hour and ends when the sign-in is withdrawn, expires, or the flow is turned off). It can never reach more than that key may read at the moment of each match: sectors granted now, for that user. Taking a sector away, revoking the key, or erasing the data ends what the request can see at once.
 - An agent can list its own saved requests and remove one.
 
 ### Postern tells, and nothing is lost when it cannot
@@ -48,7 +48,7 @@ Postern has never called an address that someone else named. This is the new ris
 - Nothing is sent to an address until the address has shown that it wants it, in one of the ways the standard gives.
 - Each call is signed as the standard says, with the secret that the client gave. That secret is a secret: it goes in the vault, never in a row, a log or an error.
 - A call has a short time limit and a size limit, and failures are retried a bounded number of times over a bounded time. A receiver that keeps failing is put on hold, and the agent can see why when it next refreshes. Postern never retries for ever.
-- What Postern learns from a call (status, timing, errors) is never returned to the caller in a way that lets it map the network: errors are categories, not messages.
+- What Postern learns from a call (status, timing, errors) is never returned to the caller in a way that lets it map the network. Before an address has confirmed that it wants the calls, a failure says one thing, after the same time, whatever happened. After that, errors are categories, not messages.
 - A saved request with a callback survives a restart of Postern. It ends when its lifetime ends and the client did not renew it, when the key is revoked, when the sector is taken away, or when the person removes it.
 - There are limits per key and in total, and reaching one is a clear refusal.
 
@@ -89,6 +89,20 @@ The design note (`docs/specs/tell-the-agent.design.md`) is accepted. It changed 
 - **A wake-up, like a position, tells nothing about what the key may not read** (`docs/specs/know-what-changed.md`). The id of a wake-up is made from what the caller may read, never from a position's text.
 - **Streams cannot be used to lock anyone out.** At a key's own limit, its least recently active stream is ended for the new one. A stream has a lifetime of an hour, and a client that stops reading is cut.
 - **An idle stream is cheap.** A check first asks one small question and counts only what is new.
+
+### After the reviews of calling out
+
+Two reviews blocked the first build on seven points. Five were about what one key can do to others and to third parties; two were about the promise itself. These lines are now part of the plan.
+
+- **Every budget for calling out belongs to one key.** A key gets a small number of attempts to confirm an address per minute and per day, and a small number of calls at once. Nothing that one key does can refuse another key. A limit that protects the whole process makes work wait and shares it fairly; it never refuses. The first build counted per host name for the whole process: one key could lock every other key out of an address, and a thousand names for one victim were all called.
+- **Before an address confirms, a failure tells nothing.** One answer, after the same time, with no category. The first build's categories let a key map which ports are open at a third party, from the person's home address. What remains is stated in `SECURITY.md`: a key can make Postern send a small, bounded number of short HTTPS requests to public addresses.
+- **A saved request ends with its authorization, whichever kind it is.** A request saved through the sign-in flow follows that sign-in, not the token of the hour. The first build checked only the key behind it, so such a request lived for up to seven days after the sign-in was withdrawn.
+- **The home network includes what the machine can reach directly.** Any address inside a network that one of the machine's interfaces is on counts as the home network, for IPv4 and IPv6. Home devices often have public-style IPv6 addresses that the router shields from outside and not from inside. Inside a container the machine's interfaces are the container's; `SECURITY.md` says what the rule cannot know.
+- **What Postern gave up on is told again.** While a request is alive and not suspended, anything it has examined and not had accepted is told by the same interval rule, with no new change needed: after the retries ran out, after a suspended request is resumed, after an erase dropped a queued wake-up that also covered other data. The first build waited for a new change.
+- **A request's end ends only that life.** A request that is saved again while its end is being told is a new life and survives.
+- **A secret sweep cannot touch a credential.** Wake-up secrets are marked in a way no other route can produce.
+- **The callback address is a secret too.** Its path can carry a token. It is sealed in the vault; rows, logs and the Console see the origin only.
+- **One thing is open until a live check:** one client that people use documents that a delivery's id equals the event's id, and the specification forbids deriving one from the other. Postern follows the specification. The choice is one function, so that the answer of a live check costs a line.
 
 ## Limits that bind
 
