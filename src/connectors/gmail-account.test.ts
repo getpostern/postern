@@ -132,11 +132,15 @@ const cursorOf = (rs: RawRecord[], prev?: string) => (rs.length > 0 ? (rs[rs.len
 const davRequests = () => server.requests.length;
 
 describe("one connector, three sectors", () => {
-  it("is registered as gmail, read-only, with mail's policy", () => {
+  it("is registered as gmail, read-only, with mail's policy and the claims its parts declare", () => {
     const { conn, mail } = composite();
     expect(conn.provider).toBe("gmail");
     expect(conn.actions).toEqual([]);
-    expect(conn.policy).toBe(mail.part.policy);
+    const { claims, ...cadence } = conn.policy;
+    expect(cadence).toEqual(mail.part.policy);
+    // The runner checks a claim against the registered connector: the calendar part's must be here.
+    expect(claims?.calendar_event).toEqual(new IcloudCalendarConnector().policy.claims?.calendar_event);
+    expect(Object.keys(claims ?? {})).toEqual(["calendar_event"]);
     expect([...GOOGLE_APP_PASSWORD_SECTORS]).toEqual(["mail", "calendar", "contacts"]);
   });
 

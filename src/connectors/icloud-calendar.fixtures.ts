@@ -234,6 +234,11 @@ export interface CalRound {
   multigetDrop?: string[];
   /** The form in which this round's multiget answer names each href (another host, escaping...). */
   multigetHrefForm?: (href: string) => string;
+  /**
+   * A change at the server AFTER this round's change report and before its first multiget: these
+   * objects land in the server's state, and the collection's tag reads `ctag` from then on.
+   */
+  changeBeforeMultiget?: { objects: DavObject[]; ctag: string };
 }
 
 /** One logged transport call. `hrefs` is set for multiget, `token` for syncCollection. */
@@ -254,6 +259,8 @@ export class FakeCalTransport implements DavTransport {
   private multigetsThisRound = 0;
   readonly calls: CalCall[] = [];
   private readonly state = new Map<string, Map<string, DavObject>>();
+  /** url → the tag after a change inside the round (CalRound.changeBeforeMultiget). */
+  private readonly movedCtag = new Map<string, string>();
   constructor(
     private readonly collections: DavCollection[],
     private readonly rounds: Array<Record<string, CalRound>>,
@@ -262,6 +269,7 @@ export class FakeCalTransport implements DavTransport {
   async discover(): Promise<DavCollection[]> {
     this.round++;
     this.multigetsThisRound = 0;
+    this.movedCtag.clear();
     this.calls.push({ op: "discover" });
     for (const [url, r] of Object.entries(this.rounds[this.round] ?? {})) {
       const objs = this.state.get(url) ?? new Map<string, DavObject>();
@@ -276,7 +284,7 @@ export class FakeCalTransport implements DavTransport {
   }
   async fetchCtag(url: string): Promise<string | null> {
     this.calls.push({ op: "fetchCtag", url });
-    return this.cur(url)?.ctag ?? null;
+    return this.movedCtag.get(url) ?? this.cur(url)?.ctag ?? null;
   }
   async syncCollection(url: string, syncToken: string | null): Promise<SyncCollectionResult> {
     this.calls.push({ op: "syncCollection", url, token: syncToken });
@@ -292,6 +300,12 @@ export class FakeCalTransport implements DavTransport {
     this.calls.push({ op: "multiget", url, hrefs: [...hrefs] });
     const r = this.cur(url);
     this.multigetsThisRound++;
+    if (r?.changeBeforeMultiget && !this.movedCtag.has(url)) {
+      const objs = this.state.get(url) ?? new Map<string, DavObject>();
+      for (const o of r.changeBeforeMultiget.objects) objs.set(o.href, o);
+      this.state.set(url, objs);
+      this.movedCtag.set(url, r.changeBeforeMultiget.ctag);
+    }
     if (r?.multigetFails || r?.multigetFailCalls?.includes(this.multigetsThisRound)) {
       throw new Error("apple: multiget failed");
     }

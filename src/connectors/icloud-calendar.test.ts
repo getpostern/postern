@@ -101,6 +101,7 @@ describe("expandCalendarObject", () => {
       gone: [],
       nextEntryMs: null,
       shortened: false,
+      implied: [],
     };
     expect(expandCalendarObject("not an ical", winStart, winEnd)).toEqual(none);
     expect(expandCalendarObject("", winStart, winEnd)).toEqual(none);
@@ -856,6 +857,44 @@ describe("expandCalendarObject — the work is bounded by counts, the same on ev
     expect(out.readable).toBe(true);
     expect(out.records.length).toBe(70);
     expect(rowOf(out.records[0]).starts_at).toBe("2026-09-23T17:00:00.000Z");
+  });
+});
+
+describe("expandCalendarObject — which occurrences are plain dates of the rule (the record of changes)", () => {
+  const series = (extra: string[], overrides: string[][] = []) =>
+    seriesIcs("PLAIN", ["DTSTART:20200101T170000Z", "DTEND:20200101T180000Z", "RRULE:FREQ=WEEKLY", ...extra], {
+      overrides,
+    });
+
+  // Mutations: every produced id is marked plain (the moved one and the RDATE are in the list); none is.
+  it("a plain date is implied; a moved or edited occurrence and an extra date (RDATE) are not", () => {
+    const out = expandCalendarObject(
+      series(
+        ["RDATE:20270114T170000Z"],
+        [["RECURRENCE-ID:20270113T170000Z", "DTSTART:20270113T190000Z", "DTEND:20270113T200000Z", "SUMMARY:Moved"]],
+      ),
+      WIN_START,
+      WIN_END,
+    );
+    expect(out.readable).toBe(true);
+    expect(out.soids).toContain("PLAIN::20270113T170000Z");
+    expect(out.soids).toContain("PLAIN::20270114T170000Z");
+    expect(out.implied).not.toContain("PLAIN::20270113T170000Z");
+    expect(out.implied).not.toContain("PLAIN::20270114T170000Z");
+    expect(new Set(out.implied)).toEqual(
+      new Set(out.soids.filter((s) => s !== "PLAIN::20270113T170000Z" && s !== "PLAIN::20270114T170000Z")),
+    );
+  });
+
+  it("a one-time event and an invitation to one occurrence imply nothing", () => {
+    expect(expandCalendarObject(singleEventIcs("SOLO", new Date("2027-02-01T15:00:00Z")), WIN_START, WIN_END).implied).toEqual([]);
+    const invite = seriesIcs("ALIEN", [], {}).replace(
+      /BEGIN:VEVENT[\s\S]*?END:VEVENT\r\n/,
+      ["BEGIN:VEVENT", "UID:ALIEN", "RECURRENCE-ID:20270301T100000Z", "DTSTART:20270301T100000Z", "DURATION:PT1H", "END:VEVENT", ""].join("\r\n"),
+    );
+    const out = expandCalendarObject(invite, WIN_START, WIN_END);
+    expect(out.soids).toEqual(["ALIEN::20270301T100000Z"]);
+    expect(out.implied).toEqual([]);
   });
 });
 
