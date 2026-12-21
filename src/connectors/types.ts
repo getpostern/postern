@@ -74,6 +74,22 @@ export interface SyncContext {
    * Set by the runner on every poll and on-demand run; absent elsewhere (call it as `?.()`).
    */
   historyStillLoading?: () => void;
+  /**
+   * Set BY THE CONNECTOR during sync(): what this run could not read, in words with no data in them
+   * ("2 changed events could not be read; …"). The records it did yield are written and its cursor
+   * saved, but the run is not reported as a plain success: the connection is left `syncing` with this
+   * as its last error, so a person and an agent can see that part of the source was not read. Unset =
+   * a complete run.
+   */
+  unfinished?: string;
+  /**
+   * Set BY THE CONNECTOR during sync(): how many entries the source holds that this connection could
+   * not read (a body refused or left out every time, or not calendar or contact data), still being
+   * tried or given up (src/connectors/dav-unread.ts). It does not make the run fail: the runner stores
+   * the count and core/freshness.ts serves it, so a person and an agent see it. Unset = the connector
+   * does not count them (stored as none).
+   */
+  unreadable?: number;
 }
 
 export type SyncMode = "push" | "poll" | "on_demand";

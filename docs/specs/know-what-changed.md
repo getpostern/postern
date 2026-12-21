@@ -113,6 +113,18 @@ The over-report in Home Assistant is not a window. It is a race between writers,
 - "Unavailable" and back is a real change, and it is recorded.
 - After an erase, Home Assistant must not stay silent until the next reconnect, which can be weeks away. Its first full list after an erase is read soon, and it is the first load.
 
+#### After two reviews of the Home Assistant build
+
+Two builds tried to make any order of several writers come out right, first with Home Assistant's times and then with a database counter. Each review found a new way for the order to be wrong: a placeholder refused for ever, two clocks that step back together, a counter that gives the record's order away before the row is locked, two events in one process applied in the wrong order. A second blocker of one kind means that the requirement is wrong. The line above, "an older value must never replace a newer one" with every process writing, asked for the wrong thing. This replaces it.
+
+- **For one Home Assistant connection, writes are applied one at a time, in the order Home Assistant sent them, however many Postern processes run.** The property to reach is that a wrong order cannot happen, not that a wrong order is detected and repaired. Every process may hold a stream; at any moment one writer applies changes for a connection. Every path that writes the connection's rows goes through it or waits for it: the stream, the list, `fetch_live`, a removal, the sweep.
+- **The record agrees with the row.** For one entity, the entries in the record of changes are in the order in which the writes were applied, and replaying them ends on the value in the row. A review showed `1->2` recorded before `0->1` while the row held `2`.
+- **When the writer goes away, another takes over and reads the list first.** State how long a home can be without a writer. A list after a takeover is a repair of the cache: it records what really differs and nothing else.
+- **A read taken while Home Assistant is not running removes nothing, on every path.** A review showed `fetch_live` marking an entity removed during a restart, then `returned`.
+- **A placeholder is held off a real value only while Home Assistant is starting.** Once it runs, `unavailable` is the truth and is written and recorded. An integration that reloads gives two entries for each of its entities. That is kept: it happened.
+- **No ordering by clocks, and no counter that every user shares in a served column.** If a column exists only for ordering and the order now comes from the single writer, the column goes.
+- **Not verified, stated as limits:** whether Home Assistant sends `unavailable` for every entity while it stops, before it closes the socket; a stream that lags by minutes.
+
 ### The claim, and the calendars (pull request 3b)
 
 - A connector can say two things about a record that it writes, and nothing else: "this appearance is not news" and "this removal is not news". Neither can silence a change to a record or a record that came back.

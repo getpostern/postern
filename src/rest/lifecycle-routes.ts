@@ -31,7 +31,7 @@ async function run<T>(ctx: RouteContext, status: number, fn: () => Promise<T>): 
     sendJson(ctx.res, status, await fn());
   } catch (e) {
     if (e instanceof ConflictError) {
-      sendJson(ctx.res, 409, { error: e.message });
+      sendJson(ctx.res, 409, { error: e.message, ...(e.code != null ? { code: e.code } : {}) });
       return;
     }
     throw e;
@@ -56,10 +56,21 @@ export async function pauseRoute(ctx: RouteContext): Promise<void> {
   await run(ctx, 200, () => pauseConnection(auth, ctx.params.connectionId));
 }
 
-/** POST /api/connectors/:connectionId/resume — paused → active (409 if not paused). */
-export async function resumeRoute(ctx: RouteContext): Promise<void> {
+/**
+ * POST /api/connectors/:connectionId/resume — paused → active (409 if not paused). An optional body
+ * `{ anotherAccount: true }` is the person's answer that a Google connection is a different Google
+ * account from the one the other Google path reads; any other body field is a 400.
+ */
+export async function resumeRoute(ctx: RouteContext, body: unknown = {}): Promise<void> {
   const auth = await resolveLocal();
-  await run(ctx, 200, () => resumeConnection(auth, ctx.params.connectionId));
+  if (body == null || typeof body !== "object" || Array.isArray(body)) {
+    throw new ValidationError("body must be an object");
+  }
+  const extra = Object.keys(body).filter((k) => k !== "anotherAccount");
+  if (extra.length > 0) throw new ValidationError(`unknown body field(s): ${extra.join(", ")} (only 'anotherAccount')`);
+  const answer = (body as { anotherAccount?: unknown }).anotherAccount;
+  if (answer !== undefined && typeof answer !== "boolean") throw new ValidationError("anotherAccount must be true or false");
+  await run(ctx, 200, () => resumeConnection(auth, ctx.params.connectionId, { anotherAccount: answer === true }));
 }
 
 /** POST /api/connectors/:connectionId/sync — operator sync-now (poll/on_demand pull; push: no-op). */

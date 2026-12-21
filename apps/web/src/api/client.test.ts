@@ -94,3 +94,21 @@ describe("api.oauthRedirectUri", () => {
     );
   });
 });
+
+// ADR 0043 §4: a paused Google connection that the other Google path also reads resumes only with the
+// person's answer, and the gateway's route takes it as the strict body `{ anotherAccount: true }`.
+// MUTATION: drop the answer from the request, or send a body on a plain resume → red.
+describe("api.resume", () => {
+  it("sends the same-account answer as the body, and no body without one", async () => {
+    const fetchFn = stubFetch(200, { connectionId: "c1", status: "active" });
+    await api.resume("c1", { anotherAccount: true });
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/connectors/c1/resume");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ anotherAccount: true });
+
+    await api.resume("c1");
+    const [, plain] = fetchFn.mock.calls[1] as unknown as [string, RequestInit];
+    expect(plain.body).toBeUndefined();
+  });
+});

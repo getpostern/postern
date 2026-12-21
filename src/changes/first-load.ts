@@ -26,8 +26,11 @@
 //   * poll and on-demand (src/sync/runner.ts, a successful run). The runner cannot tell an empty source
 //     from an empty answer, and a source that is really empty (a new card, a new calendar) must not
 //     silence its first real record, so an empty successful run counts.
-//   * stream (Home Assistant): its own snapshot, and only a non-empty one — a zero-state snapshot is a
-//     known fault (HA still booting) and ends nothing. A live event never ends the first load.
+//   * stream (Home Assistant): its own snapshot, and only a non-empty one taken while Home Assistant
+//     says it is RUNNING — a zero-state snapshot is a known fault and a snapshot taken while it starts
+//     is not whole, so neither ends anything. A live event never ends the first load. A stream is not
+//     told about an erase (it may run in another process), so it asks `firstLoadDone` on a short timer
+//     and reads its full list when the answer is no.
 //   * push (src/sync/runner.ts `ingestRecords`): the first push that wrote a live record. A push
 //     carries no list, so an empty one ends nothing.
 //
@@ -47,8 +50,14 @@ export interface FullRead {
   epoch: string;
   /** The first load was already over when the read started (`finishFullRead` can only end a loading state). */
   loaded: boolean;
-  /** When the read started, on the database clock. */
+  /** When the read started, on the database clock, to the millisecond (to read; SQL gets `startedAtExact`). */
   startedAt: Date;
+  /**
+   * The same instant as ISO 8601 text in UTC with microseconds (whatever the session's DateStyle or
+   * TimeZone): what is bound back into SQL. A JavaScript Date keeps milliseconds: a start at .112356
+   * came back as .112000, and a sample dated .112355 became news.
+   */
+  startedAtExact: string;
   /**
    * When Postern began to watch this connection, if its first load is over (else null): the start of
    * the full read that ended it. A loaded row from before this was kept reads as the connection's
@@ -59,8 +68,15 @@ export interface FullRead {
 
 /** Call BEFORE the source is read. One indexed lookup; no write. */
 export async function startFullRead(q: Queryable, connectionId: string): Promise<FullRead> {
-  const r = await q.query<{ epoch: string; loaded: boolean; started_at: Date; watching_since: Date | null }>(
+  const r = await q.query<{
+    epoch: string;
+    loaded: boolean;
+    started_at: Date;
+    started_exact: string;
+    watching_since: Date | null;
+  }>(
     `select coalesce(l.epoch, 0)::text as epoch, coalesce(l.loaded, false) as loaded, now() as started_at,
+            to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as started_exact,
             case when l.loaded then coalesce(l.watching_since, k.created_at) end as watching_since
        from (select 1) one
        left join change_log_load l on l.connection_id = $1
@@ -73,8 +89,24 @@ export async function startFullRead(q: Queryable, connectionId: string): Promise
     epoch: row.epoch,
     loaded: row.loaded,
     startedAt: row.started_at,
+    startedAtExact: row.started_exact,
     watchingSince: row.watching_since ?? null,
   };
+}
+
+/**
+ * Is the first load of this connection over? `null` when the connection does not exist (deleted, or
+ * never was). One indexed lookup; no write. A stream source polls it to learn, from any process, that
+ * an erase made its first full list owed again (Home Assistant: its first-load check).
+ */
+export async function firstLoadDone(q: Queryable, connectionId: string): Promise<boolean | null> {
+  const r = await q.query<{ loaded: boolean }>(
+    `select coalesce(l.loaded, false) as loaded
+       from connectors k left join change_log_load l on l.connection_id = k.id
+      where k.id = $1`,
+    [connectionId],
+  );
+  return r.rows[0] ? r.rows[0].loaded === true : null;
 }
 
 /**
@@ -82,13 +114,13 @@ export async function startFullRead(q: Queryable, connectionId: string): Promise
  * erase came in between (then the epoch moved, and this is a no-op). Writes nothing when the first load
  * was already over at the start and the source has nothing more to say about its history, so a routine
  * poll adds no write. Watching begins at the START of the read that ends the first load
- * (`read.startedAt`), the earlier of the two ends: a record the source changed while the read ran is then
- * news, not history, when a window brings it in later.
+ * (`read.startedAtExact`, to the microsecond), the earlier of the two ends: a record the source changed
+ * while the read ran is then news, not history, when a window brings it in later.
  *
  * `historyBefore` (push sources): appearances dated before this instant are loaded history from now on.
  * A push source sends its own past in its first export, and one export can arrive as several pushes;
  * only the first push is the first load, so without this the rest of the same export would be news. The
- * caller passes the moment its first push started. What it wrongly hides: a sample measured before the
+ * caller passes the moment its first push started, as text (`read.startedAtExact`), never a Date. What it wrongly hides: a sample measured before the
  * first push that reaches Postern only later (a device that synced late, a metric added to the export
  * afterwards). Both are about the time before Postern heard from the source.
  *
@@ -105,7 +137,7 @@ export async function startFullRead(q: Queryable, connectionId: string): Promise
 export async function finishFullRead(
   q: Queryable,
   read: FullRead,
-  opts?: { historyBefore?: Date; historyStillLoading?: boolean },
+  opts?: { historyBefore?: string; historyStillLoading?: boolean },
 ): Promise<void> {
   const loading = opts?.historyStillLoading === true;
   if (read.loaded) {
@@ -122,6 +154,9 @@ export async function finishFullRead(
   // zone "today" is that day or one of its neighbours. So a purchase made today is never history; one made
   // the day before can be told too (more is told, never less).
   await q.query(
+    // Every time here is bound as exact text or computed by Postgres, never through a JavaScript Date
+    // (which keeps milliseconds): the first load's start ($5, `startedAtExact`), the deadline from it, and
+    // the history line, which is a DAY (a whole UTC day), so it is exact whatever the start's precision.
     `insert into change_log_load (connection_id, epoch, loaded, history_before, history_loading_until, watching_since)
      values ($1, $2::bigint, true,
              case when $4::boolean
@@ -138,7 +173,7 @@ export async function finishFullRead(
       read.epoch,
       opts?.historyBefore ?? null,
       loading,
-      read.startedAt,
+      read.startedAtExact,
       CHANGE_BOUNDS.historyLoadingDays,
     ],
   );

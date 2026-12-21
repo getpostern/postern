@@ -16,7 +16,8 @@ function toIso(v: unknown): string | null {
 
 /** The connectors columns every freshness derivation reads (describe_context + fetch_live). */
 const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
-       c.last_error_at, c.sync_interval_sec, c.stream_state, c.stream_error, c.stream_changed_at`;
+       c.last_error_at, c.sync_interval_sec, c.stream_state, c.stream_error, c.stream_changed_at,
+       c.unreadable_count`;
 
 interface FreshnessRow {
   id: string;
@@ -30,6 +31,7 @@ interface FreshnessRow {
   stream_state: string | null;
   stream_error: string | null;
   stream_changed_at: unknown;
+  unreadable_count?: number | null;
 }
 
 /**
@@ -70,6 +72,7 @@ async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Fresh
     streamChangedAt: (row.stream_changed_at ?? null) as Date | string | null,
     lastError: row.last_error ?? null,
     lastErrorAt: (row.last_error_at ?? null) as Date | string | null,
+    unreadableCount: row.unreadable_count ?? null,
   });
 }
 
@@ -335,6 +338,7 @@ async function describeContextInner(
           next_expected_at: null,
           stream_state: null,
           error: { message: "freshness derivation failed", since: null },
+          unreadable: null,
         };
         // connection_id and label are carried on the DEGRADED row too: this is exactly when an
         // operator needs to identify WHICH connection to go fix.

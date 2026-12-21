@@ -121,26 +121,58 @@ async function refreshLocked(cred: CredentialRef): Promise<ResolvedCredential> {
   // refreshToken throws on a non-2xx (status only, never the body) — let it propagate (→ markError).
   const tokens = await refreshToken(provider as OAuthProvider, rt);
 
-  // Re-seal the new tokens. A refresh response MAY rotate the refresh token; if it doesn't, keep the
-  // existing refresh_ref (and don't retire it).
-  const newSecretRef = await seal({ userId, provider, purpose: "access" }, tokens.accessToken);
+  // Write back in ONE transaction, with the credential row locked, and only if the row still holds the
+  // refs this refresh started from. A re-consent (the OAuth callback) that committed while the token was
+  // traded has replaced the row and deleted the refs it replaced: writing this refresh's refs over it
+  // would point the row at a deleted refresh secret (a foreign-key failure, one failed sync) or orphan
+  // the new consent's tokens. Then the row's own tokens win and nothing of this refresh is kept. The
+  // new secrets are sealed inside the transaction and the superseded ones deleted inside it, so after
+  // commit the vault holds exactly what the row points to, and a failure leaves nothing behind. The
+  // token endpoint is called before it: a network call never holds the row lock.
   const rotated = tokens.refreshToken != null;
-  const newRefreshRef = rotated
-    ? await seal({ userId, provider, purpose: "refresh" }, tokens.refreshToken!)
-    : refreshRef;
   const newExpiresAt = tokens.expiresInSec != null ? new Date(now + tokens.expiresInSec * 1000) : null;
-
-  // Repoint the credential row — ONLY now, after a successful refresh + re-seal (never on failure).
-  await pool.query(
-    `update provider_credentials set secret_ref = $1, refresh_ref = $2, expires_at = $3 where id = $4`,
-    [newSecretRef, newRefreshRef, newExpiresAt, credentialId],
-  );
-
-  // Retire the superseded vault rows (best-effort — a delete failure must not fail the sync).
-  if (secretRef) await bestEffortDelete(secretRef);
-  if (rotated) await bestEffortDelete(refreshRef);
-
-  return { token: tokens.accessToken, secretRef: newSecretRef };
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const cur = await client.query(
+      `select secret_ref, refresh_ref from provider_credentials where id = $1 for update`,
+      [credentialId],
+    );
+    const held = cur.rows[0];
+    if (!held || (held.secret_ref ?? null) !== secretRef || (held.refresh_ref ?? null) !== refreshRef) {
+      await client.query("rollback");
+      if (!held) throw new Error(`credential not found: ${credentialId}`);
+      return openAsResolved(userId, provider, (held.secret_ref ?? null) as string | null);
+    }
+    const newSecretRef = await seal({ userId, provider, purpose: "access" }, tokens.accessToken, client);
+    const newRefreshRef = rotated
+      ? await seal({ userId, provider, purpose: "refresh" }, tokens.refreshToken!, client)
+      : refreshRef;
+    await client.query(
+      `update provider_credentials set secret_ref = $1, refresh_ref = $2, expires_at = $3 where id = $4`,
+      [newSecretRef, newRefreshRef, newExpiresAt, credentialId],
+    );
+    // Retire the superseded vault rows, in the same transaction. Each under its own savepoint: a delete
+    // that fails leaves that one row behind and never fails the refresh (vault hygiene must not escalate
+    // into a sync failure, nor lose a rotated refresh token).
+    for (const old of [secretRef, rotated ? refreshRef : null]) {
+      if (old == null) continue;
+      await client.query("savepoint retire");
+      try {
+        await deleteSecret(old, client);
+        await client.query("release savepoint retire");
+      } catch {
+        await client.query("rollback to savepoint retire");
+      }
+    }
+    await client.query("commit");
+    return { token: tokens.accessToken, secretRef: newSecretRef };
+  } catch (e) {
+    await client.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }
 
 /** Open a credential's access secret (when present) and return it with its CURRENT ref. */
@@ -152,13 +184,4 @@ async function openAsResolved(
   if (!secretRef) return { token: null, secretRef: null };
   const token = (await open(secretRef, { userId, provider, purpose: "access" })).toString("utf8");
   return { token, secretRef };
-}
-
-/** deleteSecret, swallowing failure — vault hygiene must never escalate into a sync failure. */
-async function bestEffortDelete(ref: string): Promise<void> {
-  try {
-    await deleteSecret(ref);
-  } catch {
-    // best-effort only: the row is already superseded; leaving it is harmless.
-  }
 }

@@ -392,6 +392,14 @@ describe("the published MCP surface introduces Postern and teaches its traps", (
     expect(desc).toContain("connection_id");
   });
 
+  // Mutation: drop either sentence from the description (the unreadable count, the history still loading).
+  it("describe_context's description names both per-connection facts: unreadable entries and history still loading", async () => {
+    const client = await connect({ resolveCtx: async () => FAKE_CTX, audit: vi.fn() });
+    const desc = (await descriptions(client)).describe_context;
+    expect(desc).toMatch(/unreadable is null, or \{count, message\}: that many entries in the source could not be read/);
+    expect(desc).toMatch(/history_loading: true while the record of changes \(get_changes\) treats what the connection brings in as history, not news/);
+  });
+
   it("describe_context's description says a multi-institution label lists every institution, count first", async () => {
     // An agent read a one-issuer label on an aggregator connection as "no brokerage connected". The
     // description is where it learns the label can be a list, and that the whole list must be read.

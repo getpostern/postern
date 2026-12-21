@@ -1,6 +1,7 @@
 // Catalog invariants — the taxonomy honesty #55 turns on (Gmail ≠ Google, Apple ≠ Apple Health), and
 // the provider keys that must match the backend `readonly provider` exactly or a live connect 404s.
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { PROVIDERS, ADD_SOURCE_GROUPS, providerBySlug } from "./catalog";
 
@@ -40,11 +41,15 @@ describe("catalog", () => {
     expect(apple.providerKey).toBe("apple");
     expect(appleHealth.providerKey).toBe("apple_health");
 
-    // Google fans out to calendar + contacts ONLY — Gmail is a separate IMAP connection (build-notes
-    // §2.2). The Add-a-source card artboard drew three dots incl. Mail; that is drift, corrected here.
+    // Google SIGN-IN fans out to calendar + contacts ONLY: it never asks for a Gmail scope (ADR 0002).
+    // The Add-a-source card artboard drew three dots incl. Mail; that is drift, corrected here.
     expect(google.sectors).toEqual(["calendar", "contacts"]);
     expect(google.sectors).not.toContain("mail");
-    expect(gmail.sectors).toEqual(["mail"]);
+    // ONE app password reads all three (ADR 0043): mail over IMAP, calendar and contacts over DAV.
+    expect(gmail.sectors).toEqual(["mail", "calendar", "contacts"]);
+    // Each Google path names the other, as an in-app route to that card.
+    expect(gmail.otherPath?.slug).toBe("google");
+    expect(google.otherPath?.slug).toBe("gmail");
   });
 
   it("flags confidential vs public OAuth clients correctly (drives the secret field)", () => {
@@ -166,6 +171,9 @@ describe("the connect cards state the live-caught traps (#121)", () => {
       p.footnote,
       ...p.steps.flatMap((s) => [s.before, s.warn ?? ""]),
       ...p.fields.flatMap((f) => [f.label, f.placeholder, f.hint ?? ""]),
+      p.formLead ?? "",
+      p.otherPath?.when ?? "",
+      p.otherPath?.label ?? "",
     ].join(" ");
   }
 
@@ -209,8 +217,8 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     //
     // MUTATION: plant "Gmail API" in ANY GOOGLE field — cardSub, cta, a placeholder, a warn → red.
     expect(allCardText("google")).not.toMatch(/Gmail API/);
-    // The honest separation line survives on the creates footer.
-    expect(providerBySlug("google")!.createsLine).toMatch(/Gmail is a separate IMAP connection/);
+    // The honest separation line survives on the creates footer: sign-in never reads mail.
+    expect(providerBySlug("google")!.createsLine).toMatch(/Mail connects only by app password/);
   });
 
   it("Microsoft: both exact option names — account types, and the platform under BOTH of Entra's labels", () => {
@@ -230,15 +238,98 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     expect(providerBySlug("microsoft")!.footnote).toMatch(/no secret is stored/);
   });
 
-  it("Gmail: 2SV is a stated PRECONDITION, and the app-passwords path is the direct URL", () => {
-    const steps = stepText("gmail");
-    expect(steps).toMatch(/2-Step Verification/);
-    expect(steps).toMatch(/does not exist until it is on/);
-    expect(steps).toContain("myaccount.google.com/apppasswords");
+  // The plan's first-time-user defect (docs/specs/google-by-one-app-password.md): a stranger believed
+  // Google makes the app password once 2-Step Verification is on. The steps say the person makes it.
+  it("Gmail: 2SV only makes the page appear, the person makes the password, at the direct URL", () => {
+    const steps = providerBySlug("gmail")!.steps.map((s) => s.before);
+    expect(steps[0]).toMatch(/2-Step Verification/);
+    // Where it is turned on, in the words the walkthrough recorded (Google Account), with its address.
+    expect(steps[0]).toMatch(/in your Google Account, at myaccount\.google\.com/);
+    expect(steps[0]).toMatch(/only makes the app-passwords page appear/);
+    expect(steps[0]).toMatch(/does not make a password/);
+    expect(steps[1]).toContain("myaccount.google.com/apppasswords");
+    expect(steps[1]).toMatch(/make an app password yourself/);
+    expect(steps[1]).toMatch(/shows the password once/);
+    expect(steps[2]).toMatch(/Paste your Google address and that app password here/);
+    const text = stepText("gmail");
+    // A work or school account may forbid app passwords: the way round it is named.
+    expect(text).toMatch(/work or school account may not allow app passwords/);
+    expect(text).toMatch(/Google sign-in/);
     // The path proven invisible pre-2SV is gone.
-    expect(steps).not.toMatch(/Security → App passwords/);
+    expect(text).not.toMatch(/Security → App passwords/);
   });
 
+  // The rest of that defect: the form read as a Google sign-in. The label says it is not the Google
+  // password, and one ink line at the top of the card says never to enter it.
+  it("Gmail: the card cannot be taken for a Google sign-in", () => {
+    const gmail = providerBySlug("gmail")!;
+    const pw = gmail.fields.find((f) => f.wire === "secret")!;
+    expect(pw.label).toBe("App password (not your Google password)");
+    expect(pw.secret).toBe(true);
+    expect(gmail.formLead).toMatch(/^This is not a Google sign-in\./);
+    expect(gmail.formLead).toMatch(/Never enter your normal Google password/);
+  });
+
+  // ADR 0043: an app password has no scopes and can do more than read. "Scoped" was false.
+  it("Gmail: the footnote says what one app password opens and that Postern only reads, and never 'scoped'", () => {
+    const f = providerBySlug("gmail")!.footnote;
+    expect(f).toMatch(/opens your mail, calendar and contacts/);
+    expect(f).toMatch(/can do more than read/);
+    expect(f).toMatch(/Postern only reads/);
+    expect(f).toMatch(/does not promise/);
+    expect(f).not.toMatch(/scoped/i);
+  });
+
+  // The plan: the app-password path reads every calendar; sign-in reads the main one. Both cards say it.
+  it("both Google cards say which calendars each path reads", () => {
+    expect(providerBySlug("gmail")!.footnote).toMatch(/every calendar the account lists/);
+    expect(providerBySlug("gmail")!.otherPath!.when).toMatch(/only your main calendar/);
+    expect(providerBySlug("google")!.otherPath!.when).toMatch(/every calendar the account lists/);
+    expect(providerBySlug("google")!.otherPath!.when).toMatch(/only your main calendar/);
+  });
+
+  // The coordinator's copy rules for this unit: no em-dash in the short copy, no "real-time", no "all",
+  // and nothing the trial did not measure (one personal account, one day). The footer line is the one
+  // exception to the dash rule: every card's footer opens with it, after the sector chips.
+  it("the Google copy written for ADR 0043 has no em-dash, no 'real-time', no unmeasured claim and never says 'all'", () => {
+    const gmail = providerBySlug("gmail")!;
+    const google = providerBySlug("google")!;
+    const lanes = [
+      gmail.cardSub,
+      gmail.mastheadSub,
+      gmail.stepsHeader,
+      ...gmail.steps.flatMap((s) => [s.before, s.warn ?? ""]),
+      gmail.footnote,
+      gmail.formLead ?? "",
+      ...gmail.fields.flatMap((f) => [f.label, f.hint ?? ""]),
+      gmail.cta,
+      gmail.otherPath!.when,
+      gmail.otherPath!.label,
+      google.otherPath!.when,
+      google.otherPath!.label,
+    ];
+    for (const line of lanes) expect(line).not.toContain("—");
+    for (const line of [...lanes, gmail.createsLine, google.createsLine]) expectNoBannedClaim(line);
+  });
+
+  // Every card's footer reads "<sector chips> — <line>"; the two Google cards lost the dash once.
+  it("every card's footer line opens with the dash that follows the sector chips", () => {
+    for (const p of PROVIDERS) expect(p.createsLine, p.slug).toMatch(/^— /);
+  });
+
+  // The plan's "The texts agree": every text says the app-password path for calendar and contacts
+  // depends on something Google does not promise, and that Google sign-in is the way when it stops.
+  // The trial proved one personal account on one day, so no text claims more than that.
+  it("both Google cards say Google does not promise the app password for calendar and contacts, and what was seen", () => {
+    const gmail = providerBySlug("gmail")!;
+    const google = providerBySlug("google")!;
+    for (const t of [gmail.footnote, google.otherPath!.when]) {
+      expect(t).toMatch(/does not promise/);
+      expect(t).toMatch(/personal Google account when this was written/);
+    }
+    expect(gmail.otherPath!.when).toMatch(/if Google stops accepting the app password/);
+    expect(gmail.otherPath!.when).toMatch(/second Google account/);
+  });
   it("Apple Health: Health Auto Export leads, with the exact settings that run in production", () => {
     const steps = stepText("apple-health");
     expect(steps).toMatch(/Health Auto Export/);
@@ -284,5 +375,66 @@ describe("the Home Assistant card gets a first user to the token and to a reacha
     expect(hint).toMatch(/several addresses/);
     expect(hint).toMatch(/IPv4 address of the connected adapter/);
     expect(hint).toMatch(/\b8123\b/);
+  });
+});
+
+// The same rules for the Google-connect parts of the three documents a person or an agent reads. Each
+// part is found by its own heading or first words, and a part that is not found fails loudly (a
+// renamed heading must not turn this into a scan of nothing).
+const repoFile = (rel: string) => readFileSync(new URL(`../../../../../${rel}`, import.meta.url), "utf8");
+function between(text: string, start: string, end: string): string {
+  const i = text.indexOf(start);
+  expect(i, `start marker: ${start}`).toBeGreaterThanOrEqual(0);
+  const j = text.indexOf(end, i + start.length);
+  expect(j, `end marker: ${end}`).toBeGreaterThan(i);
+  return text.slice(i, j);
+}
+function expectNoBannedClaim(text: string): void {
+  expect(text).not.toMatch(/real-?time/i);
+  expect(text).not.toMatch(/\ball\b/i);
+  expect(text).not.toMatch(/\beverything\b/i);
+  expect(text).not.toMatch(/most (google )?accounts/i);
+}
+
+describe("the Google-connect parts of README.md, docs/SETUP.md and setup-with-your-agent.md", () => {
+  // Found inside each test, so a part that is gone fails that test (not the file's collection).
+  const googleParts = () => {
+    const readme = repoFile("README.md");
+    const setup = repoFile("docs/SETUP.md");
+    const agent = repoFile("setup-with-your-agent.md");
+    return {
+    "README rows": readme
+      .split("\n")
+      .filter((l) => l.startsWith("| Gmail |") || l.startsWith("| Google |"))
+      .join("\n"),
+    "README note": between(readme, "Google calendar and contacts by app password", "\n\n"),
+    "SETUP app password": between(setup, "**Gmail (mail + calendar + contacts).**", "> **Gmail is IMAP on purpose"),
+    "SETUP sign-in lead": between(setup, "**Google** — Calendar and Contacts, read-only.", "Everything happens inside"),
+    "agent app password": between(agent, "### Google mail, calendar and contacts: one app password", "### Google Calendar and Contacts"),
+    "agent sign-in lead": between(agent, "Take this path only when", "Driving on the person's answer only"),
+    };
+  };
+
+  it("claim nothing that was not measured: no 'most Google accounts', 'all', 'everything' or 'real-time'", () => {
+    const parts = googleParts();
+    for (const [name, text] of Object.entries(parts)) {
+      expect(text.length, name).toBeGreaterThan(40);
+      expectNoBannedClaim(text);
+    }
+  });
+
+  // MUTATION: drop the sentence from any one of the three → red.
+  it("each document says Google does not promise the app password for calendar and contacts, and that Google sign-in is the way then", () => {
+    const parts = googleParts();
+    for (const name of ["README note", "SETUP app password", "agent app password"] as const) {
+      expect(parts[name], name).toMatch(/does not promise/);
+      expect(parts[name], name).toMatch(/personal Google account when this was written/);
+      expect(parts[name], name).toMatch(/If Google stops accepting it, connect calendar and contacts with Google sign-in/);
+    }
+    for (const name of ["README rows", "SETUP sign-in lead", "agent sign-in lead"] as const) {
+      expect(parts[name], name).toMatch(/cannot make app passwords/);
+      expect(parts[name], name).toMatch(/second Google account/);
+      expect(parts[name], name).toMatch(/if Google stops accepting the app password/);
+    }
   });
 });

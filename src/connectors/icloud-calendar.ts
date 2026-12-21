@@ -18,7 +18,7 @@
 //      build before this one has no such dates: every repeating event in it is re-read once, which is
 //      how an install repairs the rows that build got wrong. Between re-reads an unchanged collection
 //      still costs only step 1. An event asked for and not received (a failed request, a body left out
-//      of the answer) is not done: it stays due and is asked for again a day later, not every poll.
+//      of the answer) is not done: it stays due and is asked for by the rule for an entry not read.
 //      What a run decided that its cursor cannot carry (the runner saves a cursor only from a record,
 //      and only when the whole run succeeds) is remembered in this process — see the memory note.
 //
@@ -41,7 +41,7 @@
 // (ical.js cannot walk it), a library error while walking the dates, or a walk bound reached before
 // the window is done: the resource is "unreadable", nothing it held is marked deleted, nothing
 // replaces it, and its tracking stays as it was so a later good read can diff against it; it is
-// read again a week later (a change on the server is read when it is reported). One bad
+// read again by the rule for an entry not read (a change on the server is read when it is reported). One bad
 // value that does not decide the dates (LAST-MODIFIED, DTEND, an EXDATE/RDATE value that cannot be
 // read) costs only that value, and one occurrence whose details cannot be read costs only that
 // occurrence (a row it already has is left as it is).
@@ -57,9 +57,44 @@
 //   - not an occurrence at all (an id an older build got wrong, a date now excluded, a slot a
 //     shortened rule no longer has) → tombstoned, however far back it is dated.
 // A row is never marked deleted only because it got old. On a 404-in-report every TRACKED id of the
-// href is tombstoned; history rows (untracked) stay live. Deletions are yielded BEFORE upserts so a
-// moved/recreated UID ends LIVE.
+// href is lost by that copy (see below); history rows (untracked) stay live. Deletions are yielded
+// BEFORE upserts so a moved/recreated UID ends LIVE.
 //
+// ONE ID, MANY COPIES. Row ids are the UID within the connection, and one UID can be served by more
+// than one calendar of the account (an invitation keeps the organizer's UID; a group calendar lists
+// the same event), or by two hrefs of one calendar. Each (calendar, href) that tracks an id is a copy
+// of it. Ids never change (an id change would re-id every stored event). The rule, decided over every
+// calendar at the end of a run:
+//   - an id is removed only when no copy tracks it any more (and a copy lost it, not only moved it to
+//     history);
+//   - the row shows ONE copy, and keeps showing that copy while it exists, whatever the others do: a
+//     change to another copy is not written (so two copies that differ, in the person's own answer
+//     for one, never take turns);
+//   - a new row, or a row whose copy went: a copy read in this run first, then the calendar whose
+//     address (its key) sorts first, then the href. When the shown copy goes, the row takes the
+//     other copy's values as a CHANGE (an upsert, never a removal and an appearance); a copy this run
+//     did not read is fetched for it, and one that cannot be fetched is owed a read (the row keeps its
+//     values meanwhile).
+// The cursor records which copy an id shows only for an id that more than one copy tracks; with no
+// record (one copy, or a cursor from a build before this one) the one previous copy is the shown one,
+// and two previous copies are chosen between once, by the rule above.
+//
+// HREF FORMS. A server writes one href in more than one form (relative or absolute, "@" or "%40", a
+// trailing slash). Every store and every lookup uses the href's key (davHrefKey, made in dav-core and
+// nowhere else); what is sent is the form the server last wrote (`sendAs`, kept only where it is not
+// the key). A cursor that stored hrefs as the server wrote them is read by key, so it works as it is.
+//
+// AN ENTRY NOT READ (src/connectors/dav-unread.ts, the rule shared with contacts). A member the change
+// report lists as changed whose body was asked for and did not come back (left out of the multiget, a
+// 5xx or other non-404 status on its own entry, a 403 on its report entry) is not removed and not
+// skipped: it is OWED a read, in the same cursor as the position that moved past it. A body that came
+// back and cannot be read is the same case. Either way the entry has an `unread` record: it is asked
+// again on the next polls, then once a day, and given up a week after its first failure (until the
+// server reports a new version). The run is a success all the same: the connection stays healthy, its
+// first load ends, and the count of entries not read (ctx.unreadable) is what the connection shows. A
+// 404 on its own multiget entry is its removal. Its read writes every row it holds, as a changed body
+// would. A run in which the server drops a large share of the bodies is a failed run (isBrokenRun).
+
 // SECURITY (S1): ctx.secret is the ASP and ctx.username the Apple ID — both credentials, never
 // logged. Every failure throws a clean `apple: …` message (dav-core masks upstream detail). The one
 // log line a run may emit carries counts only (never a URL, UID, account or event text).
@@ -67,12 +102,26 @@
 import ICAL from "ical.js";
 import type { Connector, RawRecord, SyncContext, SyncPolicy, ActionSpec, ActionResult } from "./types.js";
 import {
+  type DavCollection,
+  type DavConnectorNames,
   type DavCredential,
   type DavObject,
   type DavTransport,
   type DavTransportFactory,
+  davHrefKey,
   getDavTransportFactory,
+  ICLOUD_NAMES,
 } from "./dav-core.js";
+import {
+  type Unread,
+  clampUnread,
+  failedAgain,
+  isBrokenRun,
+  mayAsk,
+  mergeUnread,
+  parseUnread,
+} from "./dav-unread.js";
+import { RetryableError } from "../sync/errors.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -90,9 +139,12 @@ const REREAD_BATCH_DAYS = 7;
  * so every event a re-read takes gains at least one row.
  */
 const EXPAND_FUTURE_DAYS = FORWARD_DAYS + REREAD_SLACK_DAYS + REREAD_BATCH_DAYS;
-/** An event a re-read asked for and did not get back (request failed, body missing) is asked again after this. */
+/**
+ * An event whose read wrote rows in a run that may then have failed is not read again before this (the
+ * memory note). An event that could not be read follows the rule in dav-unread.ts instead.
+ */
 const REREAD_RETRY_MS = DAY_MS;
-/** An event whose body could not be read in full is read again after this (its rows are kept meanwhile). */
+/** No stored "not before" time is honoured further ahead than this (a clock that was ahead, a damaged value). */
 const UNREADABLE_RETRY_MS = REREAD_BATCH_DAYS * DAY_MS;
 /** hrefs per re-read multiget — bounds the size of one response for a very large calendar. */
 const REREAD_MULTIGET_CHUNK = 500;
@@ -178,9 +230,23 @@ interface CalCollectionState {
   retryAt: Record<string, number>;
   /** Epoch ms of the run that wrote this state. */
   readAt: number | null;
+  /** key → the href as the server last wrote it, where that is not the key: the form that is sent. */
+  sendAs?: Record<string, string>;
+  /**
+   * Keys owed a full read: a change the server listed and did not let us read, or the copy that must
+   * now be shown for an id whose shown copy went. Each is due now; its read writes every row it holds.
+   */
+  owed?: string[];
+  /** Keys that could not be read, and when each may be asked again (dav-unread.ts). */
+  unread?: Record<string, Unread>;
 }
 interface CalCursor {
   collections: Record<string, CalCollectionState>;
+  /**
+   * id → the copy it shows (`collection url \n key`), for an id that more than one copy tracks (ONE ID,
+   * MANY COPIES). An id with one copy shows that copy and needs no entry.
+   */
+  owners?: Record<string, string>;
 }
 
 // ── ical.js extraction helpers (module-private, pure) ────────────────────────────────
@@ -922,30 +988,23 @@ export function expandCalendarObject(
 
 // ── Cursor (de)serialization ─────────────────────────────────────────────────────────
 
+/**
+ * Read a stored cursor. Every href in it is read as its key (davHrefKey), so a cursor from a build
+ * that stored hrefs as the server wrote them works as it is: two forms of one href become one entry
+ * with the ids of both, and the server's form, where it is not the key, is kept to send.
+ */
 function parseCursor(cursor: string | undefined): CalCursor {
   const empty: CalCursor = { collections: {} };
   if (!cursor) return empty;
   try {
     const parsed: unknown = JSON.parse(cursor);
-    if (parsed != null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const cols = (parsed as { collections?: unknown }).collections;
-      if (cols != null && typeof cols === "object" && !Array.isArray(cols)) {
-        const out: CalCursor = { collections: {} };
-        for (const [url, v] of Object.entries(cols as Record<string, unknown>)) {
-          if (v == null || typeof v !== "object") continue;
-          const o = v as Record<string, unknown>;
-          out.collections[url] = {
-            syncToken: typeof o.syncToken === "string" ? o.syncToken : null,
-            ctag: typeof o.ctag === "string" ? o.ctag : null,
-            hrefSoids: isPlainObject(o.hrefSoids) ? sanitizeHrefSoids(o.hrefSoids) : {},
-            // Absent in a cursor from an older build → null → every repeating event is due once.
-            rereadAt: isPlainObject(o.rereadAt) ? sanitizeRereadAt(o.rereadAt) : null,
-            retryAt: isPlainObject(o.retryAt) ? sanitizeRetryAt(o.retryAt) : {},
-            readAt: typeof o.readAt === "number" && Number.isFinite(o.readAt) ? o.readAt : null,
-          };
-        }
-        return out;
+    if (isPlainObject(parsed) && isPlainObject(parsed.collections)) {
+      const out: CalCursor = { collections: {} };
+      for (const [url, v] of Object.entries(parsed.collections)) {
+        if (isPlainObject(v)) out.collections[url] = parseCollection(url, v);
       }
+      if (isPlainObject(parsed.owners)) out.owners = sanitizeStrings(parsed.owners);
+      return out;
     }
   } catch {
     // garbled cursor → fresh full sync
@@ -953,8 +1012,57 @@ function parseCursor(cursor: string | undefined): CalCursor {
   return empty;
 }
 
+function parseCollection(url: string, o: Record<string, unknown>): CalCollectionState {
+  const sendAs = isPlainObject(o.sendAs) ? sanitizeStrings(o.sendAs) : {};
+  const keyOf = (href: string): string => {
+    const key = davHrefKey(href, url);
+    if (key !== href && !(key in sendAs)) sendAs[key] = href;
+    return key;
+  };
+  const hrefSoids: Record<string, string[]> = {};
+  for (const [href, soids] of Object.entries(isPlainObject(o.hrefSoids) ? sanitizeHrefSoids(o.hrefSoids) : {})) {
+    const key = keyOf(href);
+    hrefSoids[key] = key in hrefSoids ? [...new Set([...hrefSoids[key], ...soids])] : soids;
+  }
+  /** Two forms of one href: the earlier time wins (due sooner, held back less). */
+  const byKey = (m: Record<string, number>): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const [href, at] of Object.entries(m)) {
+      const key = keyOf(href);
+      out[key] = key in out ? Math.min(out[key], at) : at;
+    }
+    return out;
+  };
+  const owed = Array.isArray(o.owed) ? o.owed.filter((x): x is string => typeof x === "string") : [];
+  const unread: Record<string, Unread> = {};
+  for (const [href, v] of Object.entries(isPlainObject(o.unread) ? o.unread : {})) {
+    const u = parseUnread(v);
+    if (u == null) continue;
+    const key = keyOf(href);
+    unread[key] = mergeUnread(unread[key], u);
+  }
+  return {
+    syncToken: typeof o.syncToken === "string" ? o.syncToken : null,
+    ctag: typeof o.ctag === "string" ? o.ctag : null,
+    hrefSoids,
+    // Absent in a cursor from an older build → null → every repeating event is due once.
+    rereadAt: isPlainObject(o.rereadAt) ? byKey(sanitizeRereadAt(o.rereadAt)) : null,
+    retryAt: isPlainObject(o.retryAt) ? byKey(sanitizeRetryAt(o.retryAt)) : {},
+    readAt: typeof o.readAt === "number" && Number.isFinite(o.readAt) ? o.readAt : null,
+    sendAs,
+    owed: [...new Set(owed.map(keyOf))],
+    unread,
+  };
+}
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v != null && typeof v === "object" && !Array.isArray(v);
+}
+
+function sanitizeStrings(m: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(m)) if (typeof v === "string") out[k] = v;
+  return out;
 }
 
 function sanitizeHrefSoids(m: Record<string, unknown>): Record<string, string[]> {
@@ -984,31 +1092,6 @@ function mayRepeat(soids: string[]): boolean {
   return soids.length === 0 || soids.some((s) => s.includes("::"));
 }
 
-/**
- * The form-independent key of an href: its path with percent-escapes decoded and no trailing slash.
- * A server may answer a multiget with an absolute URL, another host, or other escaping than it was
- * asked with; all of those name the same event.
- */
-function hrefKey(href: string, base: string): string {
-  let path = href;
-  try {
-    path = new URL(href, base).pathname;
-  } catch {
-    // keep the raw form
-  }
-  return path
-    .split("/")
-    .map((seg) => {
-      try {
-        return decodeURIComponent(seg);
-      } catch {
-        return seg;
-      }
-    })
-    .join("/")
-    .replace(/\/+$/, "");
-}
-
 /** Give the event loop a turn now and then while opening many events, so reads stay responsive. */
 function makeBreather(sliceMs = 25): () => Promise<void> {
   let since = performance.now();
@@ -1017,6 +1100,12 @@ function makeBreather(sliceMs = 25): () => Promise<void> {
     await new Promise<void>((resolve) => setImmediate(resolve));
     since = performance.now();
   };
+}
+
+function addTo<K, V>(m: Map<K, Set<V>>, k: K, v: V): void {
+  const s = m.get(k);
+  if (s == null) m.set(k, new Set([v]));
+  else s.add(v);
 }
 
 // ── What this process remembers between runs ──────────────────────────────────────────
@@ -1030,14 +1119,25 @@ function makeBreather(sliceMs = 25): () => Promise<void> {
 //     run's cursor was saved, since nothing for it had to land);
 //   - a read that wrote rows for the href: only "not again before" one retry interval, because if the
 //     run failed those rows may not have landed and the href must be read again, but not every poll;
+//   - a removal (a 404 in the report, or an event a full read does not list) that wrote nothing: that
+//     the href is gone. A removal that wrote is NOT remembered: if its run failed, the next run must
+//     find the href still tracked, so that it writes the removal again;
 //   - a change report whose changes wrote nothing: the sync-token and ctag it moved to (only from the
-//     token it was read with), so the same unreadable change is not fetched and opened every poll.
+//     token it was read with), so the same unreadable change is not fetched and opened every poll;
+//   - which copy an id shows, when that was decided without writing anything.
 // After a restart this memory is empty and the cursor alone decides: at most one repeat.
 
 type Remembered =
-  | { kind: "state"; soids: string[]; rereadAt: number | null; retryAt: number | null }
+  | {
+      kind: "state";
+      soids: string[];
+      rereadAt: number | null;
+      retryAt: number | null;
+      owed: boolean;
+      unread: Unread | null;
+    }
   | { kind: "retry"; notBefore: number }
-  /** The change report said the href is gone. */
+  /** The href is gone, and its removal wrote nothing. */
   | { kind: "removed" };
 
 /** A change report that wrote nothing: from `from`, the collection moved to this token and ctag. */
@@ -1050,18 +1150,51 @@ interface RememberedCollection {
 interface ConnectionMemory {
   /** The cursor the last run that yielded records carried; seen again in ctx.cursor ⇒ it was saved. */
   emitted: string | null;
-  /** `${collectionUrl}\n${href}` → what a recent run decided for it. */
+  /** A copy (`${collection key}\n${href key}`) → what a recent run decided for it. */
   hrefs: Map<string, Remembered>;
-  /** collection url → the change report a recent run consumed without writing anything. */
+  /** collection key → the change report a recent run consumed without writing anything. */
   cols: Map<string, RememberedCollection>;
+  /** id → the copy it shows (null: none recorded), decided by a run that wrote nothing for the id. */
+  owners: Map<string, string | null>;
 }
 
-const memKey = (collectionUrl: string, href: string) => `${collectionUrl}\n${href}`;
+/** A copy of an event: `${collection key}\n${href key}`. Sorting these sorts by calendar, then by href. */
+const memKey = (collectionUrl: string, key: string) => `${collectionUrl}\n${key}`;
+const splitMemKey = (copy: string): [string, string] => {
+  const i = copy.indexOf("\n");
+  return [copy.slice(0, i), copy.slice(i + 1)];
+};
+
+/** One collection's work in one run. */
+interface CollectionRun {
+  col: DavCollection;
+  /** The collection's key (davHrefKey of its URL): what a copy and this process's memory name it by. */
+  colKey: string;
+  stored: CalCollectionState;
+  state: CalCollectionState & {
+    rereadAt: Record<string, number>;
+    sendAs: Record<string, string>;
+    unread: Record<string, Unread>;
+  };
+  owed: Set<string>;
+  /** Keys that were failing when this run began (they never count towards a broken run). */
+  failingAtStart: Set<string>;
+  /** Keys this run read, or tried to read (not tried again in this run). */
+  read: Set<string>;
+  /** Copies the change report touched (null: the gate skipped the report). */
+  reportCopies: Set<string> | null;
+}
+
+/** What one read made for one id: the row, and whether it must be written even if nothing moves. */
+interface Produced {
+  rec: RawRecord;
+  mustWrite: boolean;
+}
 
 // ── Connector ────────────────────────────────────────────────────────────────────────
 
 export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
-  readonly provider = "apple";
+  readonly provider: string;
   readonly sector = "calendar";
   readonly objectType = "calendar_event";
 
@@ -1080,16 +1213,23 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
   private readonly factoryOverride: DavTransportFactory | null;
   private readonly now: () => number;
   private readonly limits: Partial<ExpansionLimits> | undefined;
+  private readonly names: DavConnectorNames;
   private readonly memory = new Map<string, ConnectionMemory>();
 
-  /** `opts.now` is the clock and `opts.limits` the expansion bounds (test seams; production omits both). */
+  /**
+   * `opts.now` is the clock and `opts.limits` the expansion bounds (test seams; production omits
+   * both). `opts.names` is how a provider other than iCloud that reads CalDAV with this class (the
+   * Google composite) names itself; iCloud's names are the default.
+   */
   constructor(
     factory?: DavTransportFactory,
-    opts: { now?: () => number; limits?: Partial<ExpansionLimits> } = {},
+    opts: { now?: () => number; limits?: Partial<ExpansionLimits>; names?: DavConnectorNames } = {},
   ) {
     this.factoryOverride = factory ?? null;
     this.now = opts.now ?? Date.now;
     this.limits = opts.limits;
+    this.names = opts.names ?? ICLOUD_NAMES;
+    this.provider = this.names.provider;
   }
 
   private transport(cred: DavCredential): DavTransport {
@@ -1098,7 +1238,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
   /** What this process remembers for the connection, dropped once a saved cursor contains it. */
   private recall(connectionId: string, cursor: string | undefined, fullSync: boolean): ConnectionMemory {
-    const none: ConnectionMemory = { emitted: null, hrefs: new Map(), cols: new Map() };
+    const none: ConnectionMemory = { emitted: null, hrefs: new Map(), cols: new Map(), owners: new Map() };
     const m = this.memory.get(connectionId);
     if (m == null) return none;
     if (fullSync || (m.emitted != null && m.emitted === cursor)) {
@@ -1110,14 +1250,14 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
   /**
    * Per collection (re-discovered every run): ctag gate → sync-collection incremental → expand +
-   * diff, then a re-read of the tracked events that are due (see RE-READ in the header). Deletions
-   * are yielded BEFORE upserts (a moved/recreated UID ends live); the final cursor rides the LAST
-   * yielded record.
+   * diff, then a re-read of the tracked events that are due (see RE-READ in the header). Then, over
+   * every collection at once, which copy each id shows (ONE ID, MANY COPIES). Deletions are yielded
+   * BEFORE upserts (a moved/recreated UID ends live); the final cursor rides the LAST yielded record.
    */
   async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
     const username = ctx.username;
     const appPassword = ctx.secret;
-    if (!username || !appPassword) throw new Error("apple: missing app-specific password or Apple ID");
+    if (!username || !appPassword) throw new Error(this.names.missingCredential);
     const cred: DavCredential = { username, appPassword };
     const selfEmail = username;
 
@@ -1128,23 +1268,40 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
     const prior = parseCursor(ctx.cursor);
     const remembered = this.recall(ctx.connectionId, ctx.cursor, Object.keys(prior.collections).length === 0);
-    const decided = new Map<string, Remembered>(); // this run's outcome per href
-    const decidedCols = new Map<string, RememberedCollection>();
-    const nextCursor: CalCursor = { collections: {} };
+    const decided = new Map<string, Remembered>(); // this run's outcome per copy
 
     const collections = await transport.discover("caldav");
-
-    const deletions: RawRecord[] = [];
-    const upserts: RawRecord[] = [];
-    const tombstone = (soid: string) =>
-      deletions.push({ object: "calendar_event", deleted: true, externalId: soid, raw: null });
     const breathe = makeBreather();
     let unreadableCount = 0;
     let notBackCount = 0;
     let failedRequests = 0;
+    // The broken-run line (dav-unread.ts): the changed bodies a change report asked for, and those not
+    // back, among entries not failing before. Only changes count: a re-read of unchanged events that
+    // fails never holds back the changes of the same run (its entries follow the rule instead).
+    let freshAsked = 0;
+    let freshNotBack = 0;
+    const unfinished: string[] = []; // why this run is not a plain success (no data in the words)
 
-    for (const col of collections) {
-      const stored: CalCollectionState = prior.collections[col.url] ?? {
+    const owners = new Map(Object.entries(prior.owners ?? {}));
+    for (const [soid, owner] of remembered.owners) {
+      if (owner == null) owners.delete(soid);
+      else owners.set(soid, owner);
+    }
+    const produced = new Map<string, Map<string, Produced>>(); // id → copy → what its read made
+    const lostBy = new Map<string, Set<string>>(); // id → the copies that lost it in this run
+    const readOutcomes = new Map<string, { soids: string[]; rereadAt: number | null }>();
+    const removals = new Set<string>(); // copies whose href is gone
+
+    // 1. Every collection's state as this run begins: the cursor, then what this process remembers.
+    const runs: CollectionRun[] = collections.map((col) => {
+      // A collection is found in the cursor by its key too, so another form of its URL (or another
+      // partition host for the same path) is the same collection.
+      const colKey = davHrefKey(col.url, col.url);
+      const storedAs =
+        col.url in prior.collections
+          ? col.url
+          : Object.keys(prior.collections).find((u) => davHrefKey(u, u) === colKey);
+      const stored: CalCollectionState = (storedAs != null ? prior.collections[storedAs] : undefined) ?? {
         syncToken: null,
         ctag: null,
         hrefSoids: {},
@@ -1155,119 +1312,215 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       const hrefSoids: Record<string, string[]> = { ...stored.hrefSoids };
       const rereadAt: Record<string, number> = { ...(stored.rereadAt ?? {}) };
       const retryAt: Record<string, number> = { ...stored.retryAt };
-      const state: CalCollectionState = { ...stored, hrefSoids, rereadAt, retryAt, readAt: now };
-      const movedOn = remembered.cols.get(col.url);
+      const sendAs: Record<string, string> = { ...(stored.sendAs ?? {}) };
+      const owed = new Set(stored.owed ?? []);
+      const unread: Record<string, Unread> = {};
+      for (const [key, u] of Object.entries(stored.unread ?? {})) unread[key] = clampUnread(u, now);
+      const state = { ...stored, hrefSoids, rereadAt, retryAt, sendAs, unread, readAt: now };
+      const movedOn = remembered.cols.get(colKey);
       if (movedOn != null && movedOn.from === stored.syncToken) {
         state.syncToken = movedOn.syncToken;
         state.ctag = movedOn.ctag;
       }
       // A retry time is never more than a week ahead when written; one further out (a clock that was
       // ahead, a damaged value) holds nothing back.
-      for (const [href, at] of Object.entries(retryAt))
-        if (at > now + UNREADABLE_RETRY_MS) delete retryAt[href];
+      for (const [key, at] of Object.entries(retryAt)) if (at > now + UNREADABLE_RETRY_MS) delete retryAt[key];
 
       // A cursor from an older build (no due dates) or one written by a clock ahead of this one: every
       // event whose rows depend on the window is read once against today's window.
       const clockWentBack = stored.readAt != null && stored.readAt > now + DAY_MS;
       if (stored.syncToken != null && (stored.rereadAt == null || clockWentBack)) {
-        for (const [href, soids] of Object.entries(hrefSoids)) if (mayRepeat(soids)) rereadAt[href] = 0;
+        for (const [key, soids] of Object.entries(hrefSoids)) if (mayRepeat(soids)) rereadAt[key] = 0;
       }
       // What this process decided after the cursor it was given was written (see the memory note).
-      for (const [key, r] of remembered.hrefs) {
-        const [url, href] = key.split("\n", 2);
-        if (url !== col.url) continue;
+      for (const [copy, r] of remembered.hrefs) {
+        const [url, key] = splitMemKey(copy);
+        if (url !== colKey) continue;
         if (r.kind === "state") {
-          hrefSoids[href] = r.soids;
-          if (r.rereadAt == null) delete rereadAt[href];
-          else rereadAt[href] = r.rereadAt;
-          if (r.retryAt == null) delete retryAt[href];
-          else retryAt[href] = r.retryAt;
+          hrefSoids[key] = r.soids;
+          if (r.rereadAt == null) delete rereadAt[key];
+          else rereadAt[key] = r.rereadAt;
+          if (r.retryAt == null) delete retryAt[key];
+          else retryAt[key] = r.retryAt;
+          if (r.owed) owed.add(key);
+          else owed.delete(key);
+          if (r.unread != null) unread[key] = r.unread;
+          else delete unread[key];
         } else if (r.kind === "removed") {
-          delete hrefSoids[href];
-          delete rereadAt[href];
-          delete retryAt[href];
-        } else if (href in hrefSoids) {
-          retryAt[href] = Math.max(retryAt[href] ?? 0, r.notBefore);
+          delete hrefSoids[key];
+          delete rereadAt[key];
+          delete retryAt[key];
+          delete sendAs[key];
+          delete unread[key];
+          owed.delete(key);
+        } else if (key in hrefSoids) {
+          retryAt[key] = Math.max(retryAt[key] ?? 0, r.notBefore);
         }
       }
+      // An event owed a read is due now (unless it is waiting out a retry).
+      for (const key of owed) {
+        if (key in hrefSoids) rereadAt[key] = Math.min(rereadAt[key] ?? now, now);
+        else owed.delete(key);
+      }
+      const failingAtStart = new Set(Object.keys(unread));
+      return { col, colKey, stored, state, owed, failingAtStart, read: new Set<string>(), reportCopies: null };
+    });
+    const runByUrl = new Map(runs.map((r) => [r.colKey, r]));
 
-      const read = new Set<string>();
-      /** Opens one body and records the outcome; true if it wrote anything. */
-      const apply = (href: string, body: string, changed: boolean): boolean => {
-        read.add(href);
-        const held = hrefSoids[href] ?? [];
-        const x = expandCalendarObject(body, windowStart, windowEnd, selfEmail, {
-          held,
-          limits: this.limits,
-        });
-        if (!x.readable) {
-          // "We could not read it" is not "the source has none": nothing it holds is touched, and
-          // it is read again later (an event with no rows yet is tracked with none).
-          unreadableCount++;
-          hrefSoids[href] = held;
-          rereadAt[href] = Math.min(rereadAt[href] ?? now, now);
-          retryAt[href] = now + UNREADABLE_RETRY_MS;
-          decided.set(memKey(col.url, href), {
-            kind: "state",
-            soids: held,
-            rereadAt: rereadAt[href],
-            retryAt: retryAt[href],
-          });
+    /** Every id → the copies that track it, across all collections. */
+    const holdersOf = (): Map<string, string[]> => {
+      const m = new Map<string, string[]>();
+      for (const run of runs) {
+        for (const [key, soids] of Object.entries(run.state.hrefSoids)) {
+          const copy = memKey(run.colKey, key);
+          for (const soid of soids) {
+            const l = m.get(soid);
+            if (l == null) m.set(soid, [copy]);
+            else if (l[l.length - 1] !== copy) l.push(copy);
+          }
+        }
+      }
+      return m;
+    };
+    const prevHolders = holdersOf();
+
+    /** The key of an href the server wrote; its form is kept to send when it is not the key. */
+    const keyOf = (run: CollectionRun, href: string): string => {
+      const key = davHrefKey(href, run.col.url);
+      if (key === href) delete run.state.sendAs[key];
+      else run.state.sendAs[key] = href;
+      return key;
+    };
+    const sendForm = (run: CollectionRun, key: string) => run.state.sendAs[key] ?? key;
+    /** May this key be asked for now? Not while it waits out a retry, and not once it is given up. */
+    const askable = (run: CollectionRun, key: string) =>
+      (run.state.retryAt[key] ?? 0) <= now && mayAsk(run.state.unread[key], now);
+    /** One more failed try for this key (dav-unread.ts). */
+    const failed = (run: CollectionRun, key: string): Unread => {
+      const u = failedAgain(run.state.unread[key], now);
+      run.state.unread[key] = u;
+      return u;
+    };
+    /** What a copy's state is now, for this process's memory. */
+    const stateOf = (run: CollectionRun, key: string, owed = run.owed.has(key)): Remembered => ({
+      kind: "state",
+      soids: run.state.hrefSoids[key] ?? [],
+      rereadAt: run.state.rereadAt[key] ?? null,
+      retryAt: run.state.retryAt[key] ?? null,
+      owed,
+      unread: run.state.unread[key] ?? null,
+    });
+
+    /** Opens one body and records what it makes; which copy is written is decided later. */
+    const apply = (run: CollectionRun, key: string, body: string, changed: boolean): void => {
+      const { state, owed } = run;
+      const copy = memKey(run.colKey, key);
+      run.read.add(key);
+      const held = state.hrefSoids[key] ?? [];
+      const x = expandCalendarObject(body, windowStart, windowEnd, selfEmail, {
+        held,
+        limits: this.limits,
+      });
+      if (!x.readable) {
+        // "We could not read it" is not "the source has none": nothing it holds is touched, and it
+        // is read again by the rule for an entry not read (an event with no rows yet is tracked with
+        // none). Owed before or not, it is the same case.
+        unreadableCount++;
+        state.hrefSoids[key] = held;
+        state.rereadAt[key] = Math.min(state.rereadAt[key] ?? now, now);
+        failed(run, key);
+        decided.set(copy, stateOf(run, key));
+        return;
+      }
+      // A changed body, or one owed a full read, rewrites every row; an unchanged body re-read writes
+      // only the rows it did not hold.
+      const writeAll = changed || owed.has(key);
+      const heldSet = new Set(held);
+      for (const id of x.gone) addTo(lostBy, id, copy);
+      for (const rec of x.records) {
+        const id = rec.externalId;
+        let m = produced.get(id);
+        if (m == null) produced.set(id, (m = new Map()));
+        m.set(copy, { rec, mustWrite: writeAll || !heldSet.has(id) });
+      }
+      state.hrefSoids[key] = x.track;
+      delete state.retryAt[key];
+      delete state.unread[key];
+      owed.delete(key);
+      // Due when its first occurrence without a row is FORWARD + SLACK days away. An event the row
+      // bound shortened has such an occurrence inside the window already: it is due a week later, so
+      // its rows move forward with the window. (For any other event that date is more than a week
+      // away, since its first occurrence without a row lies past the window end.)
+      const due =
+        x.nextEntryMs == null
+          ? null
+          : Math.max(
+              x.nextEntryMs - (FORWARD_DAYS + REREAD_SLACK_DAYS) * DAY_MS,
+              now + REREAD_BATCH_DAYS * DAY_MS,
+            );
+      if (due == null) delete state.rereadAt[key];
+      else state.rereadAt[key] = due;
+      readOutcomes.set(copy, { soids: x.track, rereadAt: due });
+    };
+    // Asked for and not received: still due (its due date stands), and asked again by the rule for an
+    // entry not read (the next polls first).
+    const notBack = (run: CollectionRun, key: string) => {
+      notBackCount++;
+      run.read.add(key);
+      failed(run, key);
+      decided.set(memKey(run.colKey, key), stateOf(run, key));
+    };
+    /** The source removed the href: every id it tracks is lost by this copy. */
+    const dropHref = (run: CollectionRun, key: string) => {
+      const copy = memKey(run.colKey, key);
+      for (const soid of run.state.hrefSoids[key] ?? []) addTo(lostBy, soid, copy);
+      delete run.state.hrefSoids[key];
+      delete run.state.rereadAt[key];
+      delete run.state.retryAt[key];
+      delete run.state.sendAs[key];
+      delete run.state.unread[key];
+      run.owed.delete(key);
+      removals.add(copy);
+      run.reportCopies?.add(copy);
+    };
+    /** Fetch these keys' bodies (a multiget per chunk) and open them as unchanged reads. */
+    const fetchBodies = async (run: CollectionRun, keys: string[]): Promise<boolean> => {
+      for (let i = 0; i < keys.length; i += REREAD_MULTIGET_CHUNK) {
+        const chunk = keys.slice(i, i + REREAD_MULTIGET_CHUNK);
+        let got: DavObject[];
+        try {
+          got = await transport.multiget("caldav", run.col.url, chunk.map((k) => sendForm(run, k)));
+        } catch {
+          // Nothing in this request came back. Ask again later, not on every poll.
+          failedRequests++;
+          for (const k of chunk) notBack(run, k);
           return false;
         }
-        const heldSet = new Set(held);
-        let wrote = false;
-        for (const id of x.gone) {
-          tombstone(id);
-          wrote = true;
+        const asked = new Set(chunk);
+        const answered = new Set<string>();
+        for (const obj of got) {
+          const key = davHrefKey(obj.href, run.col.url);
+          if (!asked.has(key) || answered.has(key)) continue;
+          answered.add(key);
+          apply(run, key, obj.body, false);
+          await breathe();
         }
-        for (const rec of x.records) {
-          // An unchanged body re-read: a row it already has is the same row — write only new ones.
-          if (!changed && heldSet.has(rec.externalId)) continue;
-          upserts.push(rec);
-          wrote = true;
-        }
-        hrefSoids[href] = x.track;
-        delete retryAt[href];
-        // Due when its first occurrence without a row is FORWARD + SLACK days away. An event the row
-        // bound shortened has such an occurrence inside the window already: it is due a week later, so
-        // its rows move forward with the window. (For any other event that date is more than a week
-        // away, since its first occurrence without a row lies past the window end.)
-        const due =
-          x.nextEntryMs == null
-            ? null
-            : Math.max(
-                x.nextEntryMs - (FORWARD_DAYS + REREAD_SLACK_DAYS) * DAY_MS,
-                now + REREAD_BATCH_DAYS * DAY_MS,
-              );
-        if (due == null) delete rereadAt[href];
-        else rereadAt[href] = due;
-        decided.set(
-          memKey(col.url, href),
-          wrote
-            ? { kind: "retry", notBefore: now + REREAD_RETRY_MS }
-            : { kind: "state", soids: x.track, rereadAt: due, retryAt: null },
-        );
-        return wrote;
-      };
-      // Asked for and not received: still due (its due date stands), but not asked again for a day.
-      const notBack = (href: string) => {
-        notBackCount++;
-        retryAt[href] = now + REREAD_RETRY_MS;
-        decided.set(memKey(col.url, href), {
-          kind: "state",
-          soids: hrefSoids[href] ?? [],
-          rereadAt: rereadAt[href] ?? null,
-          retryAt: retryAt[href],
-        });
-      };
+        // An event the answer left out is not deleted (only the change report says that) and not done.
+        for (const k of chunk) if (!answered.has(k)) notBack(run, k);
+      }
+      return true;
+    };
+
+    // 2. Per collection: the gate, the change report, the re-read.
+    for (const run of runs) {
+      const { col, state } = run;
 
       // ctag gate: an unchanged ctag with an existing sync-token means nothing changed.
       let changed = true;
+      let liveCtag: string | null = null;
       if (state.syncToken != null && state.ctag != null) {
-        let liveCtag: string | null = null;
         try {
-          liveCtag = await transport.fetchCtag(col.url);
+          liveCtag = await transport.fetchCtag(col.url, "caldav");
         } catch {
           liveCtag = null; // a failed probe: fall through and sync (never silently skip forever)
         }
@@ -1276,94 +1529,281 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
 
       if (changed) {
         const from = state.syncToken;
-        const res = await transport.syncCollection(col.url, from);
-        let reportWrote = false;
-
-        // Removed hrefs (404-in-report) → tombstone every id that href tracks.
-        for (const href of res.deletions) {
-          for (const soid of hrefSoids[href] ?? []) {
-            tombstone(soid);
-            reportWrote = true;
+        run.reportCopies = new Set();
+        // The tag stored for the next poll's gate is one read BEFORE the report. A tag read after it
+        // would also cover a change made while the bodies were fetched, which the report's position
+        // does not cover: the next poll's gate would then skip that change until some other change
+        // moved the tag again. (The gate's own read is used when there was one.)
+        let ctagBefore = liveCtag;
+        if (ctagBefore == null) {
+          try {
+            ctagBefore = await transport.fetchCtag(col.url, "caldav");
+          } catch {
+            ctagBefore = null;
           }
-          delete hrefSoids[href];
-          delete rereadAt[href];
-          delete retryAt[href];
-          decided.set(memKey(col.url, href), { kind: "removed" });
+        }
+        const res = await transport.syncCollection(col.url, from, "caldav");
+
+        // A read from the start (no token, or a token the server refused) lists every member and no
+        // removal. An event tracked here that it does not list was removed meanwhile: it is removed as
+        // a 404 in a report would remove it. A read that lists nothing at all while events are tracked
+        // removes them only when a second, different request (the listing) agrees. When the listing
+        // disagrees, the answer is not trusted: nothing is removed, no position is kept, and the next
+        // poll reads this calendar from the start again (the other calendars go on as usual).
+        let trusted = true;
+        if (res.fullRead === true && res.members != null) {
+          const listed = new Set(res.members.map((h) => keyOf(run, h)));
+          const tracked = Object.keys(state.hrefSoids);
+          if (listed.size === 0 && tracked.length > 0) {
+            const listing = await transport.listEtags(col.url, "caldav");
+            trusted = listing.length === 0;
+          }
+          if (trusted) {
+            for (const key of tracked) if (!listed.has(key)) dropHref(run, key);
+          } else {
+            unfinished.push("a calendar answered a full read with no events while it lists events; nothing was removed");
+          }
+        }
+
+        // Removed hrefs (404-in-report) → every id that href tracks is lost by this copy.
+        for (const href of res.deletions) dropHref(run, keyOf(run, href));
+
+        // A change report lists a new version of an entry: one that was failing starts its tries
+        // afresh (a read from the start lists every member, so it is no new version).
+        const newVersion = (key: string) => {
+          if (res.fullRead !== true) delete state.unread[key];
+        };
+        for (const obj of res.changed as DavObject[]) {
+          if (!run.failingAtStart.has(keyOf(run, obj.href))) freshAsked++;
+        }
+        for (const href of res.unread ?? []) {
+          if (!run.failingAtStart.has(keyOf(run, href))) freshAsked++;
         }
 
         // Changed objects → expand + diff against the ids that href tracks.
         for (const obj of res.changed as DavObject[]) {
-          if (apply(obj.href, obj.body, true)) reportWrote = true;
+          const key = keyOf(run, obj.href);
+          newVersion(key);
+          apply(run, key, obj.body, true);
+          run.reportCopies.add(memKey(run.colKey, key));
           await breathe();
         }
 
-        // A fresh ctag (best-effort) so the next poll's gate is accurate.
-        let freshCtag = col.ctag;
-        try {
-          freshCtag = (await transport.fetchCtag(col.url)) ?? col.ctag;
-        } catch {
-          freshCtag = col.ctag;
+        // Changed members whose body did not come back (or whose entry was refused): not removed, not
+        // read. They are owed a full read, asked for by the rule for an entry not read (dav-unread.ts),
+        // and counted until they are read. The position moves with that list in the same cursor, so
+        // the change is never skipped.
+        for (const href of res.unread ?? []) {
+          const key = keyOf(run, href);
+          if (run.read.has(key)) continue;
+          run.read.add(key);
+          state.hrefSoids[key] ??= [];
+          run.owed.add(key);
+          state.rereadAt[key] = Math.min(state.rereadAt[key] ?? now, now);
+          delete state.retryAt[key];
+          newVersion(key);
+          if (!run.failingAtStart.has(key)) freshNotBack++;
+          failed(run, key);
+          decided.set(memKey(run.colKey, key), stateOf(run, key, true));
         }
-        state.syncToken = res.nextToken || from;
-        state.ctag = freshCtag;
-        if (!reportWrote) {
-          decidedCols.set(col.url, { from: stored.syncToken, syncToken: state.syncToken, ctag: state.ctag });
-        }
+
+        // A position the server refused is never stored back: a full read with no new token starts
+        // from the beginning again.
+        state.syncToken = trusted ? res.nextToken || (res.fullRead === true ? null : from) : null;
+        state.ctag = trusted ? (ctagBefore ?? col.ctag) : null;
       }
 
-      // The re-read: only events that can gain an occurrence are ever due. When one is, take every
-      // event due within the batch span, most urgent first — except one still waiting out a retry.
-      const pending = Object.keys(rereadAt).filter(
-        (h) => h in hrefSoids && !read.has(h) && (retryAt[h] ?? 0) <= now,
+      // The re-read: only events that can gain an occurrence are ever due (and those owed a read).
+      // When one is, take every event due within the batch span, most urgent first — except one
+      // still waiting out a retry.
+      const pending = Object.keys(state.rereadAt).filter(
+        (k) => k in state.hrefSoids && !run.read.has(k) && askable(run, k),
       );
-      if (pending.some((h) => rereadAt[h] <= now)) {
+      if (pending.some((k) => state.rereadAt[k] <= now)) {
         const batch = pending
-          .filter((h) => rereadAt[h] <= now + REREAD_BATCH_DAYS * DAY_MS)
-          .sort((a, b) => rereadAt[a] - rereadAt[b]);
-        for (let i = 0; i < batch.length; i += REREAD_MULTIGET_CHUNK) {
-          const chunk = batch.slice(i, i + REREAD_MULTIGET_CHUNK);
-          let got: DavObject[];
-          try {
-            got = await transport.multiget("caldav", col.url, chunk);
-          } catch {
-            // Nothing in this request came back. Ask again later, not on every poll; the rest of the
-            // batch stays due and is asked for on the next poll.
-            failedRequests++;
-            for (const href of chunk) notBack(href);
-            break;
-          }
-          const asked = new Map(chunk.map((h) => [hrefKey(h, col.url), h]));
-          const answered = new Set<string>();
-          for (const obj of got) {
-            const href = asked.get(hrefKey(obj.href, col.url));
-            if (href == null || answered.has(href)) continue;
-            answered.add(href);
-            apply(href, obj.body, false);
-            await breathe();
-          }
-          // An event the answer left out is not deleted (only the change report says that) and not done.
-          for (const href of chunk) if (!answered.has(href)) notBack(href);
-        }
+          .filter((k) => state.rereadAt[k] <= now + REREAD_BATCH_DAYS * DAY_MS)
+          .sort((a, b) => state.rereadAt[a] - state.rereadAt[b]);
+        // A failed request ends this collection's re-read; the rest stays due for the next poll.
+        await fetchBodies(run, batch);
       }
-
-      for (const href of Object.keys(rereadAt)) if (!(href in hrefSoids)) delete rereadAt[href];
-      for (const [href, at] of Object.entries(retryAt))
-        if (!(href in hrefSoids) || at <= now) delete retryAt[href];
-      nextCursor.collections[col.url] = state;
     }
+
+    // 3. Which copy each id this run touched shows, over every collection (ONE ID, MANY COPIES).
+    const hrefExists = (copy: string): boolean => {
+      const [url, key] = splitMemKey(copy);
+      const run = runByUrl.get(url);
+      return run != null && key in run.state.hrefSoids;
+    };
+    const resolve = (holders: Map<string, string[]>) => {
+      const tombs: string[] = [];
+      const writes: RawRecord[] = [];
+      const needBody = new Set<string>(); // copies whose body this run must read to show them
+      const wroteBy = new Set<string>(); // copies a written row or removal came from
+      const quiet = new Map<string, string | null>(); // ids decided with nothing written → owner
+      const nextOwners = new Map<string, string | null>();
+      const touched = new Set([...produced.keys(), ...lostBy.keys()]);
+      for (const soid of touched) {
+        const hs = holders.get(soid) ?? [];
+        const before = prevHolders.get(soid) ?? [];
+        const prev = owners.get(soid) ?? (before.length === 1 ? before[0] : undefined);
+        const losers = lostBy.get(soid);
+        // The shown copy no longer tracks the id but its href is there and did not lose it: the
+        // occurrence went behind the window there (history). Its row stays as it is.
+        const wentToHistory =
+          prev != null && !hs.includes(prev) && hrefExists(prev) && !(losers?.has(prev) ?? false);
+        if (hs.length === 0) {
+          if (losers != null && !wentToHistory) {
+            tombs.push(soid);
+            for (const c of losers) wroteBy.add(c);
+          } else quiet.set(soid, null);
+          nextOwners.set(soid, null);
+          continue;
+        }
+        const prods = produced.get(soid);
+        let owner: string;
+        // The shown copy stays shown while it tracks the id, and while it keeps it as history.
+        if (prev != null && (hs.includes(prev) || wentToHistory)) owner = prev;
+        else {
+          // A new row, or a row whose copy went: a copy read in this run first, then the calendar
+          // whose address sorts first, then the href.
+          const readNow = hs.filter((c) => prods?.has(c));
+          owner = [...(readNow.length > 0 ? readNow : hs)].sort()[0];
+        }
+        const needsValues = owner !== prev && !wentToHistory;
+        const p = prods?.get(owner);
+        let wrote = false;
+        if (p != null && (p.mustWrite || needsValues)) {
+          writes.push(p.rec);
+          wroteBy.add(owner);
+          for (const c of losers ?? []) wroteBy.add(c);
+          wrote = true;
+        } else if (p == null && needsValues) {
+          needBody.add(owner);
+        }
+        const recorded = !hs.includes(owner) || hs.length >= 2 ? owner : null;
+        nextOwners.set(soid, recorded);
+        if (!wrote) quiet.set(soid, recorded);
+      }
+      return { tombs, writes, needBody, wroteBy, quiet, nextOwners };
+    };
+
+    let out = resolve(holdersOf());
+    if (out.needBody.size > 0) {
+      // A row whose copy went takes another copy's values as a change: read the copies it needs that
+      // this run has not read, then decide again.
+      const byRun = new Map<CollectionRun, string[]>();
+      for (const copy of out.needBody) {
+        const [url, key] = splitMemKey(copy);
+        const run = runByUrl.get(url);
+        if (run == null || run.read.has(key) || !askable(run, key)) continue;
+        byRun.set(run, [...(byRun.get(run) ?? []), key]);
+      }
+      for (const [run, keys] of byRun) await fetchBodies(run, keys);
+      out = resolve(holdersOf());
+    }
+    // A copy that must be shown and could not be read: the row keeps the values it has (never
+    // removed while a copy is there), and that copy is owed a full read.
+    for (const copy of out.needBody) {
+      const [url, key] = splitMemKey(copy);
+      const run = runByUrl.get(url);
+      if (run == null || !(key in run.state.hrefSoids)) continue;
+      run.owed.add(key);
+      run.state.rereadAt[key] = Math.min(run.state.rereadAt[key] ?? now, now);
+      decided.set(copy, stateOf(run, key, true));
+    }
+
+    // 4. What each copy decided, now that it is known whether it wrote (see the memory note).
+    for (const [copy, r] of readOutcomes) {
+      const [url, key] = splitMemKey(copy);
+      decided.set(
+        copy,
+        out.wroteBy.has(copy)
+          ? { kind: "retry", notBefore: now + REREAD_RETRY_MS }
+          : {
+              kind: "state",
+              soids: r.soids,
+              rereadAt: r.rereadAt,
+              retryAt: null,
+              owed: runByUrl.get(url)?.owed.has(key) ?? false,
+              unread: null,
+            },
+      );
+    }
+    for (const copy of removals) {
+      if (out.wroteBy.has(copy)) decided.delete(copy);
+      else decided.set(copy, { kind: "removed" });
+    }
+    const decidedCols = new Map<string, RememberedCollection>();
+    for (const run of runs) {
+      if (run.reportCopies == null || [...run.reportCopies].some((c) => out.wroteBy.has(c))) continue;
+      decidedCols.set(run.colKey, { from: run.stored.syncToken, syncToken: run.state.syncToken, ctag: run.state.ctag });
+    }
+
+    // 5. The next cursor.
+    const holders = holdersOf();
+    const nextCursor: CalCursor = { collections: {} };
+    let unreadCount = 0;
+    for (const run of runs) {
+      const s = run.state;
+      for (const k of Object.keys(s.rereadAt)) if (!(k in s.hrefSoids)) delete s.rereadAt[k];
+      for (const [k, at] of Object.entries(s.retryAt)) if (!(k in s.hrefSoids) || at <= now) delete s.retryAt[k];
+      for (const k of Object.keys(s.sendAs)) if (!(k in s.hrefSoids)) delete s.sendAs[k];
+      for (const k of Object.keys(s.unread)) if (!(k in s.hrefSoids)) delete s.unread[k];
+      for (const k of run.owed) if (!(k in s.hrefSoids)) run.owed.delete(k);
+      unreadCount += Object.keys(s.unread).length;
+      const entry: CalCollectionState = {
+        syncToken: s.syncToken,
+        ctag: s.ctag,
+        hrefSoids: s.hrefSoids,
+        rereadAt: s.rereadAt,
+        retryAt: s.retryAt,
+        readAt: now,
+      };
+      if (Object.keys(s.sendAs).length > 0) entry.sendAs = s.sendAs;
+      if (run.owed.size > 0) entry.owed = [...run.owed];
+      if (Object.keys(s.unread).length > 0) entry.unread = s.unread;
+      nextCursor.collections[run.col.url] = entry;
+    }
+    // A record is kept while it decides something: the id has more than one copy, or its shown copy
+    // keeps it as history while another copy still tracks it (so that copy's removal does not
+    // remove the row). An id no copy tracks needs none.
+    const ownersOut: Record<string, string> = {};
+    for (const soid of new Set([...owners.keys(), ...out.nextOwners.keys()])) {
+      const owner = out.nextOwners.has(soid) ? out.nextOwners.get(soid) : owners.get(soid);
+      const hs = holders.get(soid) ?? [];
+      if (owner == null || hs.length === 0) continue;
+      if (hs.includes(owner) ? hs.length >= 2 : hrefExists(owner)) ownersOut[soid] = owner;
+    }
+    if (Object.keys(ownersOut).length > 0) nextCursor.owners = ownersOut;
 
     if (unreadableCount > 0 || notBackCount > 0) {
       console.warn(
-        `apple calendar: ${unreadableCount} event(s) could not be read in full and kept their rows; ` +
+        `${this.names.provider} calendar: ${unreadableCount} event(s) could not be read in full and kept their rows; ` +
           `${notBackCount} event(s) due for a re-read did not come back (${failedRequests} request(s) failed) ` +
           "and will be asked for again later",
       );
     }
+    // A server that dropped a large share of what it was asked for failed this run: nothing is written,
+    // nothing is remembered, and the run is tried again (dav-unread.ts, isBrokenRun).
+    if (isBrokenRun(freshAsked, freshNotBack)) {
+      throw new RetryableError(
+        `${this.names.provider} calendar: the server did not return ${freshNotBack} of the ${freshAsked} ` +
+          "events it was asked for; nothing was written, and the sync is tried again",
+      );
+    }
+    // The entries this connection holds and could not read: the connection shows the count, and the
+    // run is a success for everything else.
+    ctx.unreadable = unreadCount;
+    // Not a plain success: what was read is written, and the run says what is still to read.
+    if (unfinished.length > 0) ctx.unfinished = unfinished.join("; ");
 
     const cursorStr = JSON.stringify(nextCursor);
     // Deletions FIRST, then upserts; the last record carries the cursor.
-    const ordered = [...deletions, ...upserts];
-    this.remember(ctx.connectionId, remembered, decided, decidedCols, ordered.length > 0 ? cursorStr : null);
+    const ordered: RawRecord[] = [
+      ...out.tombs.map((soid): RawRecord => ({ object: "calendar_event", deleted: true, externalId: soid, raw: null })),
+      ...out.writes,
+    ];
+    this.remember(ctx.connectionId, remembered, decided, decidedCols, out.quiet, ordered.length > 0 ? cursorStr : null);
     for (let i = 0; i < ordered.length; i++) {
       if (i === ordered.length - 1) ordered[i].cursor = cursorStr;
       yield ordered[i];
@@ -1377,6 +1817,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
     before: ConnectionMemory,
     decided: Map<string, Remembered>,
     decidedCols: Map<string, RememberedCollection>,
+    decidedOwners: Map<string, string | null>,
     emitted: string | null,
   ): void {
     const hrefs = new Map(before.hrefs);
@@ -1385,8 +1826,10 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
     // replaces an older one; a report that wrote leaves the older entry as it was (true still).
     const cols = new Map(before.cols);
     for (const [url, r] of decidedCols) cols.set(url, r);
-    if (hrefs.size === 0 && cols.size === 0 && emitted == null) this.memory.delete(connectionId);
-    else this.memory.set(connectionId, { emitted, hrefs, cols });
+    const owners = new Map(before.owners);
+    for (const [soid, owner] of decidedOwners) owners.set(soid, owner);
+    if (hrefs.size === 0 && cols.size === 0 && owners.size === 0 && emitted == null) this.memory.delete(connectionId);
+    else this.memory.set(connectionId, { emitted, hrefs, cols, owners });
   }
 
   /** Map a per-occurrence raw payload → the REGISTRY `calendar` scalars (never `id`/`raw`/`attendees`). */

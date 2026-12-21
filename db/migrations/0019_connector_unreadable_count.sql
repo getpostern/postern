@@ -1,0 +1,15 @@
+-- 0019 — entries a connection could not read (docs/specs/google-by-one-app-password.md, "After the
+-- reviews of the gateway build"; the rule in src/connectors/dav-unread.ts).
+--
+-- One entry that a source refuses every time, or whose body is not calendar or contact data, never
+-- holds back the rest: the run is a success, and the connector reports how many such entries it holds
+-- (SyncContext.unreadable). The runner stores that count here, and core/freshness.ts serves it on the
+-- connection's health tuple, so a person (the Console) and an agent (describe_context) see it where
+-- they already look. NULL = none known.
+--
+-- A NEW COLUMN, like the push-stream health of 0011: it is separate from status (the scan, ingest and
+-- describe filters keep their meaning) and from last_error (the run-failure channel, which a successful
+-- run clears).
+--
+-- Additive + idempotent (re-applies safely on an existing volume; `add column if not exists` no-ops).
+alter table connectors add column if not exists unreadable_count int;

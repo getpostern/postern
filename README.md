@@ -90,12 +90,14 @@ From the agent's side it looks like this — one gate, three agents each holding
 | SimpleFIN | paste a setup token | finance | [field guide](https://docs.getpostern.com/connect/simplefin) |
 | Plaid | your own Plaid app + a hosted Link session | finance | [field guide](https://docs.getpostern.com/connect/plaid) |
 | iCloud | Apple ID + an app-specific password | mail, calendar, contacts | [field guide](https://docs.getpostern.com/connect/icloud) |
-| Gmail | address + an app password (IMAP) | mail | [field guide](https://docs.getpostern.com/connect/gmail) |
+| Gmail | your Google address + one app password | mail, calendar, contacts | [field guide](https://docs.getpostern.com/connect/gmail) |
 | Microsoft | your own OAuth app | mail, calendar, contacts | [field guide](https://docs.getpostern.com/connect/microsoft) |
-| Google | your own OAuth app | calendar, contacts | [field guide](https://docs.getpostern.com/connect/google) |
+| Google | your own OAuth app: for an account that cannot make app passwords, a second Google account, or if Google stops accepting the app password | calendar, contacts | [field guide](https://docs.getpostern.com/connect/google) |
 | WHOOP | your own OAuth app | health | [field guide](https://docs.getpostern.com/connect/whoop) |
 | Apple Health | a Shortcut on your iPhone pushes to your gateway | health | [field guide](https://docs.getpostern.com/connect/apple-health) |
 | Home Assistant | instance URL + a long-lived token | home | [field guide](https://docs.getpostern.com/connect/home-assistant) |
+
+Google calendar and contacts by app password depend on something Google does not promise: an app password opened them on a personal Google account when this was written, but Google documents only Google sign-in for them. If Google stops accepting it, connect calendar and contacts with Google sign-in.
 
 Home Assistant is the one that also **acts**, through `invoke_action`. Adding a source is a connector plus a schema-registry entry and a migration — never a control-plane change; see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

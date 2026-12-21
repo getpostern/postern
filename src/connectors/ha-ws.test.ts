@@ -217,6 +217,44 @@ describe("events", () => {
     expect(seen[0].event_type).toBe("state_changed");
     expect((seen[0].data as { entity_id: string }).entity_id).toBe("light.x");
   });
+
+  // Mutation: the hook runs when the promise resolves (or not at all). Home Assistant's single writer
+  // places a list's answer among the events with it (src/connectors/homeassistant.ts).
+  it("a command's inOrder hook runs AT its result's frame: after the events before it, before the events after it", async () => {
+    const { client, sock } = makeClient();
+    const connected = client.connect();
+    sock.open();
+    sock.server({ type: "auth_required" });
+    await connected;
+    const order: string[] = [];
+    client.onEvent((e) => order.push(`event ${(e.data as { n: number }).n}`));
+    const subP = client.subscribe({ event_type: "state_changed" });
+    const subId = sock.lastSent().id as number;
+    sock.server({ type: "result", id: subId, success: true });
+    await subP;
+
+    const answered = client.command("get_states", {}, { inOrder: () => order.push("list (hook)") });
+    const listId = sock.lastSent().id as number;
+    void answered.then(() => order.push("list (promise)"));
+    // One read of the socket: two events, the answer, two more events (ws emits them in one go).
+    const ev = (n: number) => ({ type: "event", id: subId, event: { event_type: "state_changed", data: { n } } });
+    sock.server(ev(1));
+    sock.server(ev(2));
+    sock.server({ type: "result", id: listId, success: true, result: [] });
+    sock.server(ev(3));
+    sock.server(ev(4));
+    await answered;
+    expect(order).toEqual(["event 1", "event 2", "list (hook)", "event 3", "event 4", "list (promise)"]);
+
+    // A failed command never calls the hook; a throwing hook never breaks the socket loop.
+    const failed = client.command("get_config", {}, { inOrder: () => order.push("never") });
+    sock.server({ type: "result", id: sock.lastSent().id as number, success: false, error: { message: "no" } });
+    await expect(failed).rejects.toThrow();
+    const throwing = client.command("get_config", {}, { inOrder: () => { throw new Error("hook"); } });
+    sock.server({ type: "result", id: sock.lastSent().id as number, success: true, result: { state: "RUNNING" } });
+    await expect(throwing).resolves.toEqual({ state: "RUNNING" });
+    expect(order).not.toContain("never");
+  });
 });
 
 // ── onReconnect — fired per RE-auth, never on the initial connect ───────────────
