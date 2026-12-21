@@ -59,7 +59,9 @@ export const CAPTURE_TRIGGER = "postern_capture";
 const OWNED_FUNCTION_PREFIXES = ["postern_capture_", "postern_change_"];
 
 /** First line of every generated body: what it is and who owns it. Part of the compared text. */
-const STAMP = "-- postern change capture v3: generated from the REGISTRY by src/changes/capture.ts. Never edit by hand.";
+// v6: the mail piece (v4) and the calendar piece (v5) each removed the 7-day rule from one object; the
+// merged REGISTRY has neither, so a database that ran either build, or neither, gets the new bodies once.
+const STAMP = "-- postern change capture v6: generated from the REGISTRY by src/changes/capture.ts. Never edit by hand.";
 
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 

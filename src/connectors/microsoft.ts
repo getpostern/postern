@@ -218,8 +218,8 @@ const CAL_REANCHOR_HEADROOM_MS = 180 * DAY_MS;
 // The margin is toward recording: an event whose last change falls in the day before watching began is
 // recorded. It covers the clock skew between Graph's lastModifiedDateTime and the database clock that
 // timed the start of watching; a day is far above any skew, and it costs little.
-// Declaring this claim also takes the calendar's loaded history over from the 7-day history rule
-// (src/changes/claim.ts): an event made today for a date long past is news here, and recorded.
+// The calendar object has no 7-day history rule (src/core/schema.ts): an event made today for a date
+// long past is news here, and recorded.
 // Not verified: whether an occurrence of a repeating event carries its series' lastModifiedDateTime.
 // Either answer only reports more (an occurrence changed later than its series is recorded).
 const CAL_SEEN_MARGIN_MS = DAY_MS;
@@ -868,6 +868,11 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
 
     // Per-RUN count of by-id envelope re-reads (#138), shared across folders. See MAX_HYDRATIONS_PER_RUN.
     let hydrations = 0;
+
+    // The record of changes (ADR 0042; design note section 11): mail claims nothing. Graph says when a
+    // mail was received and last modified, never when it came into a folder, so a mail a wider window
+    // brings in may have been moved in while Postern watched. It is recorded. (After an erase the cursor
+    // is cleared with the rows, src/changes/first-load.ts, so the next run is a fresh delta.)
 
     for (const folder of FOLDERS) {
       // The fresh-delta URL (WITH $select + the window filter) — both the cold-start path and the

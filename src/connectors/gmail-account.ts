@@ -31,6 +31,7 @@ import {
   googleDavTransportFactory,
 } from "./dav-core.js";
 import { RetryableError } from "../sync/errors.js";
+import { withPartClaims } from "./composite-claims.js";
 
 /** How the calendar and contacts sides name themselves (messages start `gmail:`, like mail's). */
 export const GOOGLE_NAMES: DavConnectorNames = {
@@ -68,7 +69,11 @@ export class GmailAccountConnector implements Connector {
   // default route, as it was when "gmail" meant mail only.
   readonly sector = "mail";
   readonly objectType = "message";
-  /** Gmail's own policy, unchanged: the scheduler resolves policy by provider. */
+  /**
+   * Gmail's own policy: the scheduler resolves policy by provider. Its claims (the record of changes)
+   * are the ones the parts declare: the runner checks them against this policy, and the parts are what
+   * write (composite-claims.ts).
+   */
   readonly policy: SyncPolicy;
   /** Read-only in every sector. */
   readonly actions: ActionSpec[] = [];
@@ -83,7 +88,7 @@ export class GmailAccountConnector implements Connector {
     this.mail = parts.mail ?? new GmailConnector();
     this.calendar = parts.calendar ?? new IcloudCalendarConnector(this.dav, { names: GOOGLE_NAMES });
     this.contacts = parts.contacts ?? new IcloudContactsConnector(this.dav, { names: GOOGLE_NAMES });
-    this.policy = this.mail.policy;
+    this.policy = withPartClaims(this.mail.policy, [this.mail, this.calendar, this.contacts]);
   }
 
   private forSector(sector: string | undefined): Connector {
@@ -100,6 +105,11 @@ export class GmailAccountConnector implements Connector {
 
   sync(ctx: SyncContext): AsyncIterable<RawRecord> {
     return this.forSector(ctx.sector).sync(ctx);
+  }
+
+  /** Only a mail cursor can survive a window change (the window is a mail concept). */
+  keepsCursorOnWindowChange(cursor: string, sector: string): boolean {
+    return sector === "mail" && this.mail.keepsCursorOnWindowChange?.(cursor, sector) === true;
   }
 
   normalize(rec: RawRecord): unknown {

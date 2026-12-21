@@ -37,6 +37,13 @@ export interface SyncContext {
   /** Resolved credential plaintext, populated by the runner from `secretRef` (never logged). */
   secret?: string | null;
   cursor?: string;
+  /**
+   * Store this cursor at the end of the run, when it succeeds (set by the runner). For a run that has
+   * no record to carry its cursor (RawRecord.cursor): without it, what the run learned about the source
+   * (a new UIDVALIDITY, the window it read) is lost and the next run does the same work again. Called
+   * last, it wins over a cursor a record carried.
+   */
+  keepCursor?: (cursor: string) => void;
   /** When Postern last read this connection successfully. Never claim evidence: see `watchingSince`. */
   since?: Date;
   /**
@@ -249,6 +256,15 @@ export interface Connector<TNormalized = unknown> {
    * (Wave 5 `fetch-live` dispatches to it; HA is the proving implementation.)
    */
   fetchRecordLive?(ctx: SyncContext, sourceObjectId: string): Promise<unknown>;
+
+  /**
+   * Does this connection's cursor survive a change of its recency window (`setSyncWindow`)? Absent or
+   * false: the cursor is cleared, and the next run reads the new window afresh. True only for a
+   * connector that notices the change itself (it keeps the window it read with in its cursor) and needs
+   * what else the cursor holds to tell loaded history from news (the IMAP mail watch line, ADR 0042).
+   * `sector` is the connection's. Pure: no I/O.
+   */
+  keepsCursorOnWindowChange?(cursor: string, sector: string): boolean;
 
   /**
    * Decode a pushed webhook payload into RawRecords for ingestRecords. Push-ingest connectors

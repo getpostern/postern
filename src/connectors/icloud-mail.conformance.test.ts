@@ -40,9 +40,18 @@ function sentFolder(over: Partial<FakeRound["folders"][number]>): FakeRound["fol
   return { path: SENT_PATH, specialUse: "\\Sent", uidValidity: UIDVALIDITY_SENT, highestModseq: 77n, ...over };
 }
 
+/**
+ * A message dated a day ago. The fake's SEARCH honours SINCE, as a server does, and the fixture messages
+ * carry fixed dates from June 2026 that the 180-day window has since passed; this sync only needs mail.
+ */
+function recent<M extends typeof INBOX_MSG_1>(msg: M): M {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return { ...msg, internalDate: d, envelope: { ...msg.envelope, date: d } };
+}
+
 /** The one productive round: an inbox message + a sent message → lands two envelope rows. */
 const PRODUCTIVE_ROUND: FakeRound = {
-  folders: [inboxFolder({ messages: [INBOX_MSG_1] }), sentFolder({ messages: [SENT_MSG_1] })],
+  folders: [inboxFolder({ messages: [recent(INBOX_MSG_1)] }), sentFolder({ messages: [recent(SENT_MSG_1)] })],
 };
 
 describeConformance(new IcloudMailConnector(), ICLOUD_MAIL_CONFORMANCE, {

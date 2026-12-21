@@ -466,7 +466,7 @@ describe("syncConnection — deletion records (tombstones)", () => {
     const writeBack = query.mock.calls.find(
       ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor"),
     );
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "c-del-only", null]); // no entry it could not read
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "c-del-only", "0", null]); // the run's erase epoch; no entry it could not read
   });
 
   it("a no-op deletion (unknown / already-tombstoned id, rowCount 0) is NOT counted", async () => {
@@ -637,12 +637,13 @@ describe("syncConnection — happy path bookkeeping", () => {
     expect(res.newCursor).toBe("c3");
 
     // the cycle-end write-back must pass the last cursor as a parameter (the incremental per-record
-    // UPDATEs use a distinct `cursor = $2` shape; the success write-back uses `coalesce`).
+    // UPDATEs use a distinct `cursor = $2` shape; the success write-back uses `coalesce`, guarded by the
+    // erase epoch the run started in, so an erase during the run keeps the cursor it cleared).
     const writeBack = query.mock.calls.find(
-      ([sql]) => typeof sql === "string" && sql.includes("cursor = coalesce($2, cursor)"),
+      ([sql]) => typeof sql === "string" && sql.includes("then coalesce($2, cursor)"),
     );
     expect(writeBack).toBeTruthy();
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "c3", null]); // no entry it could not read
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "c3", "0", null]); // the run's erase epoch; no entry it could not read
   });
 });
 
@@ -913,8 +914,8 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
       ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor = $2 where id = $1"),
     );
     expect(immediate.length).toBe(2);
-    expect((immediate[0] as unknown[])[1]).toEqual([CONN, "c1"]);
-    expect((immediate[1] as unknown[])[1]).toEqual([CONN, "c2"]);
+    expect((immediate[0] as unknown[])[1]).toEqual([CONN, "c1", "0"]); // + the run's erase epoch
+    expect((immediate[1] as unknown[])[1]).toEqual([CONN, "c2", "0"]);
 
     // …and each is written AFTER the insert it covers: the cursor can never point past durable rows.
     const sqls = query.mock.calls.map(([sql]) => String(sql));
@@ -954,7 +955,7 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
       ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor = $2 where id = $1"),
     );
     expect(immediate.length).toBe(1);
-    expect((immediate[0] as unknown[])[1]).toEqual([CONN, "page-1-end"]);
+    expect((immediate[0] as unknown[])[1]).toEqual([CONN, "page-1-end", "0"]);
   });
 
   it("OPT-IN (cursorCommittedThrough=true): a deletion record carrying a cursor ALSO triggers the immediate UPDATE", async () => {
@@ -973,7 +974,7 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
       ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor = $2 where id = $1"),
     );
     expect(immediate.length).toBe(1);
-    expect((immediate[0] as unknown[])[1]).toEqual([CONN, "cd1"]);
+    expect((immediate[0] as unknown[])[1]).toEqual([CONN, "cd1", "0"]);
   });
 
   // ── THE SAFETY GATE (the adversarial-review fix). A connector that does NOT declare its cursor
@@ -1002,10 +1003,10 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
 
     // The cursor is advanced ONLY by the cycle-end coalesce write-back, to the final cursor.
     const writeBack = query.mock.calls.find(
-      ([sql]) => typeof sql === "string" && sql.includes("cursor = coalesce($2, cursor)"),
+      ([sql]) => typeof sql === "string" && sql.includes("then coalesce($2, cursor)"),
     );
     expect(writeBack).toBeTruthy();
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "c2", null]); // no entry it could not read
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "c2", "0", null]); // the run's erase epoch; no entry it could not read
   });
 
   it("DEFAULT (no flag): a mid-stream upsert failure leaves connectors.cursor UNTOUCHED (no skip-on-resume)", async () => {
@@ -1038,7 +1039,7 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
     expect(immediate.length).toBe(0);
     // And the success write-back (which would coalesce a new cursor) never ran.
     const writeBack = query.mock.calls.some(
-      ([sql]) => typeof sql === "string" && sql.includes("cursor = coalesce($2, cursor)"),
+      ([sql]) => typeof sql === "string" && sql.includes("then coalesce($2, cursor)"),
     );
     expect(writeBack).toBe(false);
   });
@@ -1066,9 +1067,9 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
     expect(immediate.length).toBe(0);
     // … the cycle-end coalesce write-back carries the final cursor.
     const writeBack = query.mock.calls.find(
-      ([sql]) => typeof sql === "string" && sql.includes("cursor = coalesce($2, cursor)"),
+      ([sql]) => typeof sql === "string" && sql.includes("then coalesce($2, cursor)"),
     );
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "final", null]); // no entry it could not read
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "final", "0", null]); // the run's erase epoch; no entry it could not read
   });
 
   it("a RetryableError from sync -> status='syncing' (+last_error), NOT status='error', NO success write-back", async () => {
