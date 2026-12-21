@@ -14,10 +14,11 @@ Plan: `docs/specs/serve-the-new-mcp-revision.md`.
 
 1. One endpoint serves both eras. Postern decides the era of each request before anything else handles it. A request of an older revision goes to the session edge, which behaves as it does today. A request of the new revision goes to the stateless edge. A client is never moved from one era to the other by Postern.
 2. The session edge keeps its rules: the bearer is resolved once per session, and the cap, the reclaim and the revoke sweep stay (ADR 0037).
-3. The stateless edge authorizes every request on its own, with the same resolver that the REST mirror uses. There is no cache of resolved keys or contexts. A revoked or expired key is refused on the next request, on every process, with no sweep.
+3. The stateless edge authorizes every request on its own, with the same check that the session edge runs at `initialize` (static keys, and bridge tokens while this process serves the bridge). It reads the database on every request, as the REST mirror does for its keys. There is no cache of resolved keys or contexts. A revoked or expired key is refused on the next request, on every process, with no sweep.
 4. For every guard of the session edge, the stateless edge has the same guard or a recorded reason why it needs none.
 5. The eight tools are one implementation, registered for both eras. The adapter stays a 1:1 map onto the core.
-6. Postern logs how many requests of each revision it sees, with nothing that identifies a client.
+6. Postern logs how many requests of each revision it sees, with nothing that identifies a client and with a closed set of keys: a revision that Postern does not know is counted as "other", because the client chooses that text.
+7. The stateless edge keeps no state for a client between requests. The package's standing notification streams are switched off there, because Postern's tool list never changes and an open stream would outlive a revoke.
 
 ## Rejected
 
