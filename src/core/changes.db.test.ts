@@ -1330,7 +1330,9 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
     expect(named.changes.map((x) => x.record_id)).toEqual([e]);
     const left = await settled(() => getChanges(contactsOnly, { cursor: r1.cursor }));
     expect(left.changes.map((x) => x.record_id)).toEqual([e]);
-    expect(left.message).toMatch(/calendar is no longer granted: this cursor now follows contacts\./);
+    // It says so without naming calendar: an answer names only sectors this key is granted or named.
+    expect(left.message).toMatch(/This cursor now follows contacts: any sector it followed that this key is not granted is left out\./);
+    expect(left.message).not.toMatch(/calendar/);
     expect(decodeCursor(left.cursor, u)!.filter.sectors).toBe("contacts");
     // Given back later, calendar is not in this cursor: it never looked at calendar while it was away.
     const after = await settled(() => getChanges(both, { cursor: left.cursor }));
@@ -1340,11 +1342,13 @@ describe.skipIf(!HAS_DB)("get_changes: a hold, the filter and the end of a walk"
     // None of the cursor's sectors still granted: a 403 that says to start a new cursor.
     const none = await getChanges(ctxFor(u, ["mail"]), { cursor: r1.cursor }).catch((x: unknown) => x);
     expect(none).toBeInstanceOf(AccessDenied);
-    expect((none as Error).message).toMatch(/follows only sectors that are no longer granted \(calendar, contacts\): start a new cursor/);
-    // Naming one of them then says the same: leaving sectors out would not help.
+    expect((none as Error).message).toMatch(/follows only sectors this key is not granted: start a new cursor/);
+    expect((none as Error).message).not.toMatch(/calendar|contacts/);
+    // Naming one of them then says the same: leaving sectors out would not help. It names only that one.
     const namedNone = await getChanges(ctxFor(u, ["mail"]), { cursor: r1.cursor, sectors: ["contacts"] }).catch((x: unknown) => x);
     expect(namedNone).toBeInstanceOf(AccessDenied);
-    expect((namedNone as Error).message).toMatch(/^access denied: calendar\. This cursor follows only sectors that are no longer granted/);
+    expect((namedNone as Error).message).toMatch(/^access denied: contacts\. This cursor follows only sectors this key is not granted/);
+    expect((namedNone as Error).message).not.toMatch(/calendar/);
   });
 
   // A walk past the horizon is not told again whatever `told` says: its position is above the horizon. The
@@ -1492,6 +1496,44 @@ async function examinedOf(sent: Sent[]): Promise<number> {
     }
   }
   return n;
+}
+
+/**
+ * What a statement CAN touch, whatever plan the planner picks: each statement is replayed under the read's
+ * own settings three times, as sent and with its joins forced each way (no nested loop; nested loop only).
+ * `most`: the most entries any of those plans examined (summed over the statements). `conds`: the index
+ * condition of every scan of change_log in every plan ("" for a scan with none).
+ */
+async function examinedEveryPlan(sent: Sent[]): Promise<{ most: number; conds: string[] }> {
+  const ways = ["", "set local enable_nestloop = off", "set local enable_mergejoin = off; set local enable_hashjoin = off"];
+  const conds: string[] = [];
+  let most = 0;
+  for (const [sql, values, prelude] of sent) {
+    let top = 0;
+    for (const way of ways) {
+      let n = 0;
+      const walk = (node: Record<string, unknown>): void => {
+        if (node["Relation Name"] === "change_log") {
+          n += Number(node["Actual Rows"] ?? 0) * Number(node["Actual Loops"] ?? 1);
+          conds.push(String(node["Index Cond"] ?? ""));
+        }
+        for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? []) walk(child);
+      };
+      const client = await pool.connect();
+      try {
+        if (prelude.length === 0) await client.query("begin");
+        for (const p of prelude) await client.query(p);
+        if (way) await client.query(way);
+        walk((await client.query(`explain (analyze, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan);
+      } finally {
+        await client.query("rollback").catch(() => {});
+        client.release();
+      }
+      top = Math.max(top, n);
+    }
+    most += top;
+  }
+  return { most, conds };
 }
 
 /** Follow a cursor to the end, as the contract says: again while has_more or held_back. */
@@ -1791,83 +1833,130 @@ async function addMail(userId: string, c: string, n: number): Promise<void> {
   }
 }
 
-/**
- * The attack a review showed on the first build: take a real position, put a made-up number in one of its
- * parts, and bisect on the answer ("start again" or not) for the largest number that is not refused. In the
- * first build's form (`c1.<generation>.<txid>.<seq>.<told>.<mask>.<sectors>.<kinds>`) that number was the
- * cluster's next transaction id (part 2) or the record's entry counter (part 3), and both move with every
- * user's and every sector's writes. `ask` gives the answer's status for one cursor.
- */
-async function learnByBisection(ask: (cursor: string) => Promise<string>, real: string, part: 2 | 3): Promise<{ learned: bigint; answers: Set<string> }> {
-  const p = real.split(".");
-  const made = (n: bigint) => [p[0], p[1], part === 2 ? n.toString() : p[2], part === 3 ? n.toString() : p[3], p[4], p[5], p[6], p[7]].join(".");
-  const answers = new Set<string>();
-  let lo = 0n;
-  let hi = 1n << 40n;
-  while (lo < hi) {
-    const mid = (lo + hi + 1n) / 2n;
-    const status = await ask(made(mid));
-    answers.add(status);
-    if (status === "reset") hi = mid - 1n;
-    else lo = mid;
-  }
-  return { learned: lo, answers };
+/** The answer to a cursor, without the cursor (a fresh one each time); and that cursor opens for `userId`. */
+async function answerTo(ctx: AuthContext, cursor: string): Promise<Omit<ChangesResult, "cursor">> {
+  const { decodeCursor } = await import("./changes.js");
+  const { cursor: fresh, ...rest } = await getChanges(ctx, { cursor });
+  expect(decodeCursor(fresh, ctx.userId)).not.toBeNull();
+  return rest;
 }
 
-describe.skipIf(!HAS_DB)("get_changes: a position tells nothing about what the caller may not read", () => {
-  // The review's first probe, through core. Red on the first build: the bisection learned +4 after four mails.
-  // Mutations: the cursor's authentication check removed (a made-up position then decodes); the reset
-  // answered differently for a position that is ahead of the sequence.
-  it("made-up positions teach a contacts-only key nothing about its owner's mail", async () => {
-    const u = await newUser();
-    await conn(u, "contacts");
-    const mail = await conn(u, "mail");
-    const ctx = ctxFor(u, ["contacts"]);
-    const real = (await getChanges(ctx, {})).cursor;
-    const ask = async (cursor: string) => (await getChanges(ctx, { cursor })).status;
-    const before = await learnByBisection(ask, real, 3);
-    await addMail(u, mail, 4); // a sector this key may not read
-    const after = await learnByBisection(ask, real, 3);
-    expect(after.learned - before.learned).toBe(0n);
-    expect([...before.answers, ...after.answers]).toEqual(["reset", "reset"]); // one answer, whatever the number
-  }, 60_000);
+/** THE one answer to a cursor that Postern did not give this caller (or that a restore made stale). */
+const START_AGAIN = {
+  status: "reset", truncated: true, count: 0, changes: [], has_more: false, held_back: false,
+  message: expect.stringMatching(/^This cursor is not one that this store gave you \(the store was restored from a backup/),
+  bounds: { max_age_days: 30, max_entries_per_sector: 500_000 },
+};
 
-  // The review's second probe, through the MCP tool and a real key, about ANOTHER user. Red on the first
-  // build: the cluster's next transaction id moved with the other user's mail.
-  it("made-up positions teach a key nothing about another user's writes, over the MCP tool", async () => {
+describe.skipIf(!HAS_DB)("get_changes: a position tells nothing about what the caller may not read", () => {
+  // The first build answered made-up numbers with an oracle; a review bisected the record's counters with
+  // about 40 calls. Now a caller cannot make or change a cursor at all, and this attacks exactly that: the
+  // seal. Every case below is a genuine cursor of this user with its BYTES changed, and most keep the
+  // real length (75 bytes, 100 characters) and the form's version, so they reach the seal and are refused
+  // there, not by a check of their shape. Mutations: the tag not checked (a flipped bit of the sealed
+  // fields then opens as other numbers); the user left out of the associated data.
+  it("a caller cannot make or change a cursor: every bit flipped, every cut and every extension, gets the one answer", async () => {
     const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
     const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
     const { buildServer } = await import("../mcp/server.js");
+    const { mirrorChanges } = await import("../rest/mirror.js");
     const { resolveBearer } = await import("../auth/index.js");
     const u = await newUser();
-    const other = await newUser();
-    await conn(u, "contacts");
-    const otherMail = await conn(other, "mail");
+    const c = await conn(u, "contacts");
     const key = randomBytes(32).toString("base64url");
     await pool.query(
-      `insert into agent_grants (user_id, agent_id, key_hash, sectors) values ($1, 'position-probe-agent', $2, '{contacts}')`,
+      `insert into agent_grants (user_id, agent_id, key_hash, sectors) values ($1, 'position-seal-agent', $2, '{contacts}')`,
       [u, createHash("sha256").update(key).digest("hex")],
     );
+    const ctx = await resolveBearer(key);
+    const start = await startNow(ctx, u);
+    for (const n of ["Abe", "Bea"]) await addContact(u, c, n);
+    const honest = (await settled(() => getChanges(ctx, { cursor: start, limit: 1 }))).cursor; // a cursor after a page
+    expect((await answerTo(ctx, honest)).status).toBe("ok");
+    const bytes = Buffer.from(honest, "base64url");
+    expect(bytes).toHaveLength(75);
+
+    const made: Array<[string, Buffer]> = [];
+    for (let i = 0; i < bytes.length; i++) {
+      for (let bit = 0; bit < 8; bit++) {
+        const b = Buffer.from(bytes);
+        b[i] ^= 1 << bit;
+        made.push([`byte ${i} bit ${bit} flipped`, b]);
+      }
+    }
+    for (let n = 0; n < bytes.length; n++) {
+      made.push([`cut to ${n} bytes`, bytes.subarray(0, n)]);
+      made.push([`cut to ${n} bytes, filled back to the real length`, Buffer.concat([bytes.subarray(0, n), Buffer.alloc(bytes.length - n)])]);
+      made.push([`a byte inserted at ${n}, at the real length`, Buffer.concat([bytes.subarray(0, n), Buffer.of(0), bytes.subarray(n, bytes.length - 1)])]);
+    }
+    for (const extra of [1, 2, 3, 75]) made.push([`made longer by ${extra} bytes`, Buffer.concat([bytes, Buffer.alloc(extra, 7)])]);
+    const atRealLength = made.filter(([, b]) => b.length === bytes.length && b[0] === bytes[0]).length;
+    expect(atRealLength).toBeGreaterThan(600); // most of them reach the seal
+
+    for (const [label, b] of made) expect(await answerTo(ctx, b.toString("base64url")), label).toEqual(START_AGAIN);
+
+    // The same answer over the MCP tool and the REST mirror, for a spread of them.
     const server = buildServer({ resolveCtx: () => resolveBearer(key), audit: () => {} });
     const [ct, st] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "t", version: "0" });
     await Promise.all([server.connect(st), client.connect(ct)]);
-    const call = async (args: Record<string, unknown>) =>
-      JSON.parse(((await client.callTool({ name: "get_changes", arguments: args })).content as Array<{ text: string }>)[0].text);
     try {
-      const real = (await call({})).cursor as string;
-      const ask = async (cursor: string) => (await call({ cursor })).status as string;
-      for (const part of [2, 3] as const) {
-        const before = await learnByBisection(ask, real, part);
-        await addMail(other, otherMail, 2);
-        const after = await learnByBisection(ask, real, part);
-        expect(after.learned - before.learned, `part ${part}`).toBe(0n);
-        expect([...new Set([...before.answers, ...after.answers])], `part ${part}`).toEqual(["reset"]);
+      for (const [label, b] of made.filter((_m, i) => i % 37 === 0)) {
+        const cursor = b.toString("base64url");
+        const viaMcp = JSON.parse(((await client.callTool({ name: "get_changes", arguments: { cursor } })).content as Array<{ text: string }>)[0].text);
+        let body = "";
+        let status = 0;
+        const res = {
+          headersSent: false,
+          writeHead(x: number) { status = x; return this; },
+          setHeader() {},
+          end(p?: string) { body += p ?? ""; },
+        } as unknown as ServerResponse;
+        const req = new EventEmitter() as unknown as IncomingMessage;
+        req.headers = { authorization: `Bearer ${key}` };
+        await mirrorChanges({ req, res, params: {}, query: new URLSearchParams() }, { cursor });
+        const viaRest = JSON.parse(body);
+        expect(status, label).toBe(200);
+        for (const a of [viaMcp, viaRest]) {
+          const { cursor: _fresh, ...rest } = a;
+          expect(rest, label).toEqual(START_AGAIN);
+        }
       }
     } finally {
       await client.close();
     }
-  }, 60_000);
+  }, 120_000);
+
+  // A restore is the honest way to a stale cursor: an agent holds a GENUINE cursor, sealed by this
+  // installation for this user, whose position the restored record never reached (an older dump restored
+  // in place: the cluster's transaction ids, or the record's entry numbers, are behind it), or that is of
+  // another record (another generation). Each is the one answer. Mutations: a cursor ahead of the sequence
+  // answered `ok`; ahead of the cluster answered `ok`; the generation not compared.
+  it("a genuine cursor ahead of the sequence, ahead of the cluster, or of another record, is the one answer", async () => {
+    const { encodeCursor } = await import("./changes.js");
+    const { currentGeneration } = await import("../changes/position.js");
+    const u = await newUser();
+    await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const gen = (await currentGeneration(pool))!;
+    const facts = (await pool.query(
+      `select pg_snapshot_xmin(pg_current_snapshot())::text as gate, pg_snapshot_xmax(pg_current_snapshot())::text as xmax,
+              coalesce(pg_sequence_last_value(pg_get_serial_sequence('change_log', 'seq')::regclass), 0)::text as seq`,
+    )).rows[0] as { gate: string; xmax: string; seq: string };
+    const at = (txid: string, seq: string, told = "0", generation = gen) =>
+      encodeCursor({ position: { generation, txid, seq }, told, filter: { sectors: "*", kinds: "*" } }, u);
+    // The same cursor, not ahead: what the stale ones are compared with.
+    expect((await answerTo(ctx, at(facts.gate, facts.seq))).status).toBe("ok");
+    const stale: Array<[string, string]> = [
+      ["one entry ahead of the sequence", at(facts.gate, (BigInt(facts.seq) + 1n).toString())],
+      ["far ahead of the sequence", at(facts.gate, (1n << 62n).toString())],
+      ["ahead of the cluster", at((BigInt(facts.xmax) + 1_000_000_000n).toString(), "0")],
+      ["far ahead of the cluster", at((1n << 62n).toString(), "0")],
+      ["told of a prune the cluster never ran", at(facts.gate, "0", (1n << 62n).toString())],
+      ["of another record", at(facts.gate, "0", "0", randomUUID())],
+    ];
+    for (const [label, cursor] of stale) expect(await answerTo(ctx, cursor), label).toEqual(START_AGAIN);
+  });
 
   // Mutation: a fixed nonce (the same position then seals to the same text, and two positions share every
   // byte their numbers share). Red on the first build: the text is the position, numbers in the clear.
@@ -1900,10 +1989,13 @@ describe.skipIf(!HAS_DB)("get_changes: a position tells nothing about what the c
   });
 
   // The evidence that the length of a walk, and so the time of a call, does not follow other sectors' or
-  // other users' entries. Counted as entries examined (EXPLAIN ANALYZE rows of every scan of change_log).
-  // Red on the first build: under `kinds`, the page's entries were fetched by key with a join the planner
-  // ran as a merge join over EVERY entry of the user (28 examined, then 1,528 after the user's mail took
-  // 1,500). Mutation: that plain join back in place of the probe per key (`join lateral`).
+  // other users' entries, WHATEVER PLAN the planner picks: every statement is replayed with its joins forced
+  // each way (nested loop only; no nested loop), and (1) every scan of change_log in every plan must be
+  // bounded to this user AND one sector by its index condition, (2) the most entries any plan examined must
+  // not change when others write. Red on the first build: under `kinds`, the page's entries were fetched by
+  // key with a plain join, which the planner may run as a merge or hash join over EVERY entry of the user,
+  // in every sector (28 examined, then 1,528 after the user's mail took 1,500); whether it did depended on
+  // the table's statistics. Mutation: that plain join back in place of the probe per key (`join lateral`).
   it("the walks of a quiet key examine the same entries however busy another sector or another user is", async () => {
     const u = await newUser();
     const other = await newUser();
@@ -1926,7 +2018,14 @@ describe.skipIf(!HAS_DB)("get_changes: a position tells nothing about what the c
     ];
     const examined = async () => {
       const out: number[] = [];
-      for (const [, call] of shapes) out.push(await examinedOf((await capturing(call, reads)).sent));
+      for (const [label, call] of shapes) {
+        const every = await examinedEveryPlan((await capturing(call, reads)).sent);
+        for (const cond of every.conds) {
+          expect(cond, `${label}: a scan of change_log not bounded to one user and one sector`).toMatch(/\buser_id = /);
+          expect(cond, `${label}: a scan of change_log not bounded to one user and one sector`).toMatch(/\bsector = /);
+        }
+        out.push(every.most);
+      }
       return out;
     };
     const quiet = await examined();
@@ -2029,6 +2128,95 @@ describe.skipIf(!HAS_DB)("get_changes: a position tells nothing about what the c
     expect((await settled(() => getChanges(ctx, { cursor: honest }))).status).toBe("ok");
   }, 120_000);
 
+  // A cursor made by a wider key of the same user, presented by a narrower one: the answers give only what
+  // the narrower key may read (the plan), and NAME only the sectors it is granted or names in this call.
+  // Mutations: the left-out sectors named in the answer's message; the 403 naming the cursor's sectors; the
+  // 400 for a wider question quoting the cursor's sectors.
+  it("a wider key's cursor in a narrower key's hands names no sector the narrower key may not read", async () => {
+    const { errorToStatus } = await import("../rest/router.js");
+    const u = await newUser();
+    const c = await conn(u, "contacts");
+    const m = await conn(u, "mail");
+    const wide = ctxFor(u, ["contacts", "mail"], "wide-agent");
+    const narrow = ctxFor(u, ["contacts"], "narrow-agent");
+    const both = await startNow(wide, u, { sectors: ["contacts", "mail"] });
+    const mailOnly = await startNow(wide, u, { sectors: ["mail"] });
+    const star = await startNow(wide, u);
+    await addMail(u, m, 2);
+    const id = await addContact(u, c, "Seen By Both");
+    // Every text an answer or a refusal gives the narrower key: core's (the MCP tool's text) and REST's.
+    const texts: string[] = [];
+    const said = async (params: Record<string, unknown>) => {
+      try {
+        const a = await settled(() => getChanges(narrow, params));
+        texts.push(JSON.stringify(a));
+        return a;
+      } catch (err) {
+        texts.push((err as Error).message, JSON.stringify(errorToStatus(err).body));
+        return err;
+      }
+    };
+    const viaBoth = (await said({ cursor: both })) as ChangesResult;
+    expect(viaBoth.changes.map((x) => [x.sector, x.record_id])).toEqual([["contacts", id]]);
+    expect(viaBoth.message).toMatch(/This cursor now follows contacts: any sector it followed that this key is not granted is left out/);
+    const viaStar = (await said({ cursor: star })) as ChangesResult;
+    expect(viaStar.changes.map((x) => x.sector)).toEqual(["contacts"]);
+    expect(await said({ cursor: mailOnly })).toBeInstanceOf(Error); // follows nothing this key is granted: 403
+    expect(await said({ cursor: mailOnly, sectors: ["contacts"] })).toBeInstanceOf(Error); // a wider question: 400
+    expect(await said({ cursor: both, kinds: ["removed"], sectors: ["contacts"] })).toMatchObject({ status: "ok" });
+    for (const t of texts) expect(t, t).not.toMatch(/mail/);
+    expect(texts.length).toBeGreaterThanOrEqual(7);
+    // Named in the call, a sector may be named back: the refusal is about what the caller asked.
+    const asked = await getChanges(narrow, { cursor: mailOnly, sectors: ["mail"] }).catch((x: unknown) => x as Error);
+    expect((asked as Error).message).toMatch(/^access denied: mail\./);
+  });
+
+  // Mutation: the cursor key taken straight from the vault (no fixed sentence): the agent then reads the
+  // key file's path in the tool's text.
+  it("a vault key that cannot be read reaches the agent as one fixed sentence, with no path", async () => {
+    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+    const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+    const { buildServer } = await import("../mcp/server.js");
+    const { config } = await import("../config.js");
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const u = await newUser();
+    await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const honest = (await getChanges(ctx, {})).cursor;
+    const dir = mkdtempSync(join(tmpdir(), "pci-cursor-key-"));
+    const keyFile = join(dir, "short-vault.key");
+    writeFileSync(keyFile, Buffer.alloc(5)); // not a key: the wrong length
+    const server = buildServer({ resolveCtx: async () => ctx, audit: () => {} });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "t", version: "0" });
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    const was = { key: config.masterKey, id: config.masterKeyId, path: config.secretsKeyPath };
+    const quiet = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      config.masterKey = undefined;
+      config.masterKeyId = undefined;
+      config.secretsKeyPath = keyFile;
+      for (const args of [{}, { cursor: honest }]) {
+        const r = await client.callTool({ name: "get_changes", arguments: args });
+        const text = (r.content as Array<{ text: string }>)[0].text;
+        expect(r.isError).toBe(true);
+        expect(text).toBe("get_changes is unavailable: Postern cannot read its vault key. Tell the person who runs Postern.");
+        expect(text).not.toContain(dir);
+        expect(text).not.toMatch(/short-vault|\.key|master/);
+      }
+    } finally {
+      config.masterKey = was.key;
+      config.masterKeyId = was.id;
+      config.secretsKeyPath = was.path;
+      quiet.mockRestore();
+      await client.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // LAST in this file: it resets the module registry, and a later `import()` would get its ended pool.
   // Mutation: the cursor key made fresh in each process (random at start) instead of derived from the vault's
   // master key: a cursor then does not survive a restart, or a second Postern process on the same database.
   it("a position works across a restart and in another Postern process that shares the vault", async () => {

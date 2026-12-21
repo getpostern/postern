@@ -229,6 +229,28 @@ export interface ChangeCursor {
   filter: CursorFilter;
 }
 
+/**
+ * The cursor key. Resolving the vault's master key can fail (a key file of the wrong length, a file that
+ * cannot be read or written, a malformed PCI_MASTER_KEY), and those errors name the key file's path. An
+ * agent gets one fixed sentence instead; the operator's log gets the cause.
+ */
+export class CursorKeyUnavailable extends Error {
+  override name = "CursorKeyUnavailable";
+  constructor() {
+    super("get_changes is unavailable: Postern cannot read its vault key. Tell the person who runs Postern.");
+  }
+}
+
+function cursorKey(): Buffer {
+  try {
+    return purposeKey(CURSOR_PURPOSE);
+  } catch (err) {
+    // stderr only (stdout is the MCP stdio protocol channel). The cause names a path, never key bytes.
+    process.stderr.write(`[pci-gateway] get_changes: the vault key could not be resolved: ${err instanceof Error ? err.message : String(err)}\n`);
+    throw new CursorKeyUnavailable();
+  }
+}
+
 /** The associated data of a cursor: the form's version, and the user it opens for. */
 function cursorAad(userId: string): string {
   return `postern ${CURSOR_PURPOSE} v${CURSOR_VERSION} user ${userId}`;
@@ -253,7 +275,7 @@ export function encodeCursor(c: ChangeCursor, userId: string, key?: Buffer): str
   f[42] = (allSectors ? ALL_SECTORS_FLAG : 0) | (allKinds ? ALL_KINDS_FLAG : 0);
   f.writeUInt16BE(allSectors ? 0 : toBits(c.filter.sectors.split(","), CURSOR_SECTOR_BITS, true), 43);
   f[45] = allKinds ? 0 : toBits(c.filter.kinds.split(","), CURSOR_KIND_BITS, true);
-  const { ciphertext, nonce } = aeadSeal(key ?? purposeKey(CURSOR_PURPOSE), f, cursorAad(userId));
+  const { ciphertext, nonce } = aeadSeal(key ?? cursorKey(), f, cursorAad(userId));
   const sealed = Buffer.concat([Buffer.of(CURSOR_VERSION), nonce, ciphertext]);
   if (sealed.length !== SEALED_BYTES) throw new Error("change cursor: unexpected sealed length");
   return sealed.toString("base64url");
@@ -268,7 +290,7 @@ export function decodeCursor(s: string, userId: string, key?: Buffer): ChangeCur
   if (typeof s !== "string" || s.length !== CURSOR_CHARS || !CURSOR_TEXT.test(s)) return null;
   const sealed = Buffer.from(s, "base64url");
   if (sealed.length !== SEALED_BYTES || sealed[0] !== CURSOR_VERSION || sealed.toString("base64url") !== s) return null;
-  const k = key ?? purposeKey(CURSOR_PURPOSE); // outside the try: a vault with no usable key is loud, not a reset
+  const k = key ?? cursorKey(); // outside the try: a vault with no usable key is loud, not a reset
   let f: Buffer;
   try {
     f = aeadOpen(k, sealed.subarray(1 + NONCE_BYTES), sealed.subarray(1, 1 + NONCE_BYTES), cursorAad(userId));
@@ -304,8 +326,23 @@ export function decodeCursor(s: string, userId: string, key?: Buffer): ChangeCur
   };
 }
 
-function describeFilter(f: CursorFilter): string {
-  const sectors = f.sectors === ALL ? "every granted sector" : f.sectors.split(",").join(", ");
+// WHAT AN ANSWER MAY NAME. A cursor carries its sectors, and a cursor can be presented by another key of
+// the same user (a position gives no access, plan "An agent can ask"). So an answer names a sector only
+// when this caller is granted it now or named it in this very call. Any other sector the cursor follows is
+// "sectors this key is not granted": no name, and no count of how many.
+
+/** The sectors an answer may name to this caller: granted now, or named in this call. */
+type MayName = (sector: string) => boolean;
+
+/** The cursor's sectors as this caller may be told them. */
+function sayFollowed(list: string[], mayName: MayName): string {
+  const shown = list.filter(mayName);
+  if (shown.length === list.length) return shown.join(", ");
+  return shown.length === 0 ? "sectors this key is not granted" : `${shown.join(", ")} and sectors this key is not granted`;
+}
+
+function describeFilter(f: CursorFilter, mayName: MayName): string {
+  const sectors = f.sectors === ALL ? "every granted sector" : sayFollowed(f.sectors.split(","), mayName);
   const kinds = f.kinds === ALL ? "every kind" : f.kinds.split(",").join(", ");
   return `sectors: ${sectors}; kinds: ${kinds}`;
 }
@@ -318,13 +355,16 @@ function goOnWithout(sector: string): string {
   );
 }
 
-/** The 403 for a cursor that names its sectors when none of them is granted any more. */
-function noSectorLeft(gone: string[]): AccessDenied {
+/**
+ * The 403 for a cursor that names its sectors when this key is granted none of them. `named`: the sector
+ * this call named that is refused, if any (the only sector the answer names).
+ */
+function noSectorLeft(named?: string): AccessDenied {
   return new AccessDenied(
-    gone[0],
+    named,
     undefined,
-    `This cursor follows only sectors that are no longer granted (${gone.join(", ")}): start a new cursor ` +
-      "for the sectors you are granted (call without cursor, or with since)",
+    "This cursor follows only sectors this key is not granted: start a new cursor for the sectors you are " +
+      "granted (call without cursor, or with since)",
   );
 }
 
@@ -402,6 +442,8 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest
   // Decoded first (no SQL), so that a refusal under a cursor can say how that cursor goes on.
   const given = typeof params.cursor === "string" ? decodeCursor(params.cursor, ctx.userId) : null;
   const givenSectors = given && given.filter.sectors !== ALL ? given.filter.sectors.split(",") : null;
+  const namedInCall = Array.isArray(params.sectors) ? params.sectors.filter((x): x is string => typeof x === "string") : [];
+  const mayName: MayName = (x) => ctx.grantedSectors.has(x) || namedInCall.includes(x);
   let named: string[] | undefined;
   if (params.sectors !== undefined) {
     if (!Array.isArray(params.sectors) || params.sectors.length === 0) {
@@ -415,7 +457,7 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest
         // Under a cursor, a real sector that is not granted (any more) is refused with the way on. In the
         // same words whether or not the cursor opened: which refusal comes says nothing about the cursor.
         if (err instanceof AccessDenied && typeof params.cursor === "string" && err.sector && ALL_SECTORS.includes(err.sector)) {
-          if (givenSectors && !givenSectors.some((x) => ctx.grantedSectors.has(x))) throw noSectorLeft(givenSectors);
+          if (givenSectors && !givenSectors.some((x) => ctx.grantedSectors.has(x))) throw noSectorLeft(err.sector);
           throw new AccessDenied(err.sector, undefined, goOnWithout(err.sector));
         }
         throw err;
@@ -468,16 +510,17 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest
   const followed = cursor && cursor.filter.sectors !== ALL ? cursor.filter.sectors.split(",") : null;
   if (named) {
     const wider = followed ? named.filter((x) => !followed.includes(x)) : [];
-    if (wider.length > 0) throw widening(cursor!.filter, `sectors ${wider.join(", ")}`);
+    if (wider.length > 0) throw widening(cursor!.filter, `sectors ${wider.join(", ")}`, mayName);
     sectors = named;
     sectorSpec = named.join(",");
   } else if (followed) {
     sectors = followed.filter((x) => ctx.grantedSectors.has(x));
     const gone = followed.filter((x) => !ctx.grantedSectors.has(x));
-    if (sectors.length === 0) throw noSectorLeft(gone);
+    if (sectors.length === 0) throw noSectorLeft();
     sectorSpec = sectors.join(",");
     if (gone.length > 0) {
-      notice = `${gone.join(", ")} ${gone.length > 1 ? "are" : "is"} no longer granted: this cursor now follows ${sectors.join(", ")}.`;
+      // `gone` is not granted and not named in this call: it is never named here.
+      notice = `This cursor now follows ${sectors.join(", ")}: any sector it followed that this key is not granted is left out.`;
     }
   } else {
     sectors = ALL_SECTORS.filter((s) => ctx.grantedSectors.has(s) && RECORDED_SECTORS.has(s)).sort();
@@ -488,7 +531,7 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest
   let kinds: ChangeKind[] | undefined;
   if (namedKinds) {
     const wider = followedKinds ? namedKinds.filter((k) => !followedKinds.includes(k)) : [];
-    if (wider.length > 0) throw widening(cursor!.filter, `kinds ${wider.join(", ")}`);
+    if (wider.length > 0) throw widening(cursor!.filter, `kinds ${wider.join(", ")}`, mayName);
     if (namedKinds.length < CHANGE_KINDS.length) kinds = namedKinds;
   } else if (followedKinds) {
     kinds = followedKinds;
@@ -498,9 +541,9 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest
 }
 
 /** The refusal of a wider question under a cursor. */
-function widening(followed: CursorFilter, extra: string): QueryValidationError {
+function widening(followed: CursorFilter, extra: string, mayName: MayName): QueryValidationError {
   return new QueryValidationError(
-    `this cursor follows ${describeFilter(followed)}, and this call adds ${extra}. Under a cursor a call may ask ` +
+    `this cursor follows ${describeFilter(followed, mayName)}, and this call adds ${extra}. Under a cursor a call may ask ` +
       "for fewer sectors or kinds, never more: a wider question would skip changes the cursor never looked at. " +
       "Ask for the cursor's sectors and kinds or fewer, or start another cursor for the wider question " +
       "(call without cursor, or with since).",

@@ -125,12 +125,19 @@ describe("decodeCursor: a cursor is either one Postern made for this user, or nu
     // Cut or made longer, by whole groups of characters too.
     for (const n of [1, 4, 8, 50, 99]) expect(open(text.slice(0, n))).toBeNull();
     for (const tail of ["A", "AAAA", text]) expect(open(text + tail)).toBeNull();
-    // Parts of two honest cursors swapped (version, nonce, sealed fields, tag).
+    // Parts of two honest cursors swapped (version, nonce, sealed fields, tag). Both are random where they
+    // differ, so a cut where they agree gives one of them back whole: that is not a swap, and is left out,
+    // so the cases are the same in every run whatever the two nonces drew.
     const other = seal(at("123456", "790", "0", { sectors: "contacts", kinds: "*" }));
-    for (const cut of [2, 4, 16, 18, 40, 60, 78, 80, 96]) {
-      expect(open(text.slice(0, cut) + other.slice(cut)), `cut at ${cut}`).toBeNull();
-      expect(open(other.slice(0, cut) + text.slice(cut)), `cut at ${cut}`).toBeNull();
+    let swapped = 0;
+    for (let cut = 1; cut < CURSOR_CHARS; cut++) {
+      for (const x of [text.slice(0, cut) + other.slice(cut), other.slice(0, cut) + text.slice(cut)]) {
+        if (x === text || x === other) continue;
+        swapped++;
+        expect(open(x), `cut at ${cut}`).toBeNull();
+      }
     }
+    expect(swapped).toBeGreaterThan(150); // all but the few cuts inside the version's characters
   });
 
   // Mutation: a fixed nonce. One position then always seals to one text, and two positions share every
