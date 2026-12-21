@@ -1,5 +1,5 @@
 {
-  "note": "What a client of an older revision receives from initialize and tools/list on the session edge, with the instructions and the tool descriptions left out (server.test.ts asserts what they must say). Compared by server.published.test.ts; a package update that changes any of it turns that test red.",
+  "note": "What a client of an older revision receives from initialize and tools/list on the session edge, in full. Compared by src/mcp/server.published.test.ts. A deliberate change to any of it (a tool description, the instructions, a schema) updates this file in the same commit: npx vitest run src/mcp/server.published.test.ts -u",
   "initialize": {
     "protocolVersion": "2025-03-26",
     "capabilities": {
@@ -10,253 +10,264 @@
     "serverInfo": {
       "name": "postern",
       "version": "0.0.1"
-    }
+    },
+    "instructions": "Postern is this person's personal context gateway: one authenticated surface over the sectors of their life (finance, health, mail, contacts, calendar, home). Reads are served from a local cache in milliseconds; `fetch_live` is the only path that touches a source at read time. Start with `describe_context` (what you are granted, and each connection's freshness), then `get_schema` for the object you want — read its `notes` and `fieldDocs` before composing any filter or aggregate; they carry sign conventions and unit traps that the types do not. `query` reads ONE sector: there are no cross-sector joins, so fan out and correlate yourself. Responses are capped — `has_more: true` means you are looking at a page, not an answer. `get_changes` answers \"what changed since I last looked\": keep its `cursor` between calls. `list_actions` / `invoke_action` act on a source; a granted sector covers both reading and acting. Never assume a field's meaning from its name."
   },
-  "tools": [
-    {
-      "name": "describe_context",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {},
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "get_schema",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "sector": {
-            "type": "string"
-          }
-        },
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "query",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "sector": {
-            "type": "string"
-          },
-          "where": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": {}
-          },
-          "select": {
-            "type": "array",
-            "items": {
+  "toolsList": {
+    "tools": [
+      {
+        "name": "describe_context",
+        "description": "What you can reach. `sectors` is the list of sectors you are GRANTED — a granted sector may have NO connection at all, so always check `connections` before concluding a source exists. Each connection carries `connection_id` (use it to name the source to the user), a best-effort `label` naming what it reaches (the institution, or the account email; null when unknown — a finance connection whose accounts span several institutions lists EVERY one, count first, e.g. '3 institutions: Alpha Bank; Beta Brokerage; Gamma Card', so read the whole label before concluding an institution is not connected), its sync mode (push|poll|on_demand) and a server-derived freshness tuple {state, last_heard_at, next_expected_at, stream_state, error, unreadable}. state is ok|syncing|stale|unreachable|error|paused|disconnected|never_synced — trust it over raw timestamps: 'unreachable' means a push stream is down/retrying (the cache is aging even though the connection looks active); 'stale' means past the mode's expectation. unreadable is null, or {count, message}: that many entries in the source could not be read (each keeps what was read before, or is missing if it was never read); everything else in the connection is read as its state says, so tell the user that count when an answer may depend on a missing entry. Non-active connections (error/syncing/paused) ARE listed so a broken source is visible instead of vanishing; only revoked ones are omitted. Use mode + freshness to decide cache-vs-fetch_live: a push connection with state 'ok' is already live (skip fetch_live); poll/on_demand connections go stale between syncs. Plaid connections also carry health {status: ok|action_required|transient|dead, consentExpiresAt}: status='action_required' means the bank link is broken and the cache is stale even though last_synced_at advanced — prompt the operator to reconnect; non-Plaid connections carry health: null. history_loading: true while the record of changes (get_changes) treats what the connection brings in as history, not news: its first load is not over, or the source said more of its history is coming.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {},
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "get_schema",
+        "description": "The queryable objects and fields per sector — the contract query() validates against. Each object carries `notes` and each field may carry a `fieldDocs` entry: authored semantics you MUST read before filtering or aggregating, because they state the sign conventions, enums and unit traps the types cannot. Rules that hold everywhere, so they are stated once here instead of per field: `id` is the Postern row uuid (use it with get_record / fetch_live) while `source_object_id` is the provider's own id; timestamps are ISO-8601 UTC; sum/avg/min/max return precision-safe decimal STRINGS and count returns a number; rows the source deleted are excluded from query but still readable via get_record; `raw` is the untouched provider payload and may use different names, units and SIGNS than the normalized columns.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "sector": {
               "type": "string"
             }
           },
-          "limit": {
-            "type": "integer",
-            "exclusiveMinimum": 0,
-            "maximum": 9007199254740991
-          },
-          "offset": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "orderBy": {
-            "type": "array",
-            "items": {
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "query",
+        "description": "Structured read over ONE sector, served from the cache. Fields are validated against the published schema and results are capped at 500. No cross-sector joins — fan out and correlate on the agent side. select narrows the projected columns (default = all flat fields). It MAY also include a sector's jsonb columns — `raw` on every sector, plus `attendees` (calendar) / `attributes` (home) — to read a row AND its raw detail in ONE call instead of a get_record follow-up. Projection only: jsonb stays non-filterable, so where/orderBy/aggregate/groupBy accept flat fields only. raw is opt-in (omitted by default to keep payloads lean). where: {field: value} matches equality; {field: null} (or {eq: null}) matches IS NULL; per-field operators are eq, neq, gt, gte, lt, lte, in, contains. neq is null-INCLUSIVE (rows where the field is null DO match neq: 'X'); {neq: null} = IS NOT NULL. in takes up to 200 scalars ([] matches nothing). contains is case-insensitive substring match, text fields only. Rows are ordered primaryTime desc with id asc as the tiebreak by default; override with orderBy ([{field, dir: 'asc'|'desc'}]). Ordering is deterministic within a snapshot, but offset pages may shift as sync lands rows — deep paging is unsupported (offset caps at 5000), narrow with where instead. aggregate ({fn: count|sum|avg|min|max, field?, groupBy?}) computes server-side over the filtered rows and returns {aggregate, count, groups: [{group, value}]} — groups ordered by value desc, limit caps the group count (default 100). count needs no field and returns a JSON number; sum/avg/min/max need a numeric field and return precision-safe decimal STRINGS. aggregate cannot be combined with select, orderBy, or offset. Money is SIGNED and negative means money OUT: to total spending filter amount < 0 and negate the sum — a plain sum(amount) nets income against spending and is the most common wrong answer here; get_schema's fieldDocs carry the per-field rule. has_more: true means the cap trimmed this result — narrow with where or page with offset; count is what THIS response holds, never a total, so prefer aggregate: {fn: 'count'} over counting a returned page. includeShadowed (finance sectors only) is the dedup drill-through: cross-provider duplicates are normally served as ONE merged winner row with the underlying provider rows hidden; includeShadowed: true reveals those pristine provider rows too, with read-only linkage columns appended per row (shadowed_by_id — null on served winners, set on hidden duplicates — plus dedup_group_id on accounts/holdings) so winner and members can be tied together. Aggregates with includeShadowed include the shadowed duplicates (totals may double-count — by design, it is a drill). On a non-finance sector the param is a 400.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "sector": {
+              "type": "string"
+            },
+            "where": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": {}
+            },
+            "select": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "limit": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "orderBy": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "field": {
+                    "type": "string"
+                  },
+                  "dir": {
+                    "type": "string",
+                    "enum": [
+                      "asc",
+                      "desc"
+                    ]
+                  }
+                },
+                "required": [
+                  "field"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "aggregate": {
               "type": "object",
               "properties": {
+                "fn": {
+                  "type": "string",
+                  "enum": [
+                    "count",
+                    "sum",
+                    "avg",
+                    "min",
+                    "max"
+                  ]
+                },
                 "field": {
                   "type": "string"
                 },
-                "dir": {
-                  "type": "string",
-                  "enum": [
-                    "asc",
-                    "desc"
-                  ]
+                "groupBy": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
                 }
               },
               "required": [
-                "field"
+                "fn"
               ],
               "additionalProperties": false
+            },
+            "includeShadowed": {
+              "type": "boolean"
             }
           },
-          "aggregate": {
-            "type": "object",
-            "properties": {
-              "fn": {
-                "type": "string",
-                "enum": [
-                  "count",
-                  "sum",
-                  "avg",
-                  "min",
-                  "max"
-                ]
-              },
-              "field": {
-                "type": "string"
-              },
-              "groupBy": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                }
-              }
+          "required": [
+            "sector"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "get_record",
+        "description": "Fetch one raw source record by id (drill past the normalized view). A non-null `deleted_at` means the source has removed this object; the row is retained for drill-down but excluded from query(). Multi-object sectors require the full dotted key — finance.transaction, not finance. `id` is the Postern row uuid: an id that is not one returns null rather than an error.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "sector": {
+              "type": "string"
             },
-            "required": [
-              "fn"
-            ],
-            "additionalProperties": false
-          },
-          "includeShadowed": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "sector"
-        ],
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "get_record",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "sector": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "sector",
-          "id"
-        ],
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "get_changes",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "cursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "since": {
-            "type": "string"
-          },
-          "sectors": {
-            "type": "array",
-            "items": {
+            "id": {
               "type": "string"
             }
           },
-          "kinds": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "enum": [
-                "appeared",
-                "changed",
-                "removed",
-                "returned",
-                "replaced"
+          "required": [
+            "sector",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "get_changes",
+        "description": "What changed in the data Postern holds, since a position you keep. A change is one record that `appeared`, `changed` (`fields` holds {field: [before, after]}), was `removed` at the source, `returned` after a removal, or was `replaced` (now served under another id; `fields.id` is [old, new]). A `replaced` whose `fields` hold only `id` is a change of id only (two banks' copies of one charge were joined), not news from the bank. Each carries a `change_id` that never changes and is never reused, and `object` + `record_id` to use with get_record. Postern keeps no state for you: call with no cursor to start from now (no changes yet, and a `cursor`), or with `since` (an ISO time with a zone, in the past) to start from a time; then pass the `cursor` of each answer to the next call (a start can repeat changes from just before it). A cursor follows the `sectors` and `kinds` it was made with. Under a cursor, leave them out to keep them, or name fewer to narrow it (the next cursor follows what you asked); naming more is refused, because it would skip changes: start another cursor for a wider question. If a sector is taken away, the cursor goes on with the sectors still granted. `has_more: true` = call again now: a full page came, or, with `kinds`, a stretch with few matches was looked at and the cursor moved past it. Under a filter, an empty page with `has_more: true` is normal: call again with the new cursor. `held_back: true` = newer changes wait behind a write that is still running: wait some seconds, do not call again at once; `held_since` says since when, and a `message` says when that is too long to be a sync. While changes are held back, a start from now begins before the open write, so it can repeat changes from before the start. `status: too_old` = for the sectors in `too_old` some changes after your cursor are no longer held (the record keeps 30 days and at most 500000 changes per sector): read their current state with query, then keep following the cursor (it is said once per cursor). `status: reset` = the cursor is not from this store's record (it was restored from a backup): read the current state, then continue from the new cursor. `appeared` and `removed` carry identity only; `includeCurrent: true` adds each record's current values as query serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: archived and deleted look the same. In finance, a bank that gives old transactions new ids looks like removals and appearances. Changes to Gmail labels and stars are not recorded. Postern sees a change when it syncs, so a change undone between two syncs is never seen.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
               ]
+            },
+            "since": {
+              "type": "string"
+            },
+            "sectors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "kinds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "appeared",
+                  "changed",
+                  "removed",
+                  "returned",
+                  "replaced"
+                ]
+              }
+            },
+            "limit": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "includeCurrent": {
+              "type": "boolean"
             }
           },
-          "limit": {
-            "type": "integer",
-            "exclusiveMinimum": 0,
-            "maximum": 9007199254740991
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "fetch_live",
+        "description": "The one read-time upstream path — opt-in and bounded; query/get_record stay cache-only. Without id: trigger a sync-now of every active poll/on_demand connection in the sector and wait up to 30s for it to land; the response's connections[] carries each connection's POST-sync freshness tuple. Push connections have no pull to run, but their stream truth is reported honestly: a push stream that is down/retrying appends an attributed entry to errors[] and forces synced:false — reconnect the source instead of retrying fetch_live. timed_out:true means we stopped WAITING, not that the sync was cancelled — it continues in the background; re-check describe_context. Concurrent calls are not deduplicated (syncs are idempotent). With id: fetch THAT cached record live from its own source connection and return the raw provider payload — record:null means the source says the object is gone (the cache is tombstoned to match). Multi-object sectors require the dotted key with id (e.g. finance.transaction, not finance). Live fetches for footprint-limited sectors (mail bodies) are returned, never stored.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "sector": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            }
           },
-          "includeCurrent": {
-            "type": "boolean"
-          }
-        },
-        "additionalProperties": false
+          "required": [
+            "sector"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "list_actions",
+        "description": "The actions a connector can perform on a source (the write analog of get_schema). Empty for read-only sectors. Narrow before you read: `domain` is the cheapest filter (it matches home.domain — light, lock, climate, …), then `area`, then `entity_id` for one device. The response is {actions, count, truncated}: count is what THIS response holds and truncated: true means the cap cut the catalog — narrow the filter rather than raising `limit` (default 100, max 500), because the cut is taken off an id-sorted list and can drop a whole trailing domain.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "sector": {
+              "type": "string"
+            },
+            "area": {
+              "type": "string"
+            },
+            "domain": {
+              "type": "string"
+            },
+            "entity_id": {
+              "type": "string"
+            },
+            "limit": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "invoke_action",
+        "description": "Perform a declared action on a source. Action ids are sector-namespaced and come from list_actions — home.light.turn_on, home.lock.lock — never guess one. Params carry the target as an explicit id or a structured selector (area/domain/name) that is resolved against the cache server-side, so 'the kitchen light' is one call. Gated by the domain grant (a granted sector covers reading and acting) and logged asynchronously, off the response path. Params are passed to the source AS GIVEN — the gateway does not type-check them, so a malformed param surfaces as the source's own error in `detail`. Discover ids and their params with list_actions. The call always answers within 45s and the response carries `status`, which you MUST read: `completed` = the source confirmed it and `detail` is the source's own result; `failed` = it did not go through, and `detail` says why (it also carries the wire-break case, 'unknown — not retried', where we cannot tell whether the source ever received it); `unconfirmed` = the action was sent and was STILL RUNNING when the wait ended. Unconfirmed is neither a failure nor a success: the action was not cancelled and not retried, no result or response data was captured, and it may still finish. Never re-invoke an unconfirmed action (you could act twice) — read the sector with query, or fetch_live, to see what actually happened.",
+        "inputSchema": {
+          "type": "object",
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "action_id": {
+              "type": "string"
+            },
+            "params": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": {}
+            }
+          },
+          "required": [
+            "action_id"
+          ],
+          "additionalProperties": false
+        }
       }
-    },
-    {
-      "name": "fetch_live",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "sector": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "sector"
-        ],
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "list_actions",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "sector": {
-            "type": "string"
-          },
-          "area": {
-            "type": "string"
-          },
-          "domain": {
-            "type": "string"
-          },
-          "entity_id": {
-            "type": "string"
-          },
-          "limit": {
-            "type": "integer",
-            "exclusiveMinimum": 0,
-            "maximum": 9007199254740991
-          }
-        },
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "invoke_action",
-      "inputSchema": {
-        "type": "object",
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "properties": {
-          "action_id": {
-            "type": "string"
-          },
-          "params": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": {}
-          }
-        },
-        "required": [
-          "action_id"
-        ],
-        "additionalProperties": false
-      }
-    }
-  ]
+    ]
+  }
 }

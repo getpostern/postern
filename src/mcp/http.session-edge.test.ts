@@ -81,6 +81,15 @@ const initBody = (protocolVersion: string) =>
 
 const post = (headers: Record<string, string>, body: string) => fetch(url, { method: "POST", headers, body });
 
+/**
+ * How many sessions the edge holds for the test agent. The only way to count them from outside is the
+ * operator's sweep, and the sweep is a REVOKE: it ends those sessions and raises the agent's fence, so an
+ * initialize that starts resolving in the same millisecond afterwards is refused by design
+ * (`bearer.ts`, the bind fence). So this is called only as the LAST session step of a cell, never with
+ * an initialize after it; beforeEach clears the fence for the next cell.
+ */
+const countSessionsThenEndThem = (): number => endAgentSessions(CTX.userId, CTX.agentId);
+
 /** The data line of the first SSE event, parsed. */
 function firstEvent(sse: string): { result?: Record<string, unknown>; error?: unknown; id?: unknown } {
   const line = sse.split("\n").find((l) => l.startsWith("data: "));
@@ -242,7 +251,7 @@ describe("a request that claims the 2026-07-28 revision is refused cleanly until
       expect(await r.json()).toEqual(MISSING_SESSION);
     }
     expect(resolveBearerMock).not.toHaveBeenCalled();
-    expect(endAgentSessions(CTX.userId, CTX.agentId)).toBe(0); // no session came into being
+    expect(countSessionsThenEndThem()).toBe(0); // no session came into being (last session step)
   });
 
   it("on an open session the modern revision header is refused by the session transport", async () => {
@@ -278,8 +287,8 @@ describe("guards that had no test until the transport changed", () => {
     expect([0, 500]).toContain(r.status);
     if (r.status === 500) expect(JSON.parse(r.body)).toEqual(INTERNAL);
     expect(resolveBearerMock).not.toHaveBeenCalled();
-    expect(endAgentSessions(CTX.userId, CTX.agentId)).toBe(0);
     await openRawSession(); // still serving
+    expect(countSessionsThenEndThem()).toBe(1); // only the session just opened: the big body opened none
   });
 
   it("a body that is not JSON gets the internal-error envelope, before any bearer lookup", async () => {
@@ -289,18 +298,17 @@ describe("guards that had no test until the transport changed", () => {
     expect(resolveBearerMock).not.toHaveBeenCalled();
   });
 
-  it("a POST that is not application/json is refused 415, at initialize and on an open session", async () => {
-    const init = await post({ ...H, "content-type": "text/plain", authorization: `Bearer ${GOOD}` }, initBody("2025-03-26"));
-    expect(init.status).toBe(415);
-    expect(init.headers.get("mcp-session-id")).toBeNull();
-    expect(await init.json()).toEqual(UNSUPPORTED_MEDIA);
-    expect(endAgentSessions(CTX.userId, CTX.agentId)).toBe(0); // no session was bound
-
-    __resetSessionRegistryForTests();
+  it("a POST that is not application/json is refused 415, on an open session and at initialize", async () => {
     const sid = await openRawSession();
     const onSession = await post({ ...H, "content-type": "text/plain", "mcp-session-id": sid }, JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" }));
     expect(onSession.status).toBe(415);
     expect(await onSession.json()).toEqual(UNSUPPORTED_MEDIA);
+
+    const init = await post({ ...H, "content-type": "text/plain", authorization: `Bearer ${GOOD}` }, initBody("2025-03-26"));
+    expect(init.status).toBe(415);
+    expect(init.headers.get("mcp-session-id")).toBeNull();
+    expect(await init.json()).toEqual(UNSUPPORTED_MEDIA);
+    expect(countSessionsThenEndThem()).toBe(1); // only the session opened first: the refused initialize bound none
   });
 
   it("an internal error reaches the wire as the bare envelope, never its message", async () => {
@@ -339,5 +347,69 @@ describe("a tool result is streamed as it is written", () => {
     const framed = await res.text();
     expect(framed.startsWith("event: message\ndata: {")).toBe(true);
     expect(firstEvent(framed).result).toBeTruthy();
+  });
+});
+
+describe("two guards no test held, and a session the edge forgets is always closed", () => {
+  it("the session id is always the edge's own random id, never the one a client sends", async () => {
+    const chosen = "11111111-1111-4111-8111-111111111111";
+    const r = await post({ ...H, authorization: `Bearer ${GOOD}`, "mcp-session-id": chosen }, initBody("2025-03-26"));
+    expect(r.status).toBe(200);
+    const sid = r.headers.get("mcp-session-id");
+    await r.text();
+    expect(sid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(sid).not.toBe(chosen);
+    // …and the id the client chose routes to nothing.
+    const reused = await post({ ...H, "mcp-session-id": chosen, "mcp-protocol-version": "2025-03-26" }, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }));
+    expect(reused.status).toBe(400);
+    expect(await reused.json()).toEqual(MISSING_SESSION);
+  });
+
+  it("at the cap, a caller with no valid key never causes a reclaim: the bearer is checked first", async () => {
+    let t = 1_700_000_000_000;
+    await edge.close();
+    edge = startHttpEdge({ port: 0, audit: () => {}, sessionDeps: { now: () => t, maxSessions: 1 } });
+    for (let i = 0; i < 200 && edge.port === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    url = `http://127.0.0.1:${edge.port}/mcp`;
+    const capacity = vi.spyOn(console, "error");
+    try {
+      const idle = await openRawSession(); // fills the cap of 1
+      t += 2 * 60 * 60_000; // two hours idle: past the reclaim floor
+      for (const headers of [{ ...H }, { ...H, authorization: "Bearer not-a-key" }]) {
+        const r = await post(headers, initBody("2025-03-26"));
+        expect(r.status).toBe(401);
+        await r.text();
+      }
+      expect(capacity.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("mcp_session_capacity"))).toEqual([]);
+      // The idle session is still there and still serves.
+      const still = await post({ ...H, "mcp-session-id": idle, "mcp-protocol-version": "2025-03-26" }, JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }));
+      expect(still.status).toBe(200);
+      await still.text();
+    } finally {
+      capacity.mockRestore();
+    }
+  });
+
+  it("a DELETE the transport refuses still ends the session it forgets: the standing stream closes too", async () => {
+    const sid = await openRawSession();
+    const stream = await fetch(url, { method: "GET", headers: { accept: "text/event-stream", "mcp-session-id": sid, "mcp-protocol-version": "2025-03-26" } });
+    expect(stream.status).toBe(200);
+    const reader = stream.body!.getReader();
+    const ended = (async () => {
+      for (;;) if ((await reader.read()).done) return true;
+    })().catch(() => true);
+
+    const del = await fetch(url, { method: "DELETE", headers: { "mcp-session-id": sid, "mcp-protocol-version": "1999-01-01" } });
+    expect(del.status).toBe(400); // the transport refused it: the header names no revision it serves
+    await del.text();
+
+    try {
+      expect(await Promise.race([ended, new Promise<boolean>((r) => setTimeout(() => r(false), 3_000))])).toBe(true);
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    const after = await post({ ...H, "mcp-session-id": sid, "mcp-protocol-version": "2025-03-26" }, JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/list" }));
+    expect(after.status).toBe(400);
+    expect(await after.json()).toEqual(MISSING_SESSION);
   });
 });

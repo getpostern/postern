@@ -1,10 +1,7 @@
 import { pathToFileURL } from "node:url";
-import type { Readable, Writable } from "node:stream";
-import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { buildServer } from "./mcp/server.js";
+import { startStdioEdge } from "./mcp/stdio.js";
 import { startHttpEdge } from "./mcp/http.js";
 import { bridgeConfigFromEnv, noteBridgeMount, resolveBridgeConfig } from "./mcp/oauth-bridge.js";
-import { resolveLocal } from "./auth/index.js";
 import { audit, startAuditWriter } from "./audit/index.js";
 import {
   registerConnectors,
@@ -91,31 +88,6 @@ export function buildShutdown(subsystems: Subsystems, deps: ShutdownDeps = {}): 
       exit(1);
     }
   };
-}
-
-// ── The local stdio edge ──────────────────────────────────────────────────────────────
-
-/**
- * The local stdio edge: the operator's AuthContext (the box owner, all sectors) over this process's own
- * stdin and stdout. `stdin`/`stdout` are a test seam; production passes neither.
- *
- * The 2.x transport closes itself when stdin reaches end-of-file (the 1.x one never did). In the
- * container stdin is not open, so it closes within milliseconds of boot. That is expected, not a fault:
- * nothing is logged, the process is held up by the HTTP and REST edges and the pool, and shutdown's
- * `close()` is safe on a server whose transport already closed. `closed` settles when the transport
- * ends, for whoever needs to know (a test); nothing in the boot path waits on it.
- */
-export async function startStdioEdge(
-  io: { stdin?: Readable; stdout?: Writable } = {},
-): Promise<{ close(): Promise<void>; closed: Promise<void> }> {
-  const server = buildServer({ resolveCtx: () => resolveLocal(), audit });
-  const transport = new StdioServerTransport(io.stdin, io.stdout);
-  const closed = new Promise<void>((resolve) => {
-    // Set BEFORE connect: connect chains the hook it finds, so the server's own teardown still runs.
-    transport.onclose = resolve;
-  });
-  await server.connect(transport);
-  return { close: () => server.close(), closed };
 }
 
 // ── Boot ──────────────────────────────────────────────────────────────────────────

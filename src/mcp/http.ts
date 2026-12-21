@@ -411,9 +411,14 @@ export function startHttpEdge(opts: {
           if (sessionId && transports.has(sessionId)) {
             const { transport } = transports.get(sessionId)!;
             await transport.handleRequest(req, res);
-            // handleRequest closes the transport → onclose/onsessionclosed drops it; belt-and-suspenders:
+            // An accepted DELETE closes the transport (→ onclose/onsessionclosed drops it). A DELETE the
+            // transport REFUSES (a bad MCP-Protocol-Version header, say) closes nothing, yet the session is
+            // forgotten here all the same — so close it here too, or its standing GET stream would stay
+            // open outside the cap and the revoke sweep, with nothing left that can reach it. The rule, on
+            // every path: whenever this edge forgets a session, the transport is closed. Stores first.
             auth.drop(sessionId);
             transports.delete(sessionId);
+            void transport.close().catch(() => {});
           } else {
             rpcError(res, 404, -32001, "Unknown session");
           }

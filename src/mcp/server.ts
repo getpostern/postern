@@ -1,4 +1,4 @@
-import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
+import { McpServer, ProtocolError, ProtocolErrorCode, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { getSchema } from "../core/schema.js";
 import { query } from "../core/query.js";
@@ -227,6 +227,20 @@ const closed = <S extends z.ZodRawShape>(shape: S) => z.object(shape).meta({ add
 const freeform = () => z.looseObject({});
 
 /**
+ * The requests this server answers on the legacy session edge. A request among them that asks for
+ * task-augmented execution (the 2025-11-25 `params.task`) is refused, and nothing runs.
+ *
+ * Why refuse: the protocol makes task augmentation "subject to capability negotiation — receivers MUST
+ * declare support" (the 2025-11-25 schema in the 1.x package, `spec.types.d.ts:44-45`), and Postern
+ * declares no `tasks` capability; it says nothing about what an undeclared receiver does with one. The
+ * 1.x package refused every such request with -32603 and the text below; the 2.x package ignores the
+ * field and runs the call — which for `invoke_action` would ACT while the client waits for a task it
+ * will never get. So the 1.x answer is kept, byte for byte, through the package's documented request
+ * middleware (`server.use`), which wraps the package's handler and never replaces it.
+ */
+const TASK_REFUSED_METHODS = ["initialize", "ping", "tools/list", "tools/call"] as const;
+
+/**
  * The MCP adapter: tools map 1:1 onto the core functions. No business logic lives here — the only
  * additions are (1) the injected ctx-resolver, so `ctx` comes from the session (operator over stdio,
  * bearer→grants over HTTP) instead of a hardcoded resolveLocal(), and (2) the audit-at-the-edge
@@ -240,6 +254,14 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
     { name: "postern", version: "0.0.1" },
     { instructions: POSTERN_INSTRUCTIONS },
   );
+  for (const method of TASK_REFUSED_METHODS) {
+    server.server.use(method, (request, ctx, next) => {
+      if (request.params !== undefined && "task" in request.params) {
+        throw new ProtocolError(ProtocolErrorCode.InternalError, `Server does not support task creation (required for ${method})`);
+      }
+      return next(request, ctx);
+    });
+  }
 
   server.registerTool(
     "describe_context",

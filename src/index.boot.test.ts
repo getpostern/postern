@@ -67,8 +67,8 @@ vi.mock("./gateway/exposure-config.js", () => ({
 vi.mock("./mcp/server.js", () => ({
   buildServer: () => ({ connect: boot.serverConnect, close: async () => {} }),
 }));
-vi.mock("@modelcontextprotocol/server/stdio", () => ({
-  StdioServerTransport: class {},
+vi.mock("./mcp/stdio.js", () => ({
+  startStdioEdge: async () => ({ close: async () => {}, closed: new Promise<void>(() => {}) }),
 }));
 
 const { main } = await import("./index.js");
