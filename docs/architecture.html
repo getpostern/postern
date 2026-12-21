@@ -170,7 +170,7 @@
       <li><b>No cross-domain correlation in V1.</b> No entity resolution, no derived facts, no joins across sectors. The agent correlates at query time. (That layer is the moat — chapters 2/3.)</li>
       <li><b>Lossless gateway: reads AND actions, no regression.</b> We are a gateway, not just a store — if a source already lets an agent act (Home Assistant toggling a light with its token), routing through us must <em>not</em> strip that. So we expose <b>whatever the connected credential supports — reads and actions</b> — and add portability, one surface, and an audit trail on top. Two kinds of "write", kept distinct: <b>actions</b> (commands sent OUT to the source — toggle a light, send mail) are in V1; <b>derived-store writes</b> (annotations / agent-authored values, e.g. your own <code class="inl">category</code>) stay the planned <b>chapter-2 first feature</b>. Actions dispatch to the provider then trigger a targeted re-sync; they never fabricate data in the store, so it stays a faithful cache — bounded by the credential's own scopes, never exceeding the source grant.</li>
       <li><b>User-owned by construction.</b> Connect once; see / export / delete everything; every agent is <b>default-deny, scoped per sector, revocable, and audited</b>.</li>
-      <li><b>Design the seams, build the simple impl.</b> <code class="inl">SecretStore</code>, <code class="inl">Auth</code>, and tenancy are interfaces. V1 ships the self-host implementations; hosted swaps in cloud KMS / multi-tenancy / OAuth without a rewrite.</li>
+      <li><b>Design the seams, build the simple impl.</b> <code class="inl">SecretStore</code>, <code class="inl">Auth</code>, and tenancy are interfaces. Postern ships the self-host implementation of each. There is no hosted version, and none is planned (ADR 0039).</li>
     </ol>
   </section>
 
@@ -207,7 +207,7 @@
           <!-- core -->
           <rect class="bx" x="120" y="222" width="520" height="58" rx="5"/>
           <text x="380" y="244" text-anchor="middle" class="t">CORE API</text>
-          <text x="380" y="259" text-anchor="middle" class="ts">describe_context · get_schema · query · get_record · fetch_live · list_actions · invoke_action</text>
+          <text x="380" y="259" text-anchor="middle" class="ts">describe_context · get_schema · query · get_record · get_changes · fetch_live · list_actions · invoke_action</text>
           <text x="380" y="272" text-anchor="middle" class="tk">deterministic · no LLM · domain grant + cost + schema enforced here · async audit</text>
           <!-- control plane beside core -->
           <rect class="bxm" x="664" y="222" width="216" height="58" rx="5"/>
@@ -221,7 +221,7 @@
           <g text-anchor="middle">
             <rect class="bxb" x="120" y="324" width="180" height="40" rx="4"/><text x="210" y="345" class="t">MCP server</text><text x="210" y="358" class="ts">primary · any agent</text>
             <rect class="bx" x="316" y="324" width="180" height="40" rx="4"/><text x="406" y="345" class="t">REST API</text><text x="406" y="358" class="ts">the core surface</text>
-            <rect class="bx" x="512" y="324" width="180" height="40" rx="4"/><text x="602" y="345" class="t">CLI</text><text x="602" y="358" class="ts">terminal · scripting</text>
+            <rect class="bx" x="512" y="324" width="180" height="40" rx="4"/><text x="602" y="345" class="t">CLI</text><text x="602" y="358" class="ts">planned · not built</text>
           </g>
           <path class="lnb" d="M210 364 L210 392"/>
           <path class="lnb" d="M406 364 L406 392"/>
@@ -261,11 +261,11 @@
   strongKeys(raw: RawRecord): Record&lt;string, string&gt;; <span class="c">// deterministic keys</span>
   execute(id, params, ctx): Promise&lt;ActionResult&gt;;    <span class="c">// dispatch a declared action OUT</span>
 }</pre>
-    <p class="narrow">This interface and the normalized schemas are the <strong>public contract</strong> of the project — they live in the permissively-licensed <code class="inl">@pci/sdk</code> package so anyone can build and publish connectors. Two providers per sector (SimpleFIN <em>and</em> Plaid; Gmail <em>and</em> Outlook) is the forcing function that proves a schema is genuinely provider-neutral. The V0 core is <strong>hand-built</strong> (agent-assisted); the contract extracted from it then lets an agent author the long tail — run in a sandbox (scoped token, egress-limited) and admitted only on passing a conformance harness. See <a href="agent-authored-connectors.html">Agent-Authored Connectors</a>.</p>
+    <p class="narrow">This interface and the normalized schemas are the <strong>public contract</strong> of the project — they live in <code class="inl">src/sdk/</code> (the <code class="inl">@pci/sdk</code> module, Apache-2.0 like the rest; a separately published package is a later step), so anyone can build and publish connectors. Two providers per sector (SimpleFIN <em>and</em> Plaid; Gmail <em>and</em> Outlook) is the forcing function that proves a schema is genuinely provider-neutral. The V0 core is <strong>hand-built</strong> (agent-assisted); the contract extracted from it then lets an agent author the long tail — run in a sandbox (scoped token, egress-limited) and admitted only on passing a conformance harness. See <a href="agent-authored-connectors.html">Agent-Authored Connectors</a>.</p>
 
     <h3>Normalized store</h3>
     <p class="narrow">One Postgres database. Each sector has its own table-set; there are <strong>no foreign keys or joins across sectors</strong>. Every domain table is the <strong>same template</strong> — <code class="inl">id</code> uuid PK (the <code class="inl">get_record</code> drill key) / <code class="inl">connection_id</code> → <code class="inl">connectors</code> / <code class="inl">user_id</code> / <code class="inl">source_object_id</code> (the provider id) / normalized columns / <code class="inl">raw</code> jsonb / <code class="inl">ingested_at</code> / <code class="inl">unique(connection_id, source_object_id)</code> — so the surrogate uuid PK (never the provider id) keeps it multi-user and multi-connection safe and the upsert idempotent. <code class="inl">get_record</code> drills to source truth via the <code class="inl">raw</code> payload. A small in-code <strong>registry</strong> (<code class="inl">src/core/schema.ts</code>) declares, per sector, the table and its queryable fields, and the query API validates every field against it. Full table-by-table definitions: <a href="../db/schema.sql">Data Model</a>.</p>
-    <div class="note"><div class="nt">Not here in V1</div><p>No <code class="inl">source_events</code> / entity resolution / <code class="inl">derived_facts</code>. Those belong to chapters 2–3. V1 is normalized per-domain rows and nothing more.</p></div>
+    <div class="note"><div class="nt">Not here in V1</div><p>No unbounded <code class="inl">source_events</code>, no entity resolution, no <code class="inl">derived_facts</code>. Those belong to chapters 2–3. Beside the normalized per-domain rows there is one thing more: a <strong>bounded record of what changed</strong> (<code class="inl">change_log</code>, ADR 0042), kept for a limited time and size, filled by triggers generated from the registry. It records what the source changed, in the source's own values; it concludes nothing. <code class="inl">get_changes</code> reads it.</p></div>
 
     <h3>Core API — the eight primitives</h3>
     <p class="narrow">Plain functions over Postgres. Everything else (MCP, REST, CLI) is a thin adapter over it — never a second implementation. <strong>"Anything and everything" comes from a few powerful primitives, not a tool per question:</strong> the agent introspects the schema, composes any query, drills to raw, forces a live fetch, or discovers and invokes an action — without us anticipating questions. Cross-sector breadth is a <strong>fan-out, not a join</strong>.</p>
@@ -294,7 +294,7 @@
     </table></div>
 
     <h3>Freshness &amp; speed — the gateway <em>is</em> the cache</h3>
-    <p class="narrow">There is no separate cache tier. The pipeline is <strong>sync → local store → serve</strong>: connectors pull each source into Postgres on their own cadence, and reads are served from that store. So <code class="inl">query</code> and <code class="inl">get_record</code> are <strong>always cache-only and instant — they never touch a provider.</strong> <code class="inl">fetch_live</code> is the <strong>one</strong> upstream path (opt-in, bounded), and <code class="inl">describe_context</code> exposes each connector's <code class="inl">last_synced_at</code> so the agent self-serves the freshness/latency tradeoff rather than us guessing it. <strong>No Redis or second cache tier in V0</strong> — indexed, capped, projected Postgres is the cache; the only in-memory caching worth doing is <code class="inl">get_schema</code> / <code class="inl">describe_context</code>.</p>
+    <p class="narrow">There is no separate cache tier. The pipeline is <strong>sync → local store → serve</strong>: connectors pull each source into Postgres on their own cadence, and reads are served from that store. So <code class="inl">query</code>, <code class="inl">get_record</code> and <code class="inl">get_changes</code> are <strong>always cache-only and instant — they never touch a provider.</strong> <code class="inl">fetch_live</code> is the <strong>one</strong> upstream path (opt-in, bounded), and <code class="inl">describe_context</code> exposes each connector's <code class="inl">last_synced_at</code> so the agent self-serves the freshness/latency tradeoff rather than us guessing it. <strong>No Redis or second cache tier in V0</strong> — indexed, capped, projected Postgres is the cache; the only in-memory caching worth doing is <code class="inl">get_schema</code> / <code class="inl">describe_context</code>.</p>
     <p class="narrow">Freshness is <strong>connector-declared policy, not code</strong>. Each connector ships a <code class="inl">SyncPolicy</code> and a generic scheduler orchestrates all sources identically — there is no bespoke per-sector sync path:</p>
     <div class="tbl"><table>
       <thead><tr><th class="m">mode</th><th>scheduler behavior</th><th class="m">e.g.</th></tr></thead>
@@ -307,9 +307,9 @@
     <p class="narrow">Every domain table is one template, so indexing is generic too: each registry object declares a <code class="inl">primaryTime</code>, which drives both the <code class="inl">(user_id, connection_id, primaryTime)</code> hot-read index and the default sort. And because the store is the source of truth for reads, <code class="inl">query</code> supports <strong>server-side aggregation</strong> (<code class="inl">sum</code> / <code class="inl">count</code> / <code class="inl">avg</code>) — the agent never ships rows home to reduce them.</p>
     <p class="narrow"><strong>Actions are cache-first too — the slow part of acting is discovery, not the dispatch.</strong> Acting naïvely means a chain of live polls (enumerate entities → filter → check state → check supported services), then one command. We serve that discovery from the <strong>cache + the static action catalog</strong> (ms, same as reads), so <strong>only the single dispatch is live</strong>. Three moves keep an action ~one-shot, with no extra gateway round-trips:</p>
     <ul class="tight">
-      <li><strong>Typed MCP tool at connect — the tool list <em>is</em> the catalog.</strong> Each connector's <code class="inl">ActionSpec[]</code> is exposed as a typed MCP tool when the connector is wired, so there's no <code class="inl">list_actions</code> round-trip on the hot path; the generic <code class="inl">invoke_action</code> stays for REST/CLI peers.</li>
+      <li><strong>One generic action tool, a catalog served from the cache.</strong> A typed MCP tool per action was considered and dropped: a home's catalog would flood the agent's context (ADR 0003). <code class="inl">list_actions</code> answers from the cache in milliseconds, filtered by domain, area or entity, and <code class="inl">invoke_action</code> carries the one live dispatch.</li>
       <li><strong>Deterministic target resolution, server-side.</strong> <code class="inl">invoke_action</code> accepts a structured selector (area / domain / name) resolved against the cache <strong>server-side with no LLM on our side</strong>, so "the kitchen light" is one call, not query-then-act.</li>
-      <li><strong>Non-blocking reconciliation.</strong> The action returns immediately; the push stream (or an optimistic write) updates cached state afterward — no synchronous re-poll on the response, consistent with the async-audit, never-blocking model.</li>
+      <li><strong>A bounded wait, then reconciliation off the hot path.</strong> The call waits for the source to confirm, for at most 45 s, and answers with a <code class="inl">status</code>: <code class="inl">completed</code>, <code class="inl">failed</code>, or <code class="inl">unconfirmed</code> (still running when the wait ended; ADR 0038). The push stream then updates cached state; there is no synchronous re-poll on the response, and the audit stays async.</li>
     </ul>
     <p class="narrow"><strong>The honest floor:</strong> the one live dispatch is bounded by the source — everything around it is instant. (Permission stays <strong>domain-level</strong>: a granted sector covers read AND act; nothing here adds a per-action gate.)</p>
 
@@ -317,7 +317,7 @@
     <ul class="tight">
       <li><strong>MCP server (primary).</strong> Remote (Streamable HTTP) for "any agent, one URL"; stdio for local single-agent use. Tools map <strong>1:1</strong> onto the core primitives. <span style="color:var(--ink-soft)">(Transport, sessions &amp; the keep-alive reality: §05.)</span></li>
       <li><strong>REST API (the core surface).</strong> What the Console UI consumes and the protocol-risk hedge — if MCP is superseded, swap the adapter; the core stands.</li>
-      <li><strong>CLI (secondary).</strong> Terminal/coding harnesses, scripting, tests.</li>
+      <li><strong>CLI (planned, not built).</strong> Terminal/coding harnesses and scripting. Until it exists, those use the REST mirror.</li>
     </ul>
 
     <h3>Console UI &amp; control plane</h3>
@@ -333,7 +333,7 @@
         <tr><td class="m">audit_log</td><td>append-only, one row per core call — <strong>allow and deny</strong>; the app role has UPDATE/DELETE revoked</td></tr>
       </tbody>
     </table></div>
-    <p class="narrow">The credential / connector split is load-bearing: <strong>one consent fans out to many sectors.</strong> A single Google credential yields three connectors — <code class="inl">mail</code>, <code class="inl">contacts</code>, <code class="inl">calendar</code> — so the user consents once and the gateway treats each sector as an independent, separately-permissioned connection. Adding a sector is a new domain table plus a registry entry; it is <strong>never</strong> a control-plane change.</p>
+    <p class="narrow">The credential / connector split is load-bearing: <strong>one consent fans out to many sectors.</strong> A single iCloud or Google app password yields three connectors — <code class="inl">mail</code>, <code class="inl">contacts</code>, <code class="inl">calendar</code> — so the user consents once and the gateway treats each sector as an independent, separately-permissioned connection. Adding a sector is a new domain table plus a registry entry; it is <strong>never</strong> a control-plane change.</p>
 
     <h3>The authoring substrate — the breadth flywheel</h3>
     <p class="narrow">After the V0 core is hand-built, breadth comes from an owned substrate — and that substrate is the moat: <strong>the SDK + schema contract</strong> (the target an agent writes against), a <strong>sandboxed runtime</strong> (generated code runs with no ambient secrets — only the scoped token, egress restricted to the source's domain, with CPU/time/memory caps), and a <strong>conformance harness</strong> (validates schema-valid rows, idempotency, pagination, and auth refresh before a connector is trusted). The connectors are generated (commodity) and the SDK is open (Apache); <strong>the sandbox + harness are what we own — trustworthy generation is the product.</strong> Full design: <a href="agent-authored-connectors.html">Agent-Authored Connectors</a>.</p>
@@ -343,14 +343,14 @@
   <section id="schema">
     <div class="sec-no"><b>03</b> &nbsp;The normalized schema contract</div>
     <h2>Adopt the standard, not the app.</h2>
-    <p class="narrow">Each domain normalizes to the open standard for that domain — provider-neutrality for free, and a documented, stable target for connector authors. The schemas live in <code class="inl">@pci/sdk</code>; the column-level breakdown is the <a href="../db/schema.sql">Data Model</a>.</p>
+    <p class="narrow">Each domain normalizes to the open standard for that domain — provider-neutrality for free, and a documented, stable target for connector authors. The schemas live in the registry (<code class="inl">src/core/schema.ts</code>); the column-level breakdown is the <a href="../db/schema.sql">Data Model</a>.</p>
     <div class="tbl"><table>
       <thead><tr><th class="m">sector</th><th>normalize to (reference)</th><th>V1 providers → one schema</th></tr></thead>
       <tbody>
-        <tr><td class="m">finance</td><td>OFX / Plaid transaction model</td><td>SimpleFIN <strong>+</strong> Plaid → <code class="inl">finance_accounts</code>, <code class="inl">finance_transactions</code></td></tr>
-        <tr><td class="m">mail</td><td>RFC 5322 envelope model</td><td>Gmail <strong>+</strong> Outlook (Graph) → <code class="inl">mail_messages</code></td></tr>
-        <tr><td class="m">calendar</td><td>iCalendar (RFC 5545) VEVENT</td><td>Google <strong>+</strong> Graph → <code class="inl">calendar_events</code></td></tr>
-        <tr><td class="m">contacts</td><td>vCard (RFC 6350)</td><td>Google People <strong>+</strong> Graph → <code class="inl">contacts</code></td></tr>
+        <tr><td class="m">finance</td><td>OFX / Plaid transaction model</td><td>SimpleFIN <strong>+</strong> Plaid → <code class="inl">finance_accounts</code>, <code class="inl">finance_transactions</code>, <code class="inl">finance_holdings</code></td></tr>
+        <tr><td class="m">mail</td><td>RFC 5322 envelope model</td><td>Gmail <strong>+</strong> iCloud (IMAP) <strong>+</strong> Microsoft (Graph) → <code class="inl">mail_messages</code></td></tr>
+        <tr><td class="m">calendar</td><td>iCalendar (RFC 5545) VEVENT</td><td>Google <strong>+</strong> iCloud (CalDAV) <strong>+</strong> Microsoft (Graph) → <code class="inl">calendar_events</code></td></tr>
+        <tr><td class="m">contacts</td><td>vCard (RFC 6350)</td><td>Google <strong>+</strong> iCloud (CardDAV) <strong>+</strong> Microsoft (Graph) → <code class="inl">contacts</code></td></tr>
         <tr><td class="m">health</td><td>FHIR Observation / HealthKit metric</td><td>Whoop <strong>+</strong> Apple Health → <code class="inl">health_samples</code>, <code class="inl">health_workouts</code>, <code class="inl">health_sleep_sessions</code></td></tr>
         <tr><td class="m">home</td><td>(no standard) HA entity/state model</td><td>Home Assistant → <code class="inl">home_entities</code></td></tr>
       </tbody>
@@ -369,10 +369,11 @@
         <tr><td class="m">finance</td><td class="m">Plaid</td><td class="m">Plaid Link + item token</td><td>needs a Plaid app + Link flow</td></tr>
         <tr><td class="m">home</td><td class="m">Home Assistant</td><td class="m">long-lived token</td><td>no OAuth app needed; local-reaching</td></tr>
         <tr><td class="m">health</td><td class="m">Whoop</td><td class="m">OAuth 2.0</td><td>OAuth app required</td></tr>
-        <tr><td class="m">mail</td><td class="m">Gmail</td><td class="m">Google OAuth</td><td>one Google consent covers mail+contacts+calendar</td></tr>
-        <tr><td class="m">contacts</td><td class="m">Google People</td><td class="m">Google OAuth</td><td>(same consent)</td></tr>
-        <tr><td class="m">calendar</td><td class="m">Google Calendar</td><td class="m">Google OAuth</td><td>(same consent)</td></tr>
-        <tr><td class="m">mail/cal/contacts</td><td class="m">Outlook (MS Graph)</td><td class="m">Microsoft OAuth</td><td>Microsoft app required</td></tr>
+        <tr><td class="m">health</td><td class="m">Apple Health</td><td class="m">per-connection ingest secret</td><td>the phone pushes; nothing to register</td></tr>
+        <tr><td class="m">mail/cal/contacts</td><td class="m">iCloud</td><td class="m">app-specific password</td><td>one paste covers mail+calendar+contacts (IMAP, CalDAV, CardDAV)</td></tr>
+        <tr><td class="m">mail/cal/contacts</td><td class="m">Gmail</td><td class="m">Google app password</td><td>one app password covers mail+calendar+contacts (IMAP, CalDAV, CardDAV); Google does not promise it for calendar and contacts (ADR 0043)</td></tr>
+        <tr><td class="m">cal/contacts</td><td class="m">Google</td><td class="m">Google OAuth</td><td>the second path: your own Google app; never a Gmail scope (ADR 0002)</td></tr>
+        <tr><td class="m">mail/cal/contacts</td><td class="m">Microsoft (Graph)</td><td class="m">Microsoft OAuth</td><td>Microsoft app required</td></tr>
       </tbody>
     </table></div>
     <p class="narrow" style="font-size:.92rem;color:var(--ink-soft);font-family:var(--sans);">Build sequencing falls out of self-host (§05): token-based connectors first (<strong>SimpleFIN, Home Assistant</strong> — nothing to register), then the OAuth ones with a bring-your-own-app flow.</p>
@@ -390,24 +391,24 @@
       <tbody>
         <tr><td class="m">local</td><td><strong>stdio MCP, no auth</strong></td><td>the operator's own agent on the same box</td></tr>
         <tr><td class="m">remote</td><td><strong>per-agent scoped bearer API keys</strong> — generated in the Console, scoped to sectors (default-deny), audited; only the key hash is stored in <code class="inl">agent_grants</code></td><td>multiple / remote agents</td></tr>
-        <tr><td class="m">OAuth&nbsp;2.1&nbsp;AS</td><td><strong>(deferred)</strong> — a full OAuth <em>authorization server</em></td><td>the hosted / multi-tenant chapter</td></tr>
+        <tr><td class="m">OAuth&nbsp;bridge</td><td><strong>a minimal OAuth 2.1 authorization server on the MCP edge</strong>, where the pasted agent key is the login (ADR 0029); off unless you publish an address</td><td>hosted clients (claude.ai, ChatGPT) that refuse a static bearer</td></tr>
       </tbody>
     </table></div>
-    <p class="narrow"><strong>There is no OAuth <em>authorization server</em> to run in V1.</strong> Scoped bearer keys are the entire agent-auth surface; the AS is a hosted-chapter concern, behind the <code class="inl">Auth</code> seam (principle 10).</p>
+    <p class="narrow"><strong>Scoped bearer keys are the whole agent-auth model.</strong> The OAuth bridge issues tokens derived from a key, and revoking or rotating the key ends them; it is not a second identity system.</p>
 
     <h4>How agents connect — transport &amp; the keep-alive reality</h4>
     <p class="narrow"><strong>MCP is the surface</strong>, and the connection model differs by transport — "a keep-alive connection" only half-describes it. <strong>Local (stdio)</strong> genuinely is persistent: the harness spawns the gateway as a subprocess and holds one stdin/stdout pipe open for the whole session, reused across every tool call — no network, no handshake. <strong>Remote (Streamable HTTP)</strong> is <em>not</em> a custom long-lived socket: each JSON-RPC message is an HTTP <code class="inl">POST</code> to one endpoint, answered with either a plain JSON response or a Server-Sent-Events stream, and "keep-alive" is just ordinary HTTP connection reuse. One endpoint serves two protocol eras: for a client of an older revision, session continuity rides the <code class="inl">Mcp-Session-Id</code> header (it outlives any single TCP connection); a <code class="inl">2026-07-28</code> client has no session, and each request carries its key. Use the MCP package's transports — never hand-roll a socket.</p>
     <p class="narrow"><strong>Where latency actually goes.</strong> Reads are milliseconds from the local store (§02), so the gateway's own work is rarely the bottleneck — <em>transport setup is</em>. Locally the persistent pipe already eliminates it. Remotely, opening a fresh TCP+TLS connection per call (~1 RTT each) would dwarf a sub-millisecond read; ordinary <strong>HTTP keep-alive / connection pooling</strong> fixes it by reusing one warm connection across calls. The win is at the HTTP layer, not a bespoke MCP channel.</p>
-    <p class="narrow"><strong>A non-MCP harness still connects.</strong> If it speaks MCP, wiring it up is config-only (add the stdio command, or paste a URL + key). If it has tool/function-calling but not MCP, point ~5 thin wrappers at the <strong>REST</strong> mirror — or use an MCP→function-calling adapter, which imports the tools and keeps <code class="inl">get_schema</code> discovery for free. If it can only shell out, wrap the <strong>CLI</strong>. MCP support is a convenience, not a requirement; the only harness that can't connect is one with no tools, no HTTP, and no shell.</p>
-    <div class="note amber"><div class="nt">The static-bearer deviation</div><p>The MCP authorization spec expects HTTP transports to be OAuth 2.1 <em>resource servers</em>. V1's scoped static bearer is a deliberate, wire-compatible deviation until the hosted OAuth AS lands — so a <strong>strict</strong> MCP client that demands the OAuth discovery handshake may reject a plain bearer. The reliable V1 paths are therefore <strong>stdio locally</strong> and <strong>bearer-tolerant clients remotely</strong>, with manual key entry as the fallback.</p></div>
+    <p class="narrow"><strong>A non-MCP harness still connects.</strong> If it speaks MCP, wiring it up is config-only (add the stdio command, or paste a URL + key). If it has tool/function-calling but not MCP, point ~6 thin wrappers at the <strong>REST</strong> mirror (it serves the six reads; acting stays on MCP) — or use an MCP→function-calling adapter, which imports the tools and keeps <code class="inl">get_schema</code> discovery for free. If it can only shell out, <code class="inl">curl</code> the REST mirror. MCP support is a convenience, not a requirement; the only harness that can't connect is one with no tools, no HTTP, and no shell.</p>
+    <div class="note amber"><div class="nt">The static-bearer deviation</div><p>The MCP authorization spec expects HTTP transports to be OAuth 2.1 <em>resource servers</em>. A scoped static bearer is a deliberate, wire-compatible deviation, so a <strong>strict</strong> MCP client that demands the OAuth discovery handshake rejects a plain bearer. For those clients the gateway ships the OAuth bridge above (ADR 0029). Bearer-tolerant clients take the key directly.</p></div>
 
     <h4>Gateway → provider — the <code class="inl">custody</code> enum</h4>
-    <p class="narrow">Provider-side OAuth (the gateway acting as a <em>client</em> to Google / Microsoft / Whoop) is a different axis, modeled on <code class="inl">provider_credentials.custody</code>: <code class="inl">static_token</code> (SimpleFIN access URL, Home Assistant long-lived token — no OAuth app), <code class="inl">byo_app</code> (the operator brings their own OAuth client), <code class="inl">hosted_broker</code> (a broker we run hands out client credentials), <code class="inl">on_device</code> (reserved). This is what lets one box reach an OAuth source without standing up an authorization server of our own.</p>
+    <p class="narrow">Provider-side OAuth (the gateway acting as a <em>client</em> to Google / Microsoft / Whoop) is a different axis, modeled on <code class="inl">provider_credentials.custody</code>: <code class="inl">static_token</code> (SimpleFIN access URL, Home Assistant long-lived token, an app password — no OAuth app), <code class="inl">first_party</code> (what the OAuth callback writes today, for the operator's own app), <code class="inl">byo_app</code> (the operator brings their own OAuth client), <code class="inl">on_device</code> (reserved). There is no shared or brokered OAuth app (ADR 0014). This is what lets one box reach an OAuth source without standing up an authorization server of our own.</p>
 
     <h4>Encryption</h4>
-    <p class="narrow">Per-user envelope encryption (DEK/KEK) is a <em>multi-tenant</em> honeypot concern. Single-tenant self-host: the operator owns the box and the disk. So V1 <strong>encrypts connector secrets at rest</strong> with a local master key (<code class="inl">SecretStore</code>), relies on the operator's disk encryption for the rest, and <strong>defers</strong> per-user DEKs to the hosted chapter — behind the same seam.</p>
+    <p class="narrow">Per-user envelope encryption (DEK/KEK) is a <em>multi-tenant</em> honeypot concern. Single-tenant self-host: the operator owns the box and the disk. So V1 <strong>encrypts connector secrets at rest</strong> with a local master key (<code class="inl">SecretStore</code>), relies on the operator's disk encryption for the rest, and leaves per-user DEKs out: there is one tenant, and no hosted version (ADR 0039).</p>
 
-    <div class="note amber"><div class="nt">The self-host wrinkle: OAuth <em>client</em> credentials</div><p>A self-hosted box reaching Gmail/Outlook/Whoop needs OAuth <em>app</em> credentials. Two supported custody modes cover it: <code class="inl">byo_app</code> — the operator <strong>brings their own app</strong> (privacy-pure, some setup) — or <code class="inl">hosted_broker</code>, a broker we run. <code class="inl">static_token</code> sources (SimpleFIN, Home Assistant) avoid this entirely, which is why they're the first connectors.</p></div>
+    <div class="note amber"><div class="nt">The self-host wrinkle: OAuth <em>client</em> credentials</div><p>A self-hosted box reaching Google, Microsoft or Whoop by OAuth needs OAuth <em>app</em> credentials. The operator <strong>brings their own app</strong> (privacy-pure, some setup); this project ships no shared client and runs no broker, because a client secret inside open-source software is not a secret (ADR 0014). <code class="inl">static_token</code> sources (SimpleFIN, Home Assistant, iCloud and Google app passwords) avoid this entirely.</p></div>
 
     <h4>Threat model (V1)</h4>
     <p class="narrow"><strong>Trusted:</strong> the operator and their box. <strong>Defended:</strong> agent over-reach (default-deny + scope + audit), secret theft from a data dump (secrets encrypted, referenced by <code class="inl">secret_ref</code>), over-reaching actions (bounded by the credential's own scopes — we never exceed the source grant — plus the domain grant + async audit). <strong>Out of scope for V1:</strong> a compromised host OS, and multi-tenant isolation (there is one tenant).</p>
@@ -416,19 +417,20 @@
   <!-- 06 -->
   <section id="repo">
     <div class="sec-no"><b>06</b> &nbsp;Repository layout</div>
-    <h2>The license seam runs down the middle.</h2>
-<pre>pci/
-  packages/
-    sdk/              <span class="c">@pci/sdk    · Apache-2.0   ← Connector interface + normalized schema specs + helpers</span>
-    server/           <span class="c">@pci/server · Apache-2.0   ← store, core API, MCP+REST adapters, auth, audit, registry</span>
-    connectors/
-      simplefin/      <span class="c">· Apache    (depends on @pci/sdk)</span>
-      home-assistant/ <span class="c">· Apache</span>
-      plaid/  whoop/  gmail/  outlook/  google-calendar/  google-contacts/   <span class="c">· Apache</span>
+    <h2>One tree, one licence.</h2>
+<pre>postern/
+  src/
+    core/             <span class="c">← the eight primitives, the registry (schema.ts), freshness, finance dedup</span>
+    connectors/       <span class="c">← one adapter per source (simplefin, plaid, apple, gmail, google, microsoft, whoop, homeassistant, apple-health)</span>
+    sdk/              <span class="c">@pci/sdk    ← the Connector contract + the conformance harness</span>
+    changes/          <span class="c">← the bounded record of what changed (capture triggers, positions, prune)</span>
+    mcp/  rest/       <span class="c">← the adapters: MCP (tools + Events), REST (reads mirror, onboarding, admin)</span>
+    auth/  secrets/  audit/  sync/  oauth/  plaid/
+  db/                 <span class="c">← schema.sql + forward-only migrations</span>
   apps/
-    web/              <span class="c">· Apache-2.0 ← the Console UI (Next.js, over REST)</span>
-  docker-compose.yml  <span class="c">← Postgres + server + console, one command</span></pre>
-    <p class="narrow">The current scaffold is the <strong>seed of <code class="inl">packages/server</code></strong> (plus the connector contract that moves into <code class="inl">packages/sdk</code>). The split is a near-term refactor, not a rewrite.</p>
+    web/              <span class="c">← the Console UI (Vite + React, over REST)</span>
+  docker-compose.yml  <span class="c">← Postgres + the gateway (which serves the Console), one command</span></pre>
+    <p class="narrow">Everything in the tree is Apache-2.0. A split into separately published packages (<code class="inl">@pci/sdk</code> first) is a possible later step, not a rewrite.</p>
   </section>
 
   <!-- 07 -->
@@ -437,8 +439,8 @@
     <h2>Permissive throughout.</h2>
     <ul class="tight">
       <li><strong>Everything: Apache-2.0</strong> — SDK, connectors, server, Console. An AGPL SDK cannot be linked by a commercial connector or agent author without opening their own source, which forecloses the third-party ecosystem the platform exists to have.</li>
-      <li><strong>The moat is not the licence.</strong> It is the broker position with the identity providers, the registry, and the trademark — none of which a copyleft clause protects, and all of which survive a fork.</li>
-      <li><strong>Contributions: DCO sign-off</strong>, inbound under the same terms. No CLA: Apache is the terminal choice here, and keeping later components proprietary needs no relicensing of what already shipped.</li>
+      <li><strong>No paid or hosted version.</strong> Postern is open source only (ADR 0039). The name and the door mark are not licensed with the code (<code class="inl">TRADEMARK.md</code>).</li>
+      <li><strong>Contributions: DCO sign-off</strong>, inbound under the same terms. No CLA: Apache is the terminal choice here.</li>
     </ul>
   </section>
 
@@ -466,7 +468,7 @@
       <thead><tr><th>not in the beta</th><th class="m">status</th></tr></thead>
       <tbody>
         <tr><td>cross-domain correlation / joins / entity resolution / derived facts</td><td class="m"><span class="badge later">ch. 2–3</span></td></tr>
-        <tr><td>proactive notifications (a passive gateway cannot push)</td><td class="m"><span class="badge out">out</span></td></tr>
+        <tr><td>judging what matters, or notifying the person (an agent can ask to be woken when changes match; a wake-up carries counts and a position, never the data, ADR 0046)</td><td class="m"><span class="badge out">out</span></td></tr>
         <tr><td><strong>derived-store writes</strong> — agent annotations / corrections / authored facts on the store (actions OUT to a source <em>are</em> in V1; this is writing fabricated data <em>in</em>)</td><td class="m"><span class="badge later">ch. 2</span></td></tr>
         <tr><td><strong>per-action / per-connector / tier / confirmation permission</strong> — permission is domain-level only; a granted sector covers read AND act</td><td class="m"><span class="badge out">out</span></td></tr>
         <tr><td><strong>synchronous / blocking audit</strong> — audit is async and detective, never on the response hot path</td><td class="m"><span class="badge out">out</span></td></tr>

@@ -6,7 +6,7 @@ The gateway binds **loopback only**, on purpose: a whole class of admin routes (
 |---|---|---|
 | Device push-ingest (Apple Health etc.) | `:8787/api/ingest/<connection-id>` | per-connection 256-bit secret, constant-time, fail-closed |
 | Remote MCP (agents) | `:8788/mcp` | per-agent scoped bearer |
-| REST read mirror (non-MCP harnesses; optional) | `:8787` five read paths | same bearer, per-request, grant-scoped |
+| REST read mirror (non-MCP harnesses; optional) | `:8787` six read paths | same bearer, per-request, grant-scoped |
 
 Everything else — the Console, onboarding, credentials, export, erase — stays loopback: reach it with `ssh -L 127.0.0.1:8787:127.0.0.1:8787 <host>` and open `http://localhost:8787`.
 
@@ -91,7 +91,7 @@ tailscale serve status --json                             # the machine-checkabl
 
 > **Always pass `--bg`.** Without it the command runs in the foreground, holds the config for as long as the process lives, and gives you no prompt back — and a `Ctrl-C` is then the only thing standing between you and a config you did not read. `--bg` writes the config, prints, and returns.
 
-Then set the public origin and restart the app so the bridge picks it up:
+Then set the public origin, from the Console (**Settings → Remote access**) or, on a headless box, in `.env`, and restart the app so the bridge picks it up. The `.env` form:
 
 ```bash
 MCP_PUBLIC_URL=https://gateway.example-tailnet.ts.net    # PORT-LESS. Never :443.
@@ -104,16 +104,16 @@ Port-less is the canonical origin form that vendors send, and the value is echoe
 
 ```bash
 tailscale funnel --https=443 off      # 1. close the port
-# 2. remove MCP_PUBLIC_URL from .env, then: docker compose up -d app
+# 2. stop publishing in the Console, or remove MCP_PUBLIC_URL from .env; then: docker compose up -d app
 ```
 
-Unsetting the env var alone turns the bridge OFF while the port stays **public** — every bridge path then 404s to the whole internet. Closing the port alone leaves the bridge advertising an origin nothing can reach. Do both, then re-run `tailscale serve status --json` and confirm no `AllowFunnel` key remains.
+Clearing the origin alone turns the bridge OFF while the port stays **public** — every bridge path then 404s to the whole internet. Closing the port alone leaves the bridge advertising an origin nothing can reach. Do both, then re-run `tailscale serve status --json` and confirm no `AllowFunnel` key remains.
 
 ### What is exposed, exactly
 
 Whole-port, and that is the correct shape (ADR 0035 §D6). "Expose only `/mcp`" is **not achievable**: a vendor's fleet must anonymously fetch the discovery documents, `/register` and `/token` **before any credential exists**, so a path-scoped Funnel makes the OAuth flow impossible.
 
-Taking the whole MCP port is nevertheless precise, because that port's entire route table is **eight routes** — the seven bridge routes (`src/mcp/oauth-bridge.ts:962-971`) plus `/mcp`; every other path 404s by construction (`src/mcp/http.ts:253-255`). **Three** of the eight are static JSON carrying no user data (the two protected-resource documents and the authorization-server document); one is `/mcp`, bearer-gated; one is `GET /authorize`, which renders the approval page and requires an already-registered `client_id`; one is `POST /authorize`, **the agent-key login — this is the credential a stranger cannot get past**; one is `POST /token`, which needs a valid single-use code bound to a PKCE verifier; and exactly one, `POST /register`, is an unauthenticated write.
+Taking the whole MCP port is nevertheless precise, because that port's entire route table is **eight routes** — the seven bridge routes plus `/mcp` (`PUBLISHED_ROUTES` in `src/mcp/oauth-bridge.ts`); every other path 404s by construction (the `/mcp` check in `src/mcp/http.ts`). **Three** of the eight are static JSON carrying no user data (the two protected-resource documents and the authorization-server document); one is `/mcp`, bearer-gated; one is `GET /authorize`, which renders the approval page and requires an already-registered `client_id`; one is `POST /authorize`, **the agent-key login — this is the credential a stranger cannot get past**; one is `POST /token`, which needs a valid single-use code bound to a PKCE verifier; and exactly one, `POST /register`, is an unauthenticated write.
 
 Two consequences bind, and no later tidy-up may erode them:
 

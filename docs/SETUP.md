@@ -57,9 +57,9 @@ Open the Console and click **Add a source**. The sources fall into four classes 
 
 Nothing to register, nothing to approve. You paste one secret and the connections appear.
 
-**SimpleFIN (finance, free).** Sign up at SimpleFIN Bridge, connect your banks there, and it gives you a **setup token** — a long base64 string. Paste it into the Console. The gateway claims it exactly once, converts it to a durable **access URL**, and seals *that*; the setup token is single-use and is never the stored secret. If you already hold a claimed access URL (it looks like `https://…@bridge.simplefin.org/…`), paste that instead — it is detected and sealed directly.
+**SimpleFIN (finance, a small fee).** SimpleFIN Bridge is a paid subscription, by the month or by the year. Sign up at SimpleFIN Bridge, connect your banks there, and it gives you a **setup token** — a long base64 string. Paste it into the Console. The gateway claims it exactly once, converts it to a durable **access URL**, and seals *that*; the setup token is single-use and is never the stored secret. If you already hold a claimed access URL (it looks like `https://…@bridge.simplefin.org/…`), paste that instead — it is detected and sealed directly.
 
-> **Why SimpleFIN is the default and Plaid is the upgrade.** The US has no PSD2, so there is no free, universal, real-bank-data API for US accounts. SimpleFIN is a small paid-by-you bridge with wide coverage and one portable token. Plaid gives better coverage and richer enrichment but bills per linked bank. In the EU, Enable Banking is the free successor to GoCardless's free tier (closed to new signups in July 2025). Connect Plaid only for the banks SimpleFIN cannot reach.
+> **Why SimpleFIN is the default and Plaid is the upgrade.** The US has no PSD2, so there is no free, universal, real-bank-data API for US accounts. SimpleFIN is a small paid-by-you bridge with wide coverage and one portable token. Plaid gives better coverage and richer enrichment. A new US or Canada Plaid team starts on a free Trial plan with a lifetime cap of 10 banks; after that, Plaid bills per linked bank. In the EU, Enable Banking is the free successor to GoCardless's free tier (closed to new signups in July 2025). Connect Plaid only for the banks SimpleFIN cannot reach.
 
 **iCloud (mail + calendar + contacts).** In your Apple ID settings, create an **app-specific password** — never your real password, which will not work here and should not be pasted anywhere. Paste the Apple ID and the app-specific password. One credential, three connections, all read-only. The connector talks IMAP for mail, CalDAV for calendar and CardDAV for contacts; see [ADR 0030](specs/decisions/0030-icloud-dav-connector.md).
 
@@ -77,7 +77,7 @@ If you connected Gmail mail before calendar and contacts came to this path, the 
 
 > **Gmail is IMAP on purpose, and it stays IMAP.** Moving Gmail onto the Gmail API triggers Google's annual CASA security assessment for every deployment of this software, which is not a cost a self-hosted personal gateway can carry. The Google OAuth app below therefore requests **no** Gmail scope, ever — a test enforces it. See [ADR 0002](specs/decisions/0002-connector-auth-casa-free.md).
 
-**Home Assistant (home).** Create a **long-lived access token** in your HA profile. Paste it along with your instance URL. Use a LAN address (`http://192.0.2.10:8123`) — an mDNS `.local` name does not resolve from inside a container. This is the one connector that also *acts*: its service catalog is served from the cache and dispatched through `invoke_action`, with the admin and system service domains denylisted from both the catalog and dispatch ([ADR 0003](specs/decisions/0003-ha-action-model.md)).
+**Home Assistant (home).** In Home Assistant, open your profile, then its **Security** tab, and create a **long-lived access token** at the bottom of that tab. Paste it along with your instance URL. Use a LAN address (`http://192.0.2.10:8123`) — an mDNS `.local` name does not resolve from inside a container. This is the one connector that also *acts*: its service catalog is served from the cache and dispatched through `invoke_action`, with the admin and system service domains denylisted from both the catalog and dispatch ([ADR 0003](specs/decisions/0003-ha-action-model.md)).
 
 ### 3.2 Bring your own OAuth app — Google, Microsoft, WHOOP
 
@@ -137,6 +137,8 @@ The ingest route is deliberately the one route with no loopback restriction — 
 
 **Money is signed and negative means money out.** Every provider is normalized to that rule on write, including account balances — a liability owed is negative everywhere. It is the single most common source of wrong answers, which is why `get_schema` states it per field.
 
+**A source can have entries Postern could not read.** A connection then says how many (`freshness.unreadable`): each such entry keeps what was read before, or is missing if it was never read. Everything else in the connection is read as its state says.
+
 **Poll cadence is yours to set,** per connection, clamped to a floor each connector declares from its own provider's rate limits ([ADR 0025](specs/decisions/0025-sync-cadence-and-webhook-tiering.md)).
 
 ## 5. Reaching your gateway from away
@@ -153,7 +155,7 @@ Everything about this — the port-443-only constraint, what exactly is exposed,
 
 ### Mint a key
 
-In the Console: **Agents → new**. Name the agent, tick the sectors it may reach, and set an expiry. The key is shown **once** and only its hash is stored — there is no way to recover it later, only to rotate it.
+In the Console: **Agents & keys** → **Mint a key**. Name the agent, tick the sectors it may reach, and set an expiry. The key is shown **once** and only its hash is stored — there is no way to recover it later, only to rotate it.
 
 Grants are **default-deny** and **domain-level**: a granted sector covers both reading and acting across every provider in it, and there is no per-connector, per-action or per-call gating. An agent with no sectors connects successfully and is denied on every read; that is the intended shape, not a bug.
 

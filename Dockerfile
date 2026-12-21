@@ -100,8 +100,9 @@ ENV REST_PORT=8787
 # does not stop it. `-p 127.0.0.1:8787:8787` is reachable only from the machine itself. Same for the
 # MCP port: it is bearer-gated, which is real authentication, but keep it local too unless you are
 # deliberately publishing it. To reach the Console from another machine, terminate an AUTHENTICATED
-# tunnel or reverse proxy on loopback (`tailscale serve`, an SSH tunnel, a proxy that authenticates
-# before it forwards) — never move the publish address.
+# tunnel or reverse proxy on loopback (an SSH tunnel, or a proxy that authenticates before it forwards
+# and passes on the original Host header with its port) — never move the publish address. `tailscale
+# serve` does not reach the Console: it passes on the tailnet name, which the Host allowlist refuses.
 #
 # GIVEN THAT, the in-container bind below is 0.0.0.0 and that is correct. The code's own default is
 # 127.0.0.1 (src/bootstrap.ts, src/mcp/http.ts) and stays right for `npm start` on a laptop — but

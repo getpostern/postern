@@ -375,9 +375,9 @@ describe("AgentDetailPage", () => {
     expect(screen.getByText(/already lapsed/)).toBeTruthy();
     // And the grants hint does not promise a session a lapsed key cannot open. Its sectors CAN still be
     // patched (the gateway allows that on a dead grant), so the affordance stays — only the promise goes.
-    // MUTATION: collapse the hint back to `revoked ? … : "applies at the agent's next session"` → RED.
+    // MUTATION: collapse the hint back to `revoked ? … : "applies from the agent's next call"` → RED.
     expect(screen.getByText(/this key has lapsed, so nothing reaches your gate/)).toBeTruthy();
-    expect(screen.queryByText(/applies at the agent's next session/)).toBeNull();
+    expect(screen.queryByText(/applies from the agent's next call/)).toBeNull();
     expect((screen.getByRole("button", { name: "Finance" }) as HTMLButtonElement).disabled).toBe(false);
   });
 

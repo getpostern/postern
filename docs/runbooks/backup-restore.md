@@ -155,6 +155,8 @@ Then open the Console at <http://localhost:8787>, pick a connection, and **sync 
 
 A `SecretAuthError` or `MasterKeyError` — or a gateway that refuses to boot naming a `key_id` it cannot open — means **the key and the dump are from different points in time**. Re-capture the key from the source's running container and restore again. If the source machine is gone and the key is gone with it, the data is not recoverable; that is why the two travel together.
 
+An agent that follows changes with `get_changes` is told after a restore that its position is not one this store gave (`status: reset`). It reads the current state again and goes on from the new position. This is expected (ADR 0042).
+
 ---
 
 ## Consistency — the rule that makes an archive restorable

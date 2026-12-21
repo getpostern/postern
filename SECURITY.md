@@ -41,7 +41,9 @@ To reach the Console from another machine, do not move the publish address. Use 
 
 ### The bearer-gated MCP edge is the surface designed to face a tunnel
 
-Port 8788 is different, and it is the only surface built for remote agents. Every call carries a per-agent bearer token, checked per request, resolved to a default-deny grant, and audited. That is authentication.
+Port 8788 is different, and it is the only surface built for remote agents. Every call carries a per-agent bearer token, resolved to a default-deny grant, and audited. That is authentication. A client of MCP revision `2026-07-28` has its key checked on every request. A client of an older revision has its key checked when it opens a session, and the later calls of that session use that check ([ADR 0045](docs/specs/decisions/0045-the-mcp-edge-serves-two-protocol-eras.md)).
+
+An agent on revision `2026-07-28` can also hold a stream open to be told when something changed (the MCP Events extension). A wake-up carries counts and a position, never the data itself. The stream reads its key's grant again before every check, and it ends when the key is revoked, rotated or expired ([ADR 0046](docs/specs/decisions/0046-a-wake-up-is-a-hint-the-record-is-the-truth.md)).
 
 Grants are **domain-level**: a granted sector covers reading *and* acting across every provider in it. There is no per-connector, per-action or per-call gating, and no confirmation prompt — those were considered and rejected, deliberately, in [ADR 0003](docs/specs/decisions/0003-ha-action-model.md). The one carve-out is that Home Assistant's admin and system service domains are denylisted from both the action catalog and dispatch.
 
