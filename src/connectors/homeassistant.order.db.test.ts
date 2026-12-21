@@ -850,3 +850,41 @@ describe.skipIf(!HAS_DB)("one writer: Home Assistant's run state", () => {
     expect((await entries(conn)).slice(base)).toEqual(["changed:light.k off->on"]);
   });
 });
+
+// ── The read: what an agent gets ──────────────────────────────────────────────────────────────────────
+
+describe.skipIf(!HAS_DB)("one writer: through get_changes", () => {
+  // Mutation: every process writes (the lock answer ignored).
+  it("after a burst that both processes' streams carry, the read's entries for one entity replay to the row's value", async () => {
+    const { getChanges } = await import("../core/changes.js");
+    const conn = await makeConn(true);
+    const ha: FakeHa = { states: [st("sensor.meter", "0")], registry: [], coreState: "RUNNING" };
+    const writer = await proc(conn, ha);
+    const reader = await proc(conn, ha);
+    const ctx: AuthContext = { userId: USER, agentId: "ha-one-writer", grantedSectors: new Set(["home"]) };
+    let cursor = (await getChanges(ctx, { sectors: ["home"] })).cursor; // from now
+    const burst: Promise<void>[] = [];
+    for (let i = 1; i <= 200; i++) for (const p of [writer, reader]) burst.push(p.onEvent(conn, changed(st("sensor.meter", String(i)))));
+    await Promise.all(burst);
+    await Promise.all([writer.idle(conn), reader.idle(conn)]);
+    const seen: { kind: string; fields?: Record<string, unknown>; current?: Record<string, unknown> | null }[] = [];
+    for (let page = 0; page < 200; page++) {
+      const r = await getChanges(ctx, { cursor, limit: 50, includeCurrent: true });
+      seen.push(...r.changes.filter((c) => c.source_object_id === "sensor.meter"));
+      cursor = r.cursor;
+      if (!r.has_more && !r.held_back && seen.length >= 200) break;
+      if (!r.has_more) await new Promise((res) => setTimeout(res, 50)); // held back behind an open write
+    }
+    let value = "0";
+    for (const c of seen) {
+      expect(c.kind).toBe("changed");
+      const [before, after] = (c.fields as { state: [string, string] }).state;
+      expect(before).toBe(value);
+      value = after;
+    }
+    expect(seen).toHaveLength(200);
+    expect(value).toBe((await rowOf(conn, "sensor.meter"))?.state);
+    expect(value).toBe("200");
+    expect(seen[seen.length - 1].current?.state).toBe("200");
+  }, 30_000);
+});
