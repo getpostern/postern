@@ -1844,7 +1844,9 @@ async function answerTo(ctx: AuthContext, cursor: string): Promise<Omit<ChangesR
 /** THE one answer to a cursor that Postern did not give this caller (or that a restore made stale). */
 const START_AGAIN = {
   status: "reset", truncated: true, count: 0, changes: [], has_more: false, held_back: false,
-  message: expect.stringMatching(/^This cursor is not one that this store gave you \(the store was restored from a backup/),
+  message:
+    "This cursor is not one that this store gave you (the store was restored from a backup or its key was changed, " +
+    "or the cursor was changed). Read the current state of the sectors you follow with query, then continue from cursor.",
   bounds: { max_age_days: 30, max_entries_per_sector: 500_000 },
 };
 
