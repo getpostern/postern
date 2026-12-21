@@ -153,3 +153,63 @@ The plan's section "After two reviews of the Home Assistant build" replaces the 
 13. The writer's session cannot be opened (the database is down): nothing is written, nothing crashes, and the process becomes the writer when the database answers.
 
 **Not verified, stated as limits:** that Home Assistant sends results and events on the socket in the order it handles them (its websocket code has one send queue; not checked live); that a registry removal is always followed by the entity's null state (if not, the next list taken while running removes the row); a process of an older build writes without the lock until it is restarted.
+
+## 11. Mail (pull request 3c)
+
+Checked against `main` at `76e5542`. Mail is written only by the three mail connectors, so every rule below is the whole story for `mail_messages`.
+
+**What id survives what.**
+
+- **Gmail by app password.** The key is `folder:uid`. A UID is valid only inside one UIDVALIDITY of one folder. X-GM-MSGID (stored in `raw.emailId` since the first build) names one message for its whole life: it survives a UIDVALIDITY reset and a label move. Every fetch also carries the message's MODSEQ (CONDSTORE).
+- **iCloud mail.** The key is `folder:uid`, with the same limit. There is no Gmail id. The Message-ID header (`message_id_header`) survives a reset, but a mail can have none, and two mails in one folder can share one. Every fetch carries MODSEQ.
+- **Microsoft mail.** The key is the ImmutableId. It survives a move and a `410`, so a fresh delta finds the same rows and records nothing. Graph gives `receivedDateTime` and `lastModifiedDateTime`. It does not say when a mail came into a folder, and whether a move sets `lastModifiedDateTime` is neither documented nor checked.
+
+**A folder whose ids were reset (IMAP).** Before the run writes the folder's new generation, one transaction re-keys the rows Postern holds for that folder. First every row of the folder leaves its old key: it is parked as `folder:uid@<old UIDVALIDITY>`, which can never collide with a new UID. Then each parked row whose identity names exactly one mail of the new generation takes that mail's new key (Gmail: X-GM-MSGID; iCloud: a Message-ID that is unique in the folder on both sides; of two held rows with one identity, the live and newest one). The connector reads the identities with a light fetch over the dates Postern holds for the folder, or the window if that is longer. Then the new generation is written over the same rows, and the compare records only what really differs: a mail read during the reset is `changed`, a mail that arrived is `appeared`. A parked row that found no mail and is dated inside the span the run reads again is marked removed (recorded): the mail is gone, or it has no identity and comes back as a new row. Older parked rows stay as they are (the window bounds the fetch, not what is kept, ADR 0017), and `fetch_live` on them answers "gone", never another mail's body. The row's uuid never moves, so an id an agent holds keeps naming its mail. This also ends a defect of `main`: a new UID equal to an old key wrote another mail over that row, as `changed`. Nothing here is a claim: the false write does not happen.
+
+**One folder reset, mail served once.** The re-key removes the old generation of that folder itself, in the same transaction, whatever the other folder did. On `main`, iCloud left both generations live until every folder reset in one run (never, for most mailboxes), and Gmail did so until its next complete census (up to 24 h).
+
+**A wider window (IMAP).** The cursor keeps, per folder, the UIDVALIDITY and HIGHESTMODSEQ that the first load read (the watch line), and the window it was read with. A window change no longer clears an IMAP cursor of this shape (`setSyncWindow` asks the connector; a cursor of the old shape is cleared as before). When the window grows, each folder is read again over the new window. A mail that this inserts is claimed `appeared` only when its MODSEQ is at or below the folder's watch line and the UIDVALIDITY is the same: the source says the mail was in this folder, unchanged, when the first load read it. RFC 7162 gives a mail that is moved, copied or delivered into a folder a MODSEQ above every earlier one, and any flag change raises it too, so a mail moved in or changed while Postern watched is above the line and recorded. The first load is quiet up to the moment it read each folder, so "in the folder when the first load read it" is the same standard of history as the first load itself. No watch line means no claim: an install whose first load was before this build, a folder reset since its first load, a folder that appeared later, a server without MODSEQ.
+
+**A wider window (Microsoft).** It cannot be told. A mail received before the old window start may have been in the Inbox all along or moved in yesterday, and Graph's windowed delta never reported it. So Microsoft claims nothing: every mail a wider window brings in is recorded. Stated in the read's text as a limit; a check on a real account (move an old mail into the Inbox, read `lastModifiedDateTime`) could allow a claim later.
+
+**The 7-day rule.** Removed for mail (the REGISTRY mail entry loses `historyTime`). It hid an old mail moved back into the inbox, on every provider. What replaces it: a first load is quiet by `change_log_load`; after it, a reset writes nothing, a wider window is claimed by MODSEQ evidence, and nothing else is history. Removing it on the object, not per writer, is right here because only mail connectors write `mail_messages`, and it saves the stamped transaction per batch that a per-writer switch costs.
+
+**After an erase.** An erase keeps the cursor, so on `main` the next IMAP run read only changes, ended the first load without a full read, and left the older mail out of the cache until a reset or a wider window brought it back as news. Now a run during a first load reads the whole window of every folder (IMAP) or does not trust a stored deltaLink (Microsoft; a nextLink of a first load that spans runs is resumed), and it sets the watch line again.
+
+**What the agent sees.**
+
+| case | Gmail | iCloud | Microsoft |
+|---|---|---|---|
+| new mail | `appeared` | `appeared` | `appeared` |
+| mail read | `changed` is_read | `changed` is_read | `changed` is_read |
+| mail archived | `removed`, at the next census (≤ 24 h) | `removed` (VANISHED) | `removed` (`@removed`) |
+| mail deleted | the same as archived | the same | the same |
+| old mail moved back into the inbox | `appeared` (in the window) | `appeared` (in the window) | `appeared`, or `returned` if Postern held it |
+| folder reset, nothing else | nothing | nothing | not possible |
+| reset plus a new mail and a deleted mail | `appeared` + `removed` | `appeared` + `removed` | not possible |
+| one-folder reset | nothing; served once | nothing; served once | not possible |
+| a mail without a Message-ID in a reset | (always has X-GM-MSGID) | `removed` + `appeared` | not possible |
+| window made wider | quiet for mail unchanged since the first load; mail moved in or changed since: `appeared`; no watch line: `appeared` for each | the same | `appeared` for each mail it brings in |
+| window made narrower | nothing | nothing | nothing |
+| erase and reconnect | nothing; the window is read again quietly; then news as usual | the same | the same |
+
+**Attack it.** Each is a test through the real runner against real Postgres.
+
+1. Reset of INBOX with 2,000 mails, nothing else: zero entries, 2,000 live rows, every uuid names the same mail.
+2. Reset plus, in the same run, a new mail, a mail read and a mail deleted: exactly `appeared`, `changed` (is_read), `removed`.
+3. The new generation gives an old UID to another mail: the old uuid still names its own mail, and no `changed` turns one mail into another.
+4. iCloud: INBOX reset while Sent is incremental: zero entries, served once, Sent untouched.
+5. Gmail: one-folder reset while the Sent census is not due: served once in the same run.
+6. iCloud reset with a mail without a Message-ID and two mails that share one: those give `removed` + `appeared`, the rest is quiet.
+7. A run that fails after the re-key committed, then a good run: still zero entries.
+8. Window 30 → 90 days: older mail below the watch line is quiet; in the same run, an old mail moved in after the first load (MODSEQ above the line) is `appeared`.
+9. Window grown on a connection with no watch line: every mail it brings in is recorded.
+10. Window shrunk, then grown back with no record in between: a flag change on an old mail made during the shrink is still `changed`.
+11. A mail dated a year before the connection moved back into INBOX: `appeared` (the 7-day rule is gone).
+12. Erase, then a run: the window comes back quietly; then a new mail is one `appeared`; a later widening is quiet for that history.
+13. Upgrade: an old-shape cursor polls with nothing recorded; a window change clears it as before; `setSyncWindow` keeps a new-shape IMAP cursor and clears Microsoft's.
+14. Microsoft: after an erase, the next run starts a fresh delta, not the stored deltaLink; a `410` then records nothing.
+
+**Upgrade.** No key scheme changes, so no row of an existing installation is touched until its folder is reset; then it is re-keyed in place and keeps its uuid. Parked keys are new, and only `fetch_live` reads keys (it answers "gone" for them). The mail trigger body changes once at start (the capture version moves to v4) and records nothing. An existing cursor has no watch line, so a wider window on that connection records what it brings in until the connection is erased; a window change on an old-shape cursor clears it, exactly as on `main`.
+
+**Not checked against a real server:** that Gmail and iCloud raise MODSEQ for a mail moved or labelled into a folder (RFC 7162 says so; the incremental sync already depends on it); that Gmail keeps X-GM-MSGID across a UIDVALIDITY reset; whether iCloud offers OBJECTID (then its EMAILID would be a better identity than Message-ID).
