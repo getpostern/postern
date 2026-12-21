@@ -1,5 +1,5 @@
 {
-  "note": "What a client of an older revision receives from initialize and tools/list on the session edge, in full. Compared by src/mcp/server.published.test.ts. A deliberate change to any of it (a tool description, the instructions, a schema) updates this file in the same commit: npx vitest run src/mcp/server.published.test.ts -u",
+  "note": "What a client of an older revision receives from initialize and tools/list on the session edge, in full; and, under `modern`, what a 2026-07-28 client receives from server/discover and events/list (the Events extension). Compared by src/mcp/server.published.test.ts. A deliberate change to any of it (a tool description, the instructions, a schema, the event type) updates this file in the same commit: npx vitest run src/mcp/server.published.test.ts -u",
   "initialize": {
     "protocolVersion": "2025-03-26",
     "capabilities": {
@@ -269,5 +269,146 @@
         }
       }
     ]
+  },
+  "modern": {
+    "discover": {
+      "supportedVersions": [
+        "2026-07-28"
+      ],
+      "capabilities": {
+        "tools": {
+          "listChanged": false
+        },
+        "events": {},
+        "extensions": {
+          "io.modelcontextprotocol/events": {}
+        }
+      },
+      "instructions": "Postern is this person's personal context gateway: one authenticated surface over the sectors of their life (finance, health, mail, contacts, calendar, home). Reads are served from a local cache in milliseconds; `fetch_live` is the only path that touches a source at read time. Start with `describe_context` (what you are granted, and each connection's freshness), then `get_schema` for the object you want — read its `notes` and `fieldDocs` before composing any filter or aggregate; they carry sign conventions and unit traps that the types do not. `query` reads ONE sector: there are no cross-sector joins, so fan out and correlate yourself. Responses are capped — `has_more: true` means you are looking at a page, not an answer. `get_changes` answers \"what changed since I last looked\": keep its `cursor` between calls. `list_actions` / `invoke_action` act on a source; a granted sector covers both reading and acting. Never assume a field's meaning from its name.",
+      "resultType": "complete",
+      "ttlMs": 0,
+      "cacheScope": "private",
+      "_meta": {
+        "io.modelcontextprotocol/serverInfo": {
+          "name": "postern",
+          "version": "0.0.1"
+        }
+      }
+    },
+    "eventsList": {
+      "events": [
+        {
+          "name": "changes.matched",
+          "description": "A wake-up says that changes you asked about were recorded: how many (`data.count`), of which `kinds`, in which `sectors` and record types (`objects`). It carries no values: read the changes with get_changes. Keep your own position: call get_changes with the `cursor` that your last get_changes call returned, follow `has_more`, and keep the new `cursor`. Only if you have no position yet (your first wake-up, or you lost it), start from `data.from`. If a wake-up came without `data` and you have no position, call get_changes with `since` set to the wake-up's `timestamp`. Each change has a `change_id` that never changes, so a change you read twice is the same change. `data.more: true`: at least `count` changes; another wake-up follows. `data.status: too_old` (with `data.too_old`), or `truncated: true` on a poll answer or on a stream's `active`: some history is no longer held; get_changes says which sectors; read their current state with query. A poll answer carries at most one wake-up; ask again after `nextPollMs`. A stream ends after an hour at most: open it again with its cursor. Arguments, all optional: `sectors` (default: every sector you are granted at each look), `kinds` (appeared, changed, removed, returned, replaced; default: all), `intervalSeconds` (at most one wake-up per this many seconds, 10 to 86400, default 60). Postern sees a change when it syncs, so nothing here is real time.",
+          "delivery": [
+            "poll",
+            "push"
+          ],
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "sectors": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "finance",
+                    "health",
+                    "mail",
+                    "contacts",
+                    "calendar",
+                    "home"
+                  ]
+                },
+                "minItems": 1
+              },
+              "kinds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "appeared",
+                    "changed",
+                    "removed",
+                    "returned",
+                    "replaced"
+                  ]
+                },
+                "minItems": 1
+              },
+              "intervalSeconds": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 86400
+              }
+            },
+            "additionalProperties": false
+          },
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "too_old"
+                ]
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "more": {
+                "type": "boolean"
+              },
+              "kinds": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer"
+                }
+              },
+              "sectors": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "from": {
+                "type": "string"
+              },
+              "too_old": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "status",
+              "count",
+              "more",
+              "kinds",
+              "sectors",
+              "objects",
+              "from"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ],
+      "resultType": "complete",
+      "_meta": {
+        "io.modelcontextprotocol/serverInfo": {
+          "name": "postern",
+          "version": "0.0.1"
+        }
+      }
+    }
   }
 }

@@ -1,4 +1,4 @@
-import { McpServer, ProtocolError, ProtocolErrorCode, type ServerContext } from "@modelcontextprotocol/server";
+import { McpServer, ProtocolError, ProtocolErrorCode, type ServerCapabilities, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { getSchema } from "../core/schema.js";
 import { query } from "../core/query.js";
@@ -7,6 +7,7 @@ import { listActions, invokeAction, ACTION_DISPATCH_WAIT_MS } from "../core/acti
 import { getChanges, changesAuditSector, CHANGE_KINDS } from "../core/changes.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { AccessDenied, sectorOf, type AuthContext } from "../auth/index.js";
+import { eventsExtension, type EventsDeps } from "./events.js";
 
 /**
  * Resolve *who is asking* for a given tool call. The package hands the handler its context
@@ -35,7 +36,9 @@ export type EdgeAudit = (e: {
     | "list_actions"
     | "invoke_action"
     | "initialize" // session-init denials at the HTTP edge (mcp-auth-bridge; throttled there)
-    | "mcp_request"; // stateless-edge (2026-07-28) bearer denials: no initialize exists there (throttled)
+    | "mcp_request" // stateless-edge (2026-07-28) bearer denials: no initialize exists there (throttled)
+    | "events_poll" // an Events poll (events.ts): audited like a get_changes call
+    | "events_stream"; // an Events stream: its open and its end (events.ts)
   sector?: string | null;
   decision: "allow" | "deny";
   denyReason?: string | null;
@@ -307,6 +310,13 @@ export function buildServer(deps: {
    * instances keep exactly what they advertised before (`listChanged: true`). Default: legacy.
    */
   era?: "legacy" | "modern";
+  /**
+   * The edge that serves this instance, for the Events streams it holds: the edge's shutdown ends them
+   * (events.ts `endStreams`). Absent: a stream ends with its client, its key or the process.
+   */
+  streamOwner?: object;
+  /** The flow of a held answer, for the Events streams' check that their client still reads (http.ts). */
+  flowOf?: EventsDeps["flowOf"];
 }): McpServer {
   // `name` is the wire identity an MCP client displays (serverInfo in the initialize result). It is
   // display-only — clients key their config by a user-chosen alias — so this is the ONE place the
@@ -314,7 +324,14 @@ export function buildServer(deps: {
   const server = new McpServer(
     { name: "postern", version: "0.0.1" },
     deps.era === "modern"
-      ? { instructions: POSTERN_INSTRUCTIONS, capabilities: { tools: { listChanged: false } } }
+      ? {
+          instructions: POSTERN_INSTRUCTIONS,
+          // Events (ADR 0046) on the modern era only. The extension is advertised under `extensions` by the
+          // package; the top-level `events` key is for deployed clients that read only that one (design note
+          // section 7). Neither may appear on a legacy `initialize`: the extension does not exist there.
+          capabilities: { tools: { listChanged: false }, events: {} } as ServerCapabilities,
+          extensions: [eventsExtension({ resolveCtx: deps.resolveCtx, audit: deps.audit, streamOwner: deps.streamOwner, flowOf: deps.flowOf })],
+        }
       : { instructions: POSTERN_INSTRUCTIONS },
   );
   // A tool name that is not one of the eight — `__proto__` and `constructor` included, which the package

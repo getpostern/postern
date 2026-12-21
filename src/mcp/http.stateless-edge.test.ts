@@ -744,11 +744,12 @@ describe("the eight tools are one implementation for both eras", () => {
     expect(listed.result).toEqual({ tools: (await stored()).toolsList.tools, resultType: "complete", ttlMs: 0, cacheScope: "private", _meta: SERVER_META });
   });
 
-  it("server/discover: the stored instructions, the one revision, and no list changes", async () => {
+  it("server/discover: the stored instructions, the one revision, no list changes, and Events under both keys", async () => {
     const discover = await messageOf(await modernRequest("server/discover"));
     expect(discover.result).toEqual({
       supportedVersions: ["2026-07-28"],
-      capabilities: { tools: { listChanged: false } },
+      // Events (ADR 0046): the specification's key, and the top-level one that deployed clients read.
+      capabilities: { tools: { listChanged: false }, events: {}, extensions: { "io.modelcontextprotocol/events": {} } },
       instructions: (await stored()).initialize.instructions,
       resultType: "complete",
       ttlMs: 0,

@@ -499,3 +499,86 @@ export async function readChangesAfter(
   if (heldRow === undefined) return { entries, next, more, ...none };
   return { entries, next, more, heldBack: true, heldSince: heldRow.seen_at, heldForMs: Math.max(0, heldRow.for_ms) };
 }
+
+/** What a count of the record found: matching entries per (sector, object, kind), and where to go on from. */
+export interface ChangeCount {
+  /**
+   * Per (sector, record type, kind): how many matched, and the change ids of the first and the last of them
+   * in position order. Change ids are random and are what the read gives the caller for these same entries,
+   * so they say nothing a read does not; with the counts they name one range the same way every time.
+   */
+  groups: Array<{ sector: string; object: string | null; kind: string; n: number; first: string; last: string }>;
+  /** The earliest `seen_at` of a matching entry; null when nothing matched. */
+  firstSeen: Date | null;
+  /**
+   * Continue from here. The examined window filled before the gate: the last entry examined (`more`).
+   * Otherwise the gate (or `from`, if that is later): every entry below the gate after `from` was counted.
+   */
+  next: ChangePosition;
+  /** The window of `budget` entries filled with more behind it: the count is a lower bound; count again now. */
+  more: boolean;
+}
+
+/**
+ * COUNT what `readChangesAfter` would page through: the entries after `from` and below the gate, in the
+ * given sectors (and kinds), for one user, grouped by (sector, object, kind). The walk is the read's own
+ * (one ordered index walk per sector, merged, the same gate), and it examines at most `budget` entries of
+ * every kind, so a wake-up costs at most what one call of the read may cost. Nothing is returned but
+ * counts and positions: a wake-up carries no content of the person's data (ADR 0046).
+ *
+ * The walk is one statement; the window is numbered once (`rn`) and kept for the two parts of the answer:
+ * the counts of the matches inside the budget, and the last entry inside it (where a full window ends).
+ */
+export async function countChangesAfter(
+  q: Queryable,
+  userId: string,
+  sectors: string[],
+  from: ChangePosition,
+  opts: { kinds?: readonly string[]; gate?: string | null; budget?: number } = {},
+): Promise<ChangeCount> {
+  const atGateOrFrom = (gate: string): ChangePosition => {
+    const g: ChangePosition = { generation: from.generation, txid: gate, seq: "0" };
+    return comparePositions(g, from) > 0 ? g : from;
+  };
+  if (sectors.length === 0) return { groups: [], firstSeen: null, next: from, more: false };
+  const kinds = opts.kinds && opts.kinds.length > 0 ? [...opts.kinds] : null;
+  const budget = Math.max(1, opts.budget ?? CHANGE_BOUNDS.readScanEntries);
+  const gate =
+    opts.gate ??
+    (await q.query<{ gate: string }>(`select pg_snapshot_xmin(pg_current_snapshot())::text as gate`)).rows[0].gate;
+  // $1 user, $2 $3 from, $4 gate, $5 walk length (one past the budget), $6 budget, $7 kinds, $8.. sectors.
+  const params: unknown[] = [userId, from.txid, from.seq, gate, budget + 1, budget, kinds];
+  const first = params.length + 1;
+  for (const s of sectors) params.push(s);
+  const rows = (
+    await q.query<{ part: string; sector: string | null; object: string | null; kind: string | null; n: number; first_seen: Date | null; txid: string | null; seq: string | null; first: string | null; last: string | null }>(
+      `with w as materialized (
+         select v.txid, v.seq, v.sector, v.object, v.kind, v.seen_at, v.change_id, row_number() over (order by v.txid, v.seq) as rn
+           from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.object, l.kind, l.seen_at, l.change_id", ["$2", "$3"], "$4::xid8", "$5")}) v),
+       m as (
+         select w.sector, w.object, w.kind, count(*)::int as n, min(w.seen_at) as first_seen, min(w.rn) as r0, max(w.rn) as r1
+           from w
+          where w.rn <= $6 and ($7::text[] is null or w.kind = any($7::text[]))
+          group by w.sector, w.object, w.kind)
+       select 'm'::text as part, m.sector, m.object, m.kind, m.n, m.first_seen,
+              null::text as txid, null::text as seq, f.change_id::text as first, z.change_id::text as last
+         from m join w f on f.rn = m.r0 join w z on z.rn = m.r1
+       union all
+       select 'e'::text, null, null, null, (select count(*)::int from w), null::timestamptz, e.txid::text, e.seq::text, null, null
+         from (select w.txid, w.seq from w where w.rn <= $6 order by w.rn desc limit 1) e`,
+      params,
+    )
+  ).rows;
+  const groups = rows
+    .filter((r) => r.part === "m")
+    .map((r) => ({ sector: r.sector as string, object: r.object, kind: r.kind as string, n: r.n, first: r.first as string, last: r.last as string }));
+  const firstSeen = rows
+    .filter((r) => r.part === "m" && r.first_seen !== null)
+    .reduce<Date | null>((min, r) => (min === null || r.first_seen! < min ? r.first_seen : min), null);
+  const end = rows.find((r) => r.part === "e");
+  const examined = end ? end.n : 0;
+  if (end && examined > budget) {
+    return { groups, firstSeen, next: { generation: from.generation, txid: end.txid!, seq: end.seq! }, more: true };
+  }
+  return { groups, firstSeen, next: atGateOrFrom(gate), more: false };
+}

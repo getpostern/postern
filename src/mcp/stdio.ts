@@ -5,6 +5,9 @@ import { resolveLocal } from "../auth/index.js";
 import { audit } from "../audit/index.js";
 import { buildServer } from "./server.js";
 
+/** Requests answered only when their stream ends: they never hold the end of input (see below). */
+const HELD_OPEN: ReadonlySet<string> = new Set(["subscriptions/listen", "events/stream"]);
+
 /**
  * The local stdio edge: the operator's AuthContext (the box owner, all sectors) over this process's own
  * stdin and stdout. `stdin`/`stdout` are a test seam; production passes neither.
@@ -65,10 +68,12 @@ export async function startStdioEdge(
           continue; // a line the transport rejects too; it dispatches nothing for it
         }
         if (message === null) break;
-        // A listen is the one request whose result comes only when the connection is torn down (on
-        // stdio the package keeps it open even with nothing to deliver): waiting for it would hold the
-        // end of input forever. Its acknowledgement goes out at once, which is all a client waits for.
-        if (isJSONRPCRequest(message) && message.method !== "subscriptions/listen") {
+        // A listen, and an Events stream (events.ts), are the requests whose result comes only when the
+        // stream ends (on stdio the package keeps a listen open even with nothing to deliver): waiting for
+        // either would hold the end of input forever. A listen's acknowledgement and a stream's first frame
+        // go out at once, which is all a client waits for. A stream ends with the connection: closing the
+        // server aborts every request it still serves, and the stream ends on that signal (events.ts).
+        if (isJSONRPCRequest(message) && !HELD_OPEN.has(message.method)) {
           const k = idKey(message.id);
           unanswered.set(k, (unanswered.get(k) ?? 0) + 1);
         }

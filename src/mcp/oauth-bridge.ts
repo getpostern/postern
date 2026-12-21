@@ -902,6 +902,9 @@ interface BridgeTokenRow {
   sectors: string[] | null;
   revoked_at: Date | null;
   grant_expires_at: Date | null;
+  grant_id: string;
+  key_hash: string;
+  token_id: string;
 }
 
 /**
@@ -919,7 +922,7 @@ export async function resolveBridgeToken(token: string): Promise<AuthContext | n
   if (!bridgeTokensAcceptable()) return null; // OFF → inert, tables never consulted
   const res = await pool.query<BridgeTokenRow>(
     `select t.access_expires_at, g.user_id, g.agent_id, g.sectors, g.revoked_at,
-            g.expires_at as grant_expires_at
+            g.expires_at as grant_expires_at, g.id as grant_id, g.key_hash, t.id as token_id
        from oauth_bridge_tokens t
        join agent_grants g on g.id = t.agent_grant_id
       where t.access_hash = $1`,
@@ -939,7 +942,9 @@ export async function resolveBridgeToken(token: string): Promise<AuthContext | n
     ? new Set(ALL_SECTORS)
     : new Set(sectors.filter((s) => ALL_SECTORS.includes(s)));
   const expiresAt = new Date(grantExp != null ? Math.min(accessExp, grantExp) : accessExp);
-  return { userId: row.user_id, agentId: row.agent_id, grantedSectors, expiresAt };
+  // The grant and the token row, so a held event stream can check both again later (resolveGrant).
+  const grant = typeof row.grant_id === "string" ? { grant: { id: row.grant_id, keyHash: row.key_hash, bridgeTokenId: row.token_id } } : {};
+  return { userId: row.user_id, agentId: row.agent_id, grantedSectors, expiresAt, ...grant };
 }
 
 // ── Lifecycle helpers ────────────────────────────────────────────────────────────
