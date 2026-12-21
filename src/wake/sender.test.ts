@@ -254,6 +254,15 @@ describe("slow, endless and huge receivers", () => {
     const big = await send("https://slow.hooks.test/in");
     expect("body" in big && big.body.length).toBeLessThanOrEqual(READ_BYTES);
     expect("status" in big && big.status).toBe(200);
+    // An answer that goes on for ever: the sender stops reading at the bound and closes, at once.
+    receiver.behave = (_s, res) => {
+      res.writeHead(200);
+      res.write(Buffer.alloc(READ_BYTES * 2, "z"));
+    };
+    const t1 = Date.now();
+    const endless = await send("https://slow.hooks.test/in");
+    expect("status" in endless && endless.status).toBe(200);
+    expect(Date.now() - t1).toBeLessThan(1_000);
   });
 
   it("at most 2 calls at once per origin and 8 in the process; a slow origin does not hold another one", async () => {

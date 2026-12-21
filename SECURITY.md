@@ -55,6 +55,21 @@ Behind a Tailscale Funnel there is **no recoverable client address**, so any rat
 
 `POST /api/ingest/:connectionId` has no `Host` allowlist and no bearer, because a phone has to reach it. Its gate is a per-connection 256-bit secret, compared in constant time, fail-closed, and giving no oracle about whether the connection id exists ([ADR 0008](docs/specs/decisions/0008-push-ingest.md)). Exempting this route does not unguard anything else — admin, OAuth and Plaid remain behind the allowlist.
 
+### Postern now calls addresses that an agent names
+
+An agent with a key can ask to be woken by a webhook: it gives Postern an `https` address, and Postern calls it when something it asked about changed. That is server-side request forgery by design, so the caller decides only *whether* Postern calls, never *where on your network*.
+
+- **Only `https`, and only public addresses.** At every attempt Postern resolves the name once, judges every address it got, and refuses the call if any of them is private or special. It then connects to those exact addresses, by number: there is no second lookup between the check and the connect, so a name that changes cannot race it. Redirects are never followed.
+- **Never** loopback, link-local (cloud metadata lives there), unspecified, multicast or reserved addresses, the IPv6 forms that carry one of those (mapped, NAT64, 6to4), or any address of the machine Postern runs on. Postern's own admin API trusts loopback and, in a container, listens on all addresses, so this rule is what keeps a callback from reaching it. No setting lifts it.
+- **Private origins are off by default.** You can list exact `https://host:port` origins that may resolve to a private range (an agent on your own network with its own HTTPS name). The list cannot be set from this version: it comes with the Console page for wake-ups. It loosens nothing else: plain `http` stays refused, and so does every address in the line above.
+- **Nothing is sent before the address agreed.** Postern first posts a challenge, signed with the secret the client gave, and saves the request only if the answer echoes it. Verifications are limited to 10 a minute per host and 3 at once per key. A caller without a key reaches none of this.
+- **Bounded calls.** One call has 5 seconds in all and reads at most 4 KiB of the answer. Postern makes at most 8 calls at once, and 2 to one origin. A failed wake-up is retried four times over about 8 minutes and then given up; a request that has failed for a day is suspended until its client renews it.
+- **What a wake-up carries:** counts, kinds of change, sectors, record types and two positions. No value of your data. The agent reads the changes through the same authorized read as always.
+- **What the agent learns from a failure** is one of six categories (`connection_refused`, `timeout`, `tls_error`, `http_4xx`, `http_5xx`, `challenge_failed`), never a status code, a message, an address or a time. A refusal before any connection looks like a closed port.
+- **The client's signing secret is in the vault**, like a credential, and it is opened only to sign. The callback's path is kept only in the saved request, because it may carry the receiver's own token; logs and audit rows show the origin only.
+
+A saved request is state that an agent asked for, with a stated end: it ends when its key is revoked, rotated or expires, when none of its sectors is granted any more, when its lifetime passes, or when its client removes it.
+
 ### The vault encrypts credentials. It does not encrypt your data.
 
 This distinction matters and is easy to get backwards.
@@ -91,7 +106,7 @@ Some properties are enforced by shape rather than by vigilance, and they are the
 
 ## Scope
 
-**In scope:** anything that lets a party outside the trust boundary read data, act on a source, obtain a credential or a key, escalate a grant beyond its sectors, or reach the admin surface from a non-loopback origin. Also: secrets appearing in logs, responses or error messages; a fail-closed gate that fails open; SQL built from agent input.
+**In scope:** anything that lets a party outside the trust boundary read data, act on a source, obtain a credential or a key, escalate a grant beyond its sectors, or reach the admin surface from a non-loopback origin. Also: secrets appearing in logs, responses or error messages; a fail-closed gate that fails open; SQL built from agent input; a webhook call that reaches an address the rules above refuse, or that tells the caller something about your network beyond the six categories.
 
 **Out of scope**, because they are the documented design:
 

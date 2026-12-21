@@ -118,6 +118,19 @@ describe.skipIf(!HAS_DB)("several processes, one database", () => {
     await waitFor(async () => (await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n === 0);
   }, 60_000);
 
+  it("while one process's call is in flight, the other does not send the same wake-up (the lease holds it)", async () => {
+    const { u, mc } = await saved();
+    receiver.behave = (seen, res) => {
+      if (seen.body.includes('"verification"')) return ACCEPT(seen, res);
+      setTimeout(() => res.writeHead(200).end(), 2_500); // a slow receiver: both processes run meanwhile
+    };
+    await Promise.all([child(), child()]);
+    await seeds.mail(u, mc, 1);
+    await waitFor(() => events(receiver).length > 0);
+    await waitFor(async () => (await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n === 0);
+    expect(events(receiver)).toHaveLength(1);
+  }, 60_000);
+
   it("the process that claimed a delivery dies mid-call: another sends it again after the lease, under the same id; nothing is lost or held for ever", async () => {
     const { u, mc } = await saved();
     let answered = 0;

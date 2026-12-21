@@ -8,6 +8,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { Client as ModernClient, StreamableHTTPClientTransport as ModernHttpTransport } from "@modelcontextprotocol/client";
 import { EventsClientExtension, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { pool } from "../db.js";
+import { startAuditWriter } from "../audit/index.js";
 import { startHttpEdge } from "../mcp/http.js";
 import type { EdgeAudit } from "../mcp/server.js";
 import { getChanges } from "../core/changes.js";
@@ -36,6 +37,7 @@ let receiver: Receiver;
 const edgeAudits: Parameters<EdgeAudit>[0][] = [];
 const logged: string[] = [];
 let releaseLock: (() => Promise<void>) | undefined;
+let stopAudit: (() => Promise<void>) | undefined;
 const realStderr = process.stderr.write.bind(process.stderr);
 const realError = console.error;
 
@@ -89,6 +91,7 @@ beforeAll(async () => {
   edge = startHttpEdge({ port: 0, audit: (e) => void edgeAudits.push(e), bridge: null });
   for (let i = 0; i < 200 && edge.port === 0; i++) await sleep(5);
   base = `http://127.0.0.1:${edge.port}`;
+  stopAudit = startAuditWriter({ intervalMs: 50 }); // the sender's own audit rows are written, so they can be read
 }, 60_000);
 
 beforeEach(async () => {
@@ -117,6 +120,7 @@ afterAll(async () => {
   process.stderr.write = realStderr;
   console.error = realError;
   await edge.close();
+  await stopAudit?.();
   await seeds.cleanup();
   await releaseLock?.();
   await assertNoOpenSessions(pool, "wake.db.test.ts");
@@ -252,7 +256,12 @@ describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, a
     net.answer("c.hooks.test", ["10.20.30.40"]);
     net.route("10.20.30.40", receiver.port);
     expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toMatchObject({ data: { reason: "connection_refused" } });
+    // An entry that is not an exact origin (a path) lists nothing.
+    await pool.query(`update wake_settings set private_origins = $1`, [["https://c.hooks.test/a/path"]]);
+    expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toMatchObject({ data: { reason: "connection_refused" } });
     await pool.query(`update wake_settings set private_origins = $1`, [["https://c.hooks.test", "http://hooks.test", "https://127.0.0.1:443", "https://loop.hooks.test"]]);
+    // A listed origin is exact: the same name on another port is not listed.
+    expect((await subscribe(grant.key, { url: "https://c.hooks.test:8443/in" })).error).toMatchObject({ data: { reason: "connection_refused" } });
     expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toBeUndefined();
     net.answer("loop.hooks.test", ["127.0.0.1"]);
     expect((await subscribe(grant.key, { url: hookUrl("loop.hooks.test") })).error).toMatchObject({ data: { reason: "connection_refused" } });
@@ -599,7 +608,7 @@ describe.skipIf(!HAS_DB)("the secret and the callback path are nowhere but where
     clock.t += 6_000;
     await sendDue(clock.at());
     await subscribe(grant.key, { secret: fakeSecret("grep-me-2"), url: hookUrl("hooks.test", path) });
-    await sleep(1_500); // the audit's flush
+    await sleep(1_000); // the audit writer's flush (every 50 ms here)
     const tables = (await pool.query<{ t: string }>(`select table_name as t from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE'`)).rows.map((r) => r.t);
     const found: string[] = [];
     for (const t of tables) {
@@ -611,6 +620,10 @@ describe.skipIf(!HAS_DB)("the secret and the callback path are nowhere but where
     }
     expect(found).toEqual([]);
     expect((await pool.query(`select url from wake_requests where user_id = $1`, [u])).rows[0].url).toBe(`https://hooks.test${path}`); // the one place
+    // The deliveries' own audit rows name the origin only.
+    const delivered = await pool.query(`select args from audit_log where user_id = $1 and tool = 'events_deliver'`, [u]);
+    expect(delivered.rows.length).toBeGreaterThan(0);
+    for (const r of delivered.rows) expect(r.args.origin).toBe("https://hooks.test");
     expect(JSON.stringify(edgeAudits)).not.toContain(path);
     expect(JSON.stringify(edgeAudits)).not.toContain(secret);
     expect(logged.join("\n")).not.toContain(path);
