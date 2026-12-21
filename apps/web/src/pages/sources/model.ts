@@ -53,7 +53,8 @@ const PROVIDER_SUB: Record<string, string> = {
   apple_health: "on-device · push · health",
   microsoft: "byo app · oauth",
   google: "byo app · oauth",
-  gmail: "app-password · imap",
+  // One Google app password reads mail over IMAP and calendar + contacts over CalDAV/CardDAV (ADR 0043).
+  gmail: "app-password · imap + dav",
   plaid: "byo app · finance",
   simplefin: "static token · finance",
   whoop: "byo app · oauth · health",

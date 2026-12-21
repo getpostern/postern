@@ -45,6 +45,10 @@ export interface SyncResult {
    * connector registered'), which never reach the retry loop.
    */
   errorClass?: SyncErrorClass;
+  /** Set when ok === true but the connector could not read all of it (SyncContext.unfinished, masked). */
+  unfinished?: string;
+  /** Set when ok === true and the connector holds entries it could not read (SyncContext.unreadable). */
+  unreadable?: number;
 }
 
 /** Quote a SQL identifier (double-quote, escape embedded quotes). */
@@ -804,11 +808,28 @@ async function attemptSync(
     // 6. Advance cursor + freshness, mark active, and CLEAR any prior last_error (the connection recovered).
     //    Status guard (#41, the markError pattern): a slow sync that lands AFTER an operator
     //    pause/revoke must not resurrect the row — the operator verb wins, the whole write is skipped.
+    //    A run the connector says it could not finish (ctx.unfinished) is written the same way, but is
+    //    left 'syncing' with that reason: what it read is stored, and it is not a plain success. It is
+    //    not a finished full read either, so it never ends the first load (step 8 is not reached).
+    //    The count of entries the connector could not read (ctx.unreadable) is stored either way: it is
+    //    not a failure, and core/freshness.ts serves it on the connection's health.
+    const unreadable = ctx.unreadable != null && ctx.unreadable > 0 ? Math.floor(ctx.unreadable) : null;
+    if (ctx.unfinished != null && ctx.unfinished !== "") {
+      const reason = maskError(ctx.unfinished);
+      await pool.query(
+        `update connectors set cursor = coalesce($2, cursor), last_synced_at = now(), status = 'syncing',
+                last_error = $3, last_error_at = now(), unreadable_count = $4
+          where id = $1 and status not in ('paused', 'revoked')`,
+        [connectionId, lastCursor, reason, unreadable],
+      );
+      await reconcileFinanceBestEffort(sector, userId);
+      return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor, unfinished: reason };
+    }
     await pool.query(
       `update connectors set cursor = coalesce($2, cursor), last_synced_at = now(), status = 'active',
-              last_error = null, last_error_at = null
+              last_error = null, last_error_at = null, unreadable_count = $3
         where id = $1 and status not in ('paused', 'revoked')`,
-      [connectionId, lastCursor],
+      [connectionId, lastCursor, unreadable],
     );
 
     // 7. Cross-provider finance dedup — final awaited step (best-effort, off the hot path).
@@ -821,7 +842,15 @@ async function attemptSync(
     if (connector.policy.mode !== "push") await finishFullRead(pool, read);
 
     // 9. Done.
-    return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor };
+    return {
+      connectionId,
+      provider,
+      ok: true,
+      upserted,
+      deleted,
+      newCursor: lastCursor,
+      ...(unreadable != null ? { unreadable } : {}),
+    };
   }
 }
 

@@ -188,8 +188,10 @@ describe("the URL is DERIVED from the slug, in one place", () => {
   it("a source the catalog has never seen still gets the right guide link", () => {
     const synthetic: ProviderDef = {
       slug: "a-source-no-one-hardcoded",
-      providerKey: "gmail", // any registered key; nothing here talks to a backend
-      tile: "gmail",
+      // Any registered key whose card is the generic paste form; nothing here talks to a backend.
+      // (Not `gmail`: since ADR 0043 that key draws the Google app-password card.)
+      providerKey: "simplefin",
+      tile: "simplefin",
       name: "Test Source",
       custody: "paste",
       sectors: ["mail"],
@@ -233,7 +235,16 @@ describe("the URL is DERIVED from the slug, in one place", () => {
     // Vacuity guard: a glob that matched nothing, or an excluded catalog.ts, would make both
     // assertions below trivially true.
     expect(Object.keys(shipped).sort()).toEqual(
-      ["AddASource.tsx", "ConnectProvider.tsx", "catalog.ts", "connectApi.ts", "index.ts", "ingestPayload.ts", "parts.tsx"].sort(),
+      [
+        "AddASource.tsx",
+        "ConnectProvider.tsx",
+        "GoogleAppPasswordForm.tsx",
+        "catalog.ts",
+        "connectApi.ts",
+        "index.ts",
+        "ingestPayload.ts",
+        "parts.tsx",
+      ].sort(),
     );
     // The URL prefix, not the bare host: "at docs.getpostern.com →" is a link's own TEXT; only a
     // written-out URL literal is a second source of truth.

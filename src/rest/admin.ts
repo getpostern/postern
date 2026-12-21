@@ -8,7 +8,7 @@
 import { z } from "zod";
 import { randomBytes, createHash } from "node:crypto";
 import { pool } from "../db.js";
-import { seal } from "../secrets/index.js";
+import { seal, deleteSecret } from "../secrets/index.js";
 import { LOCAL_USER_ID } from "../auth/sectors.js";
 import { resolveLocal } from "../auth/resolve.js";
 import { disconnectConnection } from "../core/lifecycle.js";
@@ -16,6 +16,17 @@ import { claimSetupToken } from "../connectors/simplefin.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
 import { killBridgeRowsForGrant } from "../mcp/oauth-bridge.js";
 import { endAgentSessions } from "../mcp/bearer.js";
+import {
+  ANOTHER_ADDRESS,
+  NOT_AN_APP_PASSWORD,
+  USE_GOOGLE_ONBOARD,
+  appPasswordOf,
+  blocksAddress,
+  storedGmail,
+  writeGmailCredential,
+} from "./google-onboard.js";
+import { lockGoogleAccounts, otherGooglePath, readByBothPaths, sectorsReadBy } from "../core/google-accounts.js";
+import { lockCredential } from "../core/credential-lock.js";
 
 /** A pre-claimed SimpleFIN access URL: https with embedded basic-auth (user:pass@host). */
 function isSimplefinAccessUrl(s: string): boolean {
@@ -162,41 +173,80 @@ export async function postCredential(ctx: RouteContext, body: unknown): Promise<
     }
   }
 
-  // Gmail IMAP: Google shows the 16-char app password in four space-separated groups
-  // ("abcd efgh ijkl mnop"); a verbatim paste keeps the spaces and breaks IMAP auth. Strip ALL
-  // whitespace before sealing. The username (the full Gmail address) is the IMAP login and is
-  // mandatory — reject the request when it's missing rather than persist an unusable credential.
-  // (Other providers are untouched: this branch only runs for provider === 'gmail'.)
+  // Gmail: Google shows the app password in four space-separated groups ("abcd efgh ijkl mnop"); the
+  // spaces between them go before sealing. The username (the full address) is the IMAP login and is
+  // mandatory. The password must be EXACTLY what Google issues (16 lowercase letters): without 2-Step
+  // Verification there is no app password, so what arrives is the account password, and it is refused
+  // here, before it is stored or sent anywhere. One Google account at a time: a stored credential for
+  // ANOTHER address is never replaced while something hangs off it (its cursor would carry over), the
+  // same rule as POST /api/onboard/google, checked under the same lock.
   if (provider === "gmail") {
     if (!username || username.trim().length === 0) {
       throw new ValidationError("gmail credential requires a username (the full Gmail address)");
     }
-    toSeal = secret.replace(/\s+/g, "");
+    const compact = appPasswordOf(secret);
+    if (compact == null) throw new ValidationError(NOT_AN_APP_PASSWORD);
+    toSeal = compact;
   }
 
-  const secretRef = await seal(
-    { userId: LOCAL_USER_ID, provider, purpose: sealPurpose },
-    toSeal,
-  );
-
-  const res = await pool.query(
-    // `where external_item_id is null` infers the (user_id, provider) PARTIAL unique index that
-    // migration 0007 substituted for the old table-level unique (Plaid is now per-Item keyed). Every
-    // static-token provider leaves external_item_id NULL, so this is the same one-row-per-(user,provider).
-    `insert into provider_credentials (user_id, provider, custody, secret_ref, username, instance_url, status)
-     values ($1, $2, 'static_token', $3, $4, $5, 'active')
-     on conflict (user_id, provider) where external_item_id is null do update set
-       secret_ref   = excluded.secret_ref,
-       username     = excluded.username,
-       instance_url = excluded.instance_url,
-       custody      = 'static_token',
-       status       = 'active'
-     returning id, provider, status`,
-    [LOCAL_USER_ID, provider, secretRef, username ?? null, instanceUrl ?? null],
-  );
-  const row = res.rows[0];
-  // Secret never echoed.
-  sendJson(ctx.res, 201, { credentialId: row.id, provider: row.provider, status: row.status });
+  // ONE transaction for every provider: the secret is sealed inside it, after every check that can
+  // refuse, and the secret it replaces is deleted inside it. A refusal, or a process that dies before
+  // commit, leaves nothing in the vault; after commit the vault holds exactly what the row points to.
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    let row: { id: string; provider: string; status: string } | undefined;
+    if (provider === "gmail") {
+      // The lock every writer of a Google credential or connector takes (core/google-accounts.ts), and
+      // the one Gmail credential write (google-onboard.ts), shared with POST /api/onboard/google.
+      await lockGoogleAccounts(client, LOCAL_USER_ID);
+      const now = await storedGmail(client, LOCAL_USER_ID, true);
+      const id = blocksAddress(now, username as string)
+        ? null
+        : await writeGmailCredential(client, LOCAL_USER_ID, now, username as string, toSeal);
+      if (id == null) {
+        await client.query("rollback");
+        sendJson(ctx.res, 409, { error: ANOTHER_ADDRESS, code: "another_address" });
+        return;
+      }
+      row = { id, provider: "gmail", status: "active" };
+    } else {
+      // Two first writes at once wait for each other here (core/credential-lock.ts).
+      await lockCredential(client, LOCAL_USER_ID, provider);
+      const prior = await client.query(
+        `select secret_ref from provider_credentials
+          where user_id = $1 and provider = $2 and external_item_id is null for update`,
+        [LOCAL_USER_ID, provider],
+      );
+      const priorRef = (prior.rows[0]?.secret_ref as string | null | undefined) ?? null;
+      const secretRef = await seal({ userId: LOCAL_USER_ID, provider, purpose: sealPurpose }, toSeal, client);
+      const res = await client.query(
+        // `where external_item_id is null` infers the (user_id, provider) PARTIAL unique index that
+        // migration 0007 substituted for the old table-level unique (Plaid is now per-Item keyed).
+        // Every static-token provider leaves external_item_id NULL: one row per (user, provider).
+        `insert into provider_credentials (user_id, provider, custody, secret_ref, username, instance_url, status)
+         values ($1, $2, 'static_token', $3, $4, $5, 'active')
+         on conflict (user_id, provider) where external_item_id is null do update set
+           secret_ref   = excluded.secret_ref,
+           username     = excluded.username,
+           instance_url = excluded.instance_url,
+           custody      = 'static_token',
+           status       = 'active'
+         returning id, provider, status`,
+        [LOCAL_USER_ID, provider, secretRef, username ?? null, instanceUrl ?? null],
+      );
+      row = res.rows[0];
+      if (priorRef != null && priorRef !== secretRef) await deleteSecret(priorRef, client);
+    }
+    await client.query("commit");
+    // Secret never echoed.
+    sendJson(ctx.res, 201, { credentialId: row!.id, provider: row!.provider, status: row!.status });
+  } catch (e) {
+    await client.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }
 
 /**
@@ -211,21 +261,53 @@ export async function postConnector(ctx: RouteContext, body: unknown): Promise<v
   );
   if (!cred.rows[0]) throw new ValidationError("unknown credentialId");
   const provider = cred.rows[0].provider as string;
+  // A Google app password reaches calendar and contacts only through POST /api/onboard/google, which
+  // checks the password with Google and asks before a sector is read twice. Here it connects mail.
+  if (provider === "gmail" && sector !== "mail") throw new ValidationError(USE_GOOGLE_ONBOARD);
 
-  const res = await pool.query(
-    `insert into connectors (user_id, credential_id, sector, provider, status)
-     values ($1, $2, $3, $4, 'active')
-     on conflict (credential_id, sector) do update set status = 'active'
-     returning id, provider, sector, status`,
-    [LOCAL_USER_ID, credentialId, sector, provider],
-  );
-  const row = res.rows[0];
-  sendJson(ctx.res, 201, {
-    connectionId: row.id,
-    sector: row.sector,
-    provider: row.provider,
-    status: row.status,
-  });
+  // The one Google rule (core/google-accounts.ts): when the OTHER Google path already reads this
+  // sector, this request has no way to carry the person's answer, so the sector starts PAUSED (held),
+  // like the sign-in callback, and a row that is already paused or revoked is never made active here.
+  // Resume, with the answer, is how it starts. Under the lock every Google writer takes.
+  const other = otherGooglePath(provider);
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    let held = false;
+    if (other != null) {
+      await lockGoogleAccounts(client, LOCAL_USER_ID);
+      held = (await sectorsReadBy(client, LOCAL_USER_ID, other, [sector])).length > 0;
+    }
+    const res = await client.query(
+      held
+        ? `insert into connectors (user_id, credential_id, sector, provider, status)
+           values ($1, $2, $3, $4, 'paused')
+           on conflict (credential_id, sector) do update set status =
+             case when connectors.status in ('paused', 'revoked') then 'paused' else connectors.status end
+           returning id, provider, sector, status`
+        : `insert into connectors (user_id, credential_id, sector, provider, status)
+           values ($1, $2, $3, $4, 'active')
+           on conflict (credential_id, sector) do update set status = 'active'
+           returning id, provider, sector, status`,
+      [LOCAL_USER_ID, credentialId, sector, provider],
+    );
+    await client.query("commit");
+    const row = res.rows[0];
+    sendJson(ctx.res, 201, {
+      connectionId: row.id,
+      sector: row.sector,
+      provider: row.provider,
+      status: row.status,
+      ...(held && row.status === "paused"
+        ? { held: true, message: readByBothPaths(provider as "gmail" | "google", sector) }
+        : {}),
+    });
+  } catch (e) {
+    await client.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }
 
 /**

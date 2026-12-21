@@ -255,7 +255,7 @@ describe("defaultDavTransportFactory — real transport, tsdav faked (the layer 
     const hrefA = `${COLLECTION_CAL}a.ics`;
     installClient({
       createAccount: vi.fn().mockResolvedValue({}),
-      calendarMultiGet: vi.fn().mockResolvedValue([
+      davRequest: vi.fn().mockResolvedValue([
         { href: COLLECTION_CAL, status: 207, props: { getetag: '"self"' } }, // collection self-href → dropped
         { href: hrefA, status: 207, props: { getetag: '"e1"', calendarData: { _cdata: ICS_BODY } } },
       ]),
@@ -268,7 +268,7 @@ describe("defaultDavTransportFactory — real transport, tsdav faked (the layer 
     const hrefC = `${COLLECTION_CARD}c.vcf`;
     installClient({
       createAccount: vi.fn().mockResolvedValue({}),
-      addressBookMultiGet: vi.fn().mockResolvedValue([
+      davRequest: vi.fn().mockResolvedValue([
         { href: hrefC, status: 207, props: { getetag: '"c1"', addressData: { _cdata: VCF_BODY } } },
       ]),
     });
@@ -280,7 +280,7 @@ describe("defaultDavTransportFactory — real transport, tsdav faked (the layer 
     const hrefA = `${COLLECTION_CAL}a.ics`;
     installClient({
       createAccount: vi.fn().mockResolvedValue({}),
-      calendarMultiGet: vi.fn().mockResolvedValue([{ href: hrefA, status: 207, props: { getetag: '"e1"' } }]),
+      davRequest: vi.fn().mockResolvedValue([{ href: hrefA, status: 207, props: { getetag: '"e1"' } }]),
     });
     const objs = await getDavTransportFactory()(CRED).multiget("caldav", COLLECTION_CAL, [hrefA]);
     expect(objs).toEqual([]);
@@ -297,7 +297,7 @@ describe("defaultDavTransportFactory — real transport, tsdav faked (the layer 
         { href: hrefDel, status: 404, props: {} },
       ]),
       // the changed href is multiget'd — THIS is where the real body arrives.
-      calendarMultiGet: vi
+      davRequest: vi
         .fn()
         .mockResolvedValue([
           { href: hrefA, status: 207, props: { getetag: '"e1"', calendarData: { _cdata: ICS_BODY } } },
@@ -321,9 +321,12 @@ describe("defaultDavTransportFactory — real transport, tsdav faked (the layer 
     const keys = Object.keys(props);
     expect(keys.some((k) => k.includes("getetag"))).toBe(true);
     expect(keys.some((k) => k.includes("calendar-data"))).toBe(false);
-    // and it multiget the changed href.
-    expect(client.calendarMultiGet).toHaveBeenCalledOnce();
-    expect((client.calendarMultiGet.mock.calls[0][0] as { objectUrls: string[] }).objectUrls).toEqual([hrefA]);
+    // and it multiget the changed href (dav-core sends the multiget itself, so one failed entry does
+    // not fail the others: see multigetInit).
+    expect(client.davRequest).toHaveBeenCalledOnce();
+    const init = (client.davRequest.mock.calls[0][0] as { init: { method: string; body: Record<string, Record<string, unknown>> } }).init;
+    expect(init.method).toBe("REPORT");
+    expect(init.body["calendar-multiget"]["d:href"]).toEqual([hrefA]);
   });
 
   // tsdav keeps the body of a failed answer as `raw` today, and the record (dav-core.wire.test.ts)
@@ -360,7 +363,7 @@ describe("defaultDavTransportFactory — real transport, tsdav faked (the layer 
       createAccount: vi.fn().mockResolvedValue({}),
       // sync-collection with an up-to-date token returns only the top-level token holder (no href).
       syncCollection: vi.fn().mockResolvedValue([{ status: 207, statusText: "Multi-Status", ok: true }]),
-      calendarMultiGet: vi.fn().mockResolvedValue([]),
+      davRequest: vi.fn().mockResolvedValue([]),
       propfind: vi.fn().mockResolvedValue([{ status: 207, props: { syncToken: "sync-3" } }]),
     });
     const res = await getDavTransportFactory()(CRED).syncCollection(COLLECTION_CAL, "sync-2");

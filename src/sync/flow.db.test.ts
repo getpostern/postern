@@ -403,6 +403,109 @@ describe.skipIf(!HAS_DB)("status-guard class (#41): sync writers never flip a pa
 // Before this, both landed status='error' → deriveFreshness 'error' → the Console said "needs you /
 // Reconnect", so a single 503 from a healthy source read as a broken connection for a whole cadence.
 // Real rows, real status writes; `sleep` is injected so the retry budget runs without elapsed time.
+// A connector may say its run could not read all of the source (SyncContext.unfinished: a changed
+// event whose body did not come back, for one). What it read lands and its cursor is saved, but the
+// run is not reported as a plain success: the row is left 'syncing' with the reason, which
+// deriveFreshness reads as "syncing", never "ok". The next complete run makes it active again.
+describe.skipIf(!HAS_DB)("a run the connector could not finish (SyncContext.unfinished)", () => {
+  const seededCreds: string[] = [];
+  afterAll(async () => {
+    const { pool } = await import("../db.js");
+    await pool.query(`delete from provider_credentials where id = any($1)`, [seededCreds]);
+  });
+
+  it("writes what it read, saves its cursor, and leaves the row 'syncing' with the reason until a complete run", async () => {
+    const { pool } = await import("../db.js");
+    const { registerConnector, syncConnection } = await import("./index.js");
+    const { deriveFreshness } = await import("../core/freshness.js");
+    const provider = "fake_unfinished_db";
+    let finish = false;
+    registerConnector({
+      provider,
+      sector: "finance",
+      objectType: "transaction",
+      policy: POLL,
+      actions: [],
+      async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
+        if (!finish) ctx.unfinished = "2 changed items could not be read; they are asked for again later";
+        yield { externalId: "unf-1", raw: { amount: -5, description: "read" }, cursor: finish ? "cur-2" : "cur-1" };
+      },
+      normalize: (raw: RawRecord) => {
+        const r = raw.raw as { amount: number; description: string };
+        return { source_object_id: raw.externalId, amount: r.amount, description: r.description };
+      },
+      strongKeys: () => ({}),
+      execute: async () => ({ ok: true }),
+    });
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody) values ($1, $2, 'static_token') returning id`,
+      [SEED_USER, provider],
+    );
+    seededCreds.push(cred.rows[0].id as string);
+    const conn = await pool.query(
+      `insert into connectors (user_id, credential_id, sector, provider, status)
+       values ($1, $2, 'finance', $3, 'active') returning id`,
+      [SEED_USER, cred.rows[0].id, provider],
+    );
+    const connectionId = conn.rows[0].id as string;
+    const rowOf = async () =>
+      (
+        await pool.query(
+          `select status, last_error, last_error_at, last_synced_at, cursor from connectors where id = $1`,
+          [connectionId],
+        )
+      ).rows[0] as { status: string; last_error: string | null; last_error_at: Date | null; last_synced_at: Date | null; cursor: string | null };
+
+    const res = await syncConnection(connectionId);
+    expect(res.ok).toBe(true);
+    expect(res.unfinished).toMatch(/2 changed items could not be read/);
+    const n = await pool.query(`select count(*)::int as n from finance_transactions where connection_id = $1`, [connectionId]);
+    expect(n.rows[0].n).toBe(1); // what was read landed
+    const row = await rowOf();
+    expect(row.cursor).toBe("cur-1"); // and its cursor was saved
+    expect(row.status).toBe("syncing");
+    expect(row.last_error).toMatch(/2 changed items could not be read/);
+    expect(row.last_error_at).not.toBeNull();
+    expect(row.last_synced_at).not.toBeNull();
+    const fresh = deriveFreshness({
+      status: row.status,
+      mode: "poll",
+      pushKind: null,
+      lastSyncedAt: row.last_synced_at,
+      nextSyncAt: null,
+      intervalSec: 900,
+      cachedCount: 1,
+      streamState: null,
+      streamError: null,
+      streamChangedAt: null,
+      lastError: row.last_error,
+      lastErrorAt: row.last_error_at,
+    });
+    expect(fresh.state).not.toBe("ok");
+    // Not a finished full read: what it could not read is still history when it comes, so the first
+    // load is not over (ADR 0042, src/changes/first-load.ts).
+    const loaded = async () =>
+      (await pool.query(`select loaded from change_log_load where connection_id = $1`, [connectionId])).rows[0]?.loaded ?? false;
+    expect(await loaded()).toBe(false);
+
+    // A paused row is never flipped by it (the operator verb wins).
+    await pool.query(`update connectors set status = 'paused' where id = $1`, [connectionId]);
+    await syncConnection(connectionId);
+    expect((await rowOf()).status).toBe("paused");
+    await pool.query(`update connectors set status = 'active' where id = $1`, [connectionId]);
+
+    finish = true;
+    const done = await syncConnection(connectionId);
+    expect(done.ok).toBe(true);
+    expect(done.unfinished).toBeUndefined();
+    const after = await rowOf();
+    expect(after.status).toBe("active");
+    expect(after.last_error).toBeNull();
+    expect(after.cursor).toBe("cur-2");
+    expect(await loaded()).toBe(true);
+  });
+});
+
 describe.skipIf(!HAS_DB)("sync error classification against real rows (#99)", () => {
   const seededCreds: string[] = [];
 

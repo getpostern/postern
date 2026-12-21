@@ -453,10 +453,16 @@ export function SourcesPage(): JSX.Element {
     announced.current = true;
     // `status === "active"` only: a scope-reduced re-consent PAUSES the uncovered siblings
     // (oauth-routes.ts), and a paused sector is not something this consent covers.
-    const labels = liveConnectors(connectorsQ.data ?? [])
-      .filter((c) => c.credentialId === oauthReturn.credentialId && c.status === "active")
+    const mine = liveConnectors(connectorsQ.data ?? []).filter((c) => c.credentialId === oauthReturn.credentialId);
+    const labels = mine
+      .filter((c) => c.status === "active")
       .map((c) => SECTOR_LABEL[c.sector as Sector] ?? c.sector);
-    toast.show(oauthReturnToast(oauthReturn.provider, labels));
+    // Held for the same-account question (ADR 0043 §4): named by the gateway in `held` AND served as
+    // paused on this credential, so a stale or hand-typed `held` cannot announce a sector that runs.
+    const heldLabels = mine
+      .filter((c) => c.status === "paused" && oauthReturn.held.includes(c.sector))
+      .map((c) => SECTOR_LABEL[c.sector as Sector] ?? c.sector);
+    toast.show(oauthReturnToast(oauthReturn.provider, labels, heldLabels));
     // Strip the params so a refresh cannot re-announce a consent that already landed.
     setSearchParams(withoutOauthReturn(searchParams), { replace: true });
     // Deps are the RETURN's identity plus BOTH gates, deliberately narrow: `searchParams` and

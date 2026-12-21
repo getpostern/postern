@@ -718,6 +718,26 @@ describe("renderFreshness — the kit's entry point takes served facts only", ()
       nextLine: "Instant — connected",
       tone: "ok",
       lastHeardAt: expect.any(String),
+      unreadable: null,
     });
+  });
+
+  // The gateway's count of entries it could not read (src/core/freshness.ts): passed through as served,
+  // never a tone, and never carried by a rollup. MUTATION: drop `unreadable` from renderFreshness, or
+  // let the rollup keep one connection's sentence → red.
+  it("passes the served sentence for entries not read through, without changing the tone", () => {
+    const message = "1 entry could not be read; it keeps what was read before, or is missing if it was never read";
+    const d = renderFreshness({
+      freshness: fresh("ok", { last_heard_at: iso(4 * MIN), unreadable: { count: 1, message } }),
+      mode: "poll",
+    });
+    expect(d.unreadable).toBe(message);
+    expect(d.tone).toBe("ok");
+    expect(d.label).toBeNull();
+    const withIt = conn({ freshness: fresh("ok", { last_heard_at: iso(MIN), unreadable: { count: 1, message } }) });
+    const without = conn({ connectionId: "c2", freshness: fresh("ok", { last_heard_at: iso(MIN) }) });
+    for (const cs of [[withIt], [withIt, without], [without, withIt]]) {
+      expect(freshnessRollup(cs).unreadable).toBeNull();
+    }
   });
 });

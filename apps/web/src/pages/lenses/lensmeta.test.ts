@@ -142,6 +142,7 @@ describe("unhealthyConnections — the server's word, never a derived state", ()
     nextLine: "",
     tone: "ok",
     lastHeardAt: null,
+    unreadable: null,
   };
   const errDisplay: FreshnessDisplay = {
     state: "error",
@@ -150,6 +151,7 @@ describe("unhealthyConnections — the server's word, never a derived state", ()
     nextLine: "",
     tone: "error",
     lastHeardAt: null,
+    unreadable: null,
   };
 
   it("only attention/error tones surface; ok/idle are not exceptions", () => {

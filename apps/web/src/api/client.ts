@@ -41,6 +41,8 @@ import type {
   FinanceDedupCandidate,
   FinanceDedupConfirmation,
   FinanceDedupRef,
+  GoogleOnboardBody,
+  GoogleOnboardResult,
   HealthzResult,
   MintIngestSecretResult,
   OAuthStartResult,
@@ -335,7 +337,10 @@ export interface RestClient {
   confirmDedupMerge(a: FinanceDedupRef, b: FinanceDedupRef): Promise<FinanceDedupConfirmation>;
   getConnector(id: string): Promise<ConnectorDetail>;
   pause(id: string): Promise<PauseResult>;
-  resume(id: string): Promise<ResumeResult>;
+  /** Resume a paused connection. `anotherAccount: true` is the person's answer to the same-account
+   *  question (ADR 0043 §4): a paused Google connection whose sector the other Google path also reads
+   *  resumes only with it, and the gateway refuses (409 `read_by_both_paths`) without it. */
+  resume(id: string, answer?: { anotherAccount: true }): Promise<ResumeResult>;
   syncNow(id: string): Promise<SyncNowResult>;
   /** Set a mail connection's recency window in days (7…36500), or null for all history. */
   setSyncWindow(connectionId: string, days: number | null): Promise<SetSyncWindowResult>;
@@ -353,6 +358,9 @@ export interface RestClient {
   /** Apple / iCloud one-step fan-out (#26): one app-specific-password credential → mail + calendar +
    *  contacts connectors, created atomically server-side. The ASP is sealed and never echoed. */
   appleOnboard(body: AppleOnboardBody): Promise<AppleOnboardResult>;
+  /** One Google account by one app password (ADR 0043). A 409 with `code: "signed_in_overlap"` and
+   *  `sectors` asks the same-account question; every other refusal carries its own `error` words. */
+  googleOnboard(body: GoogleOnboardBody): Promise<GoogleOnboardResult>;
   /** Fetch the provider's consent URL from its start endpoint (`GET /api/oauth/:provider/start`,
    *  which answers JSON `{ authorizationUrl }`). */
   oauthAuthorizationUrl(provider: string): Promise<string>;
@@ -526,8 +534,8 @@ export const api: RestClient = {
   pause(id) {
     return request<PauseResult>("POST", `/api/connectors/${seg(id)}/pause`);
   },
-  resume(id) {
-    return request<ResumeResult>("POST", `/api/connectors/${seg(id)}/resume`);
+  resume(id, answer) {
+    return request<ResumeResult>("POST", `/api/connectors/${seg(id)}/resume`, answer);
   },
   syncNow(id) {
     return request<SyncNowResult>("POST", `/api/connectors/${seg(id)}/sync`);
@@ -556,6 +564,9 @@ export const api: RestClient = {
   },
   appleOnboard(body) {
     return request<AppleOnboardResult>("POST", "/api/onboard/apple", body);
+  },
+  googleOnboard(body) {
+    return request<GoogleOnboardResult>("POST", "/api/onboard/google", body);
   },
   async oauthAuthorizationUrl(provider) {
     const r = await request<OAuthStartResult>("GET", `/api/oauth/${seg(provider)}/start`);

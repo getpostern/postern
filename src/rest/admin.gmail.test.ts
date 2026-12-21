@@ -10,14 +10,16 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Capture exactly what gets sealed, without touching the real AEAD vault.
-const sealMock = vi.fn(async (_ctx: unknown, _plaintext: unknown) => "sec_test_ref");
-vi.mock("../secrets/index.js", () => ({ seal: sealMock }));
+const sealMock = vi.fn(async (_ctx: unknown, _plaintext: unknown, _db?: unknown) => "sec_test_ref");
+vi.mock("../secrets/index.js", () => ({ seal: sealMock, deleteSecret: vi.fn() }));
 
-// Stub the DB pool: a successful insert returns the one credential row postCredential echoes.
+// Stub the DB pool: a successful insert returns the one credential row postCredential echoes. The
+// route writes in one transaction on a client from pool.connect(), so the client is the same stub.
 const queryMock = vi.fn(async () => ({
   rows: [{ id: "cred-1", provider: "gmail", status: "active" }],
 }));
-vi.mock("../db.js", () => ({ pool: { query: queryMock } }));
+const connectMock = vi.fn(async () => ({ query: queryMock, release() {} }));
+vi.mock("../db.js", () => ({ pool: { query: queryMock, connect: connectMock } }));
 
 // SimpleFIN's claim helper is imported by admin.ts; stub it so the module loads (gmail never calls it).
 vi.mock("../connectors/simplefin.js", () => ({ claimSetupToken: vi.fn() }));
@@ -72,6 +74,7 @@ function lastSealedPlaintext(): unknown {
 beforeEach(() => {
   sealMock.mockClear();
   queryMock.mockClear();
+  connectMock.mockClear();
 });
 
 describe("postCredential — Gmail paste-path fixes", () => {
@@ -116,6 +119,38 @@ describe("postCredential — Gmail paste-path fixes", () => {
     ).rejects.toBeInstanceOf(ValidationError);
 
     // Fail-closed: nothing is sealed and nothing is written.
+    expect(sealMock).not.toHaveBeenCalled();
+    expect(queryMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a password not shaped like an app password, before it is sealed or stored", async () => {
+    const { postCredential } = await import("./admin.js");
+    const { ValidationError } = await import("./router.js");
+    const { NOT_AN_APP_PASSWORD } = await import("./google-onboard.js");
+    // Without 2-Step Verification there is no app password, so what arrives is the normal one. Google
+    // issues exactly 16 lowercase letters, so mixed case, more letters, or a space inside a group are
+    // not one either.
+    for (const secret of [
+      "my-normal-Password-1",
+      "abcd1234efgh5678",
+      "abcd efgh ijkl mno",
+      "Abcd efgh ijkl mnop",
+      "ABCDEFGHIJKLMNOP",
+      "abcd efgh ijkl mnopq",
+      "abcdefghijklmnopqrstuvwx",
+      "ab cd efgh ijkl mnop",
+      "abcd-efgh-ijkl-mnop",
+      "abcd.efgh.ijkl.mnop",
+      "abcd efgh ijkl mnop!",
+    ]) {
+      const { ctx } = ctxFor();
+      const err = await postCredential(ctx, { provider: "gmail", secret, username: "operator@example.com" }).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(ValidationError);
+      expect((err as Error).message).toBe(NOT_AN_APP_PASSWORD);
+      expect((err as Error).message).not.toContain(secret);
+    }
     expect(sealMock).not.toHaveBeenCalled();
     expect(queryMock).not.toHaveBeenCalled();
   });

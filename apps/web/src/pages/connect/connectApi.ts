@@ -10,6 +10,7 @@
 import { useEffect, useState } from "react";
 import { RestError, api } from "../../api/client";
 import type { OAuthProvider, PlaidHostedLinkResult } from "../../api/client";
+import type { GoogleOnboardBody, GoogleOtherSignIn } from "../../api/types";
 import type { ProviderDef } from "./catalog";
 
 /** The collected form values, keyed by the field `wire` name. All optional — field count varies. */
@@ -100,6 +101,19 @@ export const DEVICE_PUSH_SENTINEL =
   "device-push (no upstream credential — auth is the per-connection webhook secret)";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * A Google app password as Google issues it (16 lowercase letters, shown as four groups of four), with
+ * the spaces between the groups gone, or null when it is not shaped like one. The same rule as the
+ * gateway's `appPasswordOf` (src/rest/google-onboard.ts), so the Console refuses before a request
+ * what the gateway would refuse after one, and the spaces never travel. A capital letter, a digit, a
+ * space inside a group, or a seventeenth letter is not something Google issues: it is most likely the
+ * account password, which is never sent.
+ */
+export function compactAppPassword(raw: string | undefined): string | null {
+  const m = /^\s*([a-z]{4})\s*([a-z]{4})\s*([a-z]{4})\s*([a-z]{4})\s*$/.exec(raw ?? "");
+  return m ? m.slice(1).join("") : null;
+}
 const URL_RE = /^https?:\/\//i;
 
 /**
@@ -135,14 +149,16 @@ export function validateShape(def: ProviderDef, v: ConnectValues): ShapeError | 
     }
     if (def.providerKey === "gmail") {
       if (!EMAIL_RE.test(trimmed(v.username))) {
-        return { field: "username", message: "That isn’t an email address — it should look like you@gmail.com." };
+        return { field: "username", message: "That is not an email address. It should look like you@gmail.com." };
       }
-      const pw = trimmed(v.secret).replace(/\s+/g, "");
-      if (pw.length !== 16) {
+      // The gateway's own rule (src/rest/google-onboard.ts `appPasswordOf`): 16 letters once the spaces
+      // go. Postern cannot see whether the account has 2-Step Verification; without it there is no app
+      // password, so what arrives is the normal Google password, and this is where it stops.
+      if (compactAppPassword(v.secret) === null) {
         return {
           field: "secret",
           message:
-            "A Gmail app password is 16 characters — check you copied all of it (spaces are fine, they’re ignored).",
+            "That is not a Google app password. An app password is 16 lowercase letters, shown as four groups of four; the spaces are fine. Make one at myaccount.google.com/apppasswords (2-Step Verification must be on). Never enter your normal Google password here.",
         };
       }
       return null;
@@ -223,6 +239,12 @@ export interface PasteResult {
  * it verbatim); a first-sync failure does not — the connection genuinely exists.
  */
 export async function runPaste(def: ProviderDef, v: ConnectValues): Promise<PasteResult> {
+  // A Google app password connects through POST /api/onboard/google (`googleOnboardBody` below): it
+  // checks the password with Google for each sector and asks before a sector is read twice. The
+  // generic credential + connector pair would make the mail connection only, so it is closed here.
+  if (def.providerKey === "gmail") {
+    throw new Error("A Google app password connects through the Google onboarding request, not runPaste.");
+  }
   if (def.providerKey === "apple") {
     const res = await api.appleOnboard({
       appleId: (v.username ?? "").trim(),
@@ -255,6 +277,22 @@ export async function runPaste(def: ProviderDef, v: ConnectValues): Promise<Past
     firstSync = { kind: "failed", message: errorMessage(e) };
   }
   return { connectionIds: [conn.connectionId], firstSync };
+}
+
+/**
+ * The request body for a NEW Google address and app password (POST /api/onboard/google), or null when
+ * the password is not shaped like an app password. The password is sent compact: Google shows it in
+ * four groups, and the spaces are never part of it. `otherSignIn` is sent only when the person
+ * answered the same-account question.
+ */
+export function googleOnboardBody(
+  address: string,
+  appPassword: string,
+  otherSignIn: GoogleOtherSignIn | null,
+): GoogleOnboardBody | null {
+  const compact = compactAppPassword(appPassword);
+  if (compact === null) return null;
+  return { address: address.trim(), appPassword: compact, ...(otherSignIn ? { otherSignIn } : {}) };
 }
 
 /**
