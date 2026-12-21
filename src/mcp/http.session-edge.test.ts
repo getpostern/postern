@@ -250,7 +250,7 @@ describe("a request that claims the 2026-07-28 revision goes to the stateless ed
     const r = await post({ ...MODERN, authorization: `Bearer ${GOOD}` }, modernList);
     expect(r.status).toBe(200);
     expect(r.headers.get("mcp-session-id")).toBeNull();
-    expect(((await r.json()) as { result: { tools: unknown[] } }).result.tools).toHaveLength(8);
+    expect((firstEvent(await r.text()).result?.tools as unknown[]).length).toBe(8);
 
     resolveBearerMock.mockClear();
     const anonymous = await post(MODERN, modernList);

@@ -1,0 +1,128 @@
+// The order of checks on the stateless edge — DB-free. Behind a public address no limiter may be keyed on
+// the caller (ADR 0035), so what an anonymous byte costs is the only bound on denying service to the
+// owner. The package's classifier walks every element of a batch against several schemas, and its
+// envelope validator walks every key of a claim: on a request Postern has not authorized, neither may run.
+//
+// So this file counts CALLS, not time: the package's classifier (`isLegacyRequest`) and its handler are
+// wrapped and counted, and every shape a caller without a valid bearer can send must leave both at zero,
+// at a cost of at most one bearer lookup.
+
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { AccessDenied, type AuthContext } from "../auth/index.js";
+
+const counts = { classify: 0, handle: 0 };
+vi.mock("@modelcontextprotocol/server", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@modelcontextprotocol/server")>();
+  return {
+    ...actual,
+    isLegacyRequest: (...a: Parameters<typeof actual.isLegacyRequest>) => {
+      counts.classify++;
+      return actual.isLegacyRequest(...a);
+    },
+    createMcpHandler: (...a: Parameters<typeof actual.createMcpHandler>) => {
+      const handler = actual.createMcpHandler(...a);
+      const fetch = handler.fetch;
+      return {
+        ...handler,
+        fetch: (...f: Parameters<typeof fetch>) => {
+          counts.handle++;
+          return fetch(...f);
+        },
+      };
+    },
+  };
+});
+const resolveBearerMock = vi.fn<(token: string) => Promise<AuthContext>>();
+vi.mock("../auth/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../auth/index.js")>();
+  return { ...actual, resolveBearer: (t: string) => resolveBearerMock(t) };
+});
+
+const { startHttpEdge } = await import("./http.js");
+const { __resetSessionRegistryForTests } = await import("./bearer.js");
+
+const ALICE = "alice-bearer";
+const ENVELOPE = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": { name: "modern", version: "0" },
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
+const H = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+let edge: ReturnType<typeof startHttpEdge>;
+let url: string;
+
+beforeEach(async () => {
+  counts.classify = 0;
+  counts.handle = 0;
+  resolveBearerMock.mockReset().mockImplementation(async (t: string) => {
+    if (t === ALICE) return { userId: "u-alice", agentId: "agent-alice", grantedSectors: new Set(["finance"]) };
+    throw new AccessDenied(undefined, "unknown agent");
+  });
+  __resetSessionRegistryForTests();
+  delete process.env.MCP_PUBLIC_URL;
+  edge = startHttpEdge({ port: 0, audit: () => {}, bridge: null });
+  for (let i = 0; i < 200 && edge.port === 0; i++) await new Promise((r) => setTimeout(r, 5));
+  url = `http://127.0.0.1:${edge.port}/mcp`;
+});
+afterEach(async () => {
+  await edge.close();
+});
+
+const post = (headers: Record<string, string>, body: unknown) => fetch(url, { method: "POST", headers: { ...H, ...headers }, body: JSON.stringify(body) });
+const claimed = (method: string, params: Record<string, unknown> = {}, id = 1) => ({ jsonrpc: "2.0", id, method, params: { ...params, _meta: ENVELOPE } });
+
+/** Every shape that could be a modern request, built to be as costly as possible to classify. */
+const SHAPES: [string, Record<string, string>, unknown][] = [
+  ["a claimed request with 5,000 capability keys", {}, claimed("tools/list", { _meta: { ...ENVELOPE, "io.modelcontextprotocol/clientCapabilities": { experimental: Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`k${i}`, {}])) } } })],
+  ["a batch of 100 claimed requests", {}, Array.from({ length: 100 }, (_, i) => claimed("tools/list", {}, i))],
+  ["a batch of 10,000 notifications with the modern header", { "mcp-protocol-version": "2026-07-28" }, Array.from({ length: 10_000 }, () => ({ jsonrpc: "2.0", method: "n" }))],
+  ["a claim-less request with the modern header", { "mcp-protocol-version": "2026-07-28" }, { jsonrpc: "2.0", id: 1, method: "tools/list" }],
+  ["a header and a claim that disagree", { "mcp-protocol-version": "2025-06-18" }, claimed("tools/list")],
+  ["a malformed envelope", {}, { jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: { "io.modelcontextprotocol/protocolVersion": 7 } } }],
+];
+
+describe("nothing of the package runs before Postern has authorized the request", () => {
+  it("without a bearer: 401, and neither the classifier nor the handler runs, and nothing is looked up", async () => {
+    for (const [name, headers, body] of SHAPES) {
+      const r = await post(headers, body);
+      expect(r.status, name).toBe(401);
+      await r.text();
+    }
+    expect(counts).toEqual({ classify: 0, handle: 0 });
+    expect(resolveBearerMock).not.toHaveBeenCalled();
+  });
+
+  it("with a refused bearer: 401 after exactly one lookup each, and still neither runs", async () => {
+    for (const [name, headers, body] of SHAPES) {
+      const r = await post({ ...headers, authorization: "Bearer not-a-key" }, body);
+      expect(r.status, name).toBe(401);
+      await r.text();
+    }
+    expect(counts).toEqual({ classify: 0, handle: 0 });
+    expect(resolveBearerMock).toHaveBeenCalledTimes(SHAPES.length);
+  });
+
+  it("a request with no sign of the modern revision goes to the session edge as before, unclassified", async () => {
+    const notifications = Array.from({ length: 10_000 }, () => ({ jsonrpc: "2.0", method: "n" }));
+    for (const body of [{}, null, notifications, { jsonrpc: "2.0", id: 1, method: "tools/list" }]) {
+      const r = await post({ authorization: `Bearer ${ALICE}` }, body);
+      expect(r.status).toBe(400); // the session edge's "Missing or invalid Mcp-Session-Id"
+      await r.text();
+    }
+    expect(counts).toEqual({ classify: 0, handle: 0 });
+    expect(resolveBearerMock).not.toHaveBeenCalled();
+  });
+
+  it("authorized: a batch over 100 messages is refused without being walked; a modern request is classified, then served", async () => {
+    const big = await post({ "mcp-protocol-version": "2026-07-28", authorization: `Bearer ${ALICE}` }, Array.from({ length: 10_000 }, () => ({ jsonrpc: "2.0", method: "n" })));
+    expect(big.status).toBe(400);
+    expect(await big.json()).toEqual({ jsonrpc: "2.0", error: { code: -32600, message: "Invalid Request: Batch must not exceed 100 messages" }, id: null });
+    expect(counts).toEqual({ classify: 0, handle: 0 });
+
+    const served = await post({ "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list", authorization: `Bearer ${ALICE}` }, claimed("tools/list"));
+    expect(served.status).toBe(200);
+    await served.text();
+    expect(counts.classify).toBe(1);
+    expect(counts.handle).toBe(1);
+  });
+});

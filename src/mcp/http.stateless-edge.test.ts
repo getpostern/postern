@@ -504,12 +504,12 @@ describe("hygiene of the stateless edge", () => {
     expect(text).not.toContain("db.internal");
   });
 
-  it("answers are never compressed, even with gzip offered; JSON for a call, a stream only for a listen (row 22)", async () => {
+  it("answers are never compressed, even with gzip offered; every answer is an event stream (row 22)", async () => {
     const gzip = { "accept-encoding": "gzip, deflate, br" };
     const call = await callTool("get_schema", { sector: "finance" }, { headers: gzip });
     expect(call.headers.get("content-encoding")).toBeNull();
-    expect(call.headers.get("content-type")).toContain("application/json");
-    await call.text();
+    expect(call.headers.get("content-type")).toContain("text/event-stream");
+    expect((await call.text()).startsWith("event: message\ndata: {")).toBe(true);
     const listen = await modernRequest("subscriptions/listen", { notifications: {} }, { headers: gzip });
     expect(listen.headers.get("content-encoding")).toBeNull();
     await listen.text();
@@ -555,30 +555,66 @@ describe("hygiene of the stateless edge", () => {
 
 describe("the revision counts", () => {
   const LINE =
-    /^\[pci-gateway\] mcp_revisions over the last \d+ min: legacy 2024-10-07=\d+ 2024-11-05=\d+ 2025-03-26=\d+ 2025-06-18=\d+ 2025-11-25=\d+ other=\d+; modern 2026-07-28=\d+ other=\d+$/;
+    /^\[pci-gateway\] mcp_revisions over the last \d+ (s|min): requests legacy 2024-10-07=\d+ 2024-11-05=\d+ 2025-03-26=\d+ 2025-06-18=\d+ 2025-11-25=\d+ other=\d+; requests modern 2026-07-28=\d+ other=\d+; legacy sessions opened=\d+$/;
+  const init = (v: string) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: v, capabilities: {}, clientInfo: { name: "x", version: "0" } } });
 
-  it("count only authorized requests, per era, in a closed set of keys; unknown revisions are other; the line has a closed grammar", async () => {
+  /** Open a raw session at `v`, send its initialized notification and `n` tools/list. Returns the id. */
+  async function sessionWith(v: string, n: number): Promise<string> {
+    const r = await fetch(url, { method: "POST", headers: { ...H, authorization: `Bearer ${ALICE}` }, body: init(v) });
+    const sid = r.headers.get("mcp-session-id")!;
+    await r.text();
+    const on = { ...H, "mcp-session-id": sid };
+    await (await fetch(url, { method: "POST", headers: on, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) })).text();
+    for (let i = 0; i < n; i++) await (await fetch(url, { method: "POST", headers: on, body: JSON.stringify({ jsonrpc: "2.0", id: 10 + i, method: "tools/list" }) })).text();
+    return sid;
+  }
+
+  it("count served requests in one unit for both eras: a session's requests under its negotiated revision; sessions opened apart", async () => {
     const lines: string[] = [];
     await restartEdge({ revisionLog: { intervalMs: 60 * 60_000, log: (l) => lines.push(l) } });
-    const init = (v: string) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: v, capabilities: {}, clientInfo: { name: "x", version: "0" } } });
-    for (const v of ["2025-03-26", "2025-03-26", "2025-11-25", "evil-revision"]) {
-      await (await fetch(url, { method: "POST", headers: { ...H, authorization: `Bearer ${ALICE}` }, body: init(v) })).text();
-    }
-    await (await fetch(url, { method: "POST", headers: { ...H, authorization: "Bearer nope" }, body: init("2025-06-18") })).text();
+    await sessionWith("2025-03-26", 4); // 1 initialize + 1 notification + 4 lists = 6 requests
+    await sessionWith("2025-03-26", 4); // 6 more
+    await sessionWith("evil-revision", 0); // negotiated at 2025-11-25: 2 requests; nothing of the client's text
+    await (await fetch(url, { method: "POST", headers: { ...H, authorization: "Bearer nope" }, body: init("2025-06-18") })).text(); // refused: not served
     await (await modernRequest("tools/list")).text();
+    await (await modernRequest("tools/list", {}, { id: 2 })).text();
     await (await modernRequest("tools/list", { _meta: { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } }, { headers: { "mcp-protocol-version": "2099-01-01" } })).text();
-    await (await modernRequest("tools/list", {}, { token: null })).text();
-    await edge.close();
+    await (await modernRequest("tools/list", {}, { token: null })).text(); // refused: not served
+    expect(lines).toEqual([]); // nothing before the interval
+    await edge.close(); // the last line is written at shutdown
     await startEdge();
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(LINE);
-    expect(lines[0]).toContain("legacy 2024-10-07=0 2024-11-05=0 2025-03-26=2 2025-06-18=0 2025-11-25=1 other=1; modern 2026-07-28=1 other=1");
+    expect(lines[0]).toContain(
+      "requests legacy 2024-10-07=0 2024-11-05=0 2025-03-26=12 2025-06-18=0 2025-11-25=2 other=0; requests modern 2026-07-28=2 other=1; legacy sessions opened=3",
+    );
+    expect(lines[0]).toMatch(/over the last \d+ s:/); // the real span, under a minute here
     expect(lines[0]).not.toContain("evil");
   });
 
-  it("an interval with nothing counted writes nothing", async () => {
+  it("an initialize refused at the session cap opened nothing and served nothing: it is not counted", async () => {
     const lines: string[] = [];
-    await restartEdge({ revisionLog: { intervalMs: 30, log: (l) => lines.push(l) } });
+    await restartEdge({ revisionLog: { intervalMs: 60 * 60_000, log: (l) => lines.push(l) }, sessionDeps: { maxSessions: 1 } });
+    await sessionWith("2025-03-26", 0);
+    const refused = await fetch(url, { method: "POST", headers: { ...H, authorization: `Bearer ${ALICE}` }, body: init("2025-06-18") });
+    expect(refused.status).toBe(503);
+    await refused.text();
+    await edge.close();
+    await startEdge();
+    expect(lines[0]).toContain("2025-03-26=2 2025-06-18=0");
+    expect(lines[0]).toContain("legacy sessions opened=1");
+  });
+
+  it("an interval with nothing counted writes nothing, and the interval's timer never holds the process open", async () => {
+    const lines: string[] = [];
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    try {
+      await restartEdge({ revisionLog: { intervalMs: 30, log: (l) => lines.push(l) } });
+      const timer = intervals.mock.results.find((r, i) => intervals.mock.calls[i][1] === 30)?.value as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+    } finally {
+      intervals.mockRestore();
+    }
     await new Promise((r) => setTimeout(r, 120));
     expect(lines).toEqual([]);
     await (await modernRequest("tools/list")).text();
@@ -738,5 +774,205 @@ describe("the eight tools are one implementation for both eras", () => {
       const content = m.result?.content as Record<string, unknown>[];
       expect(content.map((c) => Object.keys(c).sort()), name).toEqual([["text", "type"]]);
     }
+  });
+});
+
+// ── The security review's three uncovered guards, and its nits ────────────────────────────────────────────
+
+describe("guards the security review found no test for", () => {
+  it("a header and a claim that disagree are refused 401 without a bearer, never answered by the package first (M1)", async () => {
+    const body = (claim: string) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: { ...ENVELOPE, "io.modelcontextprotocol/protocolVersion": claim } } });
+    for (const [header, claim] of [["2026-07-28", "2099-01-01"], ["2025-06-18", "2026-07-28"], ["2099-01-01", "2026-07-28"]]) {
+      const anonymous = await fetch(url, { method: "POST", headers: { ...H, "mcp-protocol-version": header }, body: body(claim) });
+      expect(anonymous.status, `${header} vs ${claim}`).toBe(401);
+      expect(await anonymous.json()).toEqual(UNAUTHORIZED);
+      const withKey = await fetch(url, { method: "POST", headers: { ...H, "mcp-protocol-version": header, authorization: `Bearer ${ALICE}` }, body: body(claim) });
+      expect(withKey.status, `${header} vs ${claim}`).toBe(400);
+      await withKey.text();
+    }
+    expect(resolveBearerMock).toHaveBeenCalledTimes(3); // only the keyed ones, once each
+  });
+
+  it("concurrent stateless callers with different grants never cross: every answer and every audit row carries its own caller (M3)", async () => {
+    const CAROL = "carol-bearer";
+    const CAROL_CTX: AuthContext = { userId: "u-carol", agentId: "agent-carol", grantedSectors: new Set(["finance"]) };
+    resolveBearerMock.mockImplementation(async (t: string) => {
+      if (t === ALICE) return ALICE_CTX;
+      if (t === CAROL) return CAROL_CTX;
+      throw new AccessDenied(undefined, "unknown agent");
+    });
+    const calls = Array.from({ length: 200 }, (_, i) => {
+      const alice = i % 2 === 0;
+      return { id: 5000 + i, token: alice ? ALICE : CAROL, agent: alice ? "agent-alice" : "agent-carol", homeAllowed: alice };
+    });
+    // In waves of 40 calls (80 requests in flight, the two agents interleaved), so the OS's connection
+    // backlog is not what the test measures.
+    const results: { c: (typeof calls)[number]; who: string; homeDenied: boolean }[] = [];
+    for (let wave = 0; wave < calls.length; wave += 40) {
+      results.push(
+        ...(await Promise.all(
+          calls.slice(wave, wave + 40).map(async (c) => {
+            const [ctxAnswer, home] = await Promise.all([
+              callTool("describe_context", {}, { id: c.id, token: c.token }).then(messageOf),
+              callTool("query", { sector: "home.entity" }, { id: c.id + 1_000_000, token: c.token }).then(messageOf),
+            ]);
+            return { c, who: JSON.parse((ctxAnswer.result?.content as { text: string }[])[0].text).who as string, homeDenied: !!home.result?.isError };
+          }),
+        )),
+      );
+    }
+    for (const { c, who, homeDenied } of results) {
+      expect(who, String(c.id)).toBe(c.agent);
+      expect(homeDenied, String(c.id)).toBe(!c.homeAllowed);
+    }
+    const byId = new Map(calls.map((c) => [String(c.id), c.agent]));
+    const rows = auditEvents.filter((e) => e.tool === "describe_context");
+    expect(rows).toHaveLength(200);
+    for (const row of rows) expect(row.agentId, String(row.requestId)).toBe(byId.get(String(row.requestId)));
+  }, 60_000);
+
+  it("GET and DELETE never reach the stateless edge, whatever header they carry (M4, M4b)", async () => {
+    const MH = { "mcp-protocol-version": "2026-07-28" };
+    // Without a session: the session edge's answers (400 and 404), never the stateless edge's 401 or 405.
+    const get = await fetch(url, { method: "GET", headers: { accept: "text/event-stream", ...MH } });
+    expect(get.status).toBe(400);
+    expect(await get.json()).toEqual(MISSING_SESSION);
+    const del = await fetch(url, { method: "DELETE", headers: MH });
+    expect(del.status).toBe(404);
+    expect(await del.json()).toEqual({ jsonrpc: "2.0", error: { code: -32001, message: "Unknown session" }, id: null });
+    expect(resolveBearerMock).not.toHaveBeenCalled();
+    // With a live session: its own transport answers, and refuses the modern header as it always did.
+    const init = await fetch(url, { method: "POST", headers: { ...H, authorization: `Bearer ${ALICE}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "x", version: "0" } } }) });
+    const sid = init.headers.get("mcp-session-id")!;
+    await init.text();
+    const onSession = await fetch(url, { method: "GET", headers: { accept: "text/event-stream", "mcp-session-id": sid, ...MH } });
+    expect(onSession.status).toBe(400);
+    expect(((await onSession.json()) as { error: { message: string } }).error.message.startsWith("Bad Request: Unsupported protocol version: 2026-07-28")).toBe(true);
+  });
+});
+
+describe("the security review's nits", () => {
+  /** A POST on a fresh connection with raw header bytes (fetch refuses some of the values these cells need). */
+  function rawPost(headers: Record<string, string>, body: string): Promise<{ status: number; headers: Record<string, unknown>; body: string; socketClosedMs: number | null }> {
+    return new Promise((resolve) => {
+      const started = Date.now();
+      const req = httpRequest(url, { method: "POST", headers, agent: false }, (res) => {
+        const chunks: Buffer[] = [];
+        let closedAt: number | null = null;
+        res.socket.once("close", () => (closedAt = Date.now() - started));
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", async () => {
+          for (let i = 0; i < 50 && closedAt === null; i++) await new Promise((r) => setTimeout(r, 20));
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8"), socketClosedMs: closedAt });
+        });
+      });
+      req.end(body);
+    });
+  }
+
+  it("the header is read exactly as the package reads it: only spaces and tabs are stripped (nit 1)", async () => {
+    const legacyShaped = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    // A non-breaking space is not stripped by the package, and " …" sorts after "2026-07-28": both call it modern.
+    for (const header of [" 1999-01-01", " \t2026-07-28\t "]) {
+      const anonymous = await rawPost({ ...H, "mcp-protocol-version": header }, legacyShaped);
+      expect(anonymous.status, JSON.stringify(header)).toBe(401);
+      const withKey = await rawPost({ ...H, "mcp-protocol-version": header, authorization: `Bearer ${ALICE}` }, legacyShaped);
+      expect(withKey.status, JSON.stringify(header)).toBe(400); // the package's own refusal, after the bearer
+    }
+    // Spaces around a legacy revision: legacy for both, so the session edge answers.
+    const legacy = await rawPost({ ...H, "mcp-protocol-version": "  2025-06-18  " }, legacyShaped);
+    expect(legacy.status).toBe(400);
+    expect(JSON.parse(legacy.body)).toEqual(MISSING_SESSION);
+  });
+
+  it("a listen asked for with Connection: close leaves the socket closed when its stream ends (nit 3)", async () => {
+    const listen = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "subscriptions/listen", params: { notifications: { toolsListChanged: true }, _meta: ENVELOPE } });
+    const r = await rawPost({ ...H, "mcp-protocol-version": "2026-07-28", "mcp-method": "subscriptions/listen", authorization: `Bearer ${ALICE}`, connection: "close" }, listen);
+    expect(r.status).toBe(200);
+    expect(r.headers.connection).toBe("close");
+    expect(r.socketClosedMs).not.toBeNull();
+    expect(r.socketClosedMs!).toBeLessThan(2_000);
+  });
+
+  it("a tool name that is not one of the eight — __proto__ and constructor included — answers as any unknown tool, on both eras (nit 5)", async () => {
+    for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty", "no_such_tool"]) {
+      const modern = await messageOf(await modernRequest("tools/call", { name, arguments: {} }));
+      expect(modern.error, name).toEqual({ code: -32602, message: `Tool ${name} not found` });
+    }
+    const init = await fetch(url, { method: "POST", headers: { ...H, authorization: `Bearer ${ALICE}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "x", version: "0" } } }) });
+    const sid = init.headers.get("mcp-session-id")!;
+    await init.text();
+    for (const name of ["__proto__", "constructor"]) {
+      const legacy = await messageOf(await fetch(url, { method: "POST", headers: { ...H, "mcp-session-id": sid, "mcp-protocol-version": "2025-03-26" }, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: {} } }) }));
+      expect(legacy.error, name).toEqual({ code: -32602, message: `Tool ${name} not found` });
+    }
+  });
+
+  it("a tool that throws something unexpected reaches the caller as its message only: no stack, no file paths (nit 2)", async () => {
+    const boom = new Error("unexpected failure");
+    getRecordMock.mockRejectedValueOnce(boom);
+    const m = await messageOf(await callTool("get_record", { sector: "finance.transaction", id: "r1" }));
+    expect(m.result?.isError).toBe(true);
+    expect((m.result?.content as { text: string }[])[0].text).toBe("unexpected failure");
+    expect(JSON.stringify(m)).not.toMatch(/\bat \S+ \(|\.ts:\d+|node_modules/);
+  });
+});
+
+// ── The correctness review: a long call is never silent; the resolver denies by default ───────────────────
+
+describe("a long stateless call keeps its connection alive", () => {
+  it("headers come at once, a keep-alive comment while it runs, then the result: no gap longer than the interval (C3)", async () => {
+    await restartEdge({ statelessKeepAliveMs: 200 });
+    let release!: () => void;
+    queryMock.mockImplementationOnce(async () => {
+      await new Promise<void>((r) => (release = r));
+      return { sector: "finance.transaction", object: "transaction", count: 0, rows: [] };
+    });
+    const { connect } = await import("node:net");
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "query", arguments: { sector: "finance.transaction" }, _meta: ENVELOPE } });
+    const arrivals: { at: number; text: string }[] = [];
+    const started = Date.now();
+    const sock = connect(edge.port, "127.0.0.1");
+    sock.on("data", (c: Buffer) => arrivals.push({ at: Date.now() - started, text: c.toString("utf8") }));
+    sock.write(
+      `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\n` +
+        `mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/call\r\nmcp-name: query\r\nauthorization: Bearer ${ALICE}\r\n` +
+        `connection: close\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+    );
+    await new Promise((r) => setTimeout(r, 1_100));
+    release();
+    await new Promise<void>((r) => sock.once("close", () => r()));
+    const all = arrivals.map((a) => a.text).join("");
+    expect(arrivals[0].at).toBeLessThan(500); // the headers, long before the result
+    expect(all.startsWith("HTTP/1.1 200")).toBe(true);
+    expect(all.match(/^: keepalive$/gm)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(all).toContain('"result"');
+    const gaps = arrivals.slice(1).map((a, i) => a.at - arrivals[i].at);
+    expect(Math.max(...gaps)).toBeLessThan(600); // never silent much longer than the 200 ms interval
+  });
+});
+
+describe("the stateless resolver denies by default, called the way a future mistake would call it (C5)", () => {
+  it("no auth info, an auth info Postern did not build, or a live session's id: denied; an expired context: denied", async () => {
+    const { createStatelessResolver } = await import("./http.js");
+    const identity = new WeakMap<import("@modelcontextprotocol/server").AuthInfo, AuthContext>();
+    const resolve = createStatelessResolver(identity);
+    type Ctx = Parameters<typeof resolve>[0];
+    const as = (v: unknown): Ctx => v as Ctx;
+    const mine = { token: "", clientId: "agent-alice", scopes: [] };
+    identity.set(mine, ALICE_CTX);
+    await expect(resolve(as({}))).rejects.toBeInstanceOf(AccessDenied);
+    await expect(resolve(as({ http: {} }))).rejects.toBeInstanceOf(AccessDenied);
+    await expect(resolve(as({ http: { authInfo: { token: "", clientId: "agent-alice", scopes: [] } } }))).rejects.toBeInstanceOf(AccessDenied);
+    // A session id of a live session changes nothing: the stateless resolver has no way to reach sessions.
+    const bob = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${BOB}` } } });
+    const bobClient = new Client({ name: "bob", version: "0" });
+    await bobClient.connect(bob);
+    await expect(resolve(as({ sessionId: bob.sessionId }))).rejects.toBeInstanceOf(AccessDenied);
+    await bobClient.close();
+    await expect(resolve(as({ http: { authInfo: mine } }))).resolves.toBe(ALICE_CTX);
+    const late = { token: "", clientId: "agent-alice", scopes: [] };
+    identity.set(late, { ...ALICE_CTX, expiresAt: new Date(Date.now() - 1) });
+    await expect(resolve(as({ http: { authInfo: late } }))).rejects.toMatchObject({ reason: "expired" });
   });
 });
