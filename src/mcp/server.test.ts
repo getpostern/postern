@@ -590,7 +590,7 @@ describe("get_changes at the MCP edge", () => {
     expect(d).toMatch(/A `replaced` whose `fields` hold only `id` is a change of id only .*not news from the bank/);
     expect(d).toMatch(/In finance, a bank that gives old transactions new ids looks like removals and appearances/);
     const props = tools.find((t) => t.name === "get_changes")!.inputSchema.properties as Record<string, unknown>;
-    expect(Object.keys(props).sort()).toEqual(["cursor", "includeCurrent", "kinds", "limit", "sectors", "since"]);
+    expect(Object.keys(props).sort()).toEqual(["cursor", "includeCurrent", "kinds", "limit", "object", "sectors", "since", "where"]);
   });
 
   // Mutation: `await deps.audit(...)` in withEdge — this call then never returns and the race goes red.

@@ -175,6 +175,35 @@ function assertUuidValue(field: string, val: unknown): void {
   }
 }
 
+const NUMERIC_TEXT = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+
+/**
+ * A value must fit its field's type, so that a wrong one is a typed refusal here and never a failure inside
+ * Postgres: a number (or the text of one) for a numeric field, a time Postgres reads for a timestamp, a
+ * boolean for a bool, a uuid for a uuid. Text takes a string, a number or a boolean (it is compared as
+ * text). Never an object or an array (an array only through `in`, element by element).
+ */
+function assertTypedValue(field: string, fieldType: string, val: unknown): void {
+  if (val === null) return;
+  const say = (what: string) => new QueryValidationError(`"${field}" takes ${what}; got ${Array.isArray(val) ? "an array" : typeof val === "object" ? "an object" : `'${String(val).slice(0, 40)}'`}`);
+  switch (fieldType) {
+    case "uuid":
+      return assertUuidValue(field, val);
+    case "numeric":
+      if (typeof val === "number" ? Number.isFinite(val) : typeof val === "string" && NUMERIC_TEXT.test(val)) return;
+      throw say("a number");
+    case "timestamptz":
+      if (typeof val === "string" && val.length <= 64 && /^\d{4}-\d{2}-\d{2}/.test(val) && !Number.isNaN(Date.parse(val))) return;
+      throw say("an ISO time (such as 2026-01-31T09:00:00Z)");
+    case "bool":
+      if (typeof val === "boolean") return;
+      throw say("true or false");
+    default:
+      if (isScalar(val)) return;
+      throw say("a string");
+  }
+}
+
 /** One where condition -> a parameterized SQL clause. `op` resolves through the OPS whitelist only. */
 function buildCondition(
   field: string,
@@ -183,18 +212,17 @@ function buildCondition(
   val: unknown,
   values: unknown[],
 ): string {
-  const isUuid = fieldType === "uuid";
   switch (op) {
     case "eq":
       if (val === null) return `"${field}" is null`;
-      if (isUuid) assertUuidValue(field, val);
+      assertTypedValue(field, fieldType, val);
       values.push(val);
       return `"${field}" = $${values.length}`;
     case "neq":
       // Null-INCLUSIVE inequality: rows where the column is null DO match `neq: 'X'` — the
       // agent-friendly reading (SimpleFIN's null categories must not vanish from "spend outside food").
       if (val === null) return `"${field}" is not null`;
-      if (isUuid) assertUuidValue(field, val);
+      assertTypedValue(field, fieldType, val);
       values.push(val);
       return `"${field}" is distinct from $${values.length}`;
     case "gt":
@@ -207,7 +235,7 @@ function buildCondition(
       if (val === null) {
         throw new QueryValidationError(`operator ${op} on "${field}" cannot take null (use {eq: null} or {neq: null})`);
       }
-      if (isUuid) assertUuidValue(field, val);
+      assertTypedValue(field, fieldType, val);
       if (!Object.hasOwn(OPS, op)) {
         // Unreachable behind the switch literals, but every whitelist read is hasOwn-guarded uniformly.
         throw new QueryValidationError(`unsupported operator: ${op} (allowed: eq, neq, gt, gte, lt, lte, in, contains)`);
@@ -225,7 +253,7 @@ function buildCondition(
         if (!isScalar(el)) {
           throw new QueryValidationError(`operator in on "${field}" takes scalar elements only (no null/object/array)`);
         }
-        if (isUuid) assertUuidValue(field, el);
+        assertTypedValue(field, fieldType, el);
       }
       values.push(val); // the whole array is ONE parameter; [] is legal and matches nothing
       return `"${field}" = any($${values.length})`;
@@ -261,14 +289,34 @@ function buildWhere(schema: SectorSchema, where: Record<string, unknown> | undef
     } else if (cond === null) {
       clauses.push(`"${field}" is null`); // bare null === {eq: null}
     } else {
-      // Bare scalar === {eq: value}; it bypasses buildCondition, so the uuid value guard is repeated
-      // here on purpose — the bare form is the one an agent actually writes for an id.
-      if (fieldType === "uuid") assertUuidValue(field, cond);
+      // Bare scalar === {eq: value}; it bypasses buildCondition, so the value guard is repeated here on
+      // purpose — the bare form is the one an agent actually writes for an id.
+      assertTypedValue(field, fieldType, cond);
       values.push(cond);
       clauses.push(`"${field}" = $${values.length}`);
     }
   }
   return clauses;
+}
+
+/**
+ * A condition on one object's records, as ONE SQL predicate about a change entry (wake-ups and
+ * get_changes, design note §15): the record the entry names (`rowIdRef`, an SQL reference to its row id)
+ * is this user's (`userRef`) and satisfies `where`, validated and built by `buildWhere`, query's own
+ * builder; on a dedup-served object, only a record query serves. A removed record is still judged by the
+ * values its row holds (no tombstone predicate). Values are pushed onto `values`; only the REGISTRY's
+ * table and column names reach the SQL. Throws query's own QueryValidationError before any SQL runs.
+ */
+export function recordSatisfies(key: string, where: Record<string, unknown> | undefined, values: unknown[], userRef: string, rowIdRef: string): string {
+  if (!Object.hasOwn(REGISTRY, key)) throw unknownSectorError(key);
+  const schema = REGISTRY[key];
+  const clauses = buildWhere(schema, where, values);
+  if (schema.serveDeduped) clauses.push(`"shadowed_by_id" is null`);
+  // The record's columns are unqualified, as query writes them: every REGISTRY field is a column of this
+  // table, so inside this subquery a name resolves to the record, never to the entry outside it. The record
+  // is found by its primary key only: the user check is written so that no index can serve it (`is not
+  // distinct from`), or a planner may walk the user's whole table once per entry (measured: 0.2 ms an entry).
+  return `exists (select 1 from "${schema.table}" r where r."id" = ${rowIdRef} and r."user_id" is not distinct from ${userRef}${clauses.map((c) => ` and ${c}`).join("")})`;
 }
 
 /** Rows mode: projected columns, deterministic ordering (default primaryTime desc), limit/offset. */

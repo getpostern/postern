@@ -34,6 +34,8 @@
 
 import type { ClientBase, Pool } from "pg";
 import { CHANGE_BOUNDS } from "./bounds.js";
+import { REGISTRY } from "../core/schema.js";
+import { recordSatisfies } from "../core/query.js";
 
 type Queryable = Pool | ClientBase;
 
@@ -179,6 +181,23 @@ export async function checkPosition(
  * transaction id, merged over the sectors and cut at `limitParam` entries. `cols` are columns of `l`; the
  * merged rows carry them. Sector names come from `$${firstSector}` on (values, never text in the SQL).
  */
+/** A condition on values, for an entry: its object (the REGISTRY key) and `where` in query's grammar. */
+export interface EntryCondition {
+  key: string;
+  where: Record<string, unknown>;
+}
+
+/**
+ * The SQL predicate that an entry (alias `e`, with `object` and `row_id`) is of the condition's record type
+ * and that the record it names satisfies `where`: query's own builder (`recordSatisfies`), with every value a
+ * parameter pushed onto `params`, and `$1` the user.
+ */
+export function conditionSql(c: EntryCondition, params: unknown[], e: string): string {
+  params.push(REGISTRY[c.key].object);
+  const object = `$${params.length}`;
+  return `(${e}.object = ${object} and ${recordSatisfies(c.key, c.where, params, "$1", `${e}.row_id`)})`;
+}
+
 function mergedWalk(
   sectors: string[],
   firstSector: number,
@@ -370,14 +389,16 @@ export async function readChangesAfter(
   sectors: string[],
   from: ChangePosition,
   limit: number,
-  opts: { kinds?: readonly string[]; gate?: string | null; budget?: number } = {},
+  opts: { kinds?: readonly string[]; gate?: string | null; budget?: number; condition?: EntryCondition } = {},
 ): Promise<ChangePage> {
   const none = { heldBack: false, heldSince: null, heldForMs: null };
   if (sectors.length === 0) return { entries: [], next: from, more: false, ...none };
   const kinds = opts.kinds && opts.kinds.length > 0 ? [...opts.kinds] : null;
+  // A filter: kinds, or a condition on values (design note §15). Either may leave most entries out.
+  const filtered = kinds !== null || opts.condition !== undefined;
   const budget = Math.max(1, opts.budget ?? CHANGE_BOUNDS.readScanEntries);
-  // With kinds: the budget, and one entry past it to know whether anything lies beyond. Without: the page + 1.
-  const window = kinds ? budget : limit + 1;
+  // With a filter: the budget, and one entry past it to know whether anything lies beyond. Without: the page + 1.
+  const window = filtered ? budget : limit + 1;
   // The gate first, as a value: the caller's, when it read it in this snapshot (`opts.gate`), or read here.
   // In the read's REPEATABLE READ transaction every statement sees the same snapshot, so this is the gate of
   // the page below. On a plain pool a later statement may see a later gate; an earlier gate is the safe
@@ -387,26 +408,27 @@ export async function readChangesAfter(
     (await q.query<{ gate: string }>(`select pg_snapshot_xmin(pg_current_snapshot())::text as gate`)).rows[0].gate;
 
   // $1 user, $2 $3 from, $4 gate, $5 kinds, $6 rows out, $7 window, $8 walk length, $9.. sectors.
-  const params: unknown[] = [userId, from.txid, from.seq, gate, kinds, kinds ? limit + 2 : limit + 1, window, kinds ? window + 1 : window];
+  const params: unknown[] = [userId, from.txid, from.seq, gate, kinds, filtered ? limit + 2 : limit + 1, window, filtered ? window + 1 : window];
   const first = params.length + 1;
   for (const s of sectors) params.push(s);
+  const satisfies = opts.condition ? ` and ${conditionSql(opts.condition, params, "w")}` : "";
   // Without kinds the walk is the page (limit + 1 rows), so it carries the whole entry. With kinds it may
   // examine the whole budget, so it carries only what the filter and the merge need, and the page's entries
   // are fetched by their key afterwards: wide rows through the merge cost about a third more.
   const wide = `l.seq, l.txid, l.change_id, l.connection_id, l.sector, l.object, l.row_id,
                 l.source_object_id, l.kind, l.fields, l.seen_at`;
-  const narrow = "l.txid, l.seq, l.sector, l.kind";
+  const narrow = opts.condition ? "l.txid, l.seq, l.sector, l.kind, l.object, l.row_id" : "l.txid, l.seq, l.sector, l.kind";
   // The matches inside the window, the window's end row (`rn = $7`) and the walk's last row (`last`: the one
   // past the window when there is one, else the last entry below the gate): one walk, which stops at a full
   // page or at its end. At most `limit + 1` matches are wanted, then those two rows: `limit + 2` holds them.
-  const matches = "($5::text[] is null or w.kind = any($5::text[])) and w.rn <= $7";
+  const matches = `($5::text[] is null or w.kind = any($5::text[]))${satisfies} and w.rn <= $7`;
   const rows = (
     await q.query<RawEntry & { matched: boolean; at_end: boolean; last: boolean; rn: string }>(
-      `select ${kinds ? "w.sector, w.kind" : "w.change_id, w.connection_id, w.sector, w.object, w.row_id, w.source_object_id, w.kind, w.fields, w.seen_at"},
+      `select ${filtered ? "w.sector, w.kind" : "w.change_id, w.connection_id, w.sector, w.object, w.row_id, w.source_object_id, w.kind, w.fields, w.seen_at"},
               w.seq::text as seq, w.txid::text as txid, w.rn::text as rn, w.last,
               (${matches}) as matched,
               (w.rn = $7) as at_end
-         from (${numberedWalk(sectors, first, kinds ? narrow : wide, ["$2", "$3"], "$4::xid8", "$8")}) w
+         from (${numberedWalk(sectors, first, filtered ? narrow : wide, ["$2", "$3"], "$4::xid8", "$8")}) w
         where (${matches}) or w.rn = $7 or w.last
         order by w.txid, w.seq
         limit $6`,
@@ -417,7 +439,7 @@ export async function readChangesAfter(
   const endRow = rows.find((e) => e.at_end) ?? null;
   const beyond = rows.some((e) => Number(e.rn) > window);
   let full: RawEntry[] = matched.slice(0, limit);
-  if (kinds && full.length > 0) {
+  if (filtered && full.length > 0) {
     // The page's entries, by key, in the same snapshot as the walk (the read's one transaction). Each key is
     // ONE probe of the position index (`lateral`, so the probe is the only plan): a plain join may be run as
     // a merge join over every entry of the user, in every sector, and its length, so the time of the call,
@@ -456,7 +478,7 @@ export async function readChangesAfter(
     const last = matched[limit - 1];
     next = { generation: from.generation, txid: last.txid, seq: last.seq };
     more = true;
-  } else if (kinds && endRow && beyond) {
+  } else if (filtered && endRow && beyond) {
     // The window filled before the gate with too few matches: continue after the last entry examined.
     next = { generation: from.generation, txid: endRow.txid, seq: endRow.seq };
     more = true;
@@ -478,10 +500,11 @@ export async function readChangesAfter(
   const examined = rows.reduce((n, e) => Math.max(n, Number(e.rn)), 0);
   const atGate = BigInt(from.txid) >= BigInt(gate);
   const heldFrom = atGate ? { txid: from.txid, seq: from.seq } : { txid: gate, seq: "-1" };
-  const heldWindow = kinds ? Math.max(1, budget - examined) : 1;
+  const heldWindow = filtered ? Math.max(1, budget - examined) : 1;
   const heldParams: unknown[] = [userId, heldFrom.txid, heldFrom.seq, kinds, heldWindow];
   const heldFirst = heldParams.length + 1;
   for (const s of sectors) heldParams.push(s);
+  const heldSatisfies = opts.condition ? ` and ${conditionSql(opts.condition, heldParams, "w")}` : "";
   // A matching entry, or the end of a full window of non-matching ones: either says held back. Since when,
   // and for how long by the DATABASE's clock (the clock `seen_at` comes from, never this process's), from
   // that entry of the caller's own: never the start of the transaction that holds the gate, which may be
@@ -489,8 +512,8 @@ export async function readChangesAfter(
   const heldRow = (
     await q.query<{ seen_at: Date; for_ms: number }>(
       `select w.seen_at, (extract(epoch from clock_timestamp() - w.seen_at) * 1000)::float8 as for_ms
-         from (${numberedWalk(sectors, heldFirst, "l.txid, l.seq, l.kind, l.seen_at", ["$2", "$3"], null, "$5")}) w
-        where ($4::text[] is null or w.kind = any($4::text[])) or w.rn = $5
+         from (${numberedWalk(sectors, heldFirst, opts.condition ? "l.txid, l.seq, l.kind, l.seen_at, l.object, l.row_id" : "l.txid, l.seq, l.kind, l.seen_at", ["$2", "$3"], null, "$5")}) w
+        where (($4::text[] is null or w.kind = any($4::text[]))${heldSatisfies}) or w.rn = $5
         order by w.txid, w.seq
         limit 1`,
       heldParams,
@@ -534,7 +557,7 @@ export async function countChangesAfter(
   userId: string,
   sectors: string[],
   from: ChangePosition,
-  opts: { kinds?: readonly string[]; gate?: string | null; budget?: number } = {},
+  opts: { kinds?: readonly string[]; gate?: string | null; budget?: number; condition?: EntryCondition } = {},
 ): Promise<ChangeCount> {
   const atGateOrFrom = (gate: string): ChangePosition => {
     const g: ChangePosition = { generation: from.generation, txid: gate, seq: "0" };
@@ -550,15 +573,16 @@ export async function countChangesAfter(
   const params: unknown[] = [userId, from.txid, from.seq, gate, budget + 1, budget, kinds];
   const first = params.length + 1;
   for (const s of sectors) params.push(s);
+  const satisfies = opts.condition ? ` and ${conditionSql(opts.condition, params, "w")}` : "";
   const rows = (
     await q.query<{ part: string; sector: string | null; object: string | null; kind: string | null; n: number; first_seen: Date | null; txid: string | null; seq: string | null; first: string | null; last: string | null }>(
       `with w as materialized (
-         select v.txid, v.seq, v.sector, v.object, v.kind, v.seen_at, v.change_id, row_number() over (order by v.txid, v.seq) as rn
-           from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.object, l.kind, l.seen_at, l.change_id", ["$2", "$3"], "$4::xid8", "$5")}) v),
+         select v.txid, v.seq, v.sector, v.object, v.kind, v.seen_at, v.change_id, v.row_id, row_number() over (order by v.txid, v.seq) as rn
+           from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.object, l.kind, l.seen_at, l.change_id, l.row_id", ["$2", "$3"], "$4::xid8", "$5")}) v),
        m as (
          select w.sector, w.object, w.kind, count(*)::int as n, min(w.seen_at) as first_seen, min(w.rn) as r0, max(w.rn) as r1
            from w
-          where w.rn <= $6 and ($7::text[] is null or w.kind = any($7::text[]))
+          where w.rn <= $6 and ($7::text[] is null or w.kind = any($7::text[]))${satisfies}
           group by w.sector, w.object, w.kind)
        select 'm'::text as part, m.sector, m.object, m.kind, m.n, m.first_seen,
               null::text as txid, null::text as seq, f.change_id::text as first, z.change_id::text as last
@@ -589,6 +613,9 @@ export interface WalkedEntry {
   seq: string;
   sector: string;
   kind: string;
+  /** The entry's record type and row: a request with a condition judges the record they name. */
+  object: string | null;
+  rowId: string | null;
 }
 
 /**
@@ -619,9 +646,9 @@ export async function walkEntries(
   const first = params.length + 1;
   for (const s of sectors) params.push(s);
   const rows = (
-    await q.query<{ txid: string; seq: string; sector: string; kind: string }>(
-      `select v.txid::text as txid, v.seq::text as seq, v.sector, v.kind
-         from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.kind", ["$2", "$3"], "$4::xid8", "$5")}) v`,
+    await q.query<WalkedEntry>(
+      `select v.txid::text as txid, v.seq::text as seq, v.sector, v.kind, v.object, v.row_id::text as "rowId"
+         from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.kind, l.object, l.row_id", ["$2", "$3"], "$4::xid8", "$5")}) v`,
       params,
     )
   ).rows;

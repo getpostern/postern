@@ -55,6 +55,7 @@ import {
   type ChangesGroup,
 } from "../core/changes.js";
 import { QueryValidationError } from "../core/query.js";
+import { REGISTRY } from "../core/schema.js";
 import { timed } from "../obs/duration.js";
 import { bridgeTokensAcceptable } from "./oauth-bridge.js";
 import {
@@ -115,8 +116,10 @@ export const WAKE_EVENT_DESCRIPTION =
   "`terminated` message means the saved request is gone: subscribe again to go on. Arguments, all optional: `sectors` " +
   "(default: every sector you are granted at each look), `kinds` (appeared, changed, removed, returned, " +
   `replaced; default: all), \`intervalSeconds\` (at most one wake-up per this many seconds, ${INTERVAL_SECONDS.min} ` +
-  `to ${INTERVAL_SECONDS.max}, default ${INTERVAL_SECONDS.default}). Postern sees a change when it syncs, so ` +
-  "nothing here is real time.";
+  `to ${INTERVAL_SECONDS.max}, default ${INTERVAL_SECONDS.default}), \`object\` (one record type, such as ` +
+  "finance.transaction) with `where` in query's grammar: a change matches when its record satisfies `where` as the " +
+  "record is now (a removed one, as it was last served), so a record that left the condition is not told; read " +
+  "with the same `object` and `where`. Postern sees a change when it syncs, so nothing here is real time.";
 
 /** The published JSON Schema of the arguments (events/list). */
 export const WAKE_INPUT_SCHEMA = {
@@ -125,6 +128,8 @@ export const WAKE_INPUT_SCHEMA = {
     sectors: { type: "array", items: { type: "string", enum: [...ALL_SECTORS] }, minItems: 1 },
     kinds: { type: "array", items: { type: "string", enum: [...CHANGE_KINDS] }, minItems: 1 },
     intervalSeconds: { type: "integer", minimum: INTERVAL_SECONDS.min, maximum: INTERVAL_SECONDS.max },
+    object: { type: "string", enum: Object.keys(REGISTRY).sort() },
+    where: { type: "object" },
   },
   additionalProperties: false,
 } as const;
@@ -367,7 +372,7 @@ async function poll(deps: EventsDeps, params: PollParams, sctx: ServerContext): 
     // followed again from the cursor's position: the agent's arguments are fixed, so this is the only way
     // its poll can go on. Kinds are never widened.
     const counted = await timed("events_poll", { sectors: a.sectors?.length ?? 0 }, () =>
-      countChanges(c, { cursor: params.cursor ?? null, sectors: a.sectors, kinds: a.kinds, widen: params.cursor != null }),
+      countChanges(c, { cursor: params.cursor ?? null, sectors: a.sectors, kinds: a.kinds, object: a.object, where: a.where, widen: params.cursor != null }),
     );
     deps.audit({
       userId: ctx.userId,
@@ -577,7 +582,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     const placed = entry;
     let first: ChangesCount;
     try {
-      first = await countChanges(opened, { cursor: params.cursor ?? null, sectors: args.sectors, kinds: args.kinds });
+      first = await countChanges(opened, { cursor: params.cursor ?? null, sectors: args.sectors, kinds: args.kinds, object: args.object, where: args.where });
     } catch (e) {
       streams.delete(placed);
       throw e;
@@ -616,7 +621,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     let waitingSince: number | null = null;
     let lastNewAt = 0;
     const heartbeatMs = Math.min(Math.max(params.heartbeatMs ?? timing.heartbeatMaxMs, timing.heartbeatMinMs), timing.heartbeatMaxMs);
-    const wakeKey = `${key}\u0000${JSON.stringify([a.sectors ?? "*", a.kinds ?? "*", a.intervalSeconds])}`;
+    const wakeKey = `${key}\u0000${JSON.stringify([a.sectors ?? "*", a.kinds ?? "*", a.intervalSeconds, ...(a.object ? [a.object, a.where ?? {}] : [])])}`;
     const recent = recentWakes.get(wakeKey);
     if (recent !== undefined && Date.now() - recent < a.intervalSeconds * timing.secondMs) lastSentAt = recent;
 
@@ -757,18 +762,18 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
         if (regained && total() > 0) {
           // A sector given back while counts wait: count once again from `from`, following it again, so that
           // `data.from` reads exactly what the wake-up says (the counts so far did not include it).
-          c = await countChanges(ctx, { cursor: from, sectors, kinds: a.kinds, widen: true });
+          c = await countChanges(ctx, { cursor: from, sectors, kinds: a.kinds, object: a.object, where: a.where, widen: true });
           if (done) return;
           clearWaiting();
           from = c.from;
-        } else if (!regained && !(await changesRecordedAfter(ctx, { cursor: probe, sectors, widen: true }))) {
+        } else if (!regained && !(await changesRecordedAfter(ctx, { cursor: probe, sectors, object: a.object, where: a.where, widen: true }))) {
           // The cheap question first: nothing recorded past `probe` for this key's sectors, so no count.
           c = null;
           if (done) return;
           if (total() === 0) from = probe;
         } else {
           // What is new since the last check, and nothing else.
-          c = await countChanges(ctx, { cursor: probe, sectors, kinds: a.kinds, widen: true });
+          c = await countChanges(ctx, { cursor: probe, sectors, kinds: a.kinds, object: a.object, where: a.where, widen: true });
           if (done) return;
           if (total() === 0) from = c.from; // nothing waits: the next wake-up starts where this count did
         }

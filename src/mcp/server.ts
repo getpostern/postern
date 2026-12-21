@@ -224,6 +224,8 @@ export const GET_CHANGES_DESCRIPTION =
   "`status: reset` = the cursor is not one this store gave you (the store was restored from a backup, or the " +
   "cursor was changed): read the current state, then continue from the new cursor. A cursor is opaque: pass it " +
   "back exactly as you got it. " +
+  "`object` (one key, such as finance.transaction) with `where` in query's grammar gives only the changes of records " +
+  "that satisfy it as they are now (a removed one as it was last served); a cursor made so binds them: pass the same. " +
   "`appeared` and `removed` carry identity only; `includeCurrent: true` adds each record's current values as query " +
   "serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: " +
   "archived and deleted look the same. In finance, a bank that gives old transactions new ids looks like removals " +
@@ -278,6 +280,8 @@ const INPUT_SCHEMAS = {
     kinds: z.array(z.enum(CHANGE_KINDS)).optional(),
     limit: z.number().int().positive().optional(),
     includeCurrent: z.boolean().optional(),
+    object: z.string().optional(),
+    where: freeform().optional(),
   }),
   fetch_live: closed({ sector: z.string(), id: z.string().optional() }),
   list_actions: closed({

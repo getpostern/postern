@@ -189,7 +189,13 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
   for (const [userId, list] of byUser) {
     let results;
     try {
-      results = await examineChanges(userId, list.map((l) => ({ ctx: l.ctx, cursor: l.row.examined_to, sectors: l.sectors, kinds: argsOf(l.row.arguments).kinds })));
+      results = await examineChanges(
+        userId,
+        list.map((l) => {
+          const a = argsOf(l.row.arguments);
+          return { ctx: l.ctx, cursor: l.row.examined_to, sectors: l.sectors, kinds: a.kinds, object: a.object, where: a.where };
+        }),
+      );
     } catch {
       faulted("a user's walk");
       continue;
@@ -246,7 +252,7 @@ async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined,
 
 /** Count the due request exactly from its position, and queue its wake-up with the mark that it was sent. */
 async function enqueue(row: Row, ctx: AuthContext, sectors: string[] | undefined, args: ReturnType<typeof argsOf>, examined: string, now: Date): Promise<boolean> {
-  const c = await countChanges(ctx, { cursor: row.position, sectors, kinds: args.kinds, widen: true });
+  const c = await countChanges(ctx, { cursor: row.position, sectors, kinds: args.kinds, object: args.object, where: args.where, widen: true });
   if (c.status === "reset") {
     await pool.query(`update wake_requests set position = $2, examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, c.cursor, now, row.life]);
     return false;
