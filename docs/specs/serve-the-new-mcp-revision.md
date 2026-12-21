@@ -57,6 +57,22 @@ The new revision has no session, so each request stands alone. For every guard t
 
 - Nobody knows today which revision each client sends. Postern logs a count of the revisions it sees, per era, with no client id, no key and no address, so that a self-hoster and the project can see it. This is a witness for later decisions, not a gate for this one.
 
+### After the reviews of the move
+
+Two reviews compared the old and the new build with raw requests (238 and 277 exchanges). They found no hole and no break for a client that follows the protocol. This is the full list of what a client of an older revision can see differently, and it is closed: a difference that is not on it is a defect.
+
+1. Each tool's published schema names draft 2020-12 where it named draft-07.
+2. Each tool no longer carries an `execution` field.
+3. A call to a tool that does not exist is a protocol error (`-32602`), where it was a tool result marked as an error.
+4. The text that explains a wrong argument is worded differently.
+5. A `tools/call` with no `params`, or with `arguments: null`, answers `-32602`, where it answered `-32603`.
+6. A malformed `initialize` on an open session answers `-32602`, where it answered `-32603`.
+7. Over stdio, the transport closes once input has ended and every request that was read has its answer. Before, it never closed.
+
+What does not change, and is pinned: a request that asks for a task is refused and runs nothing, as before (the protocol says a receiver must declare support for tasks, and Postern declares none); every tool description, every schema and the server instructions, compared in full against a stored copy; a tool result is one text block and nothing else.
+
+Before a release, two things need a live connection, because no test here can stand in for a hosted client: that each hosted client accepts points 1 and 2, and which revisions clients really send.
+
 ## Order of work
 
 1. A design note first, and then stop for a check. It settles what the findings left open (see "Traps"), names the routing between the two eras, and lists each guard of the session edge with what it becomes on the stateless edge.
