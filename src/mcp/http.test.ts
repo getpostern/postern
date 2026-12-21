@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import { AccessDenied, type AuthContext } from "../auth/index.js";
 
 // Mock resolveBearer (the only DB hit) + the core query the granted path runs.
@@ -629,7 +629,7 @@ describe("abandoned sessions are reclaimed at the cap (#147)", () => {
     for (let i = 1; i < CAP; i++) await openSession();
 
     const close = vi
-      .spyOn(StreamableHTTPServerTransport.prototype, "close")
+      .spyOn(NodeStreamableHTTPServerTransport.prototype, "close")
       .mockRejectedValue(new Error("close failed"));
     try {
       const live = await rawInitialize(GOOD);

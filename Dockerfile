@@ -67,6 +67,9 @@ RUN npm ci --omit=dev
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/apps/web/dist ./apps/web/dist
 COPY db ./db
+# The notices of third-party code that ships without its own licence file (code compiled into the MCP
+# server package): they must travel with the image, so the image carries them.
+COPY THIRD-PARTY-NOTICES.md ./
 
 # Master-key dir — a named volume mounts here in compose. Pre-create + own it as `node` so the fresh
 # volume inherits node ownership and first-boot key autogen (mode 0600) can write it. WITHOUT a

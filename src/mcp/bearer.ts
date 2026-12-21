@@ -1,10 +1,10 @@
+import type { ServerContext } from "@modelcontextprotocol/server";
 import { resolveBearer, AccessDenied, type AuthContext } from "../auth/index.js";
 import {
   bridgeTokensAcceptable,
   resolveBridgeToken,
   BRIDGE_ACCESS_TOKEN_PREFIX,
 } from "./oauth-bridge.js";
-import type { CtxResolver } from "./server.js";
 
 /**
  * Extract the bearer token from an incoming request's headers.
@@ -69,16 +69,17 @@ export interface SessionAuth extends SessionEvictor {
    * before the revoke would bind AFTER the sweep and outlive it.
    */
   bind(sessionId: string, ctx: AuthContext, resolvedAt: number): boolean;
-  /** The CtxResolver to hand buildServer: (extra) => the bound ctx for extra.sessionId. */
-  resolver(): CtxResolver;
+  /**
+   * The resolver to hand buildServer: (ctx) => the bound ctx for ctx.sessionId. It reads nothing else,
+   * so it asks only for that field of the package's handler context; a renamed field fails typecheck.
+   */
+  resolver(): (ctx: SessionCtx) => Promise<AuthContext>;
   /** Drop a session's cached ctx (on session close / DELETE). */
   drop(sessionId: string): void;
 }
 
-/** The minimal shape of the SDK tool-handler `extra` the resolver reads. */
-interface ExtraWithSession {
-  sessionId?: string;
-}
+/** The one field of the package's tool-handler context the session resolver reads. */
+type SessionCtx = Pick<ServerContext, "sessionId">;
 
 // ── The process-wide session registry (#99) ───────────────────────────────────
 // src/index.ts main() starts the REST edge and the MCP HTTP edge in the SAME Node process, so an
@@ -209,9 +210,9 @@ export function sessionAuth(opts?: { onEvict?: (sessionId: string) => void }): S
       return evicted;
     },
 
-    resolver(): CtxResolver {
-      return async (extra: unknown): Promise<AuthContext> => {
-        const sessionId = (extra as ExtraWithSession | undefined)?.sessionId;
+    resolver(): (ctx: SessionCtx) => Promise<AuthContext> {
+      return async (extra: SessionCtx): Promise<AuthContext> => {
+        const sessionId = extra?.sessionId;
         const ctx = sessionId ? sessions.get(sessionId) : undefined;
         if (!ctx) {
           // No bound ctx for this session — the session was never authorized (or already dropped).

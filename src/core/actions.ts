@@ -64,7 +64,7 @@ export const ACTION_LIMIT_MAX = 500;
  *     cloud-connected device, August 2026). Clipping a real result into "unconfirmed" is the regression this must not cause,
  *     so the bound sits well clear of it, not just above it.
  *   - CEILING — the MCP SDK's own per-request default is 60s
- *     (`DEFAULT_REQUEST_TIMEOUT_MSEC`, @modelcontextprotocol/sdk); an answer after the CLIENT has
+ *     (`DEFAULT_REQUEST_TIMEOUT_MSEC`: 60s in the 1.x package and in the 2.x client and server); an answer after the CLIENT has
  *     given up is the same silence as no answer. The witnessed caller gave up somewhere ≤88s.
  *   - So: 19.2s ≪ 45s < 60s. Falsifier: witness a real client cutting a tool call below 45s, or a
  *     legitimate action landing between 45s and 60s, and this number is wrong — move it, with the

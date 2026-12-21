@@ -1,9 +1,7 @@
 import { pathToFileURL } from "node:url";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { buildServer } from "./mcp/server.js";
+import { startStdioEdge } from "./mcp/stdio.js";
 import { startHttpEdge } from "./mcp/http.js";
 import { bridgeConfigFromEnv, noteBridgeMount, resolveBridgeConfig } from "./mcp/oauth-bridge.js";
-import { resolveLocal } from "./auth/index.js";
 import { audit, startAuditWriter } from "./audit/index.js";
 import {
   registerConnectors,
@@ -151,10 +149,8 @@ export async function main(): Promise<void> {
   }
 
   // Local stdio edge (always on): the operator AuthContext, resolved once and cached by resolveLocal().
-  // resolveCtx ignores `extra` here — stdio has a single, trusted session (the box owner).
-  const server = buildServer({ resolveCtx: () => resolveLocal(), audit });
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  // resolveCtx ignores the handler context here — stdio has a single, trusted session (the box owner).
+  const server = await startStdioEdge();
 
   // stdout is the MCP protocol channel — all logs must go to stderr.
   console.error("[pci-gateway] MCP server running on stdio");
