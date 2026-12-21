@@ -241,14 +241,17 @@ describe("the stateless resolver believes only what Postern built after its own 
     const bob = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${BOB}` } } });
     const bobClient = new Client({ name: "bob", version: "0" });
     await bobClient.connect(bob);
-    const r = await callTool(
-      "describe_context",
+    const r = await modernRequest(
+      "tools/call",
       {
+        name: "describe_context",
+        arguments: {},
+        // in the request's own _meta, beside the envelope (which itself names a client of Bob's)
         _meta: {
           "io.modelcontextprotocol/clientInfo": { name: "agent-bob", version: "u-bob" },
           userId: "u-bob",
           agentId: "agent-bob",
-          posternCtx: BOB_CTX,
+          posternCtx: { userId: "u-bob", agentId: "agent-bob" },
         },
       },
       { headers: { "mcp-session-id": bob.sessionId!, "x-agent-id": "agent-bob", "x-user-id": "u-bob", "x-forwarded-user": "u-bob" } },
