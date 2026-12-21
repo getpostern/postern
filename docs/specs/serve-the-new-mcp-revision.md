@@ -71,6 +71,14 @@ Two reviews compared the old and the new build with raw requests (238 and 277 ex
 
 What does not change, and is pinned: a request that asks for a task is refused and runs nothing, as before (the protocol says a receiver must declare support for tasks, and Postern declares none); every tool description, every schema and the server instructions, compared in full against a stored copy; a tool result is one text block and nothing else.
 
+With the stateless edge (part 2) one more group exists, and it concerns no client of an older revision: a request that carries the new revision's header or its `_meta` key is now handled by the new edge, so six such shapes answer differently than before (for example `401` where it was `400` when there is no bearer). The design note's section 12 lists each with both answers. A client of an older revision sends none of them: after `initialize` its header carries the negotiated revision, and Postern never negotiates the new one on a session.
+
+#### After the reviews of the stateless edge
+
+- **Nothing of the package runs before the bearer check.** The first build let the package classify a request before Postern had authorized it, and that made a request without a key cost about ten times more than before. Behind a public address that cost is the only bound on denying service to the owner. The order is now: a cheap look, the bearer, and only then the package (ADR 0045 decision 8).
+- **A long call does not leave the connection silent.** The package held the response's head until the first byte of the body, so a 33-second call sent nothing for 33 seconds. Postern is reached through tunnels and proxies that cut silent connections. The stateless edge now sends the head at once and the same keep-alive as the session edge.
+- **The revision counts use one unit**: authorized requests, for both eras, with the number of sessions opened as a separate figure.
+
 Before a release, two things need a live connection, because no test here can stand in for a hosted client: that each hosted client accepts points 1 and 2, and which revisions clients really send.
 
 ## Order of work

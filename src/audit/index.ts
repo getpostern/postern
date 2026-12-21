@@ -19,7 +19,8 @@ export { buildInsert } from "./insert.js";
 /**
  * The audit-line vocabulary: the eight core primitives + the wave-10 operator admin verbs
  * (loopback-only data-control plane) + the mcp-auth-bridge events (`oauth_token` = bridge token
- * issue/refresh; `initialize` = MCP session-init denials, previously entirely silent). The audit_log
+ * issue/refresh; `initialize` = MCP session-init denials, previously entirely silent; `mcp_request` = bearer
+ * denials on the stateless 2026-07-28 edge, where no initialize exists). The audit_log
  * `tool` column is free text; this union keeps the recorded vocabulary honest so callers don't have
  * to cast.
  */
@@ -39,7 +40,8 @@ export type AuditTool =
   | "erase"
   | "export"
   | "oauth_token"
-  | "initialize";
+  | "initialize"
+  | "mcp_request";
 
 /** One audit line. `args` is redacted + size-capped on enqueue (callers pass raw args). */
 export interface AuditEntry {
