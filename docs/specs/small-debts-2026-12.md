@@ -48,6 +48,15 @@ Reviews of the last two weeks found four faults that were outside the change und
 - Find why, and say whether it is the test or the product. If the product can really give that answer, it is a defect and gets a fix and its own test.
 - The file passes 30 times in a row, alone and inside the full suite.
 
+## After the review
+
+A review blocked the first build on three points and confirmed one correction to this plan.
+
+- **Item 1: "refused" was read too widely.** The first build treated any failed sign-in answer from a mail server as a refusal, and a passing answer such as "too many connections" stopped a healthy connection for good. Two rules were added. Refused means that the source itself said that this credential is not valid; a limit, an alert or a temporary error is a passing fault. And a hold is never for ever: a held connection gets one automatic attempt a day, which keeps failed sign-ins to a handful a day and heals every wrong hold by itself. A fault in the operator's own OAuth app is held the same way, and setting the app again ends that hold. Two processes that refresh one token at the same moment are not a refusal. Re-approving a bank at Plaid ends the hold when the re-approval completes.
+- **Item 2 was not real as written.** One `503` shows "Syncing…", which is right. Its real form: a bank that is down showed "Reconnect", through a second place that decided a connection's health and bypassed `src/core/freshness.ts`. That second place is gone. Two related things are left for later and are real: an iCloud or Gmail mail connection shows "Error" for a passing fault that its server's answer does not let Postern tell apart; and while a connection retries, the person is not told that the last attempt failed.
+- **Item 3 also covers what a sync records.** A sync used to record whatever it threw, and that text reached agents through `fetch_live` and `describe_context`. A sentence that a connector wrote about its source is kept; anything else is recorded as one fixed sentence, with the detail in the log.
+- **Item 4:** the cause was the test. A read that starts "from now" begins at the oldest write that is still open on the server, so it can repeat entries from just before; the read's description says so.
+
 ## Limits that bind
 
 - The invariants in `CLAUDE.md`. `src/core/freshness.ts` is the one derivation of a connection's health.
