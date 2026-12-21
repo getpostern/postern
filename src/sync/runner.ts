@@ -266,10 +266,15 @@ const MAX_BIND_PARAMS = 30_000;
  * The caller must also dedupe by `source_object_id` within one call: two rows with the same conflict
  * key in ONE statement raise Postgres' `ON CONFLICT DO UPDATE command cannot affect row a second
  * time`. (applyRecords does it last-writer-wins, matching the per-record behaviour it replaces.)
+ *
+ * `opts.updateWhere` (Home Assistant only): a CONSTANT condition on the conflict arm (`do update set …
+ * where <it>`), owned by the calling connector's code and never built from a record or agent input. It
+ * may name only the table and `excluded`. A stored row is replaced only when it holds.
  */
 export function buildBatchUpsert(
   table: string,
   rows: ReadonlyArray<Record<string, unknown>>,
+  opts?: { updateWhere?: string },
 ): { sql: string; values: unknown[] } {
   const first = rows[0];
   if (!first) throw new Error("buildBatchUpsert: no rows");
@@ -303,7 +308,8 @@ export function buildBatchUpsert(
 
   const sql =
     `insert into ${quoteIdent(table)} (${colList}) values ${tuples.join(", ")} ` +
-    `on conflict (${conflictList}) do update set ${updateSet}`;
+    `on conflict (${conflictList}) do update set ${updateSet}` +
+    (opts?.updateWhere ? ` where ${opts.updateWhere}` : "");
 
   return { sql, values };
 }
@@ -365,7 +371,10 @@ type PendingWrite =
  *
  * EXPORTED so a SELF-MANAGED writer can reuse it instead of growing a twin: Home Assistant's
  * (re)connect snapshot writes hundreds of entities the same way and now feeds them through this
- * (cursor left null — HA holds no runner cursor). One dedupe, one chunker, one param-cap.
+ * (cursor left null — HA holds no runner cursor). One dedupe, one chunker, one param-cap. Home
+ * Assistant passes no claim writer and `opts`: its own Postgres session (`db`, the one its single
+ * writer holds the connection's lock on; every statement of an unclaimed batch runs there) and the
+ * condition of its conflict arm (`updateWhere`, see buildBatchUpsert).
  */
 export class IngestBatcher {
   upserted = 0;
@@ -382,6 +391,10 @@ export class IngestBatcher {
     private readonly connectionId: string,
     private readonly batchRows: number,
     private readonly writer?: ClaimWriter,
+    private readonly opts?: {
+      updateWhere?: string;
+      db?: { query(sql: string, values?: unknown[]): Promise<{ rowCount: number | null }> };
+    },
   ) {}
 
   /** The one check, before a claimed record can enter a batch: throws on any claim the writer may not make. */
@@ -481,6 +494,7 @@ export class IngestBatcher {
     // above all no pending checkpoint that a later flush could write for rows that never landed.
     this.pending = null;
     this.pendingCursor = null;
+    const db = this.opts?.db ?? pool;
     if (batch) {
       // A batch that claims nothing is one statement on the pool, exactly as before claims existed. One
       // that claims rows (or whose writer owns the object's history, `stamp`) is the same ONE statement
@@ -489,9 +503,9 @@ export class IngestBatcher {
       const run = (kind: "appeared" | "removed", claimed: Set<string>, stamp: boolean, sql: string, values: unknown[]) =>
         writer !== undefined && (claimed.size > 0 || stamp)
           ? writeClaimed(pool, writer, { kind, table: batch.table, connectionId: this.connectionId, sourceObjectIds: claimed }, { sql, values })
-          : pool.query(sql, values);
+          : db.query(sql, values);
       if (batch.kind === "upsert") {
-        const { sql, values } = buildBatchUpsert(batch.table, batch.rows);
+        const { sql, values } = buildBatchUpsert(batch.table, batch.rows, this.opts);
         await run("appeared", batch.claimed, batch.stamp, sql, values);
       } else {
         // Table name is REGISTRY-derived; both values parameterized (the SQL-safety invariant is
@@ -509,7 +523,7 @@ export class IngestBatcher {
     if (cursor != null) {
       // Incremental checkpoint (ADR 0016) — OPT-IN, and ONLY reached for a connector that declared
       // its cursor committed-through. One write per flush, AFTER the batch it covers committed.
-      await pool.query(`update connectors set cursor = $2 where id = $1`, [this.connectionId, cursor]);
+      await db.query(`update connectors set cursor = $2 where id = $1`, [this.connectionId, cursor]);
     }
   }
 }
@@ -991,7 +1005,7 @@ export async function ingestRecords(
     // The record of changes: the first push that wrote a live record ends the first load. A push carries
     // no list, so one that wrote nothing ends nothing. From then on, an appearance dated before this push
     // started is the rest of the same export (one export can arrive as several pushes), not news.
-    if (upserted > 0) await finishFullRead(pool, read, { historyBefore: read.startedAt });
+    if (upserted > 0) await finishFullRead(pool, read, { historyBefore: read.startedAtExact });
 
     return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor };
   } catch (err) {

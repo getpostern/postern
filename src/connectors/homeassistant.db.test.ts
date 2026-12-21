@@ -1,11 +1,13 @@
 // Round-trips gated on env so CI stays green:
 //   * DATABASE_URL: a real home_entities upsert + a selector read against Postgres, plus the
 //     tombstone semantics (ADR 0004): removal-event tombstones, resurrect-on-upsert, the snapshot
-//     reconcile (union/fence/zero-state guards), and the action-path filters.
+//     sweep (union/zero-state guards), and the action-path filters. Every write goes through the
+//     connection's single writer (src/connectors/homeassistant.ts), so each test's connector is the
+//     writer and is stopped after it.
 //   * HA_URL + HA_TOKEN: a live Home Assistant WS connect → capability cache + a get_states upsert.
 // All skip cleanly when their env is absent (the headline behaviors are covered DB-free elsewhere).
 
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { lockTestResource } from "../test-support/advisory-lock.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
@@ -84,32 +86,14 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
   let connectionId: string;
   let credentialId: string;
 
-  /** The private write/read paths under test, driven on a real connector instance. */
+  /** The private paths under test, driven on a real connector instance that holds the writer lock. */
   interface HaPrivate {
-    upsertEntity(connectionId: string, userId: string, row: unknown, raw: unknown): Promise<void>;
-    tombstoneEntity(connectionId: string, entityId: string): Promise<void>;
     onEvent(connectionId: string, ev: { event_type: string; data: unknown }): Promise<void>;
     onWsReconnect(connectionId: string): Promise<void>;
-    reconcileSnapshot(connectionId: string, liveIds: Set<string>, snapshotStartedAt: Date): Promise<void>;
+    idle(connectionId: string): Promise<void>;
   }
 
-  /** A minimal HomeEntityRow for upsertEntity. */
-  function row(eid: string, state = "on") {
-    const domain = eid.slice(0, eid.indexOf("."));
-    return {
-      source_object_id: eid,
-      entity_id: eid,
-      domain,
-      area: null,
-      state,
-      unit: null,
-      availability: "online",
-      state_timestamp: null,
-      attributes: {},
-    };
-  }
-
-  /** Seed a row with an explicit ingested_at / deleted_at (raw SQL — the reconcile fence needs control). */
+  /** Seed a row with an explicit ingested_at / deleted_at (raw SQL). */
   async function seed(eid: string, ingestedAt: Date, deletedAt: Date | null): Promise<void> {
     const { pool } = await import("../db.js");
     const domain = eid.slice(0, eid.indexOf("."));
@@ -149,6 +133,30 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     };
   }
 
+  /** Every connector a test registers is stopped after it: the next test's connector is the writer. */
+  const live: { stop(id: string): void }[] = [];
+  afterEach(() => {
+    for (const c of live.splice(0)) c.stop(connectionId);
+  });
+
+  /** A connector that holds this connection's writer lock (it lists `states` once, as a writer does). */
+  async function writer(
+    ws: ReturnType<typeof fakeWs>,
+    services: Record<string, unknown> = {},
+  ): Promise<InstanceType<typeof import("./homeassistant.js").HomeAssistantConnector>> {
+    const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
+    const ha = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
+    ha.registerConnection(connectionId, ws as never, buildCapabilityCache(services as never, [], [], []), SEED_USER);
+    live.push(ha);
+    await (ha as unknown as HaPrivate).idle(connectionId);
+    return ha;
+  }
+
+  const stateChanged = (entityId: string, newState: unknown) => ({
+    event_type: "state_changed",
+    data: { entity_id: entityId, new_state: newState },
+  });
+
   const past = (sec: number) => new Date(Date.now() - sec * 1000);
 
   beforeAll(async () => {
@@ -160,80 +168,65 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     await pool.query(`delete from provider_credentials where id = $1`, [credentialId]);
   });
 
-  it("upsertEntity on a tombstoned row clears deleted_at (resurrection)", async () => {
-    const { HomeAssistantConnector } = await import("./homeassistant.js");
-    const ha = new HomeAssistantConnector() as unknown as HaPrivate;
+  it("a live write on a tombstoned row clears deleted_at (resurrection)", async () => {
+    const priv = (await writer(fakeWs())) as unknown as HaPrivate;
 
-    await ha.upsertEntity(connectionId, SEED_USER, row("light.rez"), {});
-    await seed("light.rez", past(60), past(30)); // tombstone it
+    await seed("light.rez", past(60), past(30)); // tombstoned
     expect(await deletedAtOf("light.rez")).not.toBeNull();
 
-    await ha.upsertEntity(connectionId, SEED_USER, row("light.rez", "off"), {});
+    await priv.onEvent(connectionId, stateChanged("light.rez", { entity_id: "light.rez", state: "off", attributes: {} }));
     expect(await deletedAtOf("light.rez")).toBeNull(); // last live writer resurrects
   });
 
   it("state_changed new_state:null tombstones; a later state_changed with a state resurrects", async () => {
-    const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
-    const ha = new HomeAssistantConnector();
-    ha.registerConnection(connectionId, fakeWs() as never, buildCapabilityCache({}, [], [], []), SEED_USER);
-    const priv = ha as unknown as HaPrivate;
+    const priv = (await writer(fakeWs())) as unknown as HaPrivate;
 
     const state = { entity_id: "light.flicker", state: "on", attributes: {} };
-    await priv.onEvent(connectionId, { event_type: "state_changed", data: { entity_id: "light.flicker", new_state: state } });
+    await priv.onEvent(connectionId, stateChanged("light.flicker", state));
     expect(await deletedAtOf("light.flicker")).toBeNull();
 
-    await priv.onEvent(connectionId, { event_type: "state_changed", data: { entity_id: "light.flicker", new_state: null } });
+    await priv.onEvent(connectionId, stateChanged("light.flicker", null));
     expect(await deletedAtOf("light.flicker")).not.toBeNull();
 
-    await priv.onEvent(connectionId, { event_type: "state_changed", data: { entity_id: "light.flicker", new_state: state } });
+    await priv.onEvent(connectionId, stateChanged("light.flicker", state));
     expect(await deletedAtOf("light.flicker")).toBeNull();
   });
 
-  it("entity_registry_updated action:'remove' tombstones the entity", async () => {
-    const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
-    // Debounce 0 — this test is about the tombstone, and onEvent awaits the coalesced rebuild.
-    const ha = new HomeAssistantConnector({ capabilityRefreshDebounceMs: 0 });
-    ha.registerConnection(connectionId, fakeWs() as never, buildCapabilityCache({}, [], [], []), SEED_USER);
-    const priv = ha as unknown as HaPrivate;
+  it("entity_registry_updated action:'remove' writes no row; the null state Home Assistant sends after it tombstones", async () => {
+    const priv = (await writer(fakeWs())) as unknown as HaPrivate;
 
     await seed("switch.reg_gone", past(60), null);
     await priv.onEvent(connectionId, {
       event_type: "entity_registry_updated",
       data: { action: "remove", entity_id: "switch.reg_gone" },
     });
+    expect(await deletedAtOf("switch.reg_gone")).toBeNull();
+    await priv.onEvent(connectionId, stateChanged("switch.reg_gone", null));
     expect(await deletedAtOf("switch.reg_gone")).not.toBeNull();
   });
 
-  it("reconcileSnapshot: absent → tombstoned; in liveIds / behind the fence / already-tombstoned → untouched", async () => {
-    const { HomeAssistantConnector } = await import("./homeassistant.js");
-    const priv = new HomeAssistantConnector() as unknown as HaPrivate;
+  it("a whole list: absent → tombstoned; listed → stays; already-tombstoned keeps its timestamp", async () => {
+    const ha = await writer(fakeWs([{ entity_id: "light.live", state: "on", attributes: {} }]));
 
-    await seed("light.gone", past(60), null); // absent from liveIds → tombstone
-    await seed("light.live", past(60), null); // in liveIds → stays
-    await seed("light.racer", new Date(Date.now() + 60_000), null); // ingested after the snapshot started → fenced
+    await seed("light.gone", past(60), null); // absent from the list → tombstone
+    await seed("light.live", past(60), null); // in the list → stays
     await seed("light.old_tomb", past(60), past(30)); // keeps its original timestamp
     const originalTomb = await deletedAtOf("light.old_tomb");
 
-    await priv.reconcileSnapshot(connectionId, new Set(["light.live"]), new Date());
+    await (ha as unknown as HaPrivate).onWsReconnect(connectionId);
 
     expect(await deletedAtOf("light.gone")).not.toBeNull();
     expect(await deletedAtOf("light.live")).toBeNull();
-    expect(await deletedAtOf("light.racer")).toBeNull();
     expect((await deletedAtOf("light.old_tomb"))?.getTime()).toBe(originalTomb?.getTime());
   });
 
   it("reconnect path: states ∪ registry is live; registry-only survives; absent-from-both tombstones", async () => {
-    const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
-    const ha = new HomeAssistantConnector();
     // In the registry but missing from the state snapshot (slow-loading integration) → survives.
-    ha.registerConnection(
-      connectionId,
+    const ha = await writer(
       fakeWs(
         [{ entity_id: "light.kitchen2", state: "on", attributes: {} }],
         [{ entity_id: "sensor.slow_reg", device_id: null, area_id: null }],
-      ) as never,
-      buildCapabilityCache({}, [], [], []),
-      SEED_USER,
+      ),
     );
     await seed("sensor.slow_reg", past(60), null);
     await seed("light.vanished", past(60), null);
@@ -246,9 +239,7 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
   });
 
   it("a zero-state snapshot skips the reconcile (stale rows stay live)", async () => {
-    const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
-    const ha = new HomeAssistantConnector();
-    ha.registerConnection(connectionId, fakeWs([], []) as never, buildCapabilityCache({}, [], [], []), SEED_USER);
+    const ha = await writer(fakeWs([], []));
     await seed("light.fault_guard", past(60), null);
 
     await (ha as unknown as HaPrivate).onWsReconnect(connectionId);
@@ -256,14 +247,15 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     expect(await deletedAtOf("light.fault_guard")).toBeNull(); // a fault, never mass-tombstone
   });
 
-  it("upsertEntity skips a reserved 'union:'-prefixed id (no row, no throw, one warn); a normal entity still lands (#37)", async () => {
+  it("a live write skips a reserved 'union:'-prefixed id (no row, no throw, one warn); a normal entity still lands (#37)", async () => {
     const { pool } = await import("../db.js");
-    const { HomeAssistantConnector } = await import("./homeassistant.js");
-    const ha = new HomeAssistantConnector() as unknown as HaPrivate;
+    const priv = (await writer(fakeWs())) as unknown as HaPrivate;
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await expect(ha.upsertEntity(connectionId, SEED_USER, row("union:x"), {})).resolves.toBeUndefined();
+      await expect(
+        priv.onEvent(connectionId, stateChanged("union:x", { entity_id: "union:x", state: "on", attributes: {} })),
+      ).resolves.toBeUndefined();
       expect(warn).toHaveBeenCalledTimes(1);
     } finally {
       warn.mockRestore();
@@ -276,19 +268,21 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     expect(forged.rows).toHaveLength(0);
 
     // The guard is a per-entity skip, not a batch abort: a normal entity still lands.
-    await ha.upsertEntity(connectionId, SEED_USER, row("light.after_union"), {});
+    await priv.onEvent(
+      connectionId,
+      stateChanged("light.after_union", { entity_id: "light.after_union", state: "on", attributes: {} }),
+    );
     expect(await deletedAtOf("light.after_union")).toBeNull();
   });
 
-  it("tombstoneEntity skips a reserved 'union:'-prefixed id (row stays live, no throw) (#37)", async () => {
-    const { HomeAssistantConnector } = await import("./homeassistant.js");
-    const ha = new HomeAssistantConnector() as unknown as HaPrivate;
+  it("a removal skips a reserved 'union:'-prefixed id (row stays live, no throw) (#37)", async () => {
+    const priv = (await writer(fakeWs())) as unknown as HaPrivate;
 
     // Seed a synthetic-shaped row raw-SQL (the engine's, not HA's) — the removal path must not touch it.
     await seed("union:winner", past(60), null);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await expect(ha.tombstoneEntity(connectionId, "union:winner")).resolves.toBeUndefined();
+      await expect(priv.onEvent(connectionId, stateChanged("union:winner", null))).resolves.toBeUndefined();
       expect(warn).toHaveBeenCalledTimes(1);
     } finally {
       warn.mockRestore();
@@ -296,7 +290,7 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
     expect(await deletedAtOf("union:winner")).toBeNull();
   });
 
-  // ── perf-ingest-batching (finding sync-4): the snapshot writer is now multi-row. A mocked pool
+// ── perf-ingest-batching (finding sync-4): the snapshot writer is now multi-row. A mocked pool
   // cannot prove a multi-row statement EXECUTES against the real column types, so this does. ──────
   it("a batched snapshot lands every entity with real column types, across a batch boundary", async () => {
     const { HomeAssistantConnector, buildCapabilityCache } = await import("./homeassistant.js");
@@ -311,6 +305,8 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
       last_changed: "2026-08-14T10:00:00+00:00",
     }));
     ha.registerConnection(connectionId, fakeWs(states) as never, buildCapabilityCache({}, [], [], []), SEED_USER);
+    live.push(ha);
+    await (ha as unknown as HaPrivate).idle(connectionId);
 
     await (ha as unknown as HaPrivate).onWsReconnect(connectionId);
 
@@ -349,6 +345,8 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
       { entity_id: "light.batch_new", state: "off", attributes: {} },
     ];
     ha.registerConnection(connectionId, fakeWs(states) as never, buildCapabilityCache({}, [], [], []), SEED_USER);
+    live.push(ha);
+    await (ha as unknown as HaPrivate).idle(connectionId);
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -381,6 +379,8 @@ describe.skipIf(!HAS_DB)("home_entities tombstones (ADR 0004)", () => {
       buildCapabilityCache(services as never, [], [], []),
       SEED_USER,
     );
+    live.push(ha);
+    await (ha as unknown as HaPrivate).idle(connectionId);
     await seed("light.kitchen3", past(60), null);
     await seed("lock.front3", past(60), past(30)); // tombstoned — its domain has no other live entity
 

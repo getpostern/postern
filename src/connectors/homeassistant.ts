@@ -1,21 +1,30 @@
 // Home Assistant connector — the action-rich, push-mode source.
 //
 // It is self-managed (policy: push, NOT poll-scheduled). On start() it opens one authenticated
-// WebSocket, fetches the entity states + the capability surface (the service registry + the three
-// registries), upserts entities into home_entities, and keeps both fresh via state_changed +
-// registry-update events. The capability cache (services + the area/device/entity graph) is
-// IN-MEMORY per connection — rebuilt on connect.
+// WebSocket, fetches the capability surface (the service registry + the three registries), subscribes
+// to state_changed + registry-update events, and lists the entity states into home_entities. The
+// capability cache (services + the area/device/entity graph) is IN-MEMORY per connection — rebuilt on
+// connect.
 //
 // listActions() serves the DYNAMIC catalog from that cache (the entity×service join, gated by
 // supported_features, with admin/system services dropped) — no live HA call. execute() performs a
 // SINGLE call_service dispatch (NO retry), then fires an async targeted re-sync of the affected
 // entities. Scenes/scripts/automations/buttons/helpers are just services — first-class.
 //
-// Source removals tombstone (ADR 0004): a state_changed→null and a registry 'remove' stamp
-// deleted_at; every (re)connect snapshot reconciles against get_states ∪ the registry (with a
-// zero-state guard + an ingested_at fence); every live write resurrects. Tombstoned entities are
-// neither catalog entries nor action targets.
+// Source removals tombstone (ADR 0004): a state_changed→null stamps deleted_at; a full list taken while
+// Home Assistant RUNS sweeps the rows it no longer holds (get_states ∪ the enabled registry, with a
+// zero-state guard); every live write resurrects. Tombstoned entities are neither catalog entries nor
+// action targets.
+//
+// ONE WRITER PER CONNECTION (plan know-what-changed, "After two reviews of the Home Assistant build";
+// design note know-what-changed.windows.design.md, section 9). Every Postern process opens its own
+// socket, but only the process whose own Postgres session holds the connection's advisory lock writes
+// its rows: on that session, one write at a time, in the order of the frames on its socket. The others
+// keep their sockets for actions, fetch_live and the capability cache, write nothing, and ask for the
+// lock every OWNER_RETRY_MS. No clock and no counter orders anything.
 
+import { createHash } from "node:crypto";
+import pg from "pg";
 import type {
   Connector,
   RawRecord,
@@ -31,7 +40,7 @@ import { markError, markStreamState } from "../sync/index.js";
 // reconcileObjectSnapshot — the sync barrel is the stable cross-unit surface and stays untouched.
 import { IngestBatcher, DEFAULT_INGEST_BATCH_ROWS } from "../sync/runner.js";
 import { pool } from "../db.js";
-import { finishFullRead, startFullRead } from "../changes/first-load.js";
+import { finishFullRead, firstLoadDone, startFullRead, type FullRead } from "../changes/first-load.js";
 import { resolveSelector, type Selector, type ResolvedTarget } from "../core/selector.js";
 
 /** Normalized home entity row (matches home_entities). */
@@ -82,6 +91,9 @@ interface HaEntityEntry {
   entity_id: string;
   device_id: string | null;
   area_id: string | null;
+  /** Set when the entity is disabled. Home Assistant: a disabled entity "doesn't run, doesn't write
+   *  states", and disabling one "removes it right away" — so it does not count as live. */
+  disabled_by?: string | null;
 }
 
 /** The in-memory capability cache, rebuilt on every WS connect. */
@@ -150,6 +162,69 @@ const MARK_SYNCED_THROTTLE_MS = 5_000;
  * while the socket contention it removes is not. Overridable per instance (a test seam).
  */
 const CAPABILITY_REFRESH_DEBOUNCE_MS = 1_000;
+
+// ── One writer (see the header) ───────────────────────────────────────────────────────────────────────
+
+/** A process that is not the writer asks for the lock this often: the takeover bound, plus one list. */
+const OWNER_RETRY_MS = 5_000;
+
+/**
+ * The writer's session settings (all user-settable). No idle timeout: the session that holds the lock
+ * is idle between writes. The keepalives make the server notice a client host that vanished without
+ * closing its socket in about 25 s, and free the lock (a process that dies closes it at once).
+ */
+const WRITER_SESSION_SETTINGS =
+  "select set_config('idle_session_timeout', '0', false), set_config('tcp_keepalives_idle', '10', false), " +
+  "set_config('tcp_keepalives_interval', '5', false), set_config('tcp_keepalives_count', '3', false)";
+
+/**
+ * The two int4 keys of a connection's writer lock: 8 bytes of a sha256 of its id. No other advisory
+ * lock here uses the two-key form, so only two Home Assistant connections could collide (about 2^-64).
+ */
+export function writerLockKeys(connectionId: string): [number, number] {
+  const h = createHash("sha256").update(`postern.home.writer:${connectionId}`).digest();
+  return [h.readInt32BE(0), h.readInt32BE(4)];
+}
+
+/**
+ * How often a started connection asks the database whether its first full list is still owed (after an
+ * erase in any process, a zero-state first read, an upgrade). One indexed one-row read.
+ */
+const FULL_READ_CHECK_MS = 30_000;
+
+/**
+ * While Home Assistant starts, its list is read again after STARTING_REREAD_MS, doubling, up to
+ * STARTING_REREAD_MAX_MS: one reader. `core_config_updated` reads it at once when it reaches RUNNING;
+ * the backoff only bounds the cost when that event is missed.
+ */
+const STARTING_REREAD_MS = 30_000;
+const STARTING_REREAD_MAX_MS = 300_000;
+
+/** The read again after the `n`th consecutive list taken while Home Assistant starts. */
+const startingRereadMs = (n: number): number => Math.min(STARTING_REREAD_MS * 2 ** n, STARTING_REREAD_MAX_MS);
+
+/** The conflict arm of a list taken while Home Assistant does not run (a constant): no placeholder over a row. */
+const NOT_A_PLACEHOLDER =
+  `not (excluded.state = 'unavailable' and coalesce(excluded.attributes @> '{"restored": true}'::jsonb, false))`;
+
+/**
+ * Home Assistant's "not set up" placeholder: `unavailable` with `restored: true`, for a registered entity
+ * whose integration "has not set it up" (its state-object documentation). While Home Assistant starts it
+ * is bookkeeping and never replaces a stored row (with no row it is inserted). Once it runs it is the
+ * truth (the integration did not load), written and recorded like any `unavailable`.
+ */
+export function isPlaceholder(state: { state?: unknown; attributes?: Record<string, unknown> | null }): boolean {
+  return state.state === "unavailable" && state.attributes?.["restored"] === true;
+}
+
+/**
+ * get_config's `state` (Home Assistant's CoreState): only `RUNNING` runs. One that does not say (no
+ * `state` string) is taken as running, as every list was before this check.
+ */
+export function runningFromConfig(cfg: unknown): boolean {
+  const state = cfg && typeof cfg === "object" ? (cfg as { state?: unknown }).state : undefined;
+  return typeof state !== "string" || state === "RUNNING";
+}
 
 /** Split invoke params into the selector and the residual service_data. */
 export function splitParams(params: Record<string, unknown>): {
@@ -325,6 +400,20 @@ export function areaNameToId(cache: CapabilityCache, areaName: string): string |
   return undefined;
 }
 
+/**
+ * One answer to "is this process the connection's writer?". `session` resolves to the session that
+ * holds the lock, or to null; `owner` is the same answer at once (null while it is asked). A lost
+ * session ends the term; the next claim is a new term. `done`: answered, and the writer's first list in.
+ */
+interface Term {
+  owner: boolean | null;
+  session: Promise<pg.Client | null>;
+  done: Promise<void>;
+}
+
+/** The term of a process that does not write (yet, or any more). */
+const NOT_WRITER: Term = { owner: false, session: Promise.resolve(null), done: Promise.resolve() };
+
 /** A live connection's runtime state (WS client + the in-memory capability cache). */
 interface Connection {
   ws: HaWsClient;
@@ -344,6 +433,28 @@ interface Connection {
   capWindow: { timer: ReturnType<typeof setTimeout>; release: () => void } | null;
   /** The in-flight coalesced rebuild — the single-flight. Null when none is armed or running. */
   capPending: Promise<void> | null;
+  /** The full read in flight (single-flight) and whether another was asked for while it ran. */
+  reading: Promise<void> | null;
+  readAgain: boolean;
+  /** The one pending starting re-read (epoch ms), recorded even when `timers` is off. */
+  readDue: number | null;
+  readTimer: ReturnType<typeof setTimeout> | null;
+  /** Consecutive lists taken while Home Assistant starts (the backoff of its one reader). */
+  startingReads: number;
+  /** The last get_config answer, kept at its frame (an event is judged by the answer before it). */
+  running: boolean | null;
+  /** This process's own Postgres session for the connection (outside the pool), once opened. */
+  db: pg.Client | null;
+  /** This process's current claim on the connection's writes. */
+  term: Term;
+  /** The tail of the writer's queue: every write is chained here, one at a time. */
+  tail: Promise<void>;
+  /** The next claim, for a process that is not the writer (armed by start() only). */
+  claimTimer: ReturnType<typeof setTimeout> | null;
+  /** The first-load check interval (armed by start()). */
+  checkTimer: ReturnType<typeof setInterval> | null;
+  /** Real timers are armed only for a connection start() opened; registerConnection (tests) records. */
+  timers: boolean;
 }
 
 /** Home Assistant connector (Phase 1). Long-lived token + WebSocket, local-reaching. Action-rich. */
@@ -375,14 +486,32 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
   /** The coalescing window for capability rebuilds. Constructor-injectable as a test seam. */
   private readonly capabilityDebounceMs: number;
 
-  constructor(opts?: { capabilityRefreshDebounceMs?: number }) {
+  /** How often a process that is not the writer asks for the lock. A test seam. */
+  private readonly ownerRetryMs: number;
+
+  /**
+   * Opens the writer's own session: a pg.Client with the POOL's options, so it reaches the pool's
+   * database; a pool without options (a test's mock) gives none, so nothing is written. A test seam.
+   */
+  private readonly openSession: () => pg.Client;
+
+  constructor(opts?: { capabilityRefreshDebounceMs?: number; ownerRetryMs?: number; openSession?: () => pg.Client }) {
     this.capabilityDebounceMs = Math.max(0, opts?.capabilityRefreshDebounceMs ?? CAPABILITY_REFRESH_DEBOUNCE_MS);
+    this.ownerRetryMs = Math.max(0, opts?.ownerRetryMs ?? OWNER_RETRY_MS);
+    this.openSession =
+      opts?.openSession ??
+      (() => {
+        const options = (pool as { options?: pg.ClientConfig }).options;
+        if (!options) throw new Error("home assistant: no database to open a writer session on");
+        return new pg.Client(options);
+      });
   }
 
   /**
    * Start the self-managed connection: open the WS, fetch the registries + services → capability
-   * cache, get_states → upsert home_entities, then subscribe to state_changed + registry events.
-   * Idempotent per connectionId. The token comes from ctx.secret (never logged).
+   * cache, subscribe to state_changed + registry events, then claim the connection's writes (the
+   * writer lists the states at once). Idempotent per connectionId. The token comes from ctx.secret
+   * (never logged).
    */
   async start(ctx: SyncContext & { haUrl?: string }): Promise<void> {
     if (this.connections.has(ctx.connectionId)) return;
@@ -396,19 +525,11 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
 
     const capSeq = ++this.capSeqCounter;
     const cache = await this.fetchCapabilityCache(ws);
-    const conn: Connection = {
-      ws,
-      cache,
-      userId: ctx.userId,
-      capSeq,
-      capDirty: false,
-      capWindow: null,
-      capPending: null,
-    };
+    const conn = newConnection(ws, cache, ctx.userId, capSeq, true);
     this.connections.set(ctx.connectionId, conn);
 
-    // After a drop + re-auth: re-fetch the capability cache, re-snapshot, reconcile. Failures are
-    // swallowed (the next event/reconnect self-heals); never crash the process.
+    // After a drop + re-auth: re-fetch the capability cache, re-list. Failures are swallowed (the
+    // next event/reconnect self-heals); never crash the process.
     ws.onReconnect(() => void this.onWsReconnect(ctx.connectionId).catch(() => {}));
 
     // #39 stream-state honesty: persist every mid-run transition (drop → 'retrying', re-auth →
@@ -418,13 +539,12 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     ws.onUp(() => void this.handleStreamUp(ctx.connectionId).catch(() => {}));
     ws.onDown((reason) => void this.handleStreamDown(ctx.connectionId, reason).catch(() => {}));
 
-    // Initial state snapshot → upsert, then reconcile source removals (ADR 0004).
-    await this.snapshotAndReconcile(ctx.connectionId, conn);
-
-    // Stay fresh: state changes + registry updates.
+    // Stay fresh: state changes + registry updates. Subscribed BEFORE the claim and its first list, so
+    // no change can fall between the list and the stream (the writer's queue puts each in its place).
     ws.onEvent((ev) => void this.onEvent(ctx.connectionId, ev).catch(() => {}));
     await ws.subscribe({ event_type: "state_changed" });
     for (const et of [
+      "core_config_updated", // fired when Home Assistant's run state moves (STARTING, then RUNNING)
       "area_registry_updated",
       "device_registry_updated",
       "entity_registry_updated",
@@ -433,6 +553,16 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     ]) {
       await ws.subscribe({ event_type: et }).catch(() => {});
     }
+
+    // Become the writer unless another process is; the writer reads the full list first.
+    await this.claim(ctx.connectionId, conn).done;
+
+    // A first full list that is still owed (an erase in any process, a zero-state or mid-start read)
+    // is read within one check, never only at the next reconnect.
+    if (this.connections.get(ctx.connectionId) !== conn) return; // stopped while the claim ran
+    const check = setInterval(() => void this.checkFullRead(ctx.connectionId).catch(() => {}), FULL_READ_CHECK_MS);
+    if (typeof check.unref === "function") check.unref();
+    conn.checkTimer = check;
   }
 
   /** Fetch get_services + the three registries and assemble the capability cache. */
@@ -513,32 +643,248 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     });
   }
 
+  // ── The writer: claim, session, queue ────────────────────────────────────────────────────────────
+
   /**
-   * Fenced snapshot: capture snapshotStartedAt → get_states → upsert every state → reconcile
-   * tombstones against get_states ∪ the entity registry (the registry — loaded from storage early
-   * in HA boot — protects slow-loading integrations whose states miss an early snapshot). Runs on
-   * the initial start() AND after every WS re-auth. A zero-state snapshot SKIPS the reconcile
-   * entirely (a fault, never mass-tombstone).
-   *
-   * The record of changes (ADR 0042): this snapshot is HA's full read, and HA's first load is over
-   * only when a non-empty one that started after the connection (or after its last erase) has landed
-   * (src/changes/first-load.ts). A zero-state snapshot is the same fault as above and ends nothing; a
-   * live event never ends it either (it stamps freshness, which is a different fact).
+   * Ask for the writer lock on this process's own session (opened on first use). The winner reads the
+   * full list at once (events that reach it before the list's answer are older and go before it). A
+   * loser, or a failure to ask, asks again after ownerRetryMs (real timers only).
    */
-  private async snapshotAndReconcile(connectionId: string, conn: Connection): Promise<void> {
-    const read = await startFullRead(pool, connectionId); // before get_states, like the fence below
-    const snapshotStartedAt = new Date(); // captured immediately BEFORE issuing get_states
-    const states = (await conn.ws.command("get_states")) as HaState[];
-    await this.upsertSnapshot(connectionId, conn, states);
+  private claim(connectionId: string, conn: Connection): Term {
+    if (conn.claimTimer) clearTimeout(conn.claimTimer);
+    conn.claimTimer = null;
+    let settle!: (db: pg.Client | null) => void;
+    const term: Term = { owner: null, session: new Promise((r) => (settle = r)), done: Promise.resolve() };
+    conn.term = term;
+    term.done = (async () => {
+      let won: pg.Client | null = null;
+      try {
+        const db = conn.db ?? (await this.openWriterSession(connectionId, conn));
+        const [k1, k2] = writerLockKeys(connectionId);
+        const r = await db.query<{ ok: boolean }>("select pg_try_advisory_lock($1, $2) as ok", [k1, k2]);
+        if (r.rows[0]?.ok === true) won = db;
+      } catch {
+        won = null;
+      }
+      // Stopped, or the session was lost while asking: this term is over before it began.
+      const current = conn.term === term && this.connections.get(connectionId) === conn;
+      term.owner = current && won !== null;
+      settle(term.owner ? won : null);
+      if (!current) return;
+      if (term.owner) await this.fullRead(connectionId, conn);
+      else this.scheduleClaim(connectionId, conn);
+    })().catch(() => {});
+    return term;
+  }
+
+  /** The next claim, ownerRetryMs from now (one pending at a time; real timers only). */
+  private scheduleClaim(connectionId: string, conn: Connection): void {
+    if (!conn.timers || conn.claimTimer) return;
+    const timer = setTimeout(() => {
+      conn.claimTimer = null;
+      if (this.connections.get(connectionId) === conn) this.claim(connectionId, conn);
+    }, this.ownerRetryMs);
+    if (typeof timer.unref === "function") timer.unref();
+    conn.claimTimer = timer;
+  }
+
+  /** Open this process's own session for the connection, outside the pool. */
+  private async openWriterSession(connectionId: string, conn: Connection): Promise<pg.Client> {
+    const db = this.openSession();
+    db.on("error", () => this.sessionLost(connectionId, conn, db));
+    db.on("end", () => this.sessionLost(connectionId, conn, db));
+    conn.db = db; // before connect: stop() ends it even while it connects
+    try {
+      await db.connect();
+      await db.query(WRITER_SESSION_SETTINGS);
+    } catch (err) {
+      if (conn.db === db) conn.db = null;
+      void db.end().catch(() => {});
+      throw err;
+    }
+    return db;
+  }
+
+  /**
+   * The session ended (the server ended it, the database restarted, the network dropped it), and the
+   * lock with it: the term ends at once, so every write queued under it is dropped (never sent through
+   * another session). It asks again after ownerRetryMs, on a new session.
+   */
+  private sessionLost(connectionId: string, conn: Connection, db: pg.Client): void {
+    if (conn.db !== db) return;
+    conn.db = null;
+    conn.term = NOT_WRITER;
+    this.cancelScheduledRead(conn);
+    conn.startingReads = 0;
+    if (this.connections.get(connectionId) === conn) this.scheduleClaim(connectionId, conn);
+  }
+
+  /**
+   * The writer's queue: one write at a time, in the order handed in, which is the socket's frame order
+   * (onEvent at an event's frame, takeList at a list answer's frame). A write runs only on the session
+   * of the term it was handed in under: not at all in a process that is not the writer, after the
+   * answer while the claim is asked, and on a session that ended it fails (the next term's first list
+   * repairs it). It is never sent through another session.
+   */
+  private enqueue(conn: Connection, write: (db: pg.Client) => Promise<void>, term: Term = conn.term): Promise<void> {
+    const run = conn.tail.then(async () => {
+      const db = await term.session;
+      if (db) await write(db);
+    });
+    conn.tail = run.catch(() => {}); // a failed write never stops the queue
+    return run;
+  }
+
+  /**
+   * Send a command whose answer takes its place among the events: `place` runs at the answer's frame
+   * (HaWsClient's `inOrder`); a socket that cannot say where (a test's fake) runs it on resolution.
+   */
+  private inOrder<T>(ws: HaWsClient, type: string, place: (result: unknown) => T): Promise<T> {
+    let placed = false;
+    let out!: T;
+    return ws
+      .command(type, {}, {
+        inOrder: (r) => {
+          placed = true;
+          out = place(r);
+        },
+      })
+      .then((r) => (placed ? out : place(r)));
+  }
+
+  /** Ask the run state; the answer is kept at its frame. A failed ask counts as not running. */
+  private askRunning(conn: Connection, onAnswer?: (was: boolean | null, now: boolean) => void): Promise<boolean> {
+    return this.inOrder(conn.ws, "get_config", (cfg) => {
+      const was = conn.running;
+      const now = runningFromConfig(cfg);
+      conn.running = now;
+      onAnswer?.(was, now);
+      return now;
+    }).catch(() => false);
+  }
+
+  /**
+   * The states, as three commands sent together: get_config, get_states, get_config. Answered in
+   * order, the list was taken while Home Assistant RUNS only when both answers say so (its run state
+   * only moves forward within one process; a restart closes the socket). `place` runs at the list's frame.
+   */
+  private takeList<T>(conn: Connection, place: (states: HaState[], running: Promise<boolean>) => T): Promise<T> {
+    const before = this.askRunning(conn);
+    let running: Promise<boolean> = before;
+    const list = this.inOrder(conn.ws, "get_states", (r) => place(Array.isArray(r) ? (r as HaState[]) : [], running));
+    const after = this.askRunning(conn);
+    running = Promise.all([before, after]).then(([b, a]) => b && a);
+    return list;
+  }
+
+  // ── Full lists ───────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * The ONE way a full list is read (start, takeover, reconnect, the first-load check, the starting
+   * backoff, RUNNING reached): single-flight; a request while one runs makes it go once more.
+   */
+  private fullRead(connectionId: string, conn: Connection): Promise<void> {
+    if (conn.reading) {
+      conn.readAgain = true;
+      return conn.reading;
+    }
+    conn.reading = (async () => {
+      try {
+        do {
+          conn.readAgain = false;
+          await this.readList(connectionId, conn);
+        } while (conn.readAgain && this.connections.get(connectionId) === conn);
+      } finally {
+        conn.reading = null;
+      }
+    })();
+    return conn.reading;
+  }
+
+  /**
+   * One full list, by the writer only: the first-load epoch first (src/changes/first-load.ts), then the
+   * list, whose write is queued at its answer's frame under the term that asked. Its first load (ADR
+   * 0042) ends only with a non-empty list taken while Home Assistant runs; a live event never ends it.
+   */
+  private async readList(connectionId: string, conn: Connection): Promise<void> {
+    const term = conn.term;
+    if (!(await term.session) || conn.term !== term) return;
+    const read = await startFullRead(pool, connectionId);
+    await this.takeList(conn, (states, running) =>
+      this.enqueue(conn, (db) => this.writeList(db, connectionId, conn, states, running, read), term),
+    );
+  }
+
+  /**
+   * The full list's write. Every state is upserted (placeholders held unless Home Assistant runs). No
+   * states is a fault: nothing more. Not running, the list is not whole: it removes nothing, ends
+   * nothing, and is read again with backoff. A whole list sweeps what it no longer holds (no fence:
+   * nothing else writes between its frame and this write), stamps freshness, ends the first load.
+   */
+  private async writeList(
+    db: pg.Client,
+    connectionId: string,
+    conn: Connection,
+    states: HaState[],
+    runningP: Promise<boolean>,
+    read: FullRead,
+  ): Promise<void> {
+    const running = await runningP;
+    await this.upsertStates(db, connectionId, conn, states, running);
     if (states.length === 0) return; // zero states = a fault — never mass-tombstone
+    if (!running) {
+      await this.markSynced(db, connectionId);
+      this.scheduleFullRead(connectionId, startingRereadMs(conn.startingReads++));
+      return;
+    }
+    conn.startingReads = 0;
+    this.cancelScheduledRead(conn);
     const liveIds = new Set<string>(states.map((s) => s.entity_id));
-    for (const id of conn.cache.entities.keys()) liveIds.add(id);
-    await this.reconcileSnapshot(connectionId, liveIds, snapshotStartedAt);
+    // A registered entity counts as live even when its state is not in the list (it loads slowly) —
+    // except a disabled one, which Home Assistant does not run and removed at once.
+    for (const [id, e] of conn.cache.entities) if (!e.disabled_by) liveIds.add(id);
+    await this.sweep(db, connectionId, liveIds);
     // #5: the first-sync freshness signal (covers start() AND onWsReconnect()) — flips the badge to
     // "Live" and makes describe_context's last_synced_at honest for this push connector.
-    await this.markSynced(connectionId);
+    await this.markSynced(db, connectionId);
     // The full list is in: the first load is over (a no-op once it is, or if an erase overtook it).
-    await finishFullRead(pool, read);
+    await finishFullRead(db, read);
+  }
+
+  /** A full read in `delayMs` (the starting backoff): one pending, the earliest wins; real timers only. */
+  private scheduleFullRead(connectionId: string, delayMs: number): void {
+    const conn = this.connections.get(connectionId);
+    if (!conn) return;
+    const due = Date.now() + delayMs;
+    if (conn.readDue !== null && conn.readDue <= due) return;
+    if (conn.readTimer) clearTimeout(conn.readTimer);
+    conn.readDue = due;
+    conn.readTimer = null;
+    if (!conn.timers) return;
+    const timer = setTimeout(() => {
+      conn.readDue = null;
+      conn.readTimer = null;
+      if (this.connections.get(connectionId) !== conn) return;
+      void this.fullRead(connectionId, conn).catch(() => {});
+    }, delayMs);
+    if (typeof timer.unref === "function") timer.unref();
+    conn.readTimer = timer;
+  }
+
+  private cancelScheduledRead(conn: Connection): void {
+    if (conn.readTimer) clearTimeout(conn.readTimer);
+    conn.readTimer = null;
+    conn.readDue = null;
+  }
+
+  /**
+   * The first-load check: when the database says the first full list is owed (an erase in any process,
+   * an empty first read), the writer reads it now. Never beside a pending or running read.
+   */
+  private async checkFullRead(connectionId: string): Promise<void> {
+    const conn = this.connections.get(connectionId);
+    if (!conn || conn.reading || conn.readDue !== null) return;
+    if ((await firstLoadDone(pool, connectionId)) === false) await this.fullRead(connectionId, conn);
   }
 
   /** #39: a (re)established stream → stream_state='connected' (stream_error cleared, status untouched). */
@@ -561,86 +907,84 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     await markStreamState(connectionId, "retrying", reason);
   }
 
-  /** Re-sync after a WS re-auth: rebuild the capability cache, re-snapshot, reconcile. */
+  /** Re-sync after a WS re-auth: rebuild the capability cache, re-list (the writer only). */
   private async onWsReconnect(connectionId: string): Promise<void> {
     const conn = this.connections.get(connectionId);
     if (!conn) return;
+    // A new socket session: Home Assistant may have restarted, so its run state is unknown until it
+    // answers. This runs synchronously in the client's re-auth, before any event of the new session.
+    conn.running = null;
     // Immediate (a reconnect must not wait on a coalescing window) but still versioned, so a slow
     // event-driven rebuild that resolves afterwards cannot put the stale cache back.
     await this.installCapabilityCache(connectionId);
-    await this.snapshotAndReconcile(connectionId, conn);
+    await this.fullRead(connectionId, conn);
   }
 
   /**
-   * Handle a live event: a state_changed upserts the entity (or tombstones it when new_state is
-   * null — the removal signal for non-registry entities like template/MQTT); a registry event
-   * refreshes the capability cache, with an entity 'remove' also tombstoning the entity row.
+   * A live event, handed to the queue SYNCHRONOUSLY (the client calls this in frame order). A
+   * state_changed upserts the entity, or tombstones it on a null state; a registry or service event
+   * refreshes the capability cache.
    */
-  private async onEvent(
-    connectionId: string,
-    ev: { event_type: string; data: unknown },
-  ): Promise<void> {
+  private onEvent(connectionId: string, ev: { event_type: string; data: unknown }): Promise<void> {
     const conn = this.connections.get(connectionId);
-    if (!conn) return;
+    if (!conn) return Promise.resolve();
     if (ev.event_type === "state_changed") {
       const data = ev.data as { entity_id?: string; new_state?: HaState | null };
-      if (data?.new_state) {
-        await this.upsertEntity(
-          connectionId,
-          conn.userId,
-          stateToRow(data.new_state, conn.cache),
-          data.new_state,
-        );
-        // #5: stamp freshness from the live stream, throttled so high-frequency sensors don't
-        // amplify into a connectors write per event.
-        await this.markSyncedThrottled(connectionId);
-      } else if (data?.entity_id) {
-        // new_state:null = the source removed this entity → tombstone (ADR 0004).
-        await this.tombstoneEntity(connectionId, data.entity_id);
+      const state = data?.new_state;
+      if (state) {
+        // Judged by the run state Home Assistant last stated before this frame.
+        const held = isPlaceholder(state) && conn.running !== true;
+        return this.enqueue(conn, async (db) => {
+          await this.upsertEntity(db, connectionId, conn, state, held);
+          // #5: stamp freshness from the live stream, throttled so high-frequency sensors don't
+          // amplify into a connectors write per event.
+          await this.markSyncedThrottled(db, connectionId);
+        });
       }
-      return;
-    }
-    if (ev.event_type === "entity_registry_updated") {
-      const data = ev.data as { action?: string; entity_id?: string };
-      if (data?.action === "remove" && data.entity_id) {
-        // Tombstone IN ADDITION to the capability-cache rebuild below — and IMMEDIATELY: a removal
-        // is a data fact (ADR 0004), never something to coalesce behind a window.
-        await this.tombstoneEntity(connectionId, data.entity_id);
+      const entityId = data?.entity_id;
+      if (entityId) {
+        // Home Assistant removed the state → tombstone (ADR 0004). An unloaded REGISTERED entity gets the
+        // placeholder instead (core, Entity.async_remove). A null comes after a registry removal, for a
+        // rename's old id, a disable, and an entity with no registry entry, whose unload and removal look
+        // the same: its reload reads as removed, then returned.
+        return this.enqueue(conn, (db) => this.tombstoneEntity(db, connectionId, entityId));
       }
+      return Promise.resolve();
     }
-    // Any registry/service change → rebuild the in-memory capability cache, COALESCED. HA fires
-    // service_registered once per service as integrations load, and handlers are dispatched
-    // fire-and-forget, so the old unconditional `await fetchCapabilityCache()` here meant a reload
-    // burst launched dozens of concurrent four-command refetches (one of them the entire service
-    // registry) onto the same socket that carries call_service — and let the slowest one install
-    // last (findings sync-5 / act-3).
-    await this.scheduleCapabilityRefresh(connectionId);
+    if (ev.event_type === "core_config_updated") {
+      // Home Assistant's run state may have moved. When it has just reached RUNNING its list is whole:
+      // read it at once (it ends a first load, sweeps what is gone, and makes placeholders true).
+      const follow: { list?: Promise<void> } = {};
+      return this.askRunning(conn, (was, now) => {
+        if (now && was === false) follow.list = this.fullRead(connectionId, conn);
+      }).then(() => follow.list);
+    }
+    // A registry/service change → the capability cache, rebuilt COALESCED (findings sync-5 / act-3).
+    // An entity registry `remove` writes no row: Home Assistant removes the state right after it (the
+    // platform's removal; `cleanup_restored_states` for a placeholder), and that null removes the row.
+    // Removing it here too gave removed, returned, removed when a list fell between the two.
+    return this.scheduleCapabilityRefresh(connectionId);
   }
 
+  // ── Writes: every one of them runs in the queue, on the writer's own session ─────────────────────
+
   /**
-   * The SNAPSHOT writer (finding sync-4): the whole get_states result in batched multi-row upserts
-   * instead of one awaited round trip — and one implicit transaction — per entity. A typical install
-   * reports several hundred to a couple of thousand entities and re-snapshots on every WS reconnect,
-   * so this is the difference between hundreds of serialized statements and a handful.
-   *
-   * Snapshot-only on purpose: the live `state_changed` path stays single-row (upsertEntity) because
-   * it is one event at a time and latency-sensitive — batching there would only add delay.
-   *
-   * Everything else is preserved: the reserved 'union:' namespace is filtered PER ROW with the same
-   * skip-with-warn (never a throw — one poisoned entity must not abort a whole snapshot), the column
-   * set and their values are identical, and every row still clears deleted_at (ADR 0004 #3
-   * resurrection). The one intentional difference is `ingested_at`: a bound app-clock timestamp
-   * rather than SQL now(), which is what the runner's upserts already write and puts the reconcile
-   * fence (`ingested_at < snapshotStartedAt`, also an app-clock Date) on ONE clock.
+   * The full list's upsert, batched through the runner's batcher on the writer's session (finding
+   * sync-4). 'union:' ids are skipped per row with a warning; every row clears deleted_at (ADR 0004 #3).
    */
-  private async upsertSnapshot(
+  private async upsertStates(
+    db: pg.Client,
     connectionId: string,
     conn: Connection,
     states: HaState[],
+    running: boolean,
   ): Promise<void> {
-    // The runner's batched writer, not a twin of it (spec: reuse rather than grow a second one).
     // No cursor: HA is self-managed and holds none, so nothing is ever written to `connectors` here.
-    const batcher = new IngestBatcher(connectionId, DEFAULT_INGEST_BATCH_ROWS);
+    // No claim writer: Home Assistant claims nothing (its order is the one writer's, see claim.ts).
+    const batch = new IngestBatcher(connectionId, DEFAULT_INGEST_BATCH_ROWS, undefined, {
+      db,
+      updateWhere: running ? undefined : NOT_A_PLACEHOLDER,
+    });
     const ingestedAt = new Date();
     for (const s of states) {
       const row = stateToRow(s, conn.cache);
@@ -648,7 +992,7 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
         console.warn(`homeassistant: skipping upsert of reserved 'union:'-prefixed entity '${row.source_object_id}'`);
         continue;
       }
-      await batcher.addUpsert(
+      await batch.addUpsert(
         "home_entities",
         {
           connection_id: connectionId,
@@ -669,41 +1013,42 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
         null,
       );
     }
-    await batcher.flush();
+    await batch.flush();
   }
 
   /**
-   * Idempotent upsert of one entity into home_entities (state sync + post-action re-sync).
-   * Every live write clears deleted_at — "last writer of a live record resurrects" (ADR 0004 #3),
-   * so a wrong or stale tombstone self-heals on the next live sighting.
+   * Upsert one entity (an event, an action's re-sync, fetch_live); it clears deleted_at (ADR 0004 #3).
+   * `held`: a placeholder while Home Assistant does not run, inserted only where there is no row.
    */
   private async upsertEntity(
+    db: pg.Client,
     connectionId: string,
-    userId: string,
-    row: HomeEntityRow,
-    raw: unknown,
+    conn: Connection,
+    state: HaState,
+    held: boolean,
   ): Promise<void> {
-    // 'union:' is the finance-dedup engine's reserved soid namespace (#37) — this self-managed write
-    // path must never plant a row there. Skip-with-warn, NEVER throw: a throw would abort a whole
-    // snapshot/stream handler for one poisoned entity (no legit HA entity_id starts with 'union:',
-    // and reconcileSnapshot has no 'union:%' exemption, so a planted row is swept regardless).
+    const row = stateToRow(state, conn.cache);
+    // 'union:' is the finance dedup's reserved namespace (#37): skip with a warning, never throw.
     if (row.source_object_id.startsWith("union:")) {
       console.warn(`homeassistant: skipping upsert of reserved 'union:'-prefixed entity '${row.source_object_id}'`);
       return;
     }
-    await pool.query(
+    const onConflict = held
+      ? "do nothing"
+      : `do update set
+         entity_id = excluded.entity_id, domain = excluded.domain, area = excluded.area,
+         state = excluded.state, unit = excluded.unit, availability = excluded.availability,
+         state_timestamp = excluded.state_timestamp, attributes = excluded.attributes,
+         raw = excluded.raw, ingested_at = excluded.ingested_at, deleted_at = null`;
+    await db.query(
       `insert into home_entities
          (connection_id, user_id, source_object_id, entity_id, domain, area, state, unit,
           availability, state_timestamp, attributes, raw, ingested_at, deleted_at)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, now(), null)
-       on conflict (connection_id, source_object_id) do update set
-         entity_id = excluded.entity_id, domain = excluded.domain, area = excluded.area,
-         state = excluded.state, unit = excluded.unit, availability = excluded.availability,
-         state_timestamp = excluded.state_timestamp, attributes = excluded.attributes,
-         raw = excluded.raw, ingested_at = excluded.ingested_at, deleted_at = null`,
+       on conflict (connection_id, source_object_id) ${onConflict}`,
       [
         connectionId,
-        userId,
+        conn.userId,
         row.source_object_id,
         row.entity_id,
         row.domain,
@@ -713,7 +1058,7 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
         row.availability,
         row.state_timestamp,
         row.attributes ? JSON.stringify(row.attributes) : null,
-        JSON.stringify(raw),
+        JSON.stringify(state),
       ],
     );
   }
@@ -723,65 +1068,48 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
    * (ADR 0004 #4): a deletion stub must not overwrite normalized columns/raw, and an unknown id
    * must not insert a ghost row. `deleted_at is null` preserves an existing tombstone's timestamp.
    */
-  private async tombstoneEntity(connectionId: string, entityId: string): Promise<void> {
+  private async tombstoneEntity(db: pg.Client, connectionId: string, entityId: string): Promise<void> {
     // Reserved 'union:' namespace (#37): a removal signal must never tombstone an engine-owned
     // synthetic. Skip-with-warn, NEVER throw (same rationale as upsertEntity above).
     if (entityId.startsWith("union:")) {
       console.warn(`homeassistant: skipping tombstone of reserved 'union:'-prefixed entity '${entityId}'`);
       return;
     }
-    await pool.query(
+    await db.query(
       `update home_entities set deleted_at = now()
         where connection_id = $1 and source_object_id = $2 and deleted_at is null`,
       [connectionId, entityId],
     );
   }
 
+  /** Tombstone every live row a whole list no longer holds (not in liveIds: get_states ∪ the registry). */
+  private async sweep(db: pg.Client, connectionId: string, liveIds: Set<string>): Promise<void> {
+    await db.query(
+      `update home_entities set deleted_at = now()
+        where connection_id = $1 and deleted_at is null and not (source_object_id = any($2))`,
+      [connectionId, [...liveIds]],
+    );
+  }
+
   /**
-   * #5 freshness: stamp connectors.last_synced_at = now() for this push connection (and assert the
-   * healthy lifecycle — status='active', last_error/last_error_at cleared). HA reaches NEITHER the
-   * poll runner NOR the push-ingest webhook (the only other writers of last_synced_at/status), so
-   * without this its live cache sits behind a permanently-NULL last_synced_at and describe_context /
-   * the Console lie about freshness. Idempotent; on a good snapshot this also subsumes the bootstrap
-   * clear-to-active recovery for HA. Mirrors the poll path's runner.ts write-back.
+   * #5 freshness: stamp connectors.last_synced_at = now() (status='active', errors cleared). HA reaches
+   * neither the poll runner nor the push-ingest webhook, so without this describe_context and the
+   * Console would lie about its freshness. Only the writer stamps it: freshness is the cache's.
    */
-  private async markSynced(connectionId: string): Promise<void> {
-    await pool.query(
+  private async markSynced(db: pg.Client, connectionId: string): Promise<void> {
+    await db.query(
       `update connectors set last_synced_at = now(), status = 'active', last_error = null,
               last_error_at = null where id = $1 and status in ('active', 'error')`,
       [connectionId],
     );
   }
 
-  /**
-   * The live-event variant of markSynced: stamp freshness from a state_changed upsert, THROTTLED to
-   * at most once per MARK_SYNCED_THROTTLE_MS per connection (an in-memory last-mark timestamp). The
-   * timestamp is recorded BEFORE the await so overlapping events inside the window can't all slip
-   * through. Date.now() is fine here — this is product code, not a workflow script.
-   */
-  private async markSyncedThrottled(connectionId: string): Promise<void> {
+  /** markSynced from the live stream, at most once per MARK_SYNCED_THROTTLE_MS per connection. */
+  private async markSyncedThrottled(db: pg.Client, connectionId: string): Promise<void> {
     const now = Date.now();
     if (now - (this.lastMarkMs.get(connectionId) ?? 0) < MARK_SYNCED_THROTTLE_MS) return;
     this.lastMarkMs.set(connectionId, now);
-    await this.markSynced(connectionId);
-  }
-
-  /**
-   * Tombstone every row the snapshot no longer sees: not in liveIds (get_states ∪ the entity
-   * registry) AND ingested before the snapshot started (the fence protects rows upserted by
-   * events racing the snapshot). Callers skip this entirely on a zero-state snapshot.
-   */
-  private async reconcileSnapshot(
-    connectionId: string,
-    liveIds: Set<string>,
-    snapshotStartedAt: Date,
-  ): Promise<void> {
-    await pool.query(
-      `update home_entities set deleted_at = now()
-        where connection_id = $1 and deleted_at is null and ingested_at < $2
-          and not (source_object_id = any($3))`,
-      [connectionId, snapshotStartedAt, [...liveIds]],
-    );
+    await this.markSynced(db, connectionId);
   }
 
   // ── Connector contract: sync()/normalize() are unused (push connector, self-managed). ──
@@ -796,25 +1124,31 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
   }
 
   /**
-   * The fetch_live {id} drill: ONE get_states over the existing live WS (the WS API has no
-   * per-entity read; the client-side filter is intentional — no REST call path). Entity FOUND →
-   * upsert (live truth; resurrects per ADR 0004) and return the raw state. Entity ABSENT from the
-   * snapshot → tombstone via the dedicated UPDATE (a provider-snapshot deletion signal) and return
-   * null — "the source says gone". No live connection → throw (names the condition, never the token).
+   * The fetch_live {id} drill: ONE get_states over the live WS (there is no per-entity read). It returns
+   * the state, or null when absent ("the source says gone"), and never waits for a write. The answer is
+   * queued at its frame: the found state upserted, or an absent, unregistered entity tombstoned only
+   * when the list was taken while Home Assistant runs. In a process that is not the writer that write
+   * does not run. No live connection → throw (names the condition, never the token).
    */
   async fetchRecordLive(ctx: SyncContext, sourceObjectId: string): Promise<unknown> {
     const conn = this.connections.get(ctx.connectionId);
     if (!conn) {
       throw new Error("home assistant: no live connection for this connection id — cannot fetch live");
     }
-    const states = (await conn.ws.command("get_states")) as HaState[];
-    const found = states.find((s) => s.entity_id === sourceObjectId);
-    if (found) {
-      await this.upsertEntity(ctx.connectionId, conn.userId, stateToRow(found, conn.cache), found);
+    const term = conn.term;
+    return this.takeList(conn, (states, running) => {
+      const found = states.find((s) => s.entity_id === sourceObjectId) ?? null;
+      void this.enqueue(
+        conn,
+        async (db) => {
+          const runs = await running;
+          if (found) await this.upsertEntity(db, ctx.connectionId, conn, found, isPlaceholder(found) && !runs);
+          else if (runs && !isRegistered(conn, sourceObjectId)) await this.tombstoneEntity(db, ctx.connectionId, sourceObjectId);
+        },
+        term,
+      ).catch(() => {});
       return found;
-    }
-    await this.tombstoneEntity(ctx.connectionId, sourceObjectId);
-    return null;
+    });
   }
 
   strongKeys(raw: RawRecord): Record<string, string> {
@@ -952,53 +1286,113 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
     return out;
   }
 
-  /** Re-fetch the affected entities' state → upsert (post-action reconciliation). */
+  /**
+   * Post-action re-sync: the affected entities' states, upserted through the writer's queue, never a
+   * removal. Not in another process: the writer's stream carries the effect (and HA is not asked).
+   */
   private async resyncTargets(
     connectionId: string,
     conn: Connection,
     haTarget: Record<string, unknown>,
   ): Promise<void> {
-    const states = (await conn.ws.command("get_states")) as HaState[];
+    const term = conn.term;
+    if (term.owner !== true) return;
     const wantEntities = new Set((haTarget.entity_id as string[] | undefined) ?? []);
     const wantArea = haTarget.area_id as string | undefined;
-    for (const s of states) {
-      const row = stateToRow(s, conn.cache);
-      const matchEntity = wantEntities.has(s.entity_id);
-      const matchArea =
-        wantArea != null && row.area != null &&
-        (conn.cache.areas.get(wantArea)?.name === row.area || wantArea === row.area);
-      if (matchEntity || matchArea) {
-        await this.upsertEntity(connectionId, conn.userId, row, s);
-      }
-    }
-  }
-
-  /** Inject a live connection (tests / a bootstrap that already opened a WS). */
-  registerConnection(connectionId: string, ws: HaWsClient, cache: CapabilityCache, userId: string): void {
-    this.connections.set(connectionId, {
-      ws,
-      cache,
-      userId,
-      capSeq: ++this.capSeqCounter,
-      capDirty: false,
-      capWindow: null,
-      capPending: null,
+    await this.takeList(conn, (states, running) => {
+      const hits = states.filter((s) => {
+        if (wantEntities.has(s.entity_id)) return true;
+        const area = stateToRow(s, conn.cache).area;
+        return wantArea != null && area != null && (conn.cache.areas.get(wantArea)?.name === area || wantArea === area);
+      });
+      return this.enqueue(
+        conn,
+        async (db) => {
+          const runs = await running;
+          for (const s of hits) await this.upsertEntity(db, connectionId, conn, s, isPlaceholder(s) && !runs);
+        },
+        term,
+      );
     });
   }
 
-  /** Close + drop a connection (and stop its WS), disarming any pending capability rebuild. */
-  stop(connectionId: string): void {
+  /** Inject a live connection (tests). It claims like start(); `timers` arms the retry and backoff timers. */
+  registerConnection(
+    connectionId: string,
+    ws: HaWsClient,
+    cache: CapabilityCache,
+    userId: string,
+    opts?: { timers?: boolean },
+  ): void {
+    if (this.connections.has(connectionId)) this.stop(connectionId);
+    const conn = newConnection(ws, cache, userId, ++this.capSeqCounter, opts?.timers === true);
+    this.connections.set(connectionId, conn);
+    this.claim(connectionId, conn);
+  }
+
+  /** Test seam: the current claim is answered, and every write handed to the queue so far is applied. */
+  private async idle(connectionId: string): Promise<void> {
+    const conn = this.connections.get(connectionId);
+    if (!conn) return;
+    await conn.term.done;
+    await conn.tail;
+  }
+
+  /**
+   * Close + drop a connection: its WS, any pending rebuild and timer, and its session (which frees the
+   * writer lock). The promise never rejects and settles when the session has ended.
+   */
+  stop(connectionId: string): Promise<void> {
     const conn = this.connections.get(connectionId);
     this.connections.delete(connectionId);
+    if (!conn) return Promise.resolve();
     // Disarm the window AND release its waiter: clearing the timer alone would leave the coalesced
     // rebuild (and every event handler awaiting it) pending forever. Released, the drain resumes,
     // finds the connection gone, and installs nothing.
-    if (conn?.capWindow) {
+    if (conn.capWindow) {
       clearTimeout(conn.capWindow.timer);
       conn.capWindow.release();
     }
-    conn?.ws.close();
+    if (conn.readTimer) clearTimeout(conn.readTimer);
+    if (conn.checkTimer) clearInterval(conn.checkTimer);
+    if (conn.claimTimer) clearTimeout(conn.claimTimer);
+    conn.term = NOT_WRITER;
+    const db = conn.db;
+    conn.db = null;
+    conn.ws.close();
+    return db ? db.end().catch(() => {}) : Promise.resolve();
   }
+}
+
+/** A connection's runtime state, fresh. `timers`: arm real timers (start()), or only record (tests). */
+function newConnection(ws: HaWsClient, cache: CapabilityCache, userId: string, capSeq: number, timers: boolean): Connection {
+  return {
+    ws,
+    cache,
+    userId,
+    capSeq,
+    capDirty: false,
+    capWindow: null,
+    capPending: null,
+    reading: null,
+    readAgain: false,
+    readDue: null,
+    readTimer: null,
+    startingReads: 0,
+    running: null,
+    db: null,
+    term: NOT_WRITER,
+    tail: Promise.resolve(),
+    claimTimer: null,
+    checkTimer: null,
+    timers,
+  };
+}
+
+/** A registered, enabled entity: Home Assistant runs it, so its absence from a list is not a removal. */
+function isRegistered(conn: Connection, entityId: string): boolean {
+  const e = conn.cache.entities.get(entityId);
+  return e !== undefined && !e.disabled_by;
 }
 
 /** True when the service declares a response (so call_service should set return_response). */
