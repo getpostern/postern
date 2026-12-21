@@ -1,0 +1,136 @@
+// The person's list of private callback origins, as the Console sets it (design note §8, §17). An origin on
+// the list may resolve to a private address or the home network; nothing else changes for it. The list is
+// read again at every call (src/wake/settings.ts `listedOrigins`), and the address rules of every call
+// (src/wake/address.ts `mayConnect`) refuse loopback, this machine, link-local, metadata, unspecified,
+// multicast and reserved addresses whatever the list says.
+//
+// What this file adds is the refusal at the moment of saving, so that the person learns at once, in a
+// sentence, that an entry can never be called: plain http, anything but an origin, `localhost`, a literal
+// address that `mayConnect` refuses even for a listed origin, and a name whose addresses include one. The
+// decision is always `mayConnect`'s; the words only name its reason. A name that does not resolve now is
+// kept: the check at each call decides, as it always does.
+
+import { pool } from "../db.js";
+import { canonicalAddress, isMetadataAddress, mayConnect, ownAddresses, parseIpv4, parseIpv6 } from "./address.js";
+import { wakeNetwork } from "./network.js";
+import { MAX_URL_CHARS, parseCallbackUrl } from "./url.js";
+
+/** The most origins the list may hold. */
+export const MAX_PRIVATE_ORIGINS = 32;
+/** How long a save waits for the system resolver to answer for one new entry. */
+export const ORIGIN_LOOKUP_MS = 2_000;
+
+/** A refused entry: the sentence the Console shows, verbatim. */
+export class OriginRefusal extends Error {
+  override name = "OriginRefusal";
+}
+
+/** An entry as the sentence quotes it: never longer than a line. */
+const quoted = (text: string): string => (text.length > 80 ? `${text.slice(0, 77)}...` : text);
+
+/**
+ * Why `mayConnect` refuses an address even for a listed origin, in words. Only called once it has refused;
+ * it never decides anything. The range a reader would recognise comes first (this machine's loopback is
+ * also one of its own addresses), then this machine's other addresses, then the rest.
+ */
+function refusedAs(ip: string): string {
+  const v6 = parseIpv4(ip) === undefined ? parseIpv6(ip) : undefined;
+  if (v6 !== undefined) {
+    if (v6 === 1n) return "this machine (loopback)";
+    if (v6 === 0n) return "the unspecified address";
+    if (v6 >> 118n === 0x3fan) return "a link-local address, where cloud metadata lives";
+    if (v6 >> 120n === 0xffn) return "a multicast address";
+  }
+  const c = canonicalAddress(ip);
+  // An IPv4 address, or one an IPv6 form carries: judged as itself, as `mayConnect` judges it.
+  const v4 = c?.startsWith("4:") ? BigInt(c.slice(2)) : undefined;
+  if (v4 !== undefined) {
+    const top = Number(v4 >> 24n);
+    if (top === 127) return "this machine (loopback)";
+    if (top === 0) return "the unspecified address";
+    if (v4 >> 16n === 0xa9fen) return "a link-local address, where cloud metadata lives";
+    if (top >= 224 && top < 240) return "a multicast address";
+  }
+  if (isMetadataAddress(ip)) return "a cloud metadata address";
+  if (c && ownAddresses().has(c)) return "an address of this machine";
+  return "a reserved address";
+}
+
+const NEVER_CALLED = "Postern never calls one, listed or not.";
+
+async function lookupWithin(name: string): Promise<string[]> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<string[]>((resolve) => {
+    timer = setTimeout(() => resolve([]), ORIGIN_LOOKUP_MS);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([wakeNetwork().lookup(name).catch(() => [] as string[]), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * One entry, checked: the origin as the URL standard serializes it (a trailing `/` and the default port
+ * dropped), or an OriginRefusal with the sentence that says why it cannot be listed.
+ */
+export async function checkPrivateOrigin(entry: unknown): Promise<string> {
+  if (typeof entry !== "string" || entry.trim() === "") throw new OriginRefusal("Each origin must be an address, such as https://hooks.example.com:8443.");
+  const text = entry.trim();
+  if (text.length > MAX_URL_CHARS) throw new OriginRefusal("This origin is too long to be an address.");
+  let u: URL;
+  try {
+    u = new URL(text);
+  } catch {
+    throw new OriginRefusal(`"${quoted(text)}" is not an address. Write it as https://host:port.`);
+  }
+  if (u.protocol === "http:") throw new OriginRefusal(`${quoted(text)} is plain http. Postern calls only https addresses, listed or not.`);
+  if (u.protocol !== "https:") throw new OriginRefusal(`"${quoted(text)}" is not an https address. Write it as https://host:port.`);
+  if (u.username !== "" || u.password !== "") throw new OriginRefusal("List the origin only, with no user name or password in it.");
+  if (u.pathname !== "/" || u.search !== "" || u.hash !== "" || /[?#]/.test(text)) {
+    throw new OriginRefusal(`List the origin only, with no path or query: ${quoted(u.origin)}.`);
+  }
+  const parsed = parseCallbackUrl(`${u.origin}/`);
+  if (typeof parsed === "string") throw new OriginRefusal(`"${quoted(text)}" is not an address. Write it as https://host:port.`);
+  const name = parsed.hostname.toLowerCase();
+  if (!parsed.literal && (name === "localhost" || name.endsWith(".localhost"))) {
+    throw new OriginRefusal(`${parsed.origin} is this machine. ${NEVER_CALLED}`);
+  }
+  if (parsed.literal) {
+    if (!mayConnect(parsed.hostname, true)) throw new OriginRefusal(`${parsed.origin} is ${refusedAs(parsed.hostname)}. ${NEVER_CALLED}`);
+    return parsed.origin;
+  }
+  for (const a of await lookupWithin(parsed.hostname)) {
+    if (!mayConnect(a, true)) throw new OriginRefusal(`${parsed.origin} resolves to ${a}, ${refusedAs(a)}. ${NEVER_CALLED}`);
+  }
+  return parsed.origin;
+}
+
+/** The list as stored, in order. */
+export async function readPrivateOrigins(): Promise<string[]> {
+  const r = await pool.query<{ private_origins: string[] }>(`select private_origins from wake_settings where id`);
+  return r.rows[0]?.private_origins ?? [];
+}
+
+/**
+ * Replace the list. Entries already on it are kept as they are; each new one is checked (`checkPrivateOrigin`)
+ * and the first refused one refuses the whole change, so the list is never half-saved. Returns the stored list
+ * and what changed, for the audit (origins only: an origin carries no path).
+ */
+export async function replacePrivateOrigins(input: unknown): Promise<{ origins: string[]; added: string[]; removed: string[] }> {
+  if (!Array.isArray(input)) throw new OriginRefusal('Send the list as {"origins": ["https://hooks.example.com:8443"]}.');
+  if (input.length > MAX_PRIVATE_ORIGINS) throw new OriginRefusal(`At most ${MAX_PRIVATE_ORIGINS} origins can be listed.`);
+  const current = await readPrivateOrigins();
+  const next: string[] = [];
+  for (const entry of input) {
+    const origin = typeof entry === "string" && current.includes(entry) ? entry : await checkPrivateOrigin(entry);
+    if (!next.includes(origin)) next.push(origin);
+  }
+  await pool.query(
+    `insert into wake_settings (id, private_origins) values (true, $1)
+     on conflict (id) do update set private_origins = excluded.private_origins`,
+    [next],
+  );
+  return { origins: next, added: next.filter((o) => !current.includes(o)), removed: current.filter((o) => !next.includes(o)) };
+}

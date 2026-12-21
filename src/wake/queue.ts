@@ -82,6 +82,7 @@ interface Target {
   prev_secret_until: Date | null;
   arguments: { sectors?: string[] | null; kinds?: string[] | null; intervalSeconds: number };
   ended_at: Date | null;
+  paused_at: Date | null;
   failing_since: Date | null;
 }
 
@@ -187,7 +188,7 @@ export async function startDue(now = new Date(), limit = CALLS_PER_PROCESS): Pro
 async function targetsOf(claimed: Claimed[]): Promise<Map<string, Target>> {
   const r = await pool.query<Target>(
     `select r.id, r.life::text as life, r.user_id, g.agent_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.bridge_token_id,
-            r.url_ref, r.secret_ref, r.prev_secret_ref, r.prev_secret_until, r.arguments, r.ended_at, r.failing_since
+            r.url_ref, r.secret_ref, r.prev_secret_ref, r.prev_secret_until, r.arguments, r.ended_at, r.paused_at, r.failing_since
        from wake_requests r left join agent_grants g on g.id = r.agent_grant_id
       where r.id = any($1)`,
     [claimed.map((c) => c.request_id)],
@@ -254,6 +255,14 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       await pool.query(`update wake_requests set waiting_since = coalesce(waiting_since, $2) where id = $1 and life = $3::uuid`, [t.id, now, d.life]);
       return;
     }
+    if (t.paused_at) {
+      // The person paused it (src/wake/console.ts): this wake-up goes unsent, and the request stays armed, so
+      // that what it counted is told once it is resumed. A tick that read the row just before the pause can
+      // have queued it.
+      await pool.query(`delete from wake_deliveries where id = $1`, [d.id]);
+      await pool.query(`update wake_requests set waiting_since = coalesce(waiting_since, $2) where id = $1 and life = $3::uuid`, [t.id, now, d.life]);
+      return;
+    }
   }
   // The secret is opened only to sign: the current one, and during a rotation's grace the one before it.
   const keys: Buffer[] = [];
@@ -263,9 +272,9 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
     if (k) keys.push(k);
   }
   // The last look, in one statement just before the call: the delivery is still there (an erase or a
-  // disconnect did not drop it), its life of the request is still alive, its key is still the key (not
-  // revoked, rotated or expired) and, through the bridge, its family is still open. A `terminated` is sent
-  // whatever the key: it says the end.
+  // disconnect did not drop it), its life of the request is still alive and not paused, its key is still the
+  // key (not revoked, rotated or expired) and, through the bridge, its family is still open. A `terminated`
+  // is sent whatever the key: it says the end.
   await beforePost?.({ id: d.id, requestId: d.request_id });
   const still = await pool.query(
     `with recursive fam as (
@@ -275,7 +284,7 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
        select t.id, t.refresh_expires_at from oauth_bridge_tokens t join fam on t.rotated_from = fam.id)
      select 1 from wake_deliveries d join wake_requests r on r.id = d.request_id and r.life = d.life
       where d.id = $1 and (d.kind = 'terminated' or (
-              r.ended_at is null
+              r.ended_at is null and r.paused_at is null
               and exists (select 1 from agent_grants g
                            where g.id = r.agent_grant_id and g.revoked_at is null and g.key_hash = r.key_hash
                              and (g.expires_at is null or g.expires_at > now()))

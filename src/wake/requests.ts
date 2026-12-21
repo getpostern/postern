@@ -358,7 +358,7 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
   try {
     await q.query("begin");
     const r = await q.query(
-      `select secret_ref, prev_secret_ref, suspended, last_delivery_at, last_error, failing_since, position
+      `select secret_ref, prev_secret_ref, suspended, paused_at, last_delivery_at, last_error, failing_since, position
          from wake_requests where id = $1 and agent_grant_id = $2 and ended_at is null for update`,
       [id, grantId],
     );
@@ -387,8 +387,9 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
     );
     await q.query("commit");
     // The state after this refresh: a suspended request is delivering again; the last failure's category stays.
+    // A request the person paused in the Console stays paused, and says so: it is not delivering.
     const status: DeliveryStatus = {
-      active: true,
+      active: row.paused_at === null,
       lastDeliveryAt: row.last_delivery_at ? new Date(row.last_delivery_at).toISOString() : null,
       lastError: (CATEGORIES as readonly string[]).includes(row.last_error) ? (row.last_error as Category) : null,
     };
@@ -450,14 +451,22 @@ export async function deleteRequestIn(q: PoolClient, id: string, life?: string):
 
 export type EndReason = "revoked" | "rotated" | "expired" | "sector" | "lifetime" | "bridge";
 
-/** The `terminated` body for an end: an Events error with plain words; nothing about the key or the data. */
-export function terminatedBody(reason: EndReason): string {
+/** The words of the `terminated` that tells an agent the person removed its request in the Console. */
+export const REMOVED_MESSAGE = "Removed by the person who runs this gateway";
+
+/**
+ * The `terminated` body for an end: an Events error with plain words; nothing about the key or the data.
+ * `removed`: the person removed the request in the Console (src/wake/console.ts), which posts it once.
+ */
+export function terminatedBody(reason: EndReason | "removed"): string {
   const error =
     reason === "lifetime"
       ? { code: WAKE_CODES.notFound, message: "The subscription expired: subscribe again to go on" }
       : reason === "sector"
         ? { code: WAKE_CODES.forbidden, message: "None of the sectors this subscription named is granted any more" }
-        : { code: WAKE_CODES.forbidden, message: "The key of this subscription is no longer valid" };
+        : reason === "removed"
+          ? { code: WAKE_CODES.forbidden, message: REMOVED_MESSAGE }
+          : { code: WAKE_CODES.forbidden, message: "The key of this subscription is no longer valid" };
   return JSON.stringify({ type: "terminated", error });
 }
 

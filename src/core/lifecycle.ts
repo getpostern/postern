@@ -64,7 +64,12 @@ export type AdminAuditTool =
   | "delete_plaid_app"
   | "set_sync_interval"
   | "set_exposure"
-  | "clear_exposure";
+  | "clear_exposure"
+  // The person's hand on what agents asked to be told (src/wake/console.ts, src/wake/origins.ts).
+  | "wake_pause"
+  | "wake_resume"
+  | "wake_remove"
+  | "set_private_origins";
 
 /** Fire one async audit line for an operator admin op (decision always 'allow' — loopback-trusted).
  *  Exported so the loopback REST handlers (e.g. plaid_app set/delete) reuse the ONE admin-audit shape
