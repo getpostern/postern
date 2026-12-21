@@ -16,12 +16,13 @@ Plan: `docs/specs/tell-the-agent.md`.
 
 1. An agent can save a request: sectors, kinds of change, and conditions on a record's values that `query` already accepts. Matching is deterministic and uses Postern's own data. There is no model on Postern's side.
 2. A wake-up is a hint. It says that changes match, how many and of what kinds, and the position to read from. It carries no content of the person's data. The agent reads the changes with `get_changes`. A wake-up that is late, lost or merged loses nothing.
-3. A burst gives one wake-up for a saved request, not one for each change.
-4. A match is a read. It runs with the permission that the agent's key has at that moment. Revoking the key, taking the sector away, or erasing the data ends what a saved request can see at once, and ends the request.
-5. The standard is served in all three ways, on the stateless edge. Deployed clients are served as they are: where one departs from the specification, Postern is accepted by both.
+3. A saved request gets at most one wake-up per interval, however many changes match. The agent chooses the interval within bounds. A sync that commits at once gives one wake-up; a sync that commits over a longer time gives one per interval.
+4. A match is a read. It runs with the permission that the agent's key has at that moment, and it counts exactly what `get_changes` would return for the same key. Revoking, rotating or expiring the key ends the saved request. Taking away one of several sectors narrows it, as it narrows a position of the read; it ends when no sector that it named is left. Erasing data removes what was waiting to be told about that data.
+5. The standard is served in all three ways, on the stateless edge. Deployed clients are served as they are: where one departs from the specification, Postern is accepted by both. Where both cannot be met, Postern follows the specification until a live check shows that a client people use is then not woken; that case is decided on the evidence and recorded here.
 6. Postern calls only HTTPS addresses that are public, that confirmed they want the calls, with a signature, a time limit, a size limit and bounded retries. The person who runs Postern can allow named private origins. This is off by default.
 7. A saved request with a callback is durable. Its secret is in the vault. The person sees every saved request in the Console and can pause and remove it.
 8. A stream or a saved request is state that an agent asked for, with a stated end: its lifetime, the revoke of its key, the loss of its sector, or its removal. ADR 0045 decision 7 stands for everything that an agent did not ask for.
+9. Postern owns what a wake-up means, the saved requests, the matching, the queue and the sender. The MCP adapter maps the extension's wire methods onto them. The server package's own Events engine is not used: it keeps state in memory that a restart loses, and its switch for private addresses also lifts the HTTPS rule.
 
 ## Rejected
 

@@ -71,7 +71,16 @@ Postern has never called an address that someone else named. This is the new ris
 4. The Console page and the setting for private origins.
 5. Conditions on values.
 
-Each is its own pull request. The third and fourth get a security review.
+Each is its own pull request. Every one gets a security review: the second adds streams that the public edge holds open, the third calls out, the fourth adds admin routes, and the fifth builds SQL from an agent's conditions.
+
+### After the design check
+
+The design note (`docs/specs/tell-the-agent.design.md`) is accepted. It changed four things here.
+
+- "A burst gives one wake-up" means: at most one wake-up per interval for each saved request. The agent chooses the interval within bounds.
+- Taking away one of several sectors narrows a saved request. It does not end it.
+- Postern serves the extension's wire itself and uses none of the server package's Events engine. That engine keeps poll state in memory, loses the position of a saved request at a restart, and its switch for private addresses also allows plain HTTP.
+- One client that people use documents wake-ups on a session of an older revision too. Whether it uses the new revision against Postern is not known. If a live check shows that it does not, the same event methods are served to its session, and ADR 0046 records it. Build the methods so that this is a registration, not a rewrite.
 
 ## Limits that bind
 
