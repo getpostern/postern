@@ -23,7 +23,7 @@ A claim does not split a batch, so a page costs what an unclaimed page costs. A 
 
 ## The 7-day history rule
 
-The rule is on the REGISTRY object, which Google and iCloud share. A writer that declares `appeared` on an object stamps every upsert batch of it, and the stamp turns the rule off for its rows. Its claims then decide alone. Microsoft's claim covers a window that moved at either end.
+The rule is on the REGISTRY object, which several connectors can share. A writer that declares `appeared` on an object that has the rule stamps every upsert batch of it, and the stamp turns the rule off for its rows. Its claims then decide alone. Microsoft's claim covers a window that moved at either end. The calendar object no longer has the rule: every writer of it decides loaded history itself (windows design note, section 10), so only a batch that carries a claimed row is stamped.
 
 ## Wrong in the note
 

@@ -156,55 +156,51 @@ The plan's section "After two reviews of the Home Assistant build" replaces the 
 
 ## 10. iCloud and Google calendars (pull request 3b, second half)
 
-One connector writes both: `src/connectors/icloud-calendar.ts`, used by the Apple composite and, with the Google DAV profile, by the Google app-password composite (several calendars per account). Read from `main` at `76e5542`.
+One connector writes both: `src/connectors/icloud-calendar.ts`, used by the Apple composite and, with the Google DAV profile, by the Google app-password composite (several calendars per account). Read from `main` at `76e5542`; rebuilt after the review of `412bdac`.
 
-**What `updated_at` holds.** This connector: the `LAST-MODIFIED` of the component the occurrence takes its details from (the override for a moved or edited occurrence, the series otherwise), else its `DTSTAMP`, else null (`updatedAtOf`, `icloud-calendar.ts:304-313`, set at `:382`). It is never the sync time, but `DTSTAMP` is the time an invitation was sent, and whether Google's CalDAV sends a stored `LAST-MODIFIED` or a fresh `DTSTAMP` is not verified (the Google fixtures are invented). Microsoft: Graph's `lastModifiedDateTime` (`microsoft.ts:705`). Google by sign-in: the API's `updated` (`google.ts:389`). Every one is a source edit time, so a rule on it can only be wrong by trusting a client's clock or a field a client forgot to move.
+**What `updated_at` holds.** This connector: the `LAST-MODIFIED` of the component the occurrence takes its details from (the override for a moved or edited occurrence, the series otherwise), else its `DTSTAMP`, else null (`updatedAtOf`, `icloud-calendar.ts:354`, set at `:432`). Microsoft: Graph's `lastModifiedDateTime` (`microsoft.ts:705`). Google by sign-in: the API's `updated` (`google.ts:389`). None is the sync time. Each is written by whoever wrote the event: a client, a server, or the organizer of an invitation, whose stamps the invitation keeps. So a stamp says when the event's content changed, never that the event was there before Postern watched.
 
-**The choice: claims by the connector (a), not a rule in the record (b).** (b) cannot quiet the next date of a series made while watching (its `updated_at` is after watching began), so the connector needs evidence of its own anyway. And `updated_at` dates the event's content, not its arrival in this calendar: an invitation copied into a calendar today can carry the organizer's old `LAST-MODIFIED`, and (b) would hide it. Only the connector knows why a row appears: the change report says "new or changed while you watched", a re-read says "the window moved". (b) would also loosen Microsoft's reviewed rule and change the trigger that the mail branch also edits. So: no trigger change, no `STAMP` bump.
+**The choice: claims by the connector (a), not a rule in the record (b).** (b) cannot quiet the next date of a series made while watching, and it would trust the stamp of every arrival. Only the connector knows how an event first reached Postern, and that is the proof. No change to the claim contract.
 
-**The rule as built.** No claim without `watchingSince`. A record that the change report of a calendar Postern already reads lists, or that is owed a read, is never claimed. Otherwise an appearance is claimed only on one of three pieces of evidence:
-1. *Next date of a known series.* A re-read (not reported, not owed) of an event this calendar already holds rows of, of an occurrence that is a plain date of the series' rule (not a moved or edited occurrence, not an `RDATE`), and the calendar's tag (`getctag`) did not move from before its change report to after its re-read. The tag is what the existing gate already trusts to skip a whole calendar, so it is no new trust. With it, the body the re-read opened is the body Postern last applied: every change since was listed by a report and applied, or is owed. To keep that true, a reported change whose body cannot be read is now owed (before, a later readable re-read wrote only new rows and left the changed rows stale).
-2. *Loaded history.* The occurrence's own `updated_at` is more than a day before watching began, in a re-read under the same tag condition, or in the first read of a calendar this connection did not hold before (a calendar shared into the account).
-3. *The repair.* A re-read of an event that a cursor from before ADR 0041 tracked (kept as a `repair` list in the cursor until the event is read), under the same tag condition. Its new rows are claimed `appeared` and its wrong rows `removed`. A removal is claimed only when every calendar that lost the id lost it in such a read.
+**How an event came, kept per event.** The cursor keeps, per collection, the events Postern first met in a FIRST READ of that collection (the first load, or the first read of a calendar new to the account) and that no change report has listed since: a bitmap over the sorted keys, about 850 bytes for 5,000 events (`encodeKeySet`, `:1139`). Whether a collection is new is read from the stored cursor only (`:1464`), so a run gives the same result with or without a restart before it. A cursor from an earlier build counts every event it tracks as met in a first read; a bitmap that does not fit its keys counts none (in doubt, news). A read from the start of a known calendar keeps what each tracked event had.
 
-**What replaces the 7-day rule.** Declaring `appeared` on `calendar_event` turns it off for this connector's writes (the existing stamp; `claim.ts`). A first load stays quiet by `change_log_load`. History after it comes in three ways, each covered: a newly shared calendar (rule 2), dates the window reaches (rules 1 and 2), the repair (rule 3). An entry read late is news, as before.
+**The rule as built** (`basisOf`, `:1630`). No claim without `watchingSince`, none on a record that the change report of a known calendar lists, none on a takeover read. An appearance is claimed on one of three pieces of evidence:
+1. *Next date of a known series.* A re-read of an event this copy already tracks rows of, of a plain date of its rule (not a moved or edited occurrence, not an `RDATE`), and the calendar's tag did not move from before its change report to after its re-read (`:1858`; no tag, no claim). Whichever way the event came: the agent was told of the series when it arrived, or the series is history.
+2. *Loaded history.* An event met in a first read, whose occurrence's `updated_at` is more than a day before watching began: in that first read, in such a re-read, or when an entry that first read listed and could not open is read later. An event a report brought is never judged by its stamps.
+3. *The repair.* A re-read of an event a cursor from before ADR 0041 tracked (a `repair` list in the cursor until it is read), under the same tag condition: its new rows `appeared`, and its wrong rows `removed` when every calendar that lost the id lost it so.
 
-**What the agent sees.**
+A reported change whose body cannot be read is owed, so the read that opens it writes every row.
+
+**The 7-day rule left the object.** `historyTime` is gone from `calendar_event` (`schema.ts:452`), and the capture stamp is `v5`. No writer needs it: this connector and Microsoft claim, and Google by sign-in reads the same year back on its first load (quiet) and on every token expiry, so after its first load an old-dated appearance is a real arrival (a wider back window in a later release would need its own answer). Only a batch that carries a claimed row is stamped. History after the first load comes in four ways, each covered: a calendar new to the account (2), dates the window reaches (1, 2), the repair (3), and entries the first read could not open (2).
+
+**Refines ADR 0043** ("an entry that is read late is recorded as new"): an entry read late is recorded as new, unless Postern first met it in a first read of its calendar; then it is history like the rest of that read, and its source's time decides.
+
+**What the agent sees** (rows marked * changed in this round).
 
 | what happened at the source | entries |
 |---|---|
-| new event, made while watching, any date (past included) | `appeared` per row |
-| event made before watching that the window now reaches | nothing |
+| new event made while watching, any date (past included) | `appeared` per row |
+| * invitation arriving with the organizer's old stamps | `appeared` per row, and later for each date or moved occurrence it brings into the window, but its series' plain next dates |
+| event met in a first read, last changed before watching, that the window reaches | nothing |
 | next date of a known series, body unchanged | nothing |
 | edited series | `changed` per row that differs; `appeared` for a date only the new body has, or that entered since the last read; `removed` for a date it lost |
-| cancelled occurrence | `EXDATE`: `removed`; a cancelled override: `changed` (`status`) |
-| deleted series | `removed` per tracked row; rows behind the window stay, as before |
-| event made today for a past date | `appeared` (was hidden by the 7-day rule) |
-| a moved occurrence or an `RDATE`, made while watching, beyond the window, when its date enters | `appeared` |
-| a series made while watching that starts beyond the window, when its first date enters | `appeared` |
-| a calendar newly shared into the account | nothing for events last changed before watching; `appeared` for the rest |
+| * an edited event's part beyond the window (an override, an `RDATE`, its first dates), when it enters | `appeared`, also for a part with old stamps |
+| cancelled occurrence | `EXDATE`: `removed`; a cancelled override: `changed` |
+| deleted series | `removed` per tracked row |
+| event made today for a past date | `appeared` |
+| a calendar new to the account | nothing for events last changed a day or more before watching; `appeared` for the rest |
+| * the first read of such a calendar, interrupted and read again | the same as one read, with or without a restart |
 | the repair | nothing |
-| the repair, and the event also changed at the source in that run | `removed` for its wrong rows, `appeared` for its right rows: told apart from the repair only by the report, so it is recorded |
-| the calendar changed during the run (its tag moved) | that run's next dates are `appeared`: noise, once |
-| the shown copy goes and another copy takes over | `changed` for the fields that differ, never `removed` and `appeared` |
-| an owed entry read late | `appeared` (and `changed` for rows it held) |
+| the repair, and the event also changed at the source in that run | `removed` for its wrong rows, `appeared` for its right rows |
+| the calendar changed during the run, or gives no tag | that run's next dates are `appeared`: noise |
+| the shown copy goes and another copy takes over | `changed`, never `removed` and `appeared` |
+| * an entry read late that the first load listed | nothing when last changed before watching, else `appeared` |
+| an entry read late that a report listed | `appeared` |
 
-**Decided, not guessed.** A series whose end was moved further out while beyond the window: its later dates come quietly, because they are plain dates of a known, unchanged series and the agent was never told an end. An `EXDATE` beyond the window removes a date that has no row: nothing is recorded, then or later. A client that edits without moving `LAST-MODIFIED` or `DTSTAMP` makes rule 2 trust an old time; that is the source's word, the rule the plan sets.
+**Decided, not guessed.** A series whose end was moved further out while beyond the window: its later dates come quietly (plain dates of a known series). An `EXDATE` beyond the window removes a date that has no row: nothing is recorded. A calendar new to the account whose first read writes nothing stays new until a run writes (the runner saves a cursor only from a record), so an event added to it before that is judged by its stamps.
 
-**Attack it.** Each through the real runner and the real trigger.
-1. A series made while watching: `appeared` at its first read; a week later its next date: nothing; in that run another event's title changes: `changed`.
-2. A weekly re-read and, in the same run, a deleted series (`removed` per row) and an `EXDATE` on another (`removed` for that date).
-3. The series changes between the report and the multiget (the tag moves): its next date is `appeared`, and the next report gives `changed`.
-4. An override made while watching for a date 500 days ahead: `appeared` when it enters; one made before watching: nothing.
-5. A series made while watching that starts 500 days ahead: `appeared` when its first date enters; one made before watching: nothing.
-6. A reported change whose body cannot be read, then a readable re-read: recorded, never claimed.
-7. The repair, with another event changed, one deleted and one occurrence cancelled in the same run: those recorded, the repair quiet.
-8. The repair of an event that also changed in that run: `removed` and `appeared`.
-9. The repair's request fails; it is read on a later poll after the first load ended: still quiet. With the tag moving in that run: recorded.
-10. Two calendars of one Google account hold one event; the shown copy is deleted in a run with a re-read: `changed` or nothing, never `removed` and `appeared`.
-11. A calendar shared after the first load: old events quiet, an event made today for a past date `appeared`.
-12. An event made today, dated 60 days back, on a connection made 30 days ago: `appeared`.
+**Attack it.** Each is a test in `icloud-calendar.changes.db.test.ts` or `icloud-calendar.google-changes.db.test.ts`: a next date quiet while a change, a deletion and an excluded date in that run are recorded; a change between the report and the re-read; old and new overrides beyond the window, of an event that changed and of one that did not; a series beyond the window, old and new; a reported change that cannot be read; a calendar new to the account; stamps two days before, hours before and after watching began, and none; an invitation with old stamps; a first load cut short; an interrupted first read, with and without a restart; a cursor a clock ahead wrote; a server with no tag; a cursor from an earlier build; the repair with changes in its run, after a failed request and a restart, with the tag moving, and an event changed after its repair; two Google calendars and a takeover.
 
-**As built** (`5a6103b`). `updatedAtOf` is now `icloud-calendar.ts:338`, set at `:416`; the declaration `:1282`; the evidence `basisOf` `:1571`; the tag check `:1785`. The Apple and Google composites declare their parts' claims (`composite-claims.ts`), because the runner checks the registered connector. Cost on the throwaway Postgres, three runs each (`icloud-calendar.cost.db.test.ts`): a first load of 5,000 events took 30 statements and 30 commits on `main` and takes 105 statements and 30 commits here (each of its 25 upserts is stamped: `begin`, `set_config` and `commit` around it), 6.6 to 6.8 s both; a weekly re-read of 200 series (400 rows) took 7 statements and 7 commits, 0.4 to 0.8 s, and left 400 entries on `main`, and takes 13 statements and 7 commits, 0.4 s, and leaves none, plus one tag request to the server. Every statement still carries up to 200 rows. Nineteen mutations, one per guard, each turn a test red.
+**As built** (`c9dca21`). Cost on the throwaway Postgres against `main`, three runs each (`icloud-calendar.cost.db.test.ts`): a first load of 5,000 events, 30 statements and 30 commits both, 6.5 to 7.6 s; a weekly re-read of 200 series (400 rows), 7 statements and 7 commits and 400 entries on `main`, 13 statements and 7 commits and none here (its two batches carry claims), plus one tag request per calendar; a report of 100 new series (7,300 rows), 42 statements and 42 commits both, 6,600 entries on `main` (the 7-day rule hid 700) and 7,300 here.
 
-**Not verified, stated as limits.** That Google's CalDAV keeps `LAST-MODIFIED` as the edit time (a fresh `DTSTAMP` only reports more) and moves its tag on every change (the gate already depends on that); that every iCloud client moves `LAST-MODIFIED` on an edit. The repair is quiet by the first load already in a normal upgrade (no `change_log_load` row yet), so its claims matter for a repair read after the first load ended, as when its request failed.
+**Not verified, stated as limits.** That Google's CalDAV keeps `LAST-MODIFIED` as the edit time and moves its tag on every change (the gate already depends on that); that every iCloud client moves `LAST-MODIFIED` on an edit.
