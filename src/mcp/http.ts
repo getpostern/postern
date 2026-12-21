@@ -30,6 +30,8 @@ import {
 const SESSION_HEADER = "mcp-session-id";
 /** How long the edge's close lets its ended Events streams flush before it cuts their connections (see close()). */
 const STREAM_CUT_GRACE_MS = 200;
+/** The longest the edge's close waits for its ended streams' last checks (a check is one bounded count). */
+const STREAM_SETTLE_MS = 5_000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB cap — MCP JSON-RPC frames are small; this guards memory.
 
 /** Initialize-denial audit throttle defaults: per-minute cap with a coalesced overflow line, so a
@@ -613,6 +615,7 @@ export function startHttpEdge(opts: {
   }
 
   const httpServer: Server = createServer((req, res) => {
+    unused.delete(req.socket);
     void (async () => {
       try {
         // Note the address this request named us by, for the Console's "has anything actually
@@ -722,6 +725,12 @@ export function startHttpEdge(opts: {
 
   // HTTP keep-alive for transport reuse (the SDK recommends a persistent connection per session).
   httpServer.keepAliveTimeout = 60_000;
+  // The connections that have not carried a request yet (see close()).
+  const unused = new Set<Socket>();
+  httpServer.on("connection", (socket: Socket) => {
+    unused.add(socket);
+    socket.once("close", () => unused.delete(socket));
+  });
   httpServer.listen(opts.port, opts.host ?? "127.0.0.1");
 
   return {
@@ -737,7 +746,16 @@ export function startHttpEdge(opts: {
       unregisterStore();
       if (gcTimer) clearInterval(gcTimer);
       revisions.stop();
-      endStreams(streamOwner);
+      // The streams end, and their last checks finish: no stream's pool client is left in a transaction.
+      let settleTimer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        endStreams(streamOwner),
+        new Promise<void>((r) => {
+          settleTimer = setTimeout(r, STREAM_SETTLE_MS);
+          settleTimer.unref?.();
+        }),
+      ]);
+      clearTimeout(settleTimer);
       if (streamSockets.size > 0) {
         await new Promise((r) => setTimeout(r, STREAM_CUT_GRACE_MS)); // let the ended streams send their last bytes
         for (const s of streamSockets) s.destroy();
@@ -752,9 +770,15 @@ export function startHttpEdge(opts: {
         }
       }
       transports.clear();
-      await new Promise<void>((resolve, reject) => {
+      const closed = new Promise<void>((resolve, reject) => {
         httpServer.close((err) => (err ? reject(err) : resolve()));
       });
+      // A connection that a client opened and never sent a request on carries nothing to lose, and Node does
+      // not count it idle: it would hold this close until its client gives it up (an HTTP client's spare
+      // connection, as seen with fetch: up to a minute). It is cut; a connection that carried a request is not.
+      for (const s of unused) s.destroy();
+      unused.clear();
+      await closed;
     },
   };
 }

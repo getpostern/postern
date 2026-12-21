@@ -725,6 +725,49 @@ describe("events/stream", () => {
     expect(audits.at(-1)).toMatchObject({ args: { reason: "stalled" } });
   });
 
+  // Mutation: the answer ends without waiting for the check that is running.
+  it("a stream that ends while its check runs answers only once that check is over, whatever ends it; its place is free at once", async () => {
+    for (const end of ["client", "replaced", "shutdown", "lifetime", "stalled"] as const) {
+      resolved = ctxOf(`slow-${end}`, ["mail"]);
+      if (end === "stalled") flows.set(50, { backedUp: false, cut: vi.fn<() => void>() });
+      const s = await open({}, 50);
+      let finishCount!: () => void;
+      add(1);
+      countMock.mockImplementationOnce(async (c, p) => {
+        await new Promise<void>((r) => (finishCount = r));
+        return fakeCount(c, p);
+      });
+      await vi.advanceTimersByTimeAsync(CHECK); // the check is now inside its count
+      expect(finishCount).toBeTypeOf("function");
+      let answered = false;
+      void s.result.then(() => (answered = true));
+      if (end === "client") s.abort();
+      if (end === "shutdown") void events.endStreams(owner);
+      if (end === "lifetime") await vi.advanceTimersByTimeAsync(60 * 60_000);
+      if (end === "replaced") for (let i = 0; i < events.STREAMS_PER_KEY; i++) await open({}, 60 + i);
+      if (end === "stalled") {
+        // A stall is seen at the start of a check, before any count: so the running count ends first.
+        flows.get(50)!.backedUp = true;
+        finishCount();
+        await vi.advanceTimersByTimeAsync(3 * CHECK);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(answered, end).toBe(true);
+        continue;
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(events.openStreamCount() < events.STREAMS_PER_KEY + 1, end).toBe(true);
+      expect(answered, `${end}: answered while its check still runs`).toBe(false);
+      expect(events.unsettledStreamCount(), end).toBeGreaterThanOrEqual(1);
+      finishCount();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answered, end).toBe(true);
+      await events.endStreams();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    await events.streamsSettled();
+    expect(events.unsettledStreamCount()).toBe(0);
+  });
+
   it("nothing is left behind: 200 streams opened and closed by every kind of end leave no entry and no timer", async () => {
     const kinds = ["client", "write", "revoke", "sector", "shutdown", "lifetime", "replaced", "stalled", "invalid", "failing"] as const;
     for (let i = 0; i < 200; i++) {

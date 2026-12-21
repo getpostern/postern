@@ -16,9 +16,10 @@ import { pool } from "../db.js";
 import { startHttpEdge } from "./http.js";
 import { startStdioEdge } from "./stdio.js";
 import { endAgentSessions } from "./bearer.js";
-import { __resetRecentWakesForTests, __setStreamTimingForTests, openStreamCount, recentWakeCount } from "./events.js";
+import { __resetRecentWakesForTests, __setStreamTimingForTests, openStreamCount, recentWakeCount, streamsSettled, unsettledStreamCount } from "./events.js";
 import { parseTrustedProxies } from "./oauth-bridge.js";
 import { lockTestResource } from "../test-support/advisory-lock.js";
+import { assertNoOpenSessions } from "../test-support/sessions.js";
 import type { EdgeAudit } from "./server.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
@@ -28,6 +29,14 @@ const RUN = randomBytes(4).toString("hex");
 const NAME = "changes.matched";
 const sha256Hex = (s: string): string => createHash("sha256").update(s).digest("hex");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/**
+ * The streams' clock in this file: a check every 100 ms, heartbeats within a second, and one second of
+ * `intervalSeconds` lasting 50 ms (so the shortest interval, 10 s, is half a second). Driven, not waited for;
+ * the arguments are still checked against the real bounds. ONE test runs on the real second (REAL_SECOND):
+ * the package's client polling at the interval Postern answers.
+ */
+const DRIVEN = { checkMs: 100, heartbeatMinMs: 300, heartbeatMaxMs: 1_000, secondMs: 50 };
+const REAL_SECOND = { ...DRIVEN, secondMs: 1_000 };
 const ENVELOPE = {
   "io.modelcontextprotocol/protocolVersion": "2026-07-28",
   "io.modelcontextprotocol/clientInfo": { name: "modern", version: "0" },
@@ -158,9 +167,9 @@ interface Frame {
   error?: { code: number; message: string; data?: unknown };
 }
 /** A raw stream: every frame it sends, with the time it came. */
-async function openStream(token: string, args: Record<string, unknown>, cursor: string | null = null) {
+async function openStream(token: string, args: Record<string, unknown>, cursor: string | null = null, at = base) {
   const ac = new AbortController();
-  const r = await fetch(`${base}/mcp`, {
+  const r = await fetch(`${at}/mcp`, {
     method: "POST",
     signal: ac.signal,
     headers: headersFor(token, "events/stream", NAME),
@@ -233,11 +242,11 @@ beforeAll(async () => {
   process.env.MCP_PUBLIC_URL = base;
   edge = startHttpEdge({ port, audit: (e) => auditEvents.push(e), bridge: { publicUrl: base, trustedProxies: parseTrustedProxies("127.0.0.1") } });
   for (let i = 0; i < 200 && edge.port === 0; i++) await sleep(5);
-  __setStreamTimingForTests({ checkMs: 100, heartbeatMinMs: 300, heartbeatMaxMs: 1_000 });
+  __setStreamTimingForTests(DRIVEN);
 }, 120_000);
 
 afterEach(() => {
-  __setStreamTimingForTests({ checkMs: 100, heartbeatMinMs: 300, heartbeatMaxMs: 1_000 });
+  __setStreamTimingForTests(DRIVEN);
   __resetRecentWakesForTests();
 });
 
@@ -263,6 +272,10 @@ afterAll(async () => {
   delete process.env.MCP_PUBLIC_URL;
   await releaseClientsLock?.();
   await closing;
+  // Every stream's last check is over: no session of this file is left working or in a transaction.
+  await streamsSettled();
+  await assertNoOpenSessions(pool, "events.db.test.ts");
+  await pool.end();
   expect(left).toBe(0);
 }, 120_000);
 
@@ -314,6 +327,8 @@ async function readAsWoken(call: (args: Record<string, unknown>) => Promise<Reco
 describe.skipIf(!HAS_DB)("the package's 2.x client is woken by Postern, and reads what the wake-up points at", () => {
   for (const delivery of ["push", "poll"] as const) {
     it(`over HTTP, by ${delivery}: list, start from now, three new mails, one wake-up of three, get_changes from data.from returns those three`, async () => {
+      // The one real-time case: the client polls at the `nextPollMs` Postern answers, 10 real seconds.
+      if (delivery === "poll") __setStreamTimingForTests(REAL_SECOND);
       const u = await newUser();
       const mc = await conn(u, "mail");
       const grant = await seedGrant(u, ["mail", "contacts"]);
@@ -706,7 +721,7 @@ describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key
         await s.done;
         expect(auditEvents.filter((e) => e.agentId === grant.agentId && e.tool === "events_stream").map((e) => e.decision)).toEqual(["allow", "deny"]);
         expect(auditEvents.find((e) => e.agentId === grant.agentId && e.decision === "deny")?.denyReason).toBe(reason);
-        __setStreamTimingForTests({ checkMs: 100, heartbeatMinMs: 300, heartbeatMaxMs: 1_000 });
+        __setStreamTimingForTests(DRIVEN);
       }
       expect(openStreamCount()).toBe(0);
     }, 30_000);
@@ -754,6 +769,91 @@ describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key
 });
 
 // ── 3. What is left, and hygiene ────────────────────────────────────────────────────────────────────
+
+/**
+ * Hold every read of the record: a session of its own takes the record's table in ACCESS EXCLUSIVE mode, so a
+ * stream's next check waits inside its transaction, with its pool client. Resolves once a check waits.
+ */
+async function holdTheRecord(): Promise<() => Promise<void>> {
+  const blocker = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await blocker.connect();
+  await blocker.query("begin");
+  await blocker.query("lock table change_log in access exclusive mode");
+  const release = async () => {
+    await blocker.query("rollback").catch(() => {});
+    await blocker.end();
+  };
+  for (const end = Date.now() + 5_000; ; ) {
+    const n = (await pool.query(`select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).rows[0].n as number;
+    if (n > 0) return release;
+    if (Date.now() > end) {
+      await release();
+      throw new Error("no check came to wait on the record");
+    }
+    await sleep(20);
+  }
+}
+
+/** Pool clients taken now (the suite's advisory lock pins one for the whole file). */
+const takenClients = (): number => pool.totalCount - pool.idleCount;
+
+/** Nothing of the streams is left: no pool client taken beyond `before`, no session working or in a transaction. */
+async function expectNothingHeld(label: string, before: number): Promise<void> {
+  await streamsSettled();
+  expect(unsettledStreamCount(), label).toBe(0);
+  expect(takenClients(), `${label}: pool clients still taken`).toBe(before);
+  await assertNoOpenSessions(pool, label);
+}
+
+describe.skipIf(!HAS_DB)("a stream that ends, for any reason, holds no database session", () => {
+  // Mutation: the answer ends without waiting for the check that is running (its transaction and its pool
+  // client then outlive the stream). Each end comes while a check waits inside its transaction.
+  for (const end of ["client", "revoked", "lifetime", "shutdown"] as const) {
+    it(`ended by ${end} while a check waits inside its transaction: its place is free at once, and once over it holds no client and no transaction`, async () => {
+      const u = await newUser();
+      await conn(u, "mail");
+      const grant = await seedGrant(u, ["mail"]);
+      const before = takenClients();
+      let own: ReturnType<typeof startHttpEdge> | null = null;
+      let at = base;
+      if (end === "shutdown") {
+        const port = await getFreePort();
+        own = startHttpEdge({ port, audit: () => {}, bridge: null });
+        for (let i = 0; i < 200 && own.port === 0; i++) await sleep(5);
+        at = `http://127.0.0.1:${port}`;
+      }
+      if (end === "lifetime") __setStreamTimingForTests({ ...DRIVEN, lifetimeMs: 1_500 });
+      const s = await openStream(grant.key, {}, null, at);
+      await s.until((f) => f.method === "notifications/events/active");
+      const release = await holdTheRecord();
+      let closing: Promise<void> | null = null;
+      try {
+        if (end === "client") s.close();
+        if (end === "revoked") {
+          await pool.query(`update agent_grants set revoked_at = now() where id = $1`, [grant.id]);
+          endAgentSessions(u, grant.agentId);
+        }
+        if (end === "shutdown") closing = own!.close();
+        if (end !== "revoked") {
+          // The place is given up at once; the work is over only when the waiting check has finished.
+          for (const stop = Date.now() + 3_000; openStreamCount() > 0 && Date.now() < stop; ) await sleep(20);
+          expect(openStreamCount()).toBe(0);
+          expect(unsettledStreamCount()).toBe(1);
+          // Not over while its check still waits inside its transaction (nor is the edge's close).
+          const over = Promise.all([streamsSettled(), closing]).then(() => true);
+          expect(await Promise.race([over, sleep(300).then(() => false)])).toBe(false);
+          expect(takenClients()).toBe(before + 1);
+        }
+      } finally {
+        await release();
+      }
+      await closing;
+      await s.done;
+      if (end === "revoked") expect(s.frames.find(isTerminated)?.params?.error).toMatchObject({ code: -32024 });
+      await expectNothingHeld(end, before);
+    }, 20_000);
+  }
+});
 
 describe.skipIf(!HAS_DB)("nothing is left behind, and nothing secret is said", () => {
   it("a stream whose client goes away is removed from every structure; the edge keeps no session or context", async () => {

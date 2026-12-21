@@ -14,6 +14,7 @@ import pg from "pg";
 import type { AuthContext } from "../auth/index.js";
 import type { ChangesResult } from "./changes.js";
 import { capturing as capturingWith, examinedEveryPlan as examinedEveryPlanWith, type Sent } from "../test-support/plans.js";
+import { assertNoOpenSessions } from "../test-support/sessions.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 
@@ -40,6 +41,7 @@ afterAll(async () => {
     await pool.query(`delete from agent_grants where user_id = $1`, [u]);
     await pool.query(`delete from users where id = $1`, [u]);
   }
+  await assertNoOpenSessions(pool, "changes.db.test.ts");
   await pool.end();
   if (ownMasterKey) delete process.env.PCI_MASTER_KEY;
 });

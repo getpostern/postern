@@ -79,9 +79,14 @@ export const MAX_CHECK_FAILURES = 12;
 /** A stream whose writes stay backed up at this many checks in a row has a client that stopped reading. */
 const STALLED_CHECKS = 2;
 
-const DEFAULT_TIMING = { checkMs: 5_000, heartbeatMaxMs: 15_000, heartbeatMinMs: 5_000, lifetimeMs: 60 * 60_000 };
+const DEFAULT_TIMING = { checkMs: 5_000, heartbeatMaxMs: 15_000, heartbeatMinMs: 5_000, lifetimeMs: 60 * 60_000, secondMs: 1_000 };
 let timing = { ...DEFAULT_TIMING };
 /** Test seam: shorter checks, heartbeats and lifetimes. Production never calls it. `null` restores the defaults. */
+/**
+ * Test seam: the stream's clock. `secondMs` is how long one of `intervalSeconds`' seconds lasts (1,000 in
+ * production), so that a test can drive the burst rule, the reconnect bound and `nextPollMs` without waiting
+ * ten real seconds; the arguments are still checked against the real bounds.
+ */
 export function __setStreamTimingForTests(t: Partial<typeof DEFAULT_TIMING> | null): void {
   timing = { ...DEFAULT_TIMING, ...(t ?? {}) };
 }
@@ -295,6 +300,8 @@ interface StreamEntry {
   readonly agentId: string;
   readonly owner: object | undefined;
   readonly openedAt: number;
+  /** Settles when the stream's handler is done: ended, and its last check (with its pool client) finished. */
+  readonly settled: Promise<void>;
   /** The client is not reading what is written (the transport says so); unknown: false. */
   backedUp(): boolean;
   /** Look at the grant and the record now (an operator verb changed the key). */
@@ -303,6 +310,17 @@ interface StreamEntry {
 }
 
 const streams = new Set<StreamEntry>();
+/** Every stream whose work is not over yet, ended or not: its handler has not returned. */
+const unsettled = new Set<Promise<void>>();
+
+/** Tests and diagnostics: resolves when every stream's work is over (no check in flight, no client held). */
+export async function streamsSettled(): Promise<void> {
+  await Promise.all([...unsettled]);
+}
+/** Tests and diagnostics: streams whose work is not over yet (an ended stream whose last check still runs). */
+export function unsettledStreamCount(): number {
+  return unsettled.size;
+}
 
 /** The operator-verb hook (bearer.ts `endAgentSessions`): this process's streams of that key check at once. */
 export function recheckAgentStreams(userId: string, agentId: string): void {
@@ -322,8 +340,16 @@ export function recheckAgentStreams(userId: string, agentId: string): void {
  * Closing an edge's servers would abort them too; this ends them first, as a shutdown (audited so, and with
  * no `terminated`: the client may come back with its cursor).
  */
-export function endStreams(owner?: object): void {
-  for (const s of [...streams]) if (owner === undefined || s.owner === owner) s.end("shutdown");
+export function endStreams(owner?: object): Promise<void> {
+  const ending: Promise<void>[] = [];
+  for (const s of [...streams]) {
+    if (owner === undefined || s.owner === owner) {
+      s.end("shutdown");
+      ending.push(s.settled);
+    }
+  }
+  // Resolves once each of them is over: its last check finished, its pool client released, no transaction.
+  return Promise.all(ending).then(() => undefined);
 }
 
 /**
@@ -449,7 +475,7 @@ async function poll(deps: EventsDeps, params: PollParams, sctx: ServerContext): 
       cursor: counted.cursor,
       truncated: counted.truncated,
       hasMore: counted.more,
-      nextPollMs: a.intervalSeconds * 1000,
+      nextPollMs: a.intervalSeconds * timing.secondMs,
     };
   } catch (e) {
     auditFailure(deps, "events_poll", ctx, e, { name: params.name, arguments: params.arguments, cursor: params.cursor ?? null }, args, requestId);
@@ -518,6 +544,11 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
   let opened: AuthContext | undefined;
   let args: WakeArgs | undefined;
   let entry: StreamEntry | undefined;
+  // Settles when this handler is done, whatever way it ends: every client of the pool it took is back.
+  let resolveSettled!: () => void;
+  const settled = new Promise<void>((r) => (resolveSettled = r));
+  unsettled.add(settled);
+  void settled.then(() => unsettled.delete(settled));
   try {
     requireEventName(params.name);
     opened = await deps.resolveCtx(sctx);
@@ -553,6 +584,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
       agentId: opened.agentId,
       owner: deps.streamOwner,
       openedAt: Date.now(),
+      settled,
       backedUp: () => self.backedUp(),
       recheck: () => self.recheck(),
       end: (r) => self.end(r),
@@ -583,6 +615,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     const lifeTimer = setTimeout(() => finish("lifetime"), timing.lifetimeMs);
     lifeTimer.unref?.();
     let checking = false;
+    let inflight: Promise<void> = Promise.resolve();
     let checkAgain = false;
     let events = 0;
     let failures = 0;
@@ -601,7 +634,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     const heartbeatMs = Math.min(Math.max(params.heartbeatMs ?? timing.heartbeatMaxMs, timing.heartbeatMinMs), timing.heartbeatMaxMs);
     const wakeKey = `${key}\u0000${JSON.stringify([a.sectors ?? "*", a.kinds ?? "*", a.intervalSeconds])}`;
     const recent = recentWakes.get(wakeKey);
-    if (recent !== undefined && Date.now() - recent < a.intervalSeconds * 1000) lastSentAt = recent;
+    if (recent !== undefined && Date.now() - recent < a.intervalSeconds * timing.secondMs) lastSentAt = recent;
 
     const groupKey = (g: ChangesGroup): string => `${g.sector}\u0000${g.object ?? ""}\u0000${g.kind}`;
     const addGroups = (groups: readonly ChangesGroup[]): void => {
@@ -641,7 +674,9 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     const schedule = (ms: number): void => {
       if (done) return;
       if (checkTimer) clearTimeout(checkTimer);
-      checkTimer = setTimeout(() => void check(), ms);
+      checkTimer = setTimeout(() => {
+        inflight = check();
+      }, ms);
       checkTimer.unref?.();
     };
     const finish = (reason: EndReason, text?: string): void => {
@@ -667,7 +702,10 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
         requestId,
       });
       if (reason === "stalled") flow?.cut(); // its client reads nothing: free the connection too
-      void chain.then(() => resolveDone());
+      // The answer ends only once the check that may be running has finished: its transaction is over and its
+      // pool client is back. Its place is free at once (above); its connection to the database is not left
+      // in a transaction after the stream is gone.
+      void Promise.all([chain, inflight]).then(() => resolveDone());
     };
     self.end = (r) => finish(r);
     self.recheck = () => {
@@ -707,7 +745,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     /** The burst rule: changes wait; send when spaced from the last wake-up and the burst has settled. */
     const burst = (now: number): void => {
       if (waitingSince === null) waitingSince = now;
-      const intervalMs = a.intervalSeconds * 1000;
+      const intervalMs = a.intervalSeconds * timing.secondMs;
       const spaced = lastSentAt === null || now - lastSentAt >= intervalMs;
       const settled = now - lastNewAt >= timing.checkMs || now - waitingSince >= intervalMs;
       if (spaced && settled) send();
@@ -841,5 +879,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     if (entry) streams.delete(entry);
     auditFailure(deps, "events_stream", opened, e, { ...auditArgs, phase: "open" }, args, requestId);
     throw wireError(e);
+  } finally {
+    resolveSettled();
   }
 }

@@ -13,6 +13,7 @@ import pg from "pg";
 import type { AuthContext } from "../auth/index.js";
 import type { ChangeOut, ChangesCount, CountChangesParams } from "./changes.js";
 import { capturing, examinedEveryPlan } from "../test-support/plans.js";
+import { assertNoOpenSessions } from "../test-support/sessions.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 
@@ -35,6 +36,7 @@ afterAll(async () => {
     await pool.query(`delete from change_log_horizon where user_id = $1`, [u]);
     await pool.query(`delete from users where id = $1`, [u]);
   }
+  await assertNoOpenSessions(pool, "changes.count.db.test.ts");
   await pool.end();
 }, 120_000);
 
@@ -350,9 +352,11 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
   // caller may not read"), in the shape of the read's own test and with its instrument: every statement is
   // replayed with its joins forced each way, every scan of change_log must be bounded to this user AND one
   // sector by its index condition, and the most entries any plan examined must not change when other sectors
-  // of the same user and another user hold far more. Mutations: the count walks every sector of the user and
-  // filters after; the cheap question asks over every sector.
-  it("the count and the cheap question examine the same entries beside 200,000 unreadable ones of another sector and 200,000 of another user", async () => {
+  // of the same user and another user hold far more (the read's own test uses the same numbers: a few
+  // thousand interleaved entries are enough for any walk that is not bounded to show it, and keep the record
+  // small). Mutations: the count walks every sector of the user and filters after; the cheap question asks
+  // outside the walks' plan.
+  it("the count and the cheap question examine the same entries beside 1,500 unreadable ones of another sector and 1,500 of another user, under every plan", async () => {
     const u = await newUser();
     const other = await newUser();
     const contacts = await conn(u, "contacts");
@@ -368,6 +372,8 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     const all = await countSettled(ctx, { cursor: start }, 100);
     expect(all.count).toBe(100);
     const atEnd = all.cursor;
+    // Fresh statistics of a small record first: the case where a planner left to itself reads the whole table.
+    await pool.query("analyze change_log");
     const reads = (q: string) => q.includes("change_log l");
     const shapes: Array<[string, () => Promise<unknown>]> = [
       ["a count of 100", () => changes.countChanges(ctx, { cursor: start })],
@@ -381,6 +387,9 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
       for (const [label, call] of shapes) {
         const { sent } = await capturing(pool, call, reads);
         expect(sent.length, `${label}: no statement captured`).toBeGreaterThan(0);
+        // Each runs under the walks' plan, whatever the statistics say on the day: the index probe is then
+        // the only way in (a small table's statistics can make a planner left to itself read all of it).
+        for (const [, , prelude] of sent) expect(prelude.join("; "), `${label}: not under the walks' plan`).toMatch(/enable_seqscan = off/);
         const every = await examinedEveryPlan(pool, sent);
         for (const cond of every.conds) {
           expect(cond, `${label}: a scan of change_log not bounded to one user and one sector`).toMatch(/\buser_id = /);
@@ -397,7 +406,7 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
       `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
        select case when g % 2 = 0 then $1::uuid else $3::uuid end, case when g % 2 = 0 then $2::uuid else $4::uuid end,
               case when g % 2 = 0 then 'mail' else 'contacts' end, case when g % 2 = 0 then 'message' else 'contact' end, 'changed', now()
-         from generate_series(1, 400000) g`,
+         from generate_series(1, 3000) g`,
       [u, mail, other, otherContacts],
     );
     const stale = await examined();
@@ -408,5 +417,5 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     // And the answers are the same answers: nothing of the others is counted.
     expect((await changes.countChanges(ctx, { cursor: start })).count).toBe(100);
     expect(await changes.changesRecordedAfter(ctx, { cursor: atEnd })).toBe(false);
-  }, 180_000);
+  }, 60_000);
 });
