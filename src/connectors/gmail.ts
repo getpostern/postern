@@ -602,8 +602,8 @@ export class GmailConnector implements Connector<MailMessageRow> {
    * Per folder, sequentially:
    *   - open with QRESYNC params when a cursor exists (→ VANISHED EARLIER on open);
    *   - UIDVALIDITY mismatch → re-key the held rows to the new UIDs first (rekeyAfterReset), then a
-   *     FULL read; a first run, any run of the first load, and a window grown past `_window` are FULL
-   *     reads too — windowed (ctx.windowDays > 0): UID SEARCH SINCE (windowStart − 1d pad) then fetch
+   *     FULL read; a first run (an erase clears the cursor, so also the first run after it) and a window
+   *     grown past `_window` are FULL reads too — windowed (ctx.windowDays > 0): UID SEARCH SINCE (windowStart − 1d pad) then fetch
    *     EXACTLY that UID set (range-compacted, ≤1000 UIDs per sequential fetch command); unwindowed:
    *     the historical `1:*` fetch. A mail a grown window brings in is claimed as loaded history only
    *     below the folder's watch line;
@@ -706,9 +706,9 @@ export class GmailConnector implements Connector<MailMessageRow> {
         const liveUidValidity = mbox.uidValidity.toString();
         // A reset: the folder's UIDs were renumbered (UIDVALIDITY moved). Not a folder of new mail.
         const reset = stored != null && stored.uidValidity !== liveUidValidity;
-        // A FULL read of the folder over the window: its first read, a reset, any run of the first load
-        // (after an erase the cursor survives, and the rows must come back), a window that grew.
-        const full = stored == null || reset || firstLoad || grown;
+        // A FULL read of the folder over the window: its first read (also the first after an erase, which
+        // clears the cursor: src/changes/first-load.ts), a reset, a window that grew.
+        const full = stored == null || reset || grown;
 
         // The watch line: what the first load reads; dropped when the folder's UIDVALIDITY moves.
         if (firstLoad) {
@@ -734,7 +734,14 @@ export class GmailConnector implements Connector<MailMessageRow> {
         // Re-key the rows Postern holds for a reset folder BEFORE its new generation is written, so each
         // mail keeps its own row (src/sync/rekey.ts). Matched by X-GM-MSGID, which a reset does not change.
         if (reset) {
-          await this.rekeyAfterReset(client, ctx.connectionId, folder.enum, stored.uidValidity, windowed ? searchSince : null);
+          await this.rekeyAfterReset(
+            client,
+            ctx.connectionId,
+            folder.enum,
+            stored.uidValidity,
+            windowed ? searchSince : null,
+            typeof mbox.exists === "number" ? mbox.exists : null,
+          );
         }
 
         // VANISHED → tombstones, but only when UIDVALIDITY is stable (on a reset the old UIDs are
@@ -871,19 +878,19 @@ export class GmailConnector implements Connector<MailMessageRow> {
         nextCensusAt = runStartedAt.toISOString();
       }
 
+      const cursorOut: Record<string, unknown> = { ...nextMap };
+      if (nextCensusAt != null) cursorOut[CENSUS_KEY] = { at: nextCensusAt };
+      if (windowed) cursorOut[WINDOW_KEY] = windowDays;
+      if (Object.keys(nextWatch).length > 0) cursorOut[WATCH_KEY] = nextWatch;
       if (pending) {
-        const cursorOut: Record<string, unknown> = { ...nextMap };
-        if (nextCensusAt != null) cursorOut[CENSUS_KEY] = { at: nextCensusAt };
-        if (windowed) cursorOut[WINDOW_KEY] = windowDays;
-        if (Object.keys(nextWatch).length > 0) cursorOut[WATCH_KEY] = nextWatch;
         pending.cursor = JSON.stringify(cursorOut);
         yield pending;
+      } else {
+        // Zero-record run: no record to carry the cursor, and we never invent one. What the run learned
+        // (a new UIDVALIDITY after a reset, the window, the census stamp) is still stored, through the
+        // runner (SyncContext.keepCursor): without it every later run would be a reset again.
+        ctx.keepCursor?.(JSON.stringify(cursorOut));
       }
-      // Zero-record run: the cursor stays untouched, exactly as before — we never invent a
-      // cursor-only record. Deliberate census consequence: a census+sweep completed on an all-quiet
-      // run loses its `_census.at` stamp (nothing to ride on), so the next run may re-census. That
-      // is accepted — the sweep itself already landed, and a repeat census is one cheap UID SEARCH
-      // per folder — and cheaper than fabricating records.
     } catch (err) {
       // An auth refusal names its cause (constant, secret-free — never the server's text). It must
       // be checked BEFORE the generic mask: imapflow's message doesn't start with "gmail:".
@@ -961,10 +968,14 @@ export class GmailConnector implements Connector<MailMessageRow> {
     if (sep <= 0) throw new Error("gmail: malformed record id");
     const folderEnum = sourceObjectId.slice(0, sep);
     if (!Object.hasOwn(FOLDER_ENUM, folderEnum)) throw new Error("gmail: unknown folder");
-    // A parked key (`folder:uid@<old UIDVALIDITY>`, src/sync/rekey.ts): the folder's ids were reset and
-    // no mail of the new generation was found for this row. Its UID means nothing now, and asking for it
-    // would serve another mail's body. The source no longer serves it under this id.
-    if (/^[0-9]+@[0-9]+$/.test(sourceObjectId.slice(sep + 1))) return null;
+    // A parked key (`folder:uid@<old UIDVALIDITY>.<n>`, src/sync/rekey.ts): the folder's ids were reset
+    // and no mail of the new generation could be named for this row. Its UID means nothing now: asking for
+    // it would serve another mail's body. The mail may still be in the folder (no Message-ID, or one that
+    // mails share), so the honest answer is "cannot be read by this id", not "gone". A parked row whose mail
+    // is provably gone was already marked removed by the re-key.
+    if (/^[0-9]+@/.test(sourceObjectId.slice(sep + 1))) {
+      throw new Error("gmail: this mail's folder was renumbered by the server; it can no longer be read by this id");
+    }
     const uid = Number(sourceObjectId.slice(sep + 1));
     if (!Number.isInteger(uid) || uid <= 0) throw new Error("gmail: malformed record id");
 
@@ -1079,33 +1090,48 @@ export class GmailConnector implements Connector<MailMessageRow> {
     folderEnum: string,
     oldUidValidity: string,
     windowSince: Date | null,
+    exists: number | null,
   ): Promise<void> {
     const prefix = `${folderEnum}:`;
-    const base = { connectionId, sector: "mail", object: "message", prefix, generation: oldUidValidity };
-    const held = await heldInFolder({ ...base, dateColumn: "received_at" });
+    const held = await heldInFolder({ connectionId, sector: "mail", object: "message", prefix, dateColumn: "received_at" });
     if (held.rows === 0) return;
     let ranges = ["1:*"];
+    // How many mails the scan must see to be complete: the SEARCH's count, or the folder's size.
+    let expected = exists;
     if (windowSince != null && held.oldest != null) {
       const since = new Date(Math.min(windowSince.getTime(), held.oldest.getTime() - DAY_MS));
       const found = await client.search({ since }, { uid: true });
       if (found === false) throw new Error("gmail: sync failed");
-      ranges = compactUidRanges([...new Set(found)].sort((a, b) => a - b), MAX_UIDS_PER_FETCH);
+      const uids = [...new Set(found)].sort((a, b) => a - b);
+      expected = uids.length;
+      ranges = compactUidRanges(uids, MAX_UIDS_PER_FETCH);
     }
     // identity → key; null when two mails of the new generation share one (then neither is matched).
     const seen = new Map<string, string | null>();
+    let fetched = 0;
     for (const range of ranges) {
       for await (const msg of client.fetch(range, { uid: true }, { uid: true })) {
+        if (!Number.isInteger(msg.uid) || msg.uid <= 0) continue;
+        fetched++;
         const id = typeof msg.emailId === "string" && msg.emailId !== "" ? msg.emailId : null;
-        if (id == null || !Number.isInteger(msg.uid) || msg.uid <= 0) continue;
+        if (id == null) continue;
         seen.set(id, seen.has(id) ? null : `${prefix}${msg.uid}`);
       }
     }
     const found = new Map<string, string>();
     for (const [id, key] of seen) if (key != null) found.set(id, key);
     await rekeyFolder({
-      ...base,
+      connectionId,
+      sector: "mail",
+      object: "message",
+      prefix,
+      generation: oldUidValidity,
       identity: { rawKey: "emailId" },
       found,
+      // Every identity the folder holds, over every date Postern holds for it, only when the scan saw
+      // every mail it asked for: then a held row whose identity is not among them is provably gone. A
+      // scan that came back short proves nothing, and nothing is removed for its absence.
+      present: expected != null && fetched >= expected ? new Set(seen.keys()) : null,
       // The span this run reads again: an unmatched row dated inside it is gone, or comes back as new.
       removeFrom: windowSince ?? new Date(0),
       dateColumn: "received_at",

@@ -37,6 +37,13 @@ export interface SyncContext {
   /** Resolved credential plaintext, populated by the runner from `secretRef` (never logged). */
   secret?: string | null;
   cursor?: string;
+  /**
+   * Store this cursor at the end of the run, when it succeeds (set by the runner). For a run that has
+   * no record to carry its cursor (RawRecord.cursor): without it, what the run learned about the source
+   * (a new UIDVALIDITY, the window it read) is lost and the next run does the same work again. Called
+   * last, it wins over a cursor a record carried.
+   */
+  keepCursor?: (cursor: string) => void;
   /** When Postern last read this connection successfully. Never claim evidence: see `watchingSince`. */
   since?: Date;
   /**

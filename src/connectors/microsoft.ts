@@ -869,22 +869,17 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
     // Per-RUN count of by-id envelope re-reads (#138), shared across folders. See MAX_HYDRATIONS_PER_RUN.
     let hydrations = 0;
 
-    // The record of changes (ADR 0042; design note section 11). While the first load is not over (the
-    // runner says null), a stored deltaLink is not trusted: it ends a chain read before, maybe before an
-    // erase that removed its rows, and resuming it would end the first load with only the changes read.
-    // The rows would then come back later (a 410, a wider window) as news. A nextLink is kept: it is a
-    // first load that spans runs, resuming where it stopped. Mail claims nothing: Graph says when a mail
-    // was received and last modified, never when it came into a folder, so a mail a wider window brings
-    // in may have been moved in while Postern watched. It is recorded.
-    const firstLoad = ctx.watchingSince === null;
+    // The record of changes (ADR 0042; design note section 11): mail claims nothing. Graph says when a
+    // mail was received and last modified, never when it came into a folder, so a mail a wider window
+    // brings in may have been moved in while Postern watched. It is recorded. (After an erase the cursor
+    // is cleared with the rows, src/changes/first-load.ts, so the next run is a fresh delta.)
 
     for (const folder of FOLDERS) {
       // The fresh-delta URL (WITH $select + the window filter) — both the cold-start path and the
       // 410-resync target. The window filter rides ONLY this initial request (Graph bakes it into the
       // skip/delta token); never re-appended on a stored-link follow-up.
       const fresh = `${GRAPH_BASE}/me/mailFolders/${folder.name}/messages/delta?$select=${ENVELOPE_SELECT}${windowSuffix}`;
-      const kept = Object.hasOwn(cursorMap, folder.name) ? cursorMap[folder.name] : undefined;
-      const stored = firstLoad && kept != null && kept.includes("$deltatoken=") ? undefined : kept;
+      const stored = Object.hasOwn(cursorMap, folder.name) ? cursorMap[folder.name] : undefined;
       // Resume from the stored link ($select already baked into the skip/delta token); else a fresh
       // delta WITH $select. Never re-send $select on a follow-up link.
       let nextUrl: string | undefined = stored ?? fresh;

@@ -518,12 +518,12 @@ describe.skipIf(!HAS_DB)("Gmail recency window — daily census sweep (Sent-less
       `select source_object_id, deleted_at from mail_messages where connection_id = $1`,
       [connectionId],
     );
-    const byId = new Map(rows.rows.map((r) => [r.source_object_id as string, r.deleted_at]));
-    // The re-key (src/sync/rekey.ts) parks the old generation under `<key>@<old UIDVALIDITY>`; no mail of
-    // the new generation has their X-GM-MSGID, so none takes a new key.
+    // The re-key (src/sync/rekey.ts) parks the old generation under `<key>@<old UIDVALIDITY>.<xid>`; no
+    // mail of the new generation has their X-GM-MSGID, so none takes a new key. (The xid is dropped here.)
+    const byId = new Map(rows.rows.map((r) => [(r.source_object_id as string).replace(/\.[0-9]+$/, ""), r.deleted_at]));
     expect(byId.get("inbox:7")).toBeNull(); // new generation → live
     expect(byId.get("inbox:102@10000")).not.toBeNull(); // stale generation, in-window → removed
-    expect(byId.get("inbox:999@10000")).toBeNull(); // out-of-window → still live (the window bounds fetch)
+    expect(byId.get("inbox:999@10000")).toBeNull(); // out-of-window, no identity → still live (its mail may be there)
     expect(byId.get("inbox:101@10000")).not.toBeNull(); // keeps its earlier tombstone
     expect(rows.rows).toHaveLength(4);
   });

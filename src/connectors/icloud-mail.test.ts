@@ -119,6 +119,24 @@ function firstRun(over: Partial<FakeImapConfig> = {}): FakeImapConfig {
   };
 }
 
+/**
+ * The same fake with every message dated a day ago. The fake's SEARCH honours SINCE, as a server does,
+ * and the fixture messages carry fixed dates from June 2026 that a 180-day window has since passed. The
+ * windowed tests are about the commands and the sweep, not the dates, so they read recent copies.
+ */
+function recentCopy(cfg: FakeImapConfig): FakeImapConfig {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return {
+    ...cfg,
+    rounds: cfg.rounds.map((r) => ({
+      folders: r.folders.map((f) => ({
+        ...f,
+        messages: f.messages?.map((m) => ({ ...m, internalDate: d, envelope: { ...m.envelope, date: d } })),
+      })),
+    })),
+  };
+}
+
 // ── Declared shape ────────────────────────────────────────────────────────────────────
 describe("IcloudMailConnector — declared shape", () => {
   const c = new IcloudMailConnector();
@@ -201,7 +219,7 @@ describe("IcloudMailConnector — normalize", () => {
 // ── sync: windowed first-run backfill ───────────────────────────────────────────────
 describe("IcloudMailConnector — sync (windowed first-run backfill)", () => {
   it("issues UID SEARCH SINCE (window − 1d pad), fetches the exact set, lands envelope rows only", async () => {
-    const fake = makeFakeImap(firstRun());
+    const fake = makeFakeImap(recentCopy(firstRun()));
     const c = new IcloudMailConnector(fake.factory);
     const recs = await collect(c.sync(ctx({ windowDays: 180 })));
 
@@ -357,7 +375,7 @@ describe("IcloudMailConnector — UIDVALIDITY reset", () => {
     });
     const c = new IcloudMailConnector(fake.factory);
     const cursor = JSON.stringify({ inbox: { uidValidity: UIDVALIDITY_INBOX.toString(), modseq: "55" } });
-    const recs = await collect(c.sync(ctx({ windowDays: 180, cursor })));
+    const recs = await collect(c.sync(ctx({ windowDays: 3650, cursor }))); // the fixture is dated June 2026
 
     // A SEARCH was issued (full-resync branch) and the fetch was the exact set, not 1:*.
     expect(fake.searches.some((s) => s.path === INBOX_PATH)).toBe(true);
@@ -939,11 +957,11 @@ describe("IcloudMailConnector — a reset folder is re-keyed before its new gene
     expect([...arg.found]).toEqual([["<synthetic-701@icloud.example.com>", "inbox:701"]]);
   });
 
-  // Mutation: drop the parked-key answer.
-  it("fetch_live on a parked key answers gone without asking IMAP", async () => {
+  // Mutation: drop the parked-key answer (the drill would ask IMAP for a UID of a dead generation).
+  it("fetch_live on a parked key says it cannot be read by this id, without asking IMAP", async () => {
     const fake = makeFakeImap({ rounds: [{ folders: [] }] });
     const c = new IcloudMailConnector(fake.factory, warmPool());
-    await expect(c.fetchRecordLive(ctx(), "sent:9@40000")).resolves.toBeNull();
+    await expect(c.fetchRecordLive(ctx(), "sent:9@40000.731")).rejects.toThrow(/renumbered.*no longer be read by this id/);
     expect(fake.connects).toBe(0);
   });
 });

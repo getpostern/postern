@@ -432,7 +432,14 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
           throw new Error(`FAKE-IMAP search failed [pass=${options.auth?.pass ?? ""}]`);
         }
         if (f?.searchFails) return false;
-        return f?.searchUids ?? (f?.messages ?? []).map((m) => m.uid);
+        if (f?.searchUids) return f.searchUids;
+        // SINCE (RFC 3501) is honoured: a message whose INTERNALDATE falls on or after the given DATE (the
+        // time of day is ignored; days are counted in UTC here). A message with no INTERNALDATE matches.
+        const since = query.since instanceof Date ? query.since : typeof query.since === "string" ? new Date(query.since) : null;
+        const day = since == null ? null : Date.UTC(since.getUTCFullYear(), since.getUTCMonth(), since.getUTCDate());
+        return (f?.messages ?? [])
+          .filter((m) => day == null || m.internalDate == null || new Date(m.internalDate).getTime() >= day)
+          .map((m) => m.uid);
       },
       fetch(range: string, _query, fetchOpts?: FetchOptions) {
         const f = current;

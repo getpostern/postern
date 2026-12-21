@@ -180,11 +180,21 @@ export async function finishFullRead(
 }
 
 /**
- * The erase side: every connection in `scope` starts a new epoch and is not loaded. Call it on the
- * SAME client and in the SAME transaction as the statement that deletes the rows, so the rows and the
- * fact can only change together: no read that started before the delete committed can end the quiet,
- * and no failure can leave the rows gone with the fact still "loaded". Idempotent in effect: a second
- * erase only moves the epoch again.
+ * The erase side: every connection in `scope` starts a new epoch and is not loaded, and its stored
+ * cursor is cleared. Call it on the SAME client and in the SAME transaction as the statement that deletes
+ * the rows, so the rows, the fact and the cursor can only change together: no read that started before
+ * the delete committed can end the quiet, and no failure can leave the rows gone with the fact still
+ * "loaded". Idempotent in effect: a second erase only moves the epoch again.
+ *
+ * WHY THE CURSOR. A cursor says how far the connection has read, and the rows it read are the ones the
+ * erase removes. Kept, the next run reads only what changed after it, the first load ends without a full
+ * read, and the erased data is gone from the cache until something reads it again, which then reports it
+ * as news (seen for IMAP mail, a Graph delta and the DAV calendars and contacts). Cleared, the next run of
+ * every poll connector is a full read, and it is quiet. A push source holds no poll cursor (Home Assistant
+ * never writes one; its own first-load check reads the full list within 30 s; Apple Health is sent again
+ * only by the phone), so this changes nothing for it. A run that began before the erase cannot write its
+ * cursor back over this one either: the runner writes a cursor only while the epoch it started in is the
+ * current one (src/sync/runner.ts).
  */
 export async function resetFirstLoad(q: Queryable, userId: string, scope: ForgetScope): Promise<void> {
   const where =
@@ -193,6 +203,7 @@ export async function resetFirstLoad(q: Queryable, userId: string, scope: Forget
       : scope.kind === "sector"
         ? { sql: "sector = $2 and user_id = $1", values: [userId, scope.sector] }
         : { sql: "user_id = $1", values: [userId] };
+  await q.query(`update connectors set cursor = null where ${where.sql} and cursor is not null`, where.values);
   await q.query(
     `insert into change_log_load (connection_id, epoch, loaded, history_before, watching_since)
      select id, 1, false, null, null from connectors where ${where.sql}

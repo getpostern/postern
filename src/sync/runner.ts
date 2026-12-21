@@ -347,6 +347,13 @@ type PendingWrite =
   | { kind: "tombstone"; table: string; claimed: Set<string>; ids: string[]; seen: Set<string> };
 
 /**
+ * SQL: the connection's erase epoch (src/changes/first-load.ts) is still the one bound as `$3`. A run
+ * writes its cursor only then: an erase clears the cursor (resetFirstLoad), and a run that began before it
+ * must not write its own back, or the next run would read only changes and the erased mail never return.
+ */
+const EPOCH_IS_CURRENT = `coalesce((select l.epoch from change_log_load l where l.connection_id = $1), 0) = $3::bigint`;
+
+/**
  * The write buffer behind applyRecords: turns a stream of per-record writes into one statement per
  * batch, WITHOUT moving any semantics except the durability boundary.
  *
@@ -394,6 +401,8 @@ export class IngestBatcher {
     private readonly opts?: {
       updateWhere?: string;
       db?: { query(sql: string, values?: unknown[]): Promise<{ rowCount: number | null }> };
+      /** The erase epoch the run started in (src/changes/first-load.ts): a checkpoint is written only while it is current. */
+      epoch?: string;
     },
   ) {}
 
@@ -522,8 +531,18 @@ export class IngestBatcher {
     }
     if (cursor != null) {
       // Incremental checkpoint (ADR 0016) — OPT-IN, and ONLY reached for a connector that declared
-      // its cursor committed-through. One write per flush, AFTER the batch it covers committed.
-      await db.query(`update connectors set cursor = $2 where id = $1`, [this.connectionId, cursor]);
+      // its cursor committed-through. One write per flush, AFTER the batch it covers committed. Not
+      // after an erase that this run did not start in: the erase cleared the cursor, and a checkpoint
+      // of this run would resume a read whose earlier rows the erase removed.
+      if (this.opts?.epoch != null) {
+        await db.query(`update connectors set cursor = $2 where id = $1 and ${EPOCH_IS_CURRENT}`, [
+          this.connectionId,
+          cursor,
+          this.opts.epoch,
+        ]);
+      } else {
+        await db.query(`update connectors set cursor = $2 where id = $1`, [this.connectionId, cursor]);
+      }
     }
   }
 }
@@ -564,11 +583,13 @@ async function applyRecords(
   sector: string,
   recs: AsyncIterable<RawRecord> | Iterable<RawRecord>,
   batchRows?: number,
+  epoch?: string,
 ): Promise<{ upserted: number; deleted: number; lastCursor: string | null }> {
   const batcher = new IngestBatcher(
     connectionId,
     Math.max(1, Math.floor(batchRows ?? DEFAULT_INGEST_BATCH_ROWS)),
     connector,
+    epoch != null ? { epoch } : undefined,
   );
   let lastCursor: string | null = null;
   // Mid-stream cursor persistence is OPT-IN (ADR 0016): only a connector that declares its cursor
@@ -779,9 +800,13 @@ async function attemptSync(
     //    instance serves calendar AND contacts connections); username is the credential's static
     //    identity (e.g. the Gmail IMAP email).
     let historyComplete = true;
+    let keptCursor: string | null = null;
     const ctx: SyncContext = {
       historyStillLoading: () => {
         historyComplete = false;
+      },
+      keepCursor: (cursor: string) => {
+        if (typeof cursor === "string" && cursor !== "") keptCursor = cursor;
       },
       userId,
       connectionId,
@@ -800,14 +825,11 @@ async function attemptSync(
     };
 
     // 5. Stream raw records -> normalize -> batched upsert (or tombstone) via the shared path.
-    const { upserted, deleted, lastCursor } = await applyRecords(
-      connector,
-      connectionId,
-      userId,
-      sector,
-      connector.sync(ctx),
-      batchRows,
-    );
+    const applied = await applyRecords(connector, connectionId, userId, sector, connector.sync(ctx), batchRows, read.epoch);
+    const { upserted, deleted } = applied;
+    // The cursor to store: the one the connector kept for the end of the run (SyncContext.keepCursor, for
+    // a run that yielded no record to carry it), else the last one a record carried.
+    const lastCursor: string | null = keptCursor ?? applied.lastCursor;
 
     // 6. Advance cursor + freshness, mark active, and CLEAR any prior last_error (the connection recovered).
     //    Status guard (#41, the markError pattern): a slow sync that lands AFTER an operator
@@ -821,19 +843,20 @@ async function attemptSync(
     if (ctx.unfinished != null && ctx.unfinished !== "") {
       const reason = maskError(ctx.unfinished);
       await pool.query(
-        `update connectors set cursor = coalesce($2, cursor), last_synced_at = now(), status = 'syncing',
-                last_error = $3, last_error_at = now(), unreadable_count = $4
+        `update connectors set cursor = case when ${EPOCH_IS_CURRENT.replace("$3", "$5")} then coalesce($2, cursor) else cursor end,
+                last_synced_at = now(), status = 'syncing', last_error = $3, last_error_at = now(), unreadable_count = $4
           where id = $1 and status not in ('paused', 'revoked')`,
-        [connectionId, lastCursor, reason, unreadable],
+        [connectionId, lastCursor, reason, unreadable, read.epoch],
       );
       await reconcileFinanceBestEffort(sector, userId);
       return { connectionId, provider, ok: true, upserted, deleted, newCursor: lastCursor, unfinished: reason };
     }
+    // An erase that landed while this run read cleared the cursor (resetFirstLoad): it stays cleared.
     await pool.query(
-      `update connectors set cursor = coalesce($2, cursor), last_synced_at = now(), status = 'active',
-              last_error = null, last_error_at = null, unreadable_count = $3
+      `update connectors set cursor = case when ${EPOCH_IS_CURRENT} then coalesce($2, cursor) else cursor end,
+              last_synced_at = now(), status = 'active', last_error = null, last_error_at = null, unreadable_count = $4
         where id = $1 and status not in ('paused', 'revoked')`,
-      [connectionId, lastCursor, unreadable],
+      [connectionId, lastCursor, read.epoch, unreadable],
     );
 
     // 7. Cross-provider finance dedup — final awaited step (best-effort, off the hot path).

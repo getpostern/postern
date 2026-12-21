@@ -132,6 +132,24 @@ function firstRun(over: Partial<FakeImapConfig> = {}): FakeImapConfig {
   };
 }
 
+/**
+ * The same fake with every message dated a day ago. The fake's SEARCH honours SINCE, as a server does,
+ * and the fixture messages carry fixed dates from June 2026 that a 180-day window has since passed. The
+ * windowed tests are about the commands and the sweep, not the dates, so they read recent copies.
+ */
+function recentCopy(cfg: FakeImapConfig): FakeImapConfig {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  return {
+    ...cfg,
+    rounds: cfg.rounds.map((r) => ({
+      folders: r.folders.map((f) => ({
+        ...f,
+        messages: f.messages?.map((m) => ({ ...m, internalDate: d, envelope: { ...m.envelope, date: d } })),
+      })),
+    })),
+  };
+}
+
 describe("GmailConnector — declared shape", () => {
   const c = new GmailConnector();
   it("is mail, read-only, poll @ 10min, incremental", () => {
@@ -1073,7 +1091,7 @@ function inboxOnly(over: Partial<FakeFolder> = {}): FakeImapConfig {
 
 describe("GmailConnector.sync — windowed backfill (UID SEARCH SINCE)", () => {
   it("issues UID SEARCH SINCE with the 1-day pad per folder and fetches EXACTLY the returned set — never 1:*", async () => {
-    const fake = makeFakeImap(firstRun());
+    const fake = makeFakeImap(recentCopy(firstRun()));
     const recs = await collect(new GmailConnector(fake.factory).sync(ctx({ windowDays: 180 })));
 
     // Records flow exactly as the unwindowed first run (everything is in-window).
@@ -1186,7 +1204,7 @@ describe("GmailConnector.sync — daily census + window-scoped sweep", () => {
   }
 
   it("a windowed full resync sweeps window-scoped to received_at ∈ [windowStart+1d, runStart] and stamps _census.at", async () => {
-    const fake = makeFakeImap(firstRun());
+    const fake = makeFakeImap(recentCopy(firstRun()));
     const recs = await collect(new GmailConnector(fake.factory).sync(ctx({ windowDays: 180 })));
 
     expect(reconcileMock).toHaveBeenCalledTimes(1);
@@ -1483,10 +1501,14 @@ describe("GmailConnector — a reset folder is re-keyed before its new generatio
     const cursor = JSON.stringify({ inbox: { uidValidity: UIDVALIDITY_INBOX.toString(), modseq: "55" } });
     for await (const r of c.sync(ctx({ windowDays: 180, cursor }))) order.push(r.externalId);
 
-    expect(heldMock).toHaveBeenCalledWith(expect.objectContaining({ prefix: "inbox:", generation: UIDVALIDITY_INBOX.toString() }));
+    expect(heldMock).toHaveBeenCalledWith(expect.objectContaining({ prefix: "inbox:" }));
     const arg = rekeyMock.mock.calls[0][0];
+    expect(arg.generation).toBe(UIDVALIDITY_INBOX.toString());
     expect(arg.identity).toEqual({ rawKey: "emailId" });
     expect([...arg.found]).toEqual([["GM-MSGID-501", "inbox:501"]]);
+    // Every identity the scan saw, the shared one too: a held row whose identity is among them may still
+    // be in the folder, and is never removed for absence.
+    expect([...(arg.present ?? [])].sort()).toEqual(["GM-MSGID-501", "GM-MSGID-502"]);
     // The re-key removes only inside the span the run reads again: the window's own search date.
     expect(arg.removeFrom.getTime()).toBe((fake.searches[1].query.since as Date).getTime());
     // The identity scan reached back to the oldest held row (400 days), past the 180-day window.
@@ -1503,10 +1525,10 @@ describe("GmailConnector — a reset folder is re-keyed before its new generatio
   });
 
   // Mutation: drop the parked-key answer (the drill would ask IMAP for a UID of a dead generation).
-  it("fetch_live on a parked key answers gone without asking IMAP", async () => {
+  it("fetch_live on a parked key says it cannot be read by this id, without asking IMAP", async () => {
     const fake = makeFakeImap({ rounds: [{ folders: [] }], bodyByUid: { 5: MESSAGE_BODY_RESULT } });
     const c = new GmailConnector(fake.factory, warmPool());
-    await expect(c.fetchRecordLive(ctx(), "inbox:5@10000")).resolves.toBeNull();
+    await expect(c.fetchRecordLive(ctx(), "inbox:5@10000.731")).rejects.toThrow(/renumbered.*no longer be read by this id/);
     expect(fake.connects).toBe(0);
   });
 });
