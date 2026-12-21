@@ -8,7 +8,7 @@
  *
  * The exact, stable surface mcp-edge and the REST edge import.
  */
-export type { AuthContext } from "./resolve.js";
-export { resolveLocal, resolveBearer, assertSector } from "./resolve.js";
+export type { AuthContext, GrantRef } from "./resolve.js";
+export { resolveLocal, resolveBearer, resolveGrant, assertSector } from "./resolve.js";
 export { ALL_SECTORS, sectorOf } from "./sectors.js";
 export { AccessDenied } from "./errors.js";

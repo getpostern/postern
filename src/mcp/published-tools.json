@@ -1,5 +1,5 @@
 {
-  "note": "What a client of an older revision receives from initialize and tools/list on the session edge, in full. Compared by src/mcp/server.published.test.ts. A deliberate change to any of it (a tool description, the instructions, a schema) updates this file in the same commit: npx vitest run src/mcp/server.published.test.ts -u",
+  "note": "What a client of an older revision receives from initialize and tools/list on the session edge, in full; and, under `modern`, what a 2026-07-28 client receives from server/discover and events/list (the Events extension). Compared by src/mcp/server.published.test.ts. A deliberate change to any of it (a tool description, the instructions, a schema, the event type) updates this file in the same commit: npx vitest run src/mcp/server.published.test.ts -u",
   "initialize": {
     "protocolVersion": "2025-03-26",
     "capabilities": {
@@ -269,5 +269,146 @@
         }
       }
     ]
+  },
+  "modern": {
+    "discover": {
+      "supportedVersions": [
+        "2026-07-28"
+      ],
+      "capabilities": {
+        "tools": {
+          "listChanged": false
+        },
+        "events": {},
+        "extensions": {
+          "io.modelcontextprotocol/events": {}
+        }
+      },
+      "instructions": "Postern is this person's personal context gateway: one authenticated surface over the sectors of their life (finance, health, mail, contacts, calendar, home). Reads are served from a local cache in milliseconds; `fetch_live` is the only path that touches a source at read time. Start with `describe_context` (what you are granted, and each connection's freshness), then `get_schema` for the object you want — read its `notes` and `fieldDocs` before composing any filter or aggregate; they carry sign conventions and unit traps that the types do not. `query` reads ONE sector: there are no cross-sector joins, so fan out and correlate yourself. Responses are capped — `has_more: true` means you are looking at a page, not an answer. `get_changes` answers \"what changed since I last looked\": keep its `cursor` between calls. `list_actions` / `invoke_action` act on a source; a granted sector covers both reading and acting. Never assume a field's meaning from its name.",
+      "resultType": "complete",
+      "ttlMs": 0,
+      "cacheScope": "private",
+      "_meta": {
+        "io.modelcontextprotocol/serverInfo": {
+          "name": "postern",
+          "version": "0.0.1"
+        }
+      }
+    },
+    "eventsList": {
+      "events": [
+        {
+          "name": "changes.matched",
+          "description": "Changes you asked about were recorded in Postern. One event stands for every matching change since the previous one, at most one per `intervalSeconds`: `data.count` changes, by `kinds`, in `sectors` and record types (`objects`). It carries no values. To read them, call get_changes with `cursor` set to `data.from` (add includeCurrent: true for each record's current values) and follow `has_more`. If the event reached you without `data`, call get_changes with `since` set to the event's `timestamp` (or the time of your last turn) and the sectors you asked about. `data.more: true` means at least `count`; more follow. `data.status: too_old` means some changes in the sectors of `data.too_old` are no longer held: read their current state with query. Arguments, all optional: `sectors` (default: every sector you are granted at each look), `kinds` (appeared, changed, removed, returned, replaced; default: all), `intervalSeconds` (10 to 86400, default 60). Postern sees a change when it syncs, so a wake-up is never real time.",
+          "delivery": [
+            "poll",
+            "push"
+          ],
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "sectors": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "finance",
+                    "health",
+                    "mail",
+                    "contacts",
+                    "calendar",
+                    "home"
+                  ]
+                },
+                "minItems": 1
+              },
+              "kinds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "appeared",
+                    "changed",
+                    "removed",
+                    "returned",
+                    "replaced"
+                  ]
+                },
+                "minItems": 1
+              },
+              "intervalSeconds": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 86400
+              }
+            },
+            "additionalProperties": false
+          },
+          "payloadSchema": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "too_old"
+                ]
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "more": {
+                "type": "boolean"
+              },
+              "kinds": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer"
+                }
+              },
+              "sectors": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "objects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "from": {
+                "type": "string"
+              },
+              "too_old": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "status",
+              "count",
+              "more",
+              "kinds",
+              "sectors",
+              "objects",
+              "from"
+            ],
+            "additionalProperties": false
+          }
+        }
+      ],
+      "resultType": "complete",
+      "_meta": {
+        "io.modelcontextprotocol/serverInfo": {
+          "name": "postern",
+          "version": "0.0.1"
+        }
+      }
+    }
   }
 }

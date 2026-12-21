@@ -1,5 +1,6 @@
 import type { ServerContext } from "@modelcontextprotocol/server";
 import { resolveBearer, AccessDenied, type AuthContext } from "../auth/index.js";
+import { recheckAgentStreams } from "./events.js";
 import {
   bridgeTokensAcceptable,
   resolveBridgeToken,
@@ -139,6 +140,14 @@ export function endAgentSessions(userId: string, agentId: string): number {
     } catch {
       // One bad store must never abort the sweep of the others.
     }
+  }
+  // This process's Events streams of that key look at their grant at once (events.ts): a revoke, a
+  // rotation or the loss of the last sector ends them now; a narrowed grant narrows them. They are not
+  // sessions, so they are not in the count.
+  try {
+    recheckAgentStreams(userId, agentId);
+  } catch {
+    // never let it turn a committed operator verb into a 500
   }
   return ended;
 }

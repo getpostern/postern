@@ -126,3 +126,43 @@ describe("nothing of the package runs before Postern has authorized the request"
     expect(counts.handle).toBe(1);
   });
 });
+
+describe("the Events methods keep the same order (ADR 0045 decision 8): the bearer first, then the package", () => {
+  const EVENTS: [string, Record<string, string>, unknown][] = [
+    ["events/list", { "mcp-method": "events/list" }, claimed("events/list")],
+    ["events/poll", { "mcp-method": "events/poll", "mcp-name": "changes.matched" }, claimed("events/poll", { name: "changes.matched", cursor: null })],
+    ["events/stream", { "mcp-method": "events/stream", "mcp-name": "changes.matched" }, claimed("events/stream", { name: "changes.matched", cursor: null })],
+    ["events/poll without Mcp-Method and Mcp-Name", {}, claimed("events/poll", { name: "changes.matched", cursor: null })],
+    ["events/stream without Mcp-Name", { "mcp-method": "events/stream" }, claimed("events/stream", { name: "changes.matched", cursor: null })],
+    ["events/subscribe (not offered)", { "mcp-method": "events/subscribe", "mcp-name": "changes.matched" }, claimed("events/subscribe", { name: "changes.matched" })],
+  ];
+
+  it("without a bearer, or with a refused one: 401 for every shape, nothing of the package runs, at most one lookup each", async () => {
+    for (const [name, headers, body] of EVENTS) {
+      const r = await post({ "mcp-protocol-version": "2026-07-28", ...headers }, body);
+      expect(r.status, name).toBe(401);
+      await r.text();
+    }
+    expect(resolveBearerMock).not.toHaveBeenCalled();
+    for (const [name, headers, body] of EVENTS) {
+      const r = await post({ "mcp-protocol-version": "2026-07-28", ...headers, authorization: "Bearer not-a-key" }, body);
+      expect(r.status, name).toBe(401);
+      await r.text();
+    }
+    expect(counts).toEqual({ classify: 0, handle: 0 });
+    expect(resolveBearerMock).toHaveBeenCalledTimes(EVENTS.length);
+  });
+
+  it("the cheap look routes them to the stateless edge with the envelope alone, headers or not; the package then judges the headers", async () => {
+    const r = await post({ authorization: `Bearer ${ALICE}` }, claimed("events/list")); // no header at all: the envelope decides
+    expect(r.status).toBe(400); // the package's own header check, after the bearer: -32020
+    expect(((await r.json()) as { error: { code: number } }).error.code).toBe(-32020);
+    expect(counts.classify).toBe(1);
+    const ok = await post({ "mcp-protocol-version": "2026-07-28", "mcp-method": "events/list", authorization: `Bearer ${ALICE}` }, claimed("events/list"));
+    expect(ok.status).toBe(200);
+    expect(await ok.text()).toContain("changes.matched");
+    const sub = await post({ "mcp-protocol-version": "2026-07-28", "mcp-method": "events/subscribe", "mcp-name": "changes.matched", authorization: `Bearer ${ALICE}` }, claimed("events/subscribe", { name: "changes.matched" }));
+    expect(sub.status).toBe(404); // an unknown method, as any other
+    expect(((await sub.json()) as { error: { code: number } }).error.code).toBe(-32601);
+  });
+});

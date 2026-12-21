@@ -58,6 +58,7 @@ import { REGISTRY } from "./schema.js";
 import { QueryValidationError, buildSelect } from "./query.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import {
+  countChangesAfter,
   examinePosition,
   isSeqText,
   isXid8Text,
@@ -616,6 +617,118 @@ async function readInOneSnapshot(
     if (forMs > CHANGE_BOUNDS.heldWarnAfterMs) messages.push(heldTooLongMessage(page.heldSince, page.heldSince.getTime() + forMs));
   }
   if (messages.length > 0) result.message = messages.join(" ");
+  return result;
+}
+
+// ── Counting, for a wake-up (ADR 0046) ────────────────────────────────────────────────────────────────
+//
+// A WAKE-UP IS A READ. It counts exactly what `getChanges` would return to the same caller from the same
+// cursor: the same request rules (resolveRequest: every named sector checked first, a cursor narrows and
+// never widens), the same snapshot, the same position check (reset, too old, said once), the same gate and
+// the same budget of examined entries. It returns counts, kinds, sectors, record types and positions, and
+// never a value: the agent reads the changes themselves with get_changes, from `from`.
+
+export interface CountChangesParams {
+  cursor?: string | null;
+  sectors?: string[];
+  kinds?: string[];
+}
+
+export interface ChangesCount {
+  status: "ok" | "too_old" | "reset";
+  /** status is not ok (the Events `truncated`). */
+  truncated: boolean;
+  too_old?: string[];
+  /** Matching changes between `from` and `cursor`; a lower bound when `more`. */
+  count: number;
+  /** The examined window filled before the gate: count again now, from `cursor`. */
+  more: boolean;
+  kinds: Partial<Record<ChangeKind, number>>;
+  /** The sectors and REGISTRY keys that hold matching changes (sorted). */
+  sectors: string[];
+  objects: string[];
+  /** The earliest time Postern saw a matching change (a `since` that reads them all); null when none. */
+  first_seen_at: string | null;
+  /** A get_changes cursor that reads exactly these changes first: the start position, with this call's filter. */
+  from: string;
+  /** Continue from here. */
+  cursor: string;
+}
+
+/**
+ * Count what `getChanges(ctx, {cursor, sectors, kinds})` would return, without returning it. AuthContext
+ * first; every named sector denied before any SQL; user-scoped. No cursor: start from now (nothing counted,
+ * a cursor). It writes no duration line of its own: a held stream calls it every few seconds, and its
+ * callers time it.
+ */
+export async function countChanges(ctx: AuthContext, params: CountChangesParams = {}): Promise<ChangesCount> {
+  const req = resolveRequest(ctx, { cursor: params.cursor, sectors: params.sectors, kinds: params.kinds });
+  const q = await pool.connect();
+  try {
+    await q.query(`begin isolation level repeatable read read only; ${WALK_PLAN}`);
+    const result = await countInOneSnapshot(q, ctx, req);
+    await q.query("commit");
+    return result;
+  } catch (err) {
+    await q.query("rollback").catch(() => {});
+    throw err;
+  } finally {
+    q.release();
+  }
+}
+
+async function countInOneSnapshot(q: PoolClient, ctx: AuthContext, req: ChangesRequest): Promise<ChangesCount> {
+  const { sectors, kinds, filter, start } = req;
+  const none = (cursor: string, status: ChangesCount["status"]): ChangesCount => ({
+    status,
+    truncated: status !== "ok",
+    count: 0,
+    more: false,
+    kinds: {},
+    sectors: [],
+    objects: [],
+    first_seen_at: null,
+    from: cursor,
+    cursor,
+  });
+  const fresh = async (): Promise<string> =>
+    encodeCursor({ position: await positionNow(q), told: "0", toldFor: sectors, filter });
+  if (start.from !== "cursor") return none(await fresh(), "ok"); // start from now (a `since` never reaches here)
+  const cursor = start.cursor;
+  const covered = cursor?.toldFor ?? [];
+  const examined = cursor ? await examinePosition(q, ctx.userId, sectors, cursor.position, cursor.told, covered) : null;
+  if (!cursor || !examined || examined.reset) return none(await fresh(), "reset");
+  const tooOld = examined.tooOld;
+  // The `told` bookkeeping, exactly as the read does it (readInOneSnapshot).
+  const told = tooOld.length > 0 ? maxXid8Text(cursor.told, examined.newestMove) : cursor.told;
+  const toldFor = tooOld.length > 0 ? sectors : [...new Set([...covered, ...sectors])];
+  const counted = await countChangesAfter(q, ctx.userId, sectors, cursor.position, { kinds, gate: examined.gate });
+  const byKind: Partial<Record<ChangeKind, number>> = {};
+  const withChanges = new Set<string>();
+  const objects = new Set<string>();
+  let count = 0;
+  for (const g of counted.groups) {
+    count += g.n;
+    byKind[g.kind as ChangeKind] = (byKind[g.kind as ChangeKind] ?? 0) + g.n;
+    withChanges.add(g.sector);
+    const key = g.object === null ? undefined : KEY_BY_OBJECT.get(`${g.sector}\u0000${g.object}`);
+    if (key) objects.add(key);
+  }
+  const result: ChangesCount = {
+    status: tooOld.length > 0 ? "too_old" : "ok",
+    truncated: tooOld.length > 0,
+    count,
+    more: counted.more,
+    kinds: byKind,
+    sectors: [...withChanges].sort(),
+    objects: [...objects].sort(),
+    first_seen_at: counted.firstSeen ? counted.firstSeen.toISOString() : null,
+    // The start position with THIS call's filter (a narrowed one, if the call narrowed), so that
+    // get_changes from it reads these changes and no others.
+    from: encodeCursor({ position: cursor.position, told: cursor.told, toldFor: covered, filter }),
+    cursor: encodeCursor({ position: counted.next, told, toldFor, filter }),
+  };
+  if (tooOld.length > 0) result.too_old = tooOld;
   return result;
 }
 

@@ -45,12 +45,38 @@ vi.mock("../core/changes.js", async (importActual) => {
 });
 
 const { buildServer } = await import("./server.js");
+const { startStdioEdge } = await import("./stdio.js");
 
 const CTX: AuthContext = { userId: "u", agentId: "a", grantedSectors: new Set(["finance", "home"]) };
 const NOTE =
-  "What a client of an older revision receives from initialize and tools/list on the session edge, in full. " +
+  "What a client of an older revision receives from initialize and tools/list on the session edge, in full; and, " +
+  "under `modern`, what a 2026-07-28 client receives from server/discover and events/list (the Events extension). " +
   "Compared by src/mcp/server.published.test.ts. A deliberate change to any of it (a tool description, the " +
-  "instructions, a schema) updates this file in the same commit: npx vitest run src/mcp/server.published.test.ts -u";
+  "instructions, a schema, the event type) updates this file in the same commit: npx vitest run src/mcp/server.published.test.ts -u";
+const ENVELOPE = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": { name: "modern", version: "0" },
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
+
+/** Raw answers of a 2026-07-28 client on the stdio edge: one JSON line out per request in. */
+async function modernAnswers(requests: { method: string; params?: Record<string, unknown> }[]): Promise<Map<number, Message>> {
+  const { PassThrough } = await import("node:stream");
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const answers = new Map<number, Message>();
+  stdout.on("data", (c: Buffer) => {
+    for (const line of c.toString("utf8").split("\n").filter(Boolean)) {
+      const m = JSON.parse(line) as Message;
+      if (typeof m.id === "number") answers.set(m.id, m);
+    }
+  });
+  const edge = await startStdioEdge({ stdin, stdout });
+  stdin.end(requests.map((r, i) => JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: r.method, params: { ...(r.params ?? {}), _meta: ENVELOPE } }) + "\n").join(""));
+  await edge.closed;
+  await edge.close();
+  return answers;
+}
 
 type Message = { id?: number; result?: Record<string, unknown>; error?: unknown };
 
@@ -88,11 +114,35 @@ async function initialized(revision = "2025-03-26") {
 }
 
 describe("the published surface matches the stored copy, in full", () => {
-  it("initialize (with the instructions) and tools/list (every name, description and schema) are as stored", async () => {
+  it("initialize (with the instructions) and tools/list (every name, description and schema) are as stored; and the modern era's discover and event type", async () => {
     const { peer, init } = await initialized();
     const listed = (await peer.call("tools/list")).result;
-    const published = { note: NOTE, initialize: init.result, toolsList: listed };
+    const modern = await modernAnswers([{ method: "server/discover" }, { method: "events/list" }]);
+    const published = { note: NOTE, initialize: init.result, toolsList: listed, modern: { discover: modern.get(1)?.result, eventsList: modern.get(2)?.result } };
     await expect(JSON.stringify(published, null, 2) + "\n").toMatchFileSnapshot("./published-tools.json");
+  });
+
+  it("the legacy era shows none of the Events extension: not on initialize, and events/* is an unknown method there", async () => {
+    for (const revision of ["2024-11-05", "2025-03-26", "2025-11-25"]) {
+      const { peer, init } = await initialized(revision);
+      expect(init.result?.capabilities, revision).toEqual({ tools: { listChanged: true } });
+      expect(JSON.stringify(init.result)).not.toContain("events");
+      for (const method of ["events/list", "events/poll", "events/stream", "events/subscribe", "events/unsubscribe"]) {
+        const r = await peer.call(method, { name: "changes.matched" });
+        expect(r.error, `${revision} ${method}`).toEqual({ code: -32601, message: "Method not found" });
+      }
+    }
+  });
+
+  it("the modern era: Events under both capability keys; webhook is not offered, so subscribe and unsubscribe are unknown methods", async () => {
+    const modern = await modernAnswers([
+      { method: "server/discover" },
+      { method: "events/subscribe", params: { name: "changes.matched", delivery: { mode: "webhook", url: "https://hooks.example.com/in", secret: "whsec_ZmFrZS1zZWNyZXQtZm9yLWV4YW1wbGVzLW9ubHk=" } } },
+      { method: "events/unsubscribe", params: { name: "changes.matched", delivery: { url: "https://hooks.example.com/in" } } },
+    ]);
+    expect(modern.get(1)?.result?.capabilities).toEqual({ tools: { listChanged: false }, events: {}, extensions: { "io.modelcontextprotocol/events": {} } });
+    expect((modern.get(2)?.error as { code: number }).code).toBe(-32601);
+    expect((modern.get(3)?.error as { code: number }).code).toBe(-32601);
   });
 
   it("a legacy initialize in memory is answered in the revision it asked for, for every accepted revision", async () => {

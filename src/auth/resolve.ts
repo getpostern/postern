@@ -19,6 +19,21 @@ export interface AuthContext {
    * (Frozen seam for mcp-auth-bridge — populated by the expiry unit; readers treat absent as no deadline.)
    */
   readonly expiresAt?: Date | null;
+  /**
+   * The grant this context was resolved from, for a caller that must check it again later without a request
+   * (a held event stream, ADR 0046): absent for the operator over stdio. `keyHash` is the hash of the key the
+   * grant held at the moment of the check (`agent_grants.key_hash`, a hash, never the key), so a later check
+   * can tell a rotated key from the same one. `bridgeTokenId` is set when the caller came through the OAuth
+   * bridge: the access token row it presented.
+   */
+  readonly grant?: GrantRef;
+}
+
+/** See `AuthContext.grant`. */
+export interface GrantRef {
+  readonly id: string;
+  readonly keyHash: string;
+  readonly bridgeTokenId?: string;
 }
 
 let localCtx: AuthContext | undefined;
@@ -53,7 +68,7 @@ function sha256Hex(bearer: string): string {
 export async function resolveBearer(bearer: string): Promise<AuthContext> {
   const keyHash = sha256Hex(bearer);
   const res = await pool.query(
-    `select user_id, agent_id, sectors, revoked_at, expires_at from agent_grants where key_hash = $1`,
+    `select id, user_id, agent_id, sectors, revoked_at, expires_at from agent_grants where key_hash = $1`,
     [keyHash],
   );
   const row = res.rows[0];
@@ -74,6 +89,49 @@ export async function resolveBearer(bearer: string): Promise<AuthContext> {
     agentId: row.agent_id as string,
     grantedSectors,
     expiresAt,
+    ...(typeof row.id === "string" ? { grant: { id: row.id, keyHash } } : {}),
+  };
+}
+
+/**
+ * The grant behind a context resolved earlier, checked again NOW, by its row id: for a caller that holds
+ * no request any more (a held event stream checks it before every look at the record, ADR 0046). It denies
+ * as `resolveBearer` does, and also when the key was replaced since (`rotated`: a mint replaces
+ * `key_hash`, and rotation is the compromise response), when the grant row is gone (`revoked`: a grant is
+ * removed only after a revoke), and, for a caller that came through the OAuth bridge, when its access
+ * token row is gone (`revoked`) or past its expiry (`expired`). The sectors are the ones granted NOW.
+ * One indexed read; nothing is cached.
+ */
+export async function resolveGrant(ref: GrantRef): Promise<AuthContext> {
+  const res = await pool.query(
+    `select g.user_id, g.agent_id, g.sectors, g.revoked_at, g.expires_at, g.key_hash,
+            t.access_expires_at, t.id is not null as token_found
+       from agent_grants g
+       left join oauth_bridge_tokens t on t.id = $2::uuid and t.agent_grant_id = g.id
+      where g.id = $1::uuid`,
+    [ref.id, ref.bridgeTokenId ?? null],
+  );
+  const row = res.rows[0];
+  if (!row) throw new AccessDenied(undefined, "revoked");
+  if (row.revoked_at != null) throw new AccessDenied(undefined, "revoked");
+  if (row.key_hash !== ref.keyHash) throw new AccessDenied(undefined, "rotated");
+  const now = Date.now();
+  const grantExp = row.expires_at != null ? new Date(row.expires_at).getTime() : null;
+  if (grantExp != null && grantExp <= now) throw new AccessDenied(undefined, "expired");
+  let accessExp: number | null = null;
+  if (ref.bridgeTokenId !== undefined) {
+    if (row.token_found !== true) throw new AccessDenied(undefined, "revoked");
+    accessExp = new Date(row.access_expires_at).getTime();
+    if (accessExp <= now) throw new AccessDenied(undefined, "expired");
+  }
+  const deadlines = [grantExp, accessExp].filter((x): x is number => x !== null);
+  const sectors: string[] = Array.isArray(row.sectors) ? row.sectors : [];
+  return {
+    userId: row.user_id as string,
+    agentId: row.agent_id as string,
+    grantedSectors: sectors.includes("*") ? new Set(ALL_SECTORS) : new Set(sectors.filter((s) => ALL_SECTORS.includes(s))),
+    expiresAt: deadlines.length > 0 ? new Date(Math.min(...deadlines)) : null,
+    grant: ref,
   };
 }
 

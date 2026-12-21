@@ -41,7 +41,9 @@ export type AuditTool =
   | "export"
   | "oauth_token"
   | "initialize"
-  | "mcp_request";
+  | "mcp_request"
+  | "events_poll"
+  | "events_stream";
 
 /** One audit line. `args` is redacted + size-capped on enqueue (callers pass raw args). */
 export interface AuditEntry {

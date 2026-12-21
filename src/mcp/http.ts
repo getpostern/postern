@@ -14,6 +14,7 @@ import {
 import { AccessDenied, type AuthContext } from "../auth/index.js";
 import { noteReachedAt } from "../gateway/reached-at.js";
 import { buildServer, type CtxResolver, type EdgeAudit } from "./server.js";
+import { endStreams } from "./events.js";
 import { extractBearer, sessionAuth, registerSessionStore } from "./bearer.js";
 import { createRevisionCounter, negotiatedLegacyRevision } from "./revisions.js";
 import {
@@ -26,6 +27,8 @@ import {
 } from "./oauth-bridge.js";
 
 const SESSION_HEADER = "mcp-session-id";
+/** How long the edge's close waits for its connections before it cuts the ones left (see close()). */
+const CLOSE_GRACE_MS = 1_000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB cap — MCP JSON-RPC frames are small; this guards memory.
 
 /** Initialize-denial audit throttle defaults: per-minute cap with a coalesced overflow line, so a
@@ -536,7 +539,9 @@ export function startHttpEdge(opts: {
   // (invoke_action may wait 45 s, ADR 0038) sends its headers at once and a keep-alive comment every 15 s,
   // as the session edge does — tunnels and proxies cut a silent connection. A protocol error found while
   // dispatching (an unknown method, say) keeps its plain JSON answer and HTTP status.
-  const modern = createMcpHandler(() => buildServer({ resolveCtx: statelessResolver, audit: opts.audit, era: "modern" }), {
+  // The Events streams this edge holds (events.ts) end at its shutdown; each also ends with its client or its key.
+  const streamOwner = {};
+  const modern = createMcpHandler(() => buildServer({ resolveCtx: statelessResolver, audit: opts.audit, era: "modern", streamOwner }), {
     legacy: "reject",
     responseMode: "sse",
     ...(opts.statelessKeepAliveMs !== undefined ? { keepAliveMs: opts.statelessKeepAliveMs } : {}),
@@ -711,6 +716,7 @@ export function startHttpEdge(opts: {
       unregisterStore();
       if (gcTimer) clearInterval(gcTimer);
       revisions.stop();
+      endStreams(streamOwner);
       await modern.close().catch(() => {});
       for (const { transport } of transports.values()) {
         try {
@@ -721,7 +727,17 @@ export function startHttpEdge(opts: {
       }
       transports.clear();
       await new Promise<void>((resolve, reject) => {
-        httpServer.close((err) => (err ? reject(err) : resolve()));
+        // A connection that its client left open after it went away (seen with an Events stream whose
+        // client aborted: Node does not count it idle) would hold this close until its keep-alive ends,
+        // 60 s, past the shutdown's own deadline. Everything this edge serves has been ended above, so
+        // after a short grace what is left is cut.
+        const cut = setTimeout(() => httpServer.closeAllConnections(), CLOSE_GRACE_MS);
+        cut.unref?.();
+        httpServer.close((err) => {
+          clearTimeout(cut);
+          if (err) reject(err);
+          else resolve();
+        });
       });
     },
   };
