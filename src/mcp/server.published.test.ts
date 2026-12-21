@@ -134,15 +134,15 @@ describe("the published surface matches the stored copy, in full", () => {
     }
   });
 
-  it("the modern era: Events under both capability keys; webhook is not offered, so subscribe and unsubscribe are unknown methods", async () => {
+  it("the modern era over stdio: Events under both capability keys; webhook is not offered to the operator, so subscribe and unsubscribe answer unsupported", async () => {
     const modern = await modernAnswers([
       { method: "server/discover" },
       { method: "events/subscribe", params: { name: "changes.matched", delivery: { mode: "webhook", url: "https://hooks.example.com/in", secret: "whsec_ZmFrZS1zZWNyZXQtZm9yLWV4YW1wbGVzLW9ubHk=" } } },
       { method: "events/unsubscribe", params: { name: "changes.matched", delivery: { url: "https://hooks.example.com/in" } } },
     ]);
     expect(modern.get(1)?.result?.capabilities).toEqual({ tools: { listChanged: false }, events: {}, extensions: { "io.modelcontextprotocol/events": {} } });
-    expect((modern.get(2)?.error as { code: number }).code).toBe(-32601);
-    expect((modern.get(3)?.error as { code: number }).code).toBe(-32601);
+    expect((modern.get(2)?.error as { code: number }).code).toBe(-32026);
+    expect((modern.get(3)?.error as { code: number }).code).toBe(-32026);
   });
 
   it("a legacy initialize in memory is answered in the revision it asked for, for every accepted revision", async () => {

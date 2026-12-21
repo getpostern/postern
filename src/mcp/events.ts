@@ -42,7 +42,6 @@
 // resolver and the audit that the tools use, so adding `eventsExtension(deps)` to a legacy instance is all
 // it would take (the plan, "After the design check"). Today only modern instances list it (server.ts).
 
-import { createHash } from "node:crypto";
 import { ProtocolError, ProtocolErrorCode, type ServerContext, type ServerExtension } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { AccessDenied, ALL_SECTORS, resolveGrant, resolveLocal, type AuthContext } from "../auth/index.js";
@@ -58,22 +57,31 @@ import {
 import { QueryValidationError } from "../core/query.js";
 import { timed } from "../obs/duration.js";
 import { bridgeTokensAcceptable } from "./oauth-bridge.js";
+import {
+  INTERVAL_SECONDS,
+  WAKE_EVENT_NAME,
+  occurrence,
+  parseArguments,
+  stillGranted,
+  wakeOf,
+  type Wake,
+  type WakeArgs,
+} from "../wake/event.js";
+
+export { INTERVAL_SECONDS, WAKE_EVENT_NAME, parseArguments, stillGranted, wakeOf, occurrence, type Wake, type WakeArgs };
 import type { CtxResolver, EdgeAudit } from "./server.js";
+import { subscribe, unsubscribe, WakeRefusal } from "../wake/requests.js";
+import { originOf } from "../wake/url.js";
 
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
-export const WAKE_EVENT_NAME = "changes.matched";
 const SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId";
 
 /** The Events error codes (the extension's own table; the package's client maps them back to kinds). */
-const CODES = { invalidParams: -32602, notFound: -32023, forbidden: -32024, resourceExhausted: -32025 } as const;
+export const CODES = { invalidParams: -32602, notFound: -32023, forbidden: -32024, resourceExhausted: -32025, unsupported: -32026, callbackEndpointError: -32027 } as const;
 
-/** `intervalSeconds`: at most one wake-up per this many seconds for one request. */
-export const INTERVAL_SECONDS = { min: 10, max: 86_400, default: 60 } as const;
 /** At most this many open streams per key (a grant), and in this process. */
 export const STREAMS_PER_KEY = 4;
 export const STREAMS_PER_PROCESS = 64;
-/** The most entries an argument list may hold; checked before anything walks it. */
-const MAX_LIST = 16;
 /** A check that fails this many times in a row (the database away for a minute) ends the stream. */
 export const MAX_CHECK_FAILURES = 12;
 /** A stream whose writes stay backed up at this many checks in a row has a client that stopped reading. */
@@ -136,135 +144,16 @@ export const WAKE_PAYLOAD_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-// ── Arguments ──────────────────────────────────────────────────────────────────────────────────────
-
-interface WakeArgs {
-  sectors?: string[];
-  kinds?: string[];
-  intervalSeconds: number;
-}
-
-const ARG_KEYS = new Set(["sectors", "kinds", "intervalSeconds"]);
-
-/**
- * The subscription arguments, checked. Lists are bounded before anything walks them. A named sector is
- * checked against the grant by the count itself, as the read checks it (unknown or not granted: refused).
- */
-function parseArguments(raw: unknown): WakeArgs {
-  if (raw === undefined || raw === null) return { intervalSeconds: INTERVAL_SECONDS.default };
-  if (typeof raw !== "object" || Array.isArray(raw)) throw new QueryValidationError("arguments must be an object");
-  const a = raw as Record<string, unknown>;
-  for (const k in a) {
-    if (!Object.hasOwn(a, k)) continue;
-    if (k === "object" || k === "where") {
-      throw new QueryValidationError(
-        "conditions on values (`object`, `where`) are not served yet: leave them out, and filter what get_changes returns",
-      );
-    }
-    if (!ARG_KEYS.has(k)) throw new QueryValidationError(`unknown argument: ${k.slice(0, 40)} (allowed: sectors, kinds, intervalSeconds)`);
-  }
-  const strings = (name: string, v: unknown): string[] | undefined => {
-    if (v === undefined) return undefined;
-    if (!Array.isArray(v) || v.length === 0 || v.length > MAX_LIST) {
-      throw new QueryValidationError(`${name} must be a non-empty array of at most ${MAX_LIST} names (omit it for all)`);
-    }
-    if (!v.every((x) => typeof x === "string" && x.length <= 64)) throw new QueryValidationError(`${name} takes names`);
-    return [...new Set(v as string[])].sort();
-  };
-  let intervalSeconds: number = INTERVAL_SECONDS.default;
-  if (a.intervalSeconds !== undefined) {
-    const n = a.intervalSeconds;
-    if (typeof n !== "number" || !Number.isInteger(n) || n < INTERVAL_SECONDS.min || n > INTERVAL_SECONDS.max) {
-      throw new QueryValidationError(`intervalSeconds must be an integer from ${INTERVAL_SECONDS.min} to ${INTERVAL_SECONDS.max}`);
-    }
-    intervalSeconds = n;
-  }
-  return { sectors: strings("sectors", a.sectors), kinds: strings("kinds", a.kinds), intervalSeconds };
-}
-
-/**
- * The sectors a stream named that are still granted. Its arguments are fixed for its life, so after its
- * open, losing one of several named sectors narrows it (ADR 0046 decision 4), as a cursor of the read is
- * narrowed; losing the last ends it. At the open every named sector must be granted: the count refuses one
- * that is not, before any SQL.
- */
-function stillGranted(ctx: AuthContext, named: string[] | undefined): string[] | undefined {
-  if (!named) return undefined;
-  const left = named.filter((s) => ctx.grantedSectors.has(s));
-  if (left.length === 0) throw new AccessDenied(named[0], undefined, "none of the sectors this stream named is granted any more");
-  return left;
-}
-
-function requireEventName(name: unknown): void {
+export function requireEventName(name: unknown): void {
   if (name !== WAKE_EVENT_NAME) {
     throw new ProtocolError(CODES.notFound, `Unknown event type: ${String(name).slice(0, 60)}`, { kind: "event" });
   }
 }
 
-// ── The wake-up ────────────────────────────────────────────────────────────────────────────────────
-
-/**
- * What one wake-up says: figures, the two cursors (sealed text), the sectors whose history was lost, and the
- * groups it counts (with their first and last change ids, for its `eventId`).
- */
-interface Wake {
-  count: number;
-  kinds: ChangesCount["kinds"];
-  sectors: string[];
-  objects: string[];
-  groups: readonly ChangesGroup[];
-  more: boolean;
-  from: string;
-  cursor: string;
-  tooOld: string[];
-  firstSeen: string | null;
-}
-
-function wakeOf(c: ChangesCount): Wake {
-  return { ...summarizeGroups(c.groups), groups: c.groups, more: c.more, from: c.from, cursor: c.cursor, tooOld: c.too_old ?? [], firstSeen: c.first_seen_at };
-}
-
-/** `data`, exactly as published. Only for a count above zero. */
-function payload(w: Wake): Record<string, unknown> {
-  const data: Record<string, unknown> = {
-    status: w.tooOld.length > 0 ? "too_old" : "ok",
-    count: w.count,
-    more: w.more,
-    kinds: w.kinds,
-    sectors: w.sectors,
-    objects: w.objects,
-    from: w.from,
-  };
-  if (w.tooOld.length > 0) data.too_old = w.tooOld;
-  return data;
-}
-
-/**
- * Stable for one range of one request (a replay of the same range gives the same id), and it tells nothing:
- * a one-way digest of the request and of what the wake-up counts, group by group (its sector, record type
- * and kind, how many, and the change ids of its first and last change). A cursor cannot serve: it is sealed
- * afresh at every answer, so one position never gives the same text twice. Change ids are random, and the
- * read gives the same caller these same ids, so the digest carries no counter of the database.
- */
-function eventIdOf(args: WakeArgs, w: Wake): string {
-  const groups = [...w.groups]
-    .filter((g) => g.n > 0)
-    .map((g) => [g.sector, g.object ?? "", g.kind, g.n, g.first, g.last])
-    .sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1));
-  const digest = createHash("sha256")
-    .update(JSON.stringify([WAKE_EVENT_NAME, args.sectors ?? "*", args.kinds ?? "*", groups]))
-    .digest("base64url");
-  return `wk_${digest.slice(0, 22)}`;
-}
-
-function occurrence(args: WakeArgs, w: Wake): { eventId: string; name: string; timestamp: string; data: Record<string, unknown> } {
-  return { eventId: eventIdOf(args, w), name: WAKE_EVENT_NAME, timestamp: w.firstSeen ?? new Date().toISOString(), data: payload(w) };
-}
-
 // ── Errors on the wire ─────────────────────────────────────────────────────────────────────────────
 
 /** An error a handler may answer with: the Events codes for what the caller can act on, else a bare internal error. */
-function wireError(e: unknown): ProtocolError {
+export function wireError(e: unknown): ProtocolError {
   if (e instanceof ProtocolError) return e;
   if (e instanceof QueryValidationError) return new ProtocolError(CODES.invalidParams, e.message);
   if (e instanceof AccessDenied) return new ProtocolError(CODES.forbidden, e.message);
@@ -397,6 +286,19 @@ const STREAM_PARAMS = z.looseObject({
   heartbeatMs: z.number().optional(),
   maxAgeMs: z.number().optional(),
 });
+const SUBSCRIBE_PARAMS = z.looseObject({
+  name: z.string(),
+  arguments: z.unknown().optional(),
+  delivery: z.looseObject({ mode: z.string(), url: z.unknown().optional(), secret: z.unknown().optional() }),
+  ttlMs: z.number().nullable().optional(),
+  cursor: z.string().nullable().optional(),
+  maxAgeMs: z.number().optional(),
+});
+const UNSUBSCRIBE_PARAMS = z.looseObject({
+  name: z.string(),
+  arguments: z.unknown().optional(),
+  delivery: z.looseObject({ url: z.unknown().optional() }),
+});
 
 /** What a transport can say about a held answer: whether its client reads, and how to cut it. */
 export interface StreamFlow {
@@ -421,17 +323,24 @@ export function eventsExtension(deps: EventsDeps): ServerExtension {
   return {
     id: EVENTS_EXTENSION_ID,
     setup(ext) {
-      ext.setRequestHandler("events/list", { params: LIST_PARAMS }, async () => ({
-        events: [
-          {
-            name: WAKE_EVENT_NAME,
-            description: WAKE_EVENT_DESCRIPTION,
-            delivery: ["poll", "push"],
-            inputSchema: WAKE_INPUT_SCHEMA,
-            payloadSchema: WAKE_PAYLOAD_SCHEMA,
-          },
-        ],
-      }));
+      // Webhook is offered only to a caller with a key: a saved request belongs to a grant, which every later
+      // step re-reads. The operator over stdio has none, and is offered poll and push.
+      ext.setRequestHandler("events/list", { params: LIST_PARAMS }, async (_params, sctx) => {
+        const ctx = await deps.resolveCtx(sctx).catch(() => undefined);
+        return {
+          events: [
+            {
+              name: WAKE_EVENT_NAME,
+              description: WAKE_EVENT_DESCRIPTION,
+              delivery: ctx?.grant ? ["poll", "push", "webhook"] : ["poll", "push"],
+              inputSchema: WAKE_INPUT_SCHEMA,
+              payloadSchema: WAKE_PAYLOAD_SCHEMA,
+            },
+          ],
+        };
+      });
+      ext.setRequestHandler("events/subscribe", { params: SUBSCRIBE_PARAMS }, (params, sctx) => subscribeHandler(deps, params, sctx));
+      ext.setRequestHandler("events/unsubscribe", { params: UNSUBSCRIBE_PARAMS }, (params, sctx) => unsubscribeHandler(deps, params, sctx));
       ext.setRequestHandler("events/poll", { params: POLL_PARAMS }, (params, sctx) => poll(deps, params, sctx));
       ext.setRequestHandler("events/stream", { params: STREAM_PARAMS }, (params, sctx) => stream(deps, params, sctx));
     },
@@ -486,7 +395,7 @@ async function poll(deps: EventsDeps, params: PollParams, sctx: ServerContext): 
 /** One audit line for a refused or failed events request: deny for an access denial, else an error. */
 function auditFailure(
   deps: EventsDeps,
-  tool: "events_poll" | "events_stream",
+  tool: "events_poll" | "events_stream" | "events_subscribe" | "events_unsubscribe",
   ctx: AuthContext | undefined,
   e: unknown,
   auditArgs: unknown,
@@ -498,6 +407,79 @@ function auditFailure(
     deps.audit({ userId: ctx?.userId ?? null, agentId: ctx?.agentId ?? null, tool, sector: e.sector ?? sector, decision: "deny", denyReason: e.reason ?? e.message, args: auditArgs, requestId });
   } else {
     deps.audit({ userId: ctx?.userId ?? null, agentId: ctx?.agentId ?? null, tool, sector, decision: "allow", outcome: "error", args: auditArgs, requestId });
+  }
+}
+
+// ── The webhook way: subscribe, refresh, unsubscribe (src/wake/) ───────────────────────────────────
+
+type SubscribeParams = z.infer<typeof SUBSCRIBE_PARAMS>;
+type UnsubscribeParams = z.infer<typeof UNSUBSCRIBE_PARAMS>;
+
+/** A refusal of the webhook way, as it is (its code, its words, data from a closed list), or the usual mapping. */
+function wakeWireError(e: unknown): ProtocolError {
+  if (e instanceof WakeRefusal) return new ProtocolError(e.code, e.message, e.data);
+  return wireError(e);
+}
+
+/**
+ * `events/subscribe` with webhook delivery: a saved request, or the refresh of the caller's own. The audit
+ * keeps the callback's origin, never its path, and never the secret.
+ */
+async function subscribeHandler(deps: EventsDeps, params: SubscribeParams, sctx: ServerContext): Promise<Record<string, unknown>> {
+  const requestId = requestIdOf(sctx);
+  const auditArgs = { name: params.name, arguments: params.arguments, origin: originOf(params.delivery.url), ttlMs: params.ttlMs ?? null };
+  let ctx: AuthContext | undefined;
+  let args: WakeArgs | undefined;
+  try {
+    requireEventName(params.name);
+    ctx = await deps.resolveCtx(sctx);
+    if (params.delivery.mode !== "webhook") throw new ProtocolError(CODES.unsupported, "events/subscribe serves webhook delivery only (poll with events/poll, push with events/stream)");
+    args = parseArguments(params.arguments);
+    const a = await subscribe(ctx, { name: params.name, args, url: params.delivery.url, secret: params.delivery.secret, ttlMs: params.ttlMs, cursor: params.cursor });
+    deps.audit({
+      userId: ctx.userId,
+      agentId: ctx.agentId,
+      tool: "events_subscribe",
+      sector: changesAuditSector({ sectors: args.sectors }),
+      decision: "allow",
+      outcome: "ok",
+      args: { ...auditArgs, refresh: !a.created },
+      requestId,
+    });
+    const out: Record<string, unknown> = { id: a.id, refreshBefore: a.refreshBefore, cursor: a.cursor, truncated: a.truncated };
+    if (a.deliveryStatus) out.deliveryStatus = a.deliveryStatus;
+    return out;
+  } catch (e) {
+    auditFailure(deps, "events_subscribe", ctx, e, auditArgs, args, requestId);
+    throw wakeWireError(e);
+  }
+}
+
+/** `events/unsubscribe`: the caller's own saved request only; it goes at once, with its secret. */
+async function unsubscribeHandler(deps: EventsDeps, params: UnsubscribeParams, sctx: ServerContext): Promise<Record<string, unknown>> {
+  const requestId = requestIdOf(sctx);
+  const auditArgs = { name: params.name, arguments: params.arguments, origin: originOf(params.delivery.url) };
+  let ctx: AuthContext | undefined;
+  let args: WakeArgs | undefined;
+  try {
+    requireEventName(params.name);
+    ctx = await deps.resolveCtx(sctx);
+    args = parseArguments(params.arguments);
+    await unsubscribe(ctx, { name: params.name, args, url: params.delivery.url });
+    deps.audit({
+      userId: ctx.userId,
+      agentId: ctx.agentId,
+      tool: "events_unsubscribe",
+      sector: changesAuditSector({ sectors: args.sectors }),
+      decision: "allow",
+      outcome: "ok",
+      args: auditArgs,
+      requestId,
+    });
+    return {};
+  } catch (e) {
+    auditFailure(deps, "events_unsubscribe", ctx, e, auditArgs, args, requestId);
+    throw wakeWireError(e);
   }
 }
 

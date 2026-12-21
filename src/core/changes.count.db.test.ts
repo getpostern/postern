@@ -356,7 +356,7 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
   // thousand interleaved entries are enough for any walk that is not bounded to show it, and keep the record
   // small). Mutations: the count walks every sector of the user and filters after; the cheap question asks
   // outside the walks' plan.
-  it("the count and the cheap question examine the same entries beside 1,500 unreadable ones of another sector and 1,500 of another user, under every plan", async () => {
+  it("the count, the cheap question and the matcher's walk examine the same entries beside 1,500 unreadable ones of another sector and 1,500 of another user, under every plan", async () => {
     const u = await newUser();
     const other = await newUser();
     const contacts = await conn(u, "contacts");
@@ -381,6 +381,9 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
       ["a count with nothing new", () => changes.countChanges(ctx, { cursor: atEnd })],
       ["the cheap question, yes", () => changes.changesRecordedAfter(ctx, { cursor: start })],
       ["the cheap question, no", () => changes.changesRecordedAfter(ctx, { cursor: atEnd })],
+      // The matcher's shared walk for saved requests (src/wake/matcher.ts): two requests of this key.
+      ["the matcher's walk", () => changes.examineChanges(u, [{ ctx, cursor: start }, { ctx, cursor: start, kinds: ["changed"] }])],
+      ["the matcher's walk with nothing new", () => changes.examineChanges(u, [{ ctx, cursor: atEnd }])],
     ];
     const examined = async () => {
       const out: number[] = [];
@@ -416,6 +419,7 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     expect(busy, shapes.map(([l], i) => `${l}: ${quiet[i]} -> ${busy[i]}`).join("; ")).toEqual(quiet);
     // And the answers are the same answers: nothing of the others is counted.
     expect((await changes.countChanges(ctx, { cursor: start })).count).toBe(100);
+    expect((await changes.examineChanges(u, [{ ctx, cursor: start }, { ctx, cursor: start, kinds: ["changed"] }])).map((e) => e.status === "ok" && e.matched)).toEqual([100, 25]);
     expect(await changes.changesRecordedAfter(ctx, { cursor: atEnd })).toBe(false);
   }, 60_000);
 });

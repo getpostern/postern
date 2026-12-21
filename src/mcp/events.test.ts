@@ -163,21 +163,25 @@ afterEach(async () => {
 });
 
 describe("events/list", () => {
-  it("lists one type, by poll and by push only, with its schemas", async () => {
+  it("lists one type with its schemas: by poll, push and webhook to a caller with a key; by poll and push to the operator", async () => {
+    const local = await resolveLocal();
+    resolved = local;
+    expect(((await handlers().get("events/list")!({}, requestCtx(1).ctx)).events as { delivery: string[] }[])[0].delivery).toEqual(["poll", "push"]);
+    resolved = ctxOf("lister", ["mail"]);
     const r = await handlers().get("events/list")!({}, requestCtx(1).ctx);
     expect(r).toEqual({
       events: [
         {
           name: "changes.matched",
           description: events.WAKE_EVENT_DESCRIPTION,
-          delivery: ["poll", "push"],
+          delivery: ["poll", "push", "webhook"],
           inputSchema: events.WAKE_INPUT_SCHEMA,
           payloadSchema: events.WAKE_PAYLOAD_SCHEMA,
         },
       ],
     });
-    expect(handlers().has("events/subscribe")).toBe(false);
-    expect(handlers().has("events/unsubscribe")).toBe(false);
+    expect(handlers().has("events/subscribe")).toBe(true);
+    expect(handlers().has("events/unsubscribe")).toBe(true);
   });
 
   it("the description teaches the agent to keep its own position; data.from and since only without one", () => {

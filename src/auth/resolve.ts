@@ -136,6 +136,45 @@ export async function resolveGrant(ref: GrantRef): Promise<AuthContext> {
 }
 
 /**
+ * `resolveGrant` for many grants in one indexed read (the matcher's tick, ADR 0046): for each ref, the
+ * context its key has NOW, or the AccessDenied that `resolveGrant` would throw for it. Static-key refs
+ * only (a saved request belongs to its grant, not to a bridge access token, which lives an hour).
+ */
+export async function resolveGrants(refs: GrantRef[]): Promise<Map<string, AuthContext | AccessDenied>> {
+  const out = new Map<string, AuthContext | AccessDenied>();
+  if (refs.length === 0) return out;
+  const ids = [...new Set(refs.map((r) => r.id))];
+  const res = await pool.query(
+    `select g.id::text as id, g.user_id, g.agent_id, g.sectors, g.revoked_at, g.expires_at, g.key_hash
+       from agent_grants g where g.id = any($1::uuid[])`,
+    [ids],
+  );
+  const rows = new Map<string, Record<string, unknown>>(res.rows.map((r) => [r.id as string, r]));
+  const now = Date.now();
+  for (const ref of refs) {
+    const key = `${ref.id}\u0000${ref.keyHash}`;
+    const row = rows.get(ref.id);
+    if (!row || row.revoked_at != null) out.set(key, new AccessDenied(undefined, "revoked"));
+    else if (row.key_hash !== ref.keyHash) out.set(key, new AccessDenied(undefined, "rotated"));
+    else if (row.expires_at != null && new Date(row.expires_at as string).getTime() <= now) out.set(key, new AccessDenied(undefined, "expired"));
+    else {
+      const sectors: string[] = Array.isArray(row.sectors) ? (row.sectors as string[]) : [];
+      out.set(key, {
+        userId: row.user_id as string,
+        agentId: row.agent_id as string,
+        grantedSectors: sectors.includes("*") ? new Set(ALL_SECTORS) : new Set(sectors.filter((x) => ALL_SECTORS.includes(x))),
+        expiresAt: row.expires_at != null ? new Date(row.expires_at as string) : null,
+        grant: { id: ref.id, keyHash: ref.keyHash },
+      });
+    }
+  }
+  return out;
+}
+
+/** The key `resolveGrants` answers a ref under. */
+export const grantKey = (ref: GrantRef): string => `${ref.id}\u0000${ref.keyHash}`;
+
+/**
  * The single chokepoint every read calls FIRST: map the target to its coarse sector and require a
  * grant. Throws AccessDenied (with .sector set) BEFORE any SQL runs.
  */

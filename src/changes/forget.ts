@@ -50,8 +50,26 @@ export type ForgetScope =
   | { kind: "sector"; sector: string }
   | { kind: "all" };
 
-/** Delete every entry and staged change about the data in scope. Idempotent. */
+/**
+ * Delete the wake-ups queued for this user that name the sector in scope (all of them for `all`), in a
+ * statement of their own (ADR 0046 decision 4: erasing data removes what was waiting to be told about it).
+ * Saved requests stay, and their positions stay valid: there is nothing left to count. A `terminated`
+ * body names no data and stays.
+ */
+async function dropQueuedWakeUps(q: Queryable, userId: string, sector: string | null): Promise<void> {
+  await q.query(
+    `delete from wake_deliveries where user_id = $1 and kind = 'event' and ($2::text is null or $2::text = any(sectors))`,
+    [userId, sector],
+  );
+}
+
+/** Delete every entry and staged change about the data in scope, and the wake-ups queued about it. Idempotent. */
 export async function forgetChanges(q: Queryable, userId: string, scope: ForgetScope): Promise<void> {
+  await forgetEntries(q, userId, scope);
+  await dropQueuedWakeUps(q, userId, scope.kind === "all" ? null : scope.sector);
+}
+
+async function forgetEntries(q: Queryable, userId: string, scope: ForgetScope): Promise<void> {
   switch (scope.kind) {
     case "connection": {
       // One statement: the entries go and, when one of them was about a merged record, the horizon
