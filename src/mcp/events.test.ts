@@ -229,6 +229,17 @@ describe("events/poll", () => {
     expect((await poll({ cursor: later.cursor, arguments: { sectors: ["mail"] } })).events).toEqual([]);
   });
 
+  it("two ranges with the same counts are two events: the id names the changes, not only how many", async () => {
+    const c0 = await first();
+    add(2);
+    const a = await poll({ cursor: c0 });
+    add(2);
+    const b = await poll({ cursor: a.cursor });
+    const [ea, eb] = [(a.events as { eventId: string; data: unknown }[])[0], (b.events as { eventId: string; data: unknown }[])[0]];
+    expect({ ...(ea.data as object), from: "" }).toEqual({ ...(eb.data as object), from: "" });
+    expect(eb.eventId).not.toBe(ea.eventId);
+  });
+
   it("more and too old come through: hasMore, truncated, and the sectors whose history was lost", async () => {
     const cursor = await first();
     add(2);
@@ -363,6 +374,22 @@ describe("events/stream", () => {
     }
     expect(eventsOf(s.frames)).toHaveLength(1);
     expect(eventsOf(s.frames)[0].data.count).toBeGreaterThanOrEqual(60);
+    s.abort();
+  });
+
+  it("a stream's wake-up and a poll of the same range have the same eventId, though the stream counted it in several checks", async () => {
+    const s = await open({ arguments: { intervalSeconds: 60 } });
+    add(2);
+    await vi.advanceTimersByTimeAsync(CHECK);
+    add(3, "mail", "removed");
+    await vi.advanceTimersByTimeAsync(CHECK);
+    add(1);
+    await vi.advanceTimersByTimeAsync(CHECK); // three counts, still in the burst
+    await vi.advanceTimersByTimeAsync(CHECK); // the burst paused: told
+    const [ev] = eventsOf(s.frames) as unknown as { eventId: string; data: Record<string, unknown> }[];
+    expect(ev.data).toMatchObject({ count: 6, kinds: { appeared: 3, removed: 3 } });
+    const polled = await handlers().get("events/poll")!({ name: "changes.matched", cursor: ev.data.from, arguments: { intervalSeconds: 60 } }, requestCtx(9).ctx);
+    expect((polled.events as { eventId: string }[])[0].eventId).toBe(ev.eventId);
     s.abort();
   });
 

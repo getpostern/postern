@@ -631,11 +631,19 @@ describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key
     expect(e2.eventId).toBe(e1.eventId);
     expect({ ...e2, data: { ...e2.data, from: "" } }).toEqual({ ...e1, data: { ...e1.data, from: "" } });
     expect(e1.data).toEqual({ status: "ok", count: 2, more: false, kinds: { appeared: 2 }, sectors: ["mail"], objects: ["mail"], from: expect.any(String) });
+    // Another range with the same counts is another event: the id names the changes, not only how many.
+    const next = (await poll(grant.key, {}, first!.cursor as string)).body.result!;
+    expect(next.events).toEqual([]);
+    await addMail(u, mc, 2);
+    const twin = (await pollUntilEvent(grant.key, {}, next.cursor as string))!;
+    const e3 = (twin.events as Occurrence[])[0];
+    expect({ ...e3.data, from: "" }).toEqual({ ...e1.data, from: "" });
+    expect(e3.eventId).not.toBe(e1.eventId);
     // Another range is another event.
     await addMail(u, mc, 1);
     const later = (await pollUntilEvent(grant.key, {}, cursor))!;
-    for (let i = 0; i < 50 && (later.events as Occurrence[])[0].data.count !== 3; i++) Object.assign(later, (await poll(grant.key, {}, cursor)).body.result);
-    expect((later.events as Occurrence[])[0].data.count).toBe(3);
+    for (let i = 0; i < 50 && (later.events as Occurrence[])[0].data.count !== 5; i++) Object.assign(later, (await poll(grant.key, {}, cursor)).body.result);
+    expect((later.events as Occurrence[])[0].data.count).toBe(5);
     expect((later.events as Occurrence[])[0].eventId).not.toBe(e1.eventId);
   });
 
