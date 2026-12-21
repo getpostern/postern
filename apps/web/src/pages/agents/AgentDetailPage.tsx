@@ -25,6 +25,7 @@ import { ConfirmBar, ZeroState, useToast } from "../../kit";
 import { SectorToggle, GrantChip } from "./SectorToggle";
 import { ReadActNote } from "./ReadActNote";
 import { ConfirmOverlay } from "./ConfirmOverlay";
+import { WakeUpsSection } from "./WakeUps";
 import type { MintPreset } from "./AgentsPage";
 import {
   EXPIRY_OPTIONS,
@@ -391,6 +392,9 @@ export function AgentDetailPage(): JSX.Element {
           </p>
         </div>
       </section>
+
+      {/* WAKE-UPS — what this agent asked to be told, with pause, resume and remove (design note §17). */}
+      <WakeUpsSection agentId={agent.agentId} />
 
       {/* RECENT PASSAGE — the ledger filtered to this agent (served). */}
       <section className={styles.section} aria-label="Recent passage">

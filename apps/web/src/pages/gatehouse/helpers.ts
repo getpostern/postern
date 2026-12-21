@@ -173,6 +173,14 @@ export function agentsClause(agentCount: number): string {
 }
 
 /**
+ * The gate-wide count of saved wake-up requests (design note §17), for the masthead sentence. Drawn only when
+ * there is one or more: a gate where no agent asked to be told has nothing to say about it here.
+ */
+export function wakeUpsClause(n: number): string {
+  return n === 1 ? "one wake-up request" : `${numberWord(n)} wake-up requests`;
+}
+
+/**
  * The ONE sector-scoped agents phrase (#100 item 10). Zero is "no agents hold keys here" everywhere.
  *
  * "Zero agents" had THREE phrasings across the Console: the sector card computed the un-English

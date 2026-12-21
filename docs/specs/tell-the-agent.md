@@ -104,6 +104,12 @@ Two reviews blocked the first build on seven points. Five were about what one ke
 - **The callback address is a secret too.** Its path can carry a token. It is sealed in the vault; rows, logs and the Console see the origin only.
 - **One thing is open until a live check:** one client that people use documents that a delivery's id equals the event's id, and the specification forbids deriving one from the other. Postern follows the specification. The choice is one function, so that the answer of a live check costs a line.
 
+### After the review of the Console page
+
+- **A removal by the person is one more way a request ends, and it goes the same road.** The first build deleted the request and then told the agent directly. A renewal that landed in between was then told that its new request had ended, while Postern kept calling it. The end is now queued like every other end, so the rule holds: the end of a life is told before a new life of the same request is confirmed, and an end that no longer applies is cancelled.
+- **The texts say what is true.** Postern tries once to tell the agent; it does not promise that the agent heard. A wake-up carries how many changes, of which kinds, in which sectors and record types, and when; never their content. Removing a request does not stop the agent from saving it again.
+- **Open streams are not listed yet.** That needs the stream registry to keep an id and the arguments for each stream. It follows as a small piece of its own.
+
 ## Limits that bind
 
 - The invariants in `CLAUDE.md`. No model on Postern's side. `AuthContext` first; a match is a read and is authorized like one. Permission is at the level of a sector: no per-request approval by the person is added (a client may ask its own user, and some do). Audit is async. Postgres is the cache and the queue: no second store.

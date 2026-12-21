@@ -201,7 +201,7 @@ export function conditionSql(c: EntryCondition, params: unknown[], e: string): s
 /**
  * Whether an entry (its kind and row id as SQL references) matches a condition: for a removal, the record as
  * its row still holds it, or, when the row is gone and cannot be checked, yes (a removal is never hidden;
- * design note §17); for every other kind, the record as query serves it now.
+ * design note §18); for every other kind, the record as query serves it now.
  */
 export function entryMatches(c: EntryCondition, params: unknown[], kindRef: string, rowIdRef: string): string {
   const removed = `(${recordGone(c.key, rowIdRef)} or ${recordSatisfies(c.key, c.where, params, "$1", rowIdRef, { served: false })})`;

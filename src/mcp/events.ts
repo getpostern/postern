@@ -743,7 +743,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
       if (!spaced || !settled) return;
       // With a condition, the counts so far were taken at different moments of records that may have moved:
       // it is counted once more, from its position, at the moment it is sent, as a poll and a saved request
-      // count (design note §17). Without one, the counts add up to the read.
+      // count (design note §18). Without one, the counts add up to the read.
       if (a.object) recountDue = true;
       else send();
     };

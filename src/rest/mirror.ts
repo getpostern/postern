@@ -246,7 +246,7 @@ const changesBody = z
     kinds: z.array(z.string()).optional(),
     limit: z.number().int().positive().optional(),
     includeCurrent: z.boolean().optional(),
-    // A condition on values, with the same meaning and the same refusals as the tool (design note §17).
+    // A condition on values, with the same meaning and the same refusals as the tool (design note §18).
     object: z.string().optional(),
     where: z.record(z.string(), z.unknown()).optional(),
   })

@@ -119,7 +119,7 @@ export interface ChangeCondition {
 export const WHERE_BOUNDS = { fields: 16, jsonChars: 2_048 } as const;
 
 /**
- * What a condition may cost (design note §17). A read or count with a condition examines at most
+ * What a condition may cost (design note §18). A read or count with a condition examines at most
  * `readEntries` entries per call (each one record probe), then says `has_more`/`more`. The matcher's walk of
  * one user, when the user has requests with a condition, examines at most `probesPerTick` divided among them
  * (at least `minWalk` entries), so one tick's work for one user is bounded and the rest waits for the next.
@@ -156,7 +156,7 @@ export function resolveCondition(ctx: AuthContext, object: unknown, where: unkno
   if (where !== undefined) {
     if (where === null || typeof where !== "object" || Array.isArray(where)) throw new QueryValidationError("where must be an object of fields, as query takes it");
     if (Object.keys(where).length > WHERE_BOUNDS.fields) throw new QueryValidationError(`where may name at most ${WHERE_BOUNDS.fields} fields`);
-    // Fields and operators in query's own words first; then exact values only (design note §17), before
+    // Fields and operators in query's own words first; then exact values only (design note §18), before
     // anything is canonical: a non-finite number would become `null` in JSON, and so another condition.
     recordSatisfies(object, where as Record<string, unknown>, [], "$1", "$2");
     const problem = strictWhereProblem(object, where as Record<string, unknown>);
@@ -1156,7 +1156,7 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
         }
         if (l.req.condition && named.length > 0) {
           // One statement per request with a condition, in the walk's snapshot, under its own savepoint: how
-          // many of the entries' records match it, each read by its primary key (design note §17). A failure
+          // many of the entries' records match it, each read by its primary key (design note §18). A failure
           // is this request's alone: the others of this user go on (and the matcher ends this one).
           const values: unknown[] = [userId, named, namedKinds];
           await q.query("savepoint wake_condition");

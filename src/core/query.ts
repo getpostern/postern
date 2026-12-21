@@ -299,7 +299,7 @@ export function recordSatisfies(
 }
 
 /**
- * CONDITIONS TAKE EXACT VALUES (wake-ups and get_changes, design note §17): stricter than `query`, which
+ * CONDITIONS TAKE EXACT VALUES (wake-ups and get_changes, design note §18): stricter than `query`, which
  * passes a value to Postgres to read. A number is a finite JSON number; a boolean a JSON boolean; a time an
  * ISO 8601 date-time with a zone, a real date from 1900 to 9999; a uuid a uuid; text a string with no NUL
  * character. Nothing Postgres could refuse is saved or bound. Returns what is wrong, or null.

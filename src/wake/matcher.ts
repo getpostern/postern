@@ -16,7 +16,7 @@ import { pool } from "../db.js";
 import { QueryValidationError } from "../core/query.js";
 import { AccessDenied, grantKey, resolveGrants, type AuthContext } from "../auth/index.js";
 import { ALL_SECTORS } from "../auth/index.js";
-import { countChanges, examineChanges, type Examined } from "../core/changes.js";
+import { countChanges, examineChanges, resolveCondition, type Examined } from "../core/changes.js";
 import { occurrence, stillGranted, wakeOf } from "./event.js";
 import { argsOf, endRequest, insertDelivery, sweep, type EndReason } from "./requests.js";
 import { nudgeSender } from "./nudge.js";
@@ -176,8 +176,18 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
         await end(row, "sector");
         continue;
       }
-      // Paused or suspended: its ends are checked like any other's (above); nothing is matched for it.
-      if (row.paused_at !== null || row.suspended) continue;
+      // Paused or suspended: its ends are checked like any other's (above), its stored condition among them
+      // (one this build can no longer evaluate ends it, as it would a live one); nothing is matched for it.
+      if (row.paused_at !== null || row.suspended) {
+        if (args.object !== undefined) {
+          try {
+            resolveCondition(ctx, args.object, args.where);
+          } catch (e) {
+            if (e instanceof QueryValidationError) await end(row, "invalid");
+          }
+        }
+        continue;
+      }
       const list = byUser.get(row.user_id) ?? [];
       list.push({ row, ctx, sectors });
       byUser.set(row.user_id, list);

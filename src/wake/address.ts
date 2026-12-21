@@ -139,6 +139,12 @@ const METADATA = new Set(
   }),
 );
 
+/** Whether `ip` is one of the cloud metadata and host addresses above (for words only: `mayConnect` decides). */
+export function isMetadataAddress(ip: string): boolean {
+  const c = canonicalAddress(ip);
+  return c !== undefined && METADATA.has(c);
+}
+
 function classOfV4(n: bigint): AddressClass {
   if (METADATA.has(`4:${n}`)) return "never";
   if (within(n, V4_NEVER)) return "never";

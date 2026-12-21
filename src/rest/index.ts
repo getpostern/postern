@@ -82,6 +82,14 @@ import {
   postPlaidRelinkPoll,
 } from "./plaid-routes.js";
 import { getExposureRoute, setExposureRoute, clearExposureRoute } from "./exposure-routes.js";
+import {
+  listWakeUpsRoute,
+  pauseWakeUpRoute,
+  resumeWakeUpRoute,
+  removeWakeUpRoute,
+  getPrivateOriginsRoute,
+  setPrivateOriginsRoute,
+} from "./wake-routes.js";
 import { ingestPush } from "./ingest.js";
 import {
   mirrorContext,
@@ -343,6 +351,16 @@ function buildRouter(deps: RestDeps): Router {
   router.get("/api/exposure", localOnly(getExposureRoute));
   router.post("/api/exposure", localOnly(setExposureRoute));
   router.delete("/api/exposure", localOnly(clearExposureRoute));
+
+  // ── Wake-ups (ADR 0046; design note §17): what agents asked to be told, the person's hand on each saved
+  //    request, and the private callback origins. localOnly like the rest of admin, behind the cross-site
+  //    guard; the one body is read only when declared JSON. No answer carries a secret or a callback path. ──
+  router.get("/api/wake-ups", localOnly(listWakeUpsRoute));
+  router.post("/api/wake-ups/:id/pause", localOnly(pauseWakeUpRoute));
+  router.post("/api/wake-ups/:id/resume", localOnly(resumeWakeUpRoute));
+  router.delete("/api/wake-ups/:id", localOnly(removeWakeUpRoute));
+  router.get("/api/private-origins", localOnly(getPrivateOriginsRoute));
+  router.post("/api/private-origins", localOnly((ctx) => withBody(ctx, setPrivateOriginsRoute)));
 
   // ── Agent read-mirror (bearer-gated + audited). The bearer is resolved before anything else, and a
   //    page cannot attach one without a preflight that is never approved — so the bearer, not the

@@ -26,6 +26,7 @@ import type {
   ExposureStatus,
   Freshness,
   QueryResult,
+  WakeUpRequest,
 } from "../../api/types";
 
 /** The gate's own MCP address, as the GATEWAY reports it. Deliberately not the old baked-in :8788
@@ -130,12 +131,33 @@ function coverageResult(): QueryResult {
   };
 }
 
+/** A saved wake-up request, as `GET /api/wake-ups` serves it (only its count reaches the Gatehouse). */
+function wakeUp(id: string): WakeUpRequest {
+  return {
+    id,
+    agentId: "myclaw",
+    via: "key",
+    delivery: { mode: "webhook", origin: "https://hooks.example.com" },
+    arguments: { sectors: ["mail"], kinds: null, intervalSeconds: 60 },
+    createdAt: "2026-07-21T12:00:00Z",
+    refreshedAt: null,
+    expiresAt: "2099-01-01T00:00:00Z",
+    lastMatchAt: null,
+    lastDeliveryAt: null,
+    pausedAt: null,
+    suspended: false,
+    failing: null,
+  };
+}
+
 function mockApi(opts: {
   connectors?: ConnectorStatus[];
   agents?: Agent[];
   audit?: AuditRow[];
   exposure?: ExposureStatus;
+  wakeUps?: WakeUpRequest[];
 }) {
+  vi.spyOn(api, "listWakeUps").mockResolvedValue({ requests: opts.wakeUps ?? [] });
   vi.spyOn(api, "listConnectors").mockResolvedValue(opts.connectors ?? []);
   vi.spyOn(api, "listAgents").mockResolvedValue(opts.agents ?? []);
   vi.spyOn(api, "audit").mockResolvedValue(opts.audit ?? []);
@@ -189,6 +211,51 @@ describe("healthy glance", () => {
       expect(screen.queryByText("—")).toBeNull();
     });
     expect(await screen.findAllByText(/records/)).not.toHaveLength(0);
+  });
+});
+
+// The wake-up clause (design note §17): a count of what agents asked to be told, linked to the list where
+// each can be paused or removed — config said once, like the agents clause, never a table.
+describe("the wake-up clause", () => {
+  // Mutation: draw the clause for zero, or link it anywhere but the list.
+  it("counts the saved requests, linked to the list on Agents & keys; none draws no clause", async () => {
+    mockApi({ connectors: [conn({})], agents: [agent({ agentId: "myclaw" })], wakeUps: [wakeUp("sub_a"), wakeUp("sub_b"), wakeUp("sub_c")] });
+    renderGatehouse();
+    const link = await screen.findByRole("link", { name: "three wake-up requests" });
+    expect(link.getAttribute("href")).toBe("/agents#wake-ups");
+    expect(screen.queryByRole("table")).toBeNull();
+    cleanup();
+    vi.restoreAllMocks();
+    mockApi({ connectors: [conn({})], agents: [agent({ agentId: "myclaw" })], wakeUps: [wakeUp("sub_a")] });
+    renderGatehouse();
+    expect(await screen.findByRole("link", { name: "one wake-up request" })).toBeTruthy();
+    cleanup();
+    vi.restoreAllMocks();
+    mockApi({ connectors: [conn({})], agents: [agent({ agentId: "myclaw" })], wakeUps: [] });
+    renderGatehouse();
+    await screen.findByText(/everything is flowing/i);
+    await waitFor(() => expect(api.listWakeUps).toHaveBeenCalled());
+    expect(screen.queryByRole("link", { name: /wake-up request/ })).toBeNull();
+  });
+
+  // Mutation: drop the clause from the attention branch of the sentence.
+  it("is said in the attention sentence too", async () => {
+    mockApi({
+      connectors: [conn({ connectionId: "down", status: "error", freshness: fresh("error", { error: { message: "invented failure", since: null } }) })],
+      agents: [agent({ agentId: "myclaw" })],
+      wakeUps: [wakeUp("sub_a"), wakeUp("sub_b")],
+    });
+    renderGatehouse();
+    expect(await screen.findByRole("link", { name: "two wake-up requests" })).toBeTruthy();
+  });
+
+  // Mutation: count from a failed read (an unread list is not "none", and is not a number either).
+  it("a list the gateway did not answer with draws no clause", async () => {
+    mockApi({ connectors: [conn({})], agents: [agent({ agentId: "myclaw" })] });
+    vi.mocked(api.listWakeUps).mockRejectedValue(new Error("Failed to fetch"));
+    renderGatehouse();
+    await screen.findByText(/everything is flowing/i);
+    expect(screen.queryByRole("link", { name: /wake-up request/ })).toBeNull();
   });
 });
 

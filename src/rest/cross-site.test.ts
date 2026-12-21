@@ -257,6 +257,20 @@ describe("route table walk — exemptions are written down and each one has its 
     );
   });
 
+  it("the wake-up routes are admin routes behind the guard, with no exemption (design note §17)", () => {
+    const wake = app.routes
+      .filter((r) => r.pattern.startsWith("/api/wake-ups") || r.pattern === "/api/private-origins")
+      .map((r) => `${label(r)} — ${r.crossSiteAllowed ?? "guarded"}`);
+    expect(wake).toEqual([
+      "GET /api/wake-ups — guarded",
+      "POST /api/wake-ups/:id/pause — guarded",
+      "POST /api/wake-ups/:id/resume — guarded",
+      "DELETE /api/wake-ups/:id — guarded",
+      "GET /api/private-origins — guarded",
+      "POST /api/private-origins — guarded",
+    ]);
+  });
+
   const crossSite = () => ({ host: `127.0.0.1:${port}`, origin: "https://evil.example", "sec-fetch-site": "cross-site" });
 
   it("every bearer route still answers 401 to a request without a bearer (the bearer is the gate)", async () => {
@@ -393,6 +407,7 @@ describe("a route that reads JSON refuses a body not declared as JSON", () => {
     ["DELETE", `/api/connectors/${UUID}`], // withBody: the confirm token rides in the body
     ["POST", "/api/oauth/google/app"], // reads its own body
     ["POST", "/api/exposure"], // reads its own body
+    ["POST", "/api/private-origins"], // withBody
     ["POST", "/api/plaid/poll"], // reads its own body
     ["POST", "/api/data/finance"], // reads its own body
   ] as const) {

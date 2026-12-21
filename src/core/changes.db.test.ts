@@ -673,7 +673,7 @@ describe.skipIf(!HAS_DB)("get_changes: the MCP tool and the REST mirror", () => 
     expect(restRest).toEqual(mcpRest);
     expect(decodeCursor(restCursor, u)).toEqual(decodeCursor(mcpCursor, u));
     expect(decodeCursor(mcpCursor, u)).not.toBeNull();
-    // A read with a condition (design note §17): the same answer through both, and the cursor it gives is
+    // A read with a condition (design note §18): the same answer through both, and the cursor it gives is
     // read again, with its condition, through both (no dead end).
     const cond = { cursor: start, limit: 5, includeCurrent: true, kinds, object: "contacts", where: { display_name: { contains: "Pia" } } };
     let m2 = await viaMcpOnce(cond);

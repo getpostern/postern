@@ -633,3 +633,74 @@ describe.skipIf(!HAS_DB)("one request's failed probe is its own", () => {
     }
   });
 });
+
+describe.skipIf(!HAS_DB)("finance under a condition: pending to posted, and an unjoin", () => {
+  // The subset property guards both; a match is told once.
+  async function setup(u: string) {
+    const [plaid, sfin] = [await conn(u, "finance", "plaid"), await conn(u, "finance", "simplefin")];
+    for (const [c, soid, domain] of [[plaid, "p-acct", null], [sfin, "s-acct", "examplebank.test"]] as const) {
+      await pool.query(
+        `insert into finance_accounts (connection_id, user_id, source_object_id, name, account_type, current_balance, currency, balance_at, institution_name, mask, org_domain, raw)
+         values ($1, $2, $3, 'Example Account', 'credit', '-40.00', 'USD', '2026-11-01T00:00:00Z', 'Example Bank', '0777', $4, '{}')`,
+        [c, u, soid, domain],
+      );
+    }
+    await reconcileFinance(u);
+    return { plaid, sfin };
+  }
+  const txn = (u: string, c: string, soid: string, acct: string, merchant: string, opts: { pending?: boolean; pendingSourceId?: string } = {}) =>
+    pool.query(
+      `insert into finance_transactions (connection_id, user_id, source_object_id, account_source_id, posted_at, amount, currency, description, merchant, pending, pending_source_id, raw)
+       values ($1, $2, $3, $4, now() - interval '4 days', '-750.00', 'USD', $5, $5, $6, $7, '{}')`,
+      [c, u, soid, acct, merchant, opts.pending ?? false, opts.pendingSourceId ?? null],
+    );
+  const BIG = { object: "finance.transaction", where: { amount: { lt: -500 } } };
+  const check = async (ctx: AuthContext, plain: string, start: string) => {
+    const all = await readAll(ctx, plain);
+    const ids = new Set(all.map((x) => x.change_id));
+    const some = await readAll(ctx, start, BIG);
+    for (const x of some) expect(ids.has(x.change_id), `${x.kind} ${x.record_id}`).toBe(true);
+    expect(new Set(some.map((x) => x.change_id)).size).toBe(some.length); // each match once
+    return { all, some };
+  };
+
+  it("pending to posted: one replaced links the two ids, and is told once under the condition", async () => {
+    const u = await newUser();
+    const ctx = ctxFor(u, ["finance"]);
+    const { plaid } = await setup(u);
+    const start = await startNow(ctx, BIG);
+    const plain = await startNow(ctx);
+    await txn(u, plaid, "p-pending", "p-acct", "Example Shop", { pending: true });
+    await reconcileFinance(u);
+    await pool.query(`update finance_transactions set deleted_at = now() where user_id = $1 and source_object_id = 'p-pending'`, [u]);
+    await txn(u, plaid, "p-posted", "p-acct", "Example Shop", { pendingSourceId: "p-pending" });
+    await reconcileFinance(u);
+    const { all, some } = await check(ctx, plain, start);
+    const replaced = all.filter((x) => x.kind === "replaced");
+    expect(replaced).toHaveLength(1);
+    expect(some.filter((x) => x.kind === "replaced").map((x) => x.change_id)).toEqual(replaced.map((x) => x.change_id));
+    expect(some.map((x) => x.kind)).toEqual(["appeared", "replaced"]);
+  }, 60_000);
+
+  it("an unjoin: what the condition tells is among the plain read's, each once, and the record served after it is told", async () => {
+    const u = await newUser();
+    const ctx = ctxFor(u, ["finance"]);
+    const { plaid, sfin } = await setup(u);
+    const start = await startNow(ctx, BIG);
+    const plain = await startNow(ctx);
+    await txn(u, sfin, "s-1", "s-acct", "SFIN SHOP");
+    await reconcileFinance(u);
+    await txn(u, plaid, "p-1", "p-acct", "Plaid Shop");
+    await reconcileFinance(u); // joined: one merged record
+    const joined = await check(ctx, plain, start);
+    expect(joined.some.length).toBeGreaterThan(0);
+    // The unjoin: one copy's amount moves away, so the two are no longer one charge.
+    await pool.query(`update finance_transactions set amount = '-12.00' where user_id = $1 and source_object_id = 'p-1'`, [u]);
+    await reconcileFinance(u);
+    const after = await check(ctx, plain, start);
+    expect(after.all.length).toBeGreaterThan(joined.all.length);
+    // The SimpleFIN copy, served again on its own at -750, is told under the condition.
+    const s1 = (await pool.query(`select id from finance_transactions where user_id = $1 and source_object_id = 's-1'`, [u])).rows[0].id;
+    expect(after.some.some((x) => x.record_id === s1)).toBe(true);
+  }, 60_000);
+});

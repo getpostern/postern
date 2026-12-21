@@ -15,8 +15,8 @@
 //   - Revoke/Rotate/Remove are real mutations. Remove is revoked-only (server-gated, #24). Reveal of a
 //     new key on Rotate happens on /agents/new — a plaintext key never reaches a URL.
 
-import { useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Link } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { api } from "../../api/client";
@@ -28,6 +28,7 @@ import { LedgerTable, ZeroState, ConfirmBar, useToast, type LedgerColumn } from 
 import { GrantChip } from "./SectorToggle";
 import { ConnectRecipes } from "./ConnectRecipes";
 import { ConfirmOverlay } from "./ConfirmOverlay";
+import { WakeUpsSection } from "./WakeUps";
 import {
   PASSAGE_LOWER_BOUND_NOTE,
   PASSAGE_NOT_REPORTED,
@@ -107,6 +108,18 @@ export function AgentsPage(): JSX.Element {
   const agents = useMemo(() => data ?? [], [data]);
   const rows: AgentRow[] = useMemo(() => agents.map((a, i) => ({ ...a, _n: i + 1 })), [agents]);
   const activeCount = useMemo(() => agents.filter((a) => agentStatusOf(a) === "active").length, [agents]);
+
+  // Arriving at `/agents#wake-ups` (the Gatehouse's wake-up clause links here): the section is focused, so a
+  // screen reader hears where it landed, and scrolled to. Read through the router, as the Sources page reads
+  // its fragment, and again once the register has loaded, since that moves the section down.
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash !== "#wake-ups") return;
+    const el = document.getElementById("wake-ups");
+    if (!el) return;
+    if (typeof el.focus === "function") el.focus({ preventScroll: true });
+    if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "start" });
+  }, [hash, isLoading]);
 
   const revokeMut = useMutation({
     mutationFn: (agentId: string) => api.revokeAgent(agentId),
@@ -284,6 +297,8 @@ export function AgentsPage(): JSX.Element {
           <p className={styles.passageNote}>{PASSAGE_LOWER_BOUND_NOTE}</p>
         ) : null}
       </section>
+
+      <WakeUpsSection />
 
       <ConnectRecipes />
 
