@@ -475,9 +475,23 @@ describe.skipIf(!HAS_DB)("one writer: processes and takeover", () => {
     await a.onEvent(conn, changed(st("lock.side", "unlocked-by-a-stale-writer"))).catch(() => {});
     await a.idle(conn);
     expect((await rowOf(conn, "lock.side"))?.state).toBe("locked");
+    // And once it reads the error, it no longer counts itself the writer (it has no retry timer here).
+    await waitFor("the stale writer to notice", () => connOf(a, conn).term.owner !== true);
     const b = await proc(conn, ha);
     expect(connOf(b, conn).term.owner).toBe(true);
     expect(await entries(conn)).toEqual(["appeared:lock.side"]);
+  });
+
+  // Mutation: the writer's session settings not applied (a server-wide idle timeout would end the
+  // session that holds the lock; without server keepalives a vanished host keeps it for hours).
+  it("the writer's own session has no idle timeout and server keepalives of about 25 s", async () => {
+    const conn = await makeConn(true);
+    const p = await proc(conn, { states: [], registry: [], coreState: "RUNNING" });
+    const r = await connOf(p, conn).db!.query<{ idle: string; ka: string; n: string; i: string }>(
+      `select current_setting('idle_session_timeout') as idle, current_setting('tcp_keepalives_idle') as ka,
+              current_setting('tcp_keepalives_count') as n, current_setting('tcp_keepalives_interval') as i`,
+    );
+    expect(r.rows[0]).toEqual({ idle: "0", ka: "10", n: "3", i: "5" });
   });
 
   // Attack 13. Mutation: a failed open is not caught (the claim throws into the process).
