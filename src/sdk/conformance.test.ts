@@ -200,6 +200,57 @@ describe("conformance harness — a broken fake FAILS the specific check", () =>
     const r = await runContractChecks(c, VALID);
     expect(isOk(r, "S6")).toBe(false);
   });
+
+  // H9, the claim (src/changes/claim.ts). A contacts fake: claims on a finance (staged) object are refused.
+  describe("H9: claims", () => {
+    const POLL: SyncPolicy = { mode: "poll", defaultIntervalSec: 3600, supportsIncremental: true };
+    const contactsFake = (policy: SyncPolicy) =>
+      new FakeConnector({
+        sector: "contacts",
+        objectType: "contact",
+        policy,
+        normalize: (rec) => ({ source_object_id: rec.externalId, display_name: "Ada Example" }),
+      });
+    const fixtures = (live: RawRecord, deletion?: RawRecord): ConformanceFixtures => ({
+      sectors: ["contacts"],
+      live: [live],
+      deletions: deletion ? [deletion] : [],
+    });
+    const LIVE: RawRecord = { object: "contact", externalId: "c-1", raw: {} };
+    const DECLARED: SyncPolicy = { ...POLL, claims: { contact: { appeared: "a re-read of a contact already reported" } } };
+
+    it("passes a declared claim, and a fixture record that makes it", async () => {
+      const r = await runContractChecks(contactsFake(DECLARED), fixtures({ ...LIVE, claim: "appeared" }));
+      expect(isOk(r, "H9")).toBe(true);
+    });
+    it("fails a fixture record whose claim is not declared", async () => {
+      const r = await runContractChecks(contactsFake(POLL), fixtures({ ...LIVE, claim: "appeared" }));
+      expect(isOk(r, "H9")).toBe(false);
+    });
+    it("fails a declared claim with an empty reason", async () => {
+      const r = await runContractChecks(contactsFake({ ...POLL, claims: { contact: { appeared: " " } } }), fixtures(LIVE));
+      expect(isOk(r, "H9")).toBe(false);
+    });
+    it("fails a declared claim on an object the connector does not write", async () => {
+      const r = await runContractChecks(contactsFake({ ...POLL, claims: { message: { appeared: "x" } } }), fixtures(LIVE));
+      expect(isOk(r, "H9")).toBe(false);
+    });
+    it("fails a deletion record that claims an appearance", async () => {
+      const del: RawRecord = { object: "contact", deleted: true, externalId: "c-1", raw: null, claim: "appeared" };
+      const r = await runContractChecks(contactsFake(DECLARED), fixtures(LIVE, del));
+      expect(isOk(r, "H9")).toBe(false);
+    });
+    it("fails a declared claim of a kind that does not exist (nothing can claim `changed`)", async () => {
+      const claims = { contact: { changed: "x" } } as unknown as SyncPolicy["claims"];
+      const r = await runContractChecks(contactsFake({ ...POLL, claims }), fixtures(LIVE));
+      expect(isOk(r, "H9")).toBe(false);
+    });
+    it("fails a claim declared on a staged (finance) object", async () => {
+      const c = new FakeConnector({ policy: { ...POLL, claims: { transaction: { removed: "a bridge re-id" } } } });
+      const r = await runContractChecks(c, VALID);
+      expect(isOk(r, "H9")).toBe(false);
+    });
+  });
 });
 
 describe("conformance harness — the emitsNoRecords (HA-style) exemption", () => {
@@ -213,7 +264,7 @@ describe("conformance harness — the emitsNoRecords (HA-style) exemption", () =
     });
     const r = await runContractChecks(pushFake, { sectors: ["home"], live: [], deletions: [] }, { emitsNoRecords: true });
     // The always-checks hold.
-    for (const id of ["H-types", "S6", "S12", "S4"]) expect(isOk(r, id), id).toBe(true);
+    for (const id of ["H-types", "S6", "S12", "H9", "S4"]) expect(isOk(r, id), id).toBe(true);
     // The emit-driven checks are skipped (exempt), not failed.
     for (const id of ["H1", "H2", "H3", "H4", "H5", "S3", "S7", "S8", "S10", "S11"]) {
       const c = r.find((x) => x.id === id);

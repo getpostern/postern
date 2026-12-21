@@ -14,6 +14,10 @@
 //   history_before — an appearance dated before this is loaded history, see `finishFullRead`.
 //   history_loading_until — the source said more of its history is still arriving (Plaid, until it
 //     reports its history complete); believed until this instant, see `finishFullRead`.
+//   watching_since — when Postern began to watch the connection: the start of the full read that ended
+//                    the first load. Set with `loaded`, cleared with it by an erase (so after an erase,
+//                    watching starts again). A connector's claim compares the SOURCE's own last-changed
+//                    time with it (src/changes/claim.ts); nothing else reads it.
 // A reader takes the epoch BEFORE it reads the source (`startFullRead`) and hands it back when the read
 // is complete (`finishFullRead`). The finish is a compare-and-set on that epoch, so a read that an erase
 // overtook can never end the quiet, however late it finishes. Nothing here compares a time.
@@ -45,25 +49,41 @@ export interface FullRead {
   loaded: boolean;
   /** When the read started, on the database clock. */
   startedAt: Date;
+  /**
+   * When Postern began to watch this connection, if its first load is over (else null): the start of
+   * the full read that ended it. A loaded row from before this was kept reads as the connection's
+   * creation, which is earlier. Handed to the connector as `SyncContext.watchingSince`.
+   */
+  watchingSince: Date | null;
 }
 
 /** Call BEFORE the source is read. One indexed lookup; no write. */
 export async function startFullRead(q: Queryable, connectionId: string): Promise<FullRead> {
-  const r = await q.query<{ epoch: string; loaded: boolean; started_at: Date }>(
-    `select coalesce(l.epoch, 0)::text as epoch, coalesce(l.loaded, false) as loaded, now() as started_at
+  const r = await q.query<{ epoch: string; loaded: boolean; started_at: Date; watching_since: Date | null }>(
+    `select coalesce(l.epoch, 0)::text as epoch, coalesce(l.loaded, false) as loaded, now() as started_at,
+            case when l.loaded then coalesce(l.watching_since, k.created_at) end as watching_since
        from (select 1) one
-       left join change_log_load l on l.connection_id = $1`,
+       left join change_log_load l on l.connection_id = $1
+       left join connectors k on k.id = $1`,
     [connectionId],
   );
   const row = r.rows[0];
-  return { connectionId, epoch: row.epoch, loaded: row.loaded, startedAt: row.started_at };
+  return {
+    connectionId,
+    epoch: row.epoch,
+    loaded: row.loaded,
+    startedAt: row.started_at,
+    watchingSince: row.watching_since ?? null,
+  };
 }
 
 /**
  * Call when the full read that `read` started has completely landed. Ends the first load unless an
  * erase came in between (then the epoch moved, and this is a no-op). Writes nothing when the first load
  * was already over at the start and the source has nothing more to say about its history, so a routine
- * poll adds no write.
+ * poll adds no write. Watching begins at the START of the read that ends the first load
+ * (`read.startedAt`), the earlier of the two ends: a record the source changed while the read ran is then
+ * news, not history, when a window brings it in later.
  *
  * `historyBefore` (push sources): appearances dated before this instant are loaded history from now on.
  * A push source sends its own past in its first export, and one export can arrive as several pushes;
@@ -102,15 +122,16 @@ export async function finishFullRead(
   // zone "today" is that day or one of its neighbours. So a purchase made today is never history; one made
   // the day before can be told too (more is told, never less).
   await q.query(
-    `insert into change_log_load (connection_id, epoch, loaded, history_before, history_loading_until)
+    `insert into change_log_load (connection_id, epoch, loaded, history_before, history_loading_until, watching_since)
      values ($1, $2::bigint, true,
              case when $4::boolean
                   then (date_trunc('day', $5::timestamptz at time zone 'UTC') - interval '1 day') at time zone 'UTC'
                   else $3::timestamptz end,
-             case when $4::boolean then $5::timestamptz + make_interval(days => $6::int) end)
+             case when $4::boolean then $5::timestamptz + make_interval(days => $6::int) end,
+             $5::timestamptz)
      on conflict (connection_id) do update
        set loaded = true, history_before = excluded.history_before,
-           history_loading_until = excluded.history_loading_until
+           history_loading_until = excluded.history_loading_until, watching_since = excluded.watching_since
      where change_log_load.epoch = excluded.epoch and not change_log_load.loaded`,
     [
       read.connectionId,
@@ -138,10 +159,11 @@ export async function resetFirstLoad(q: Queryable, userId: string, scope: Forget
         ? { sql: "sector = $2 and user_id = $1", values: [userId, scope.sector] }
         : { sql: "user_id = $1", values: [userId] };
   await q.query(
-    `insert into change_log_load (connection_id, epoch, loaded, history_before)
-     select id, 1, false, null from connectors where ${where.sql}
+    `insert into change_log_load (connection_id, epoch, loaded, history_before, watching_since)
+     select id, 1, false, null, null from connectors where ${where.sql}
      on conflict (connection_id) do update
-       set epoch = change_log_load.epoch + 1, loaded = false, history_before = null, history_loading_until = null`,
+       set epoch = change_log_load.epoch + 1, loaded = false, history_before = null, history_loading_until = null,
+           watching_since = null`,
     where.values,
   );
 }

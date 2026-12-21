@@ -27,9 +27,17 @@
 //   4. First load: until the connection's first load is over (`change_log_load.loaded`, a fact that
 //      src/changes/first-load.ts holds and an erase resets — never `last_synced_at`), it records nothing.
 //   5. History: an APPEARANCE dated (historyTime) more than CHANGE_BOUNDS.historyGraceDays before the
-//      connection was created records nothing; nor does one dated before `change_log_load.history_before`
-//      (a push source: its first push; a source whose history is still arriving: its first load), until
-//      `history_loading_until` when that is set.
+//      connection was created records nothing, unless the writing transaction holds an `appeared` stamp
+//      for this table and connection (its writer declared that claim, so its claims decide: rule 6); nor
+//      does one dated before `change_log_load.history_before` (a push source: its first push; a source
+//      whose history is still arriving: the day before its first load), until `history_loading_until`
+//      when that is set.
+//   6. A claim (src/changes/claim.ts): an `appeared` or `removed` entry for a row the writing
+//      transaction named in its stamp (its own transaction id, this table, this connection, this row's
+//      source_object_id) as not news. Read only for a row about to be recorded, and only the setting of
+//      that row's kind: a write that claims nothing pays one setting read beside the entry it inserts
+//      anyway. `changed` and `returned` never read one, so nothing can claim them. A staged (finance)
+//      object never claims: the runner refuses it (`claimRefusal`), and the stage body reads no stamp.
 //
 // FINANCE IS STAGED. For `serveDeduped` tables the agent must hear about the SERVED view, which only the
 // dedup decides, after the rows are written. Their triggers write `change_log_stage` instead, and the
@@ -43,6 +51,7 @@ import { randomUUID } from "node:crypto";
 import type { ClientBase } from "pg";
 import { REGISTRY, type SectorSchema } from "../core/schema.js";
 import { CHANGE_BOUNDS } from "./bounds.js";
+import { CLAIM_SETTINGS, claimMatchSql } from "./claim.js";
 
 /** The one trigger name, on every domain table. */
 export const CAPTURE_TRIGGER = "postern_capture";
@@ -50,7 +59,7 @@ export const CAPTURE_TRIGGER = "postern_capture";
 const OWNED_FUNCTION_PREFIXES = ["postern_capture_", "postern_change_"];
 
 /** First line of every generated body: what it is and who owns it. Part of the compared text. */
-const STAMP = "-- postern change capture v1: generated from the REGISTRY by src/changes/capture.ts. Never edit by hand.";
+const STAMP = "-- postern change capture v3: generated from the REGISTRY by src/changes/capture.ts. Never edit by hand.";
 
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 
@@ -151,6 +160,8 @@ function logBody(key: string, s: SectorSchema): string {
     "  kind text;",
     "  d jsonb := '{}'::jsonb;",
     "  c record;",
+    "  cl text;",
+    "  own boolean := false;",
     "BEGIN",
     `  ${STAMP}`,
     ...QUIET_CHECK,
@@ -181,7 +192,43 @@ function logBody(key: string, s: SectorSchema): string {
     lines.push("    IF d <> '{}'::jsonb THEN", ...cols.dates.map((f) => "  " + diffLine(f, "scalar")), "    END IF;");
   }
   lines.push("  END IF;");
-  lines.push(...newsRules(cols, "kind = 'appeared'", "  "));
+  if (cols.historyTime) {
+    lines.push(
+      "  SELECT k.created_at, l.loaded, l.history_before, l.history_loading_until INTO c",
+      "    FROM connectors k LEFT JOIN change_log_load l ON l.connection_id = k.id",
+      "   WHERE k.id = NEW.connection_id;",
+    );
+  } else {
+    lines.push("  SELECT l.loaded INTO c FROM change_log_load l WHERE l.connection_id = NEW.connection_id;");
+  }
+  lines.push("  IF c.loaded IS NOT TRUE THEN", "    RETURN NULL;", "  END IF;");
+  // Rules 5 and 6. Each kind reads only its own setting, and only for its own kind. `own`: the stamp is
+  // this transaction's, for this table and this row's connection; only then is the row's id hashed.
+  const match = claimMatchSql(s.table); // checks the name against the same strict pattern
+  const setting = (k: "appeared" | "removed"): string[] => {
+    const name = CLAIM_SETTINGS[k];
+    if (!/^postern\.[a-z_]+$/.test(name)) throw new Error(`change capture: refusing setting ${JSON.stringify(name)}`);
+    return [
+      `    cl := current_setting('${name}', true);`,
+      "    IF cl IS NOT NULL AND cl <> '' THEN",
+      `      own := ${match.head};`,
+      "    END IF;",
+    ];
+  };
+  const listed = ["    IF own THEN", `      IF ${match.listed} THEN`, "        RETURN NULL;", "      END IF;", "    END IF;"];
+  lines.push("  IF kind = 'appeared' THEN", ...setting("appeared"));
+  if (cols.historyTime) {
+    const t = `NEW.${qi(cols.historyTime)}`;
+    lines.push(
+      `    IF NOT own AND ${t} < c.created_at - interval '${CHANGE_BOUNDS.historyGraceDays} days' THEN`,
+      "      RETURN NULL;",
+      "    END IF;",
+      `    IF ${t} < c.history_before AND (c.history_loading_until IS NULL OR c.history_loading_until > now()) THEN`,
+      "      RETURN NULL;",
+      "    END IF;",
+    );
+  }
+  lines.push(...listed, "  ELSIF kind = 'removed' THEN", ...setting("removed"), ...listed, "  END IF;");
   lines.push(
     "  INSERT INTO change_log (user_id, connection_id, sector, object, row_id, source_object_id, kind, fields)",
     `  VALUES (NEW.user_id, NEW.connection_id, ${sector}, ${object}, NEW.id, NEW.source_object_id, kind, NULLIF(d, '{}'::jsonb));`,
@@ -192,9 +239,11 @@ function logBody(key: string, s: SectorSchema): string {
 }
 
 /**
- * The first-load and history rules (4 and 5) for one row, as generated SQL. The log trigger applies
- * them to every row; the stage trigger to provider rows only (a merged row is judged by its members
- * when the dedup publishes). `insertTest` is the SQL condition that the write is an appearance.
+ * The first-load and history rules (4 and 5) for one STAGED row, as generated SQL: the stage trigger
+ * applies them to provider rows only (a merged row is judged by its members when the dedup publishes).
+ * The log trigger has its own copy, which also reads claims (rule 6); a staged object never claims.
+ * Both read `history_loading_until` the same way. `insertTest` is the SQL condition that the write is an
+ * appearance.
  */
 function newsRules(cols: ReturnType<typeof compareColumns>, insertTest: string, indent: string): string[] {
   const lines: string[] = [];

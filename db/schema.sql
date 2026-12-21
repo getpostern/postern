@@ -697,7 +697,8 @@ create table if not exists change_log_load (
   epoch          bigint not null default 0,
   loaded         boolean not null default false,
   history_before timestamptz,  -- an appearance dated before this is loaded history (push sources; a source still sending its history)
-  history_loading_until timestamptz  -- the source said more history is coming; believed until this (0022)
+  history_loading_until timestamptz,  -- the source said more history is coming; believed until this (0022)
+  watching_since timestamptz   -- when the full read that ended the first load started (0023)
 );
 
 -- The record's generation (row 1) and the restore witness (row 2 holds row 1's system xmin, which a
