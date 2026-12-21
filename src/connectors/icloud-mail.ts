@@ -16,12 +16,14 @@
 // `SELECT ... (QRESYNC (uidvalidity highestmodseq))` open yields both MODSEQ flag-deltas AND
 // `VANISHED (EARLIER)` expunge deltas. VANISHED UIDs become ADR-0004 tombstones directly — no census
 // clock, no periodic full-UID diff. A later live sighting resurrects (the runner's upsert always
-// writes deleted_at = null). The ONE place a census is still needed is a UIDVALIDITY reset (the whole
-// generation's UIDs are invalidated): the windowed full-resync SEARCH is a COMPLETE windowed
-// enumeration, so — only on a run where EVERY discovered folder took that complete branch — the stale
-// generation is swept via the window-scoped reconcileObjectSnapshot (resurrectPresent: a census
-// sighting clears a stale tombstone). A mixed run (any incremental/unwindowed folder) NEVER sweeps —
-// an incremental fetch is not a complete enumeration, so sweeping would falsely mass-tombstone.
+// writes deleted_at = null). A UIDVALIDITY reset (the whole generation's UIDs are invalidated) is
+// handled before the folder's new generation is written: the rows Postern holds for it are re-keyed in
+// place by Message-ID (src/sync/rekey.ts), so the same mail keeps its row, nothing false is recorded,
+// and the old generation is never left live beside the new one (it used to be, until every folder
+// reset in one run). On a run where EVERY discovered folder took the windowed full branch, the
+// window-scoped reconcileObjectSnapshot still sweeps what that complete enumeration did not see
+// (resurrectPresent: a census sighting clears a stale tombstone). A mixed run (any
+// incremental/unwindowed folder) NEVER sweeps — an incremental fetch is not a complete enumeration.
 //
 // RECENCY WINDOW (ADR 0017): when ctx.windowDays is set (runner: mail-sector default 180 — the runner
 // gates "apple" into MAIL_PROVIDERS), the full-resync branch bounds the backfill with a server-side
@@ -495,17 +497,20 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
    * { folderEnum: {uidValidity, modseq} }.
    * Per folder, sequentially:
    *   - open with QRESYNC params when a cursor exists (→ VANISHED EARLIER on open);
-   *   - UIDVALIDITY mismatch (or first run) → FULL resync — windowed (ctx.windowDays > 0): UID SEARCH
-   *     SINCE (windowStart − 1d pad) then fetch EXACTLY that UID set (range-compacted, ≤1000 UIDs per
-   *     sequential fetch command); unwindowed: the historical `1:*` fetch;
+   *   - UIDVALIDITY mismatch → re-key the held rows to the new UIDs first (rekeyAfterReset), then a
+   *     FULL read; a first run, any run of the first load, and a window grown past `_window` are FULL
+   *     reads too — windowed (ctx.windowDays > 0): UID SEARCH SINCE (windowStart − 1d pad) then fetch
+   *     EXACTLY that UID set (range-compacted, ≤1000 UIDs per sequential fetch command); unwindowed: the
+   *     historical `1:*` fetch. A mail a grown window brings in is claimed as loaded history only below
+   *     the folder's watch line (`_watch`);
    *   - else INCREMENTAL: fetch("1:*", …, changedSince:<storedModseq>) — one pass catches new messages
-   *     AND flag changes (\Seen → is_read); out-of-window messages are skipped client-side.
-   * UIDVALIDITY-reset stale-generation cleanup: ONLY on a run where EVERY discovered folder took the
-   * windowed full-resync branch (a complete windowed enumeration across the connection), the stale
-   * generation is swept via the window-scoped reconcileObjectSnapshot (resurrectPresent: a census
-   * sighting clears a stale tombstone). A mixed run (any incremental/unwindowed folder, or a folder
-   * present in the stored cursor but missing from discovery) NEVER sweeps — an incremental fetch is
-   * not a complete enumeration, and a mass-tombstone off a partial enumeration is the hazard.
+   *     AND flag changes (\Seen → is_read); messages older than the kept window are skipped client-side.
+   * The sweep: ONLY on a run where EVERY discovered folder took the windowed full branch (a complete
+   * windowed enumeration across the connection), rows that enumeration did not see are swept via the
+   * window-scoped reconcileObjectSnapshot (resurrectPresent: a census sighting clears a stale
+   * tombstone). A mixed run (any incremental/unwindowed folder, or a folder present in the stored
+   * cursor but missing from discovery) NEVER sweeps — an incremental fetch is not a complete
+   * enumeration, and a mass-tombstone off a partial enumeration is the hazard.
    * The cursor map rides the LAST record (one-record look-behind; O(1) buffer). ONE short-lived
    * connection per run, logout() in finally; no IDLE.
    */
@@ -684,8 +689,8 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
         nextMap[folder.enum] = { uidValidity: liveUidValidity, modseq: newModseq };
       }
 
-      // UIDVALIDITY-reset stale-generation sweep — only on a fully-enumerated run (every discovered
-      // folder took the windowed full-resync branch). Runs before the final `pending` yield, and
+      // The complete-enumeration sweep — only on a fully-enumerated run (every discovered folder took
+      // the windowed full branch). A reset's old generation is already re-keyed or removed by then. Runs before the final `pending` yield, and
       // reconcileObjectSnapshot FLUSHES the runner's open write buffer for this connection before it
       // sweeps (perf-ingest-batching), so every earlier record of this run is on disk with
       // ingested_at ≥ runStartedAt — inside the fence. A live `pending` is in censusSoids (its fetch

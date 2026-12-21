@@ -597,14 +597,18 @@ export class GmailConnector implements Connector<MailMessageRow> {
   /**
    * Walk INBOX + Sent per-folder CONDSTORE/QRESYNC, yielding envelope-metadata RawRecords (+ VANISHED
    * tombstones). ctx.username/ctx.secret authenticate; ctx.cursor is a JSON map
-   * { folderEnum: {uidValidity, modseq} } plus the reserved `_census: {at}` daily-sweep clock.
+   * { folderEnum: {uidValidity, modseq} } plus the reserved `_census: {at}` daily-sweep clock and the
+   * record-of-changes keys `_window` and `_watch` (see WATCH_KEY).
    * Per folder, sequentially:
    *   - open with QRESYNC params when a cursor exists (→ VANISHED EARLIER on open);
-   *   - UIDVALIDITY mismatch (or first run) → FULL resync — windowed (ctx.windowDays > 0): UID
-   *     SEARCH SINCE (windowStart − 1d pad) then fetch EXACTLY that UID set (range-compacted,
-   *     ≤1000 UIDs per sequential fetch command); unwindowed: the historical `1:*` fetch;
+   *   - UIDVALIDITY mismatch → re-key the held rows to the new UIDs first (rekeyAfterReset), then a
+   *     FULL read; a first run, any run of the first load, and a window grown past `_window` are FULL
+   *     reads too — windowed (ctx.windowDays > 0): UID SEARCH SINCE (windowStart − 1d pad) then fetch
+   *     EXACTLY that UID set (range-compacted, ≤1000 UIDs per sequential fetch command); unwindowed:
+   *     the historical `1:*` fetch. A mail a grown window brings in is claimed as loaded history only
+   *     below the folder's watch line;
    *   - else INCREMENTAL: fetch("1:*", …, changedSince:<storedModseq>) — one pass catches new
-   *     messages AND flag changes (\Seen → is_read); out-of-window messages are skipped client-side.
+   *     messages AND flag changes (\Seen → is_read); messages older than the kept window are skipped.
    * DAILY deletion census: the windowed SEARCH doubles as the census. It runs per folder on every
    * windowed full-resync (free) and on incremental runs when ≥24h past `_census.at`. When AND ONLY
    * when every discovered folder's census completed THIS run, missed deletions are swept via the
@@ -844,8 +848,8 @@ export class GmailConnector implements Connector<MailMessageRow> {
         // Sweep missed deletions (the CONDSTORE-reality fix): tombstone in-window rows absent from
         // THIS run's complete census. `from = windowStart + 1d` sits one day INSIDE the padded
         // search bound, so a date-skewed boundary row can never be falsely tombstoned (~2-day blind
-        // band at the window edge — accepted; it slides past any given message). This also cleans
-        // stale-generation rows after a UIDVALIDITY reset (old-generation soids fail the census).
+        // band at the window edge — accepted; it slides past any given message). A UIDVALIDITY reset's
+        // old generation is already re-keyed in place or removed (rekeyAfterReset), whatever this does.
         // Runs before the final `pending` yield, and reconcileObjectSnapshot FLUSHES the runner's
         // open write buffer for this connection before it sweeps (perf-ingest-batching), so every
         // earlier record of this run is on disk with ingested_at ≥ runStartedAt — inside the fence.

@@ -269,10 +269,38 @@ describe.skipIf(!HAS_DB)("mail: the record of changes holds only real news", () 
     await run(id);
     const got = await during(id, async () => {
       expect((await sync(id)).ok).toBe(false);
+      // The re-key committed: every mail is served once, under its new key, though the run failed.
+      expect((await served(id)).map((r) => `${r.soid} ${r.ident}`)).toEqual(["inbox:1 GM-f3", "inbox:2 GM-f2", "inbox:3 GM-f1"]);
       await run(id);
     });
     expect(got).toEqual([]);
     expect((await served(id)).map((r) => `${r.soid} ${r.ident}`)).toEqual(["inbox:1 GM-f3", "inbox:2 GM-f2", "inbox:3 GM-f1"]);
+  });
+
+  // Mutation: match every held row of one identity, not the newest live one (two rows take one key and
+  // the run fails).
+  it("Gmail: an install that a reset on main left with two rows of one mail serves it once after the next reset", async () => {
+    const m = mail("lg1", 4);
+    await useGmail([
+      { folders: [gmailInbox(10_004n, 50n, [at(m, 1, 10n)]), gmailSent(20_000n, 50n, [])] },
+      { folders: [gmailInbox(10_005n, 60n, [at(m, 9, 20n)]), gmailSent(20_000n, 50n, [])] },
+    ]);
+    const id = await conn("gmail");
+    await run(id);
+    const kept = (await served(id))[0].id;
+    // What main's reset left: the old generation's row of the same mail, still live, written earlier.
+    await pool.query(
+      `insert into mail_messages (connection_id, user_id, source_object_id, thread_id, message_id_header, from_address,
+                                  from_name, subject, sent_at, received_at, is_read, has_attachments, folder, raw, ingested_at)
+       select connection_id, user_id, 'inbox:7001', thread_id, message_id_header, from_address, from_name, subject, sent_at,
+              received_at, is_read, has_attachments, folder, raw, now() - interval '10 days'
+         from mail_messages where connection_id = $1`,
+      [id],
+    );
+    expect(await served(id)).toHaveLength(2);
+    const got = await during(id, () => run(id));
+    expect(said(got)).toEqual(["removed inbox:7001@10004"]);
+    expect((await served(id)).map((r) => `${r.id} ${r.soid}`)).toEqual([`${kept} inbox:9`]);
   });
 
   // Mutation: keep the old iCloud behaviour (no re-key): the old generation stays live beside the new.
@@ -465,6 +493,26 @@ describe.skipIf(!HAS_DB)("mail: the record of changes holds only real news", () 
     expect(await served(id)).toHaveLength(2);
     // The reload after the erase was a fresh delta, and so was the 410's recovery.
     for (const p of [1, 2]) expect(asked.some((a) => a.startsWith(`${p} ${GRAPH}/me/mailFolders/inbox/messages/delta?$select=`))).toBe(true);
+  });
+
+  // Mutation: put `historyTime: "received_at"` back on the REGISTRY mail entry (Microsoft declares no claim,
+  // so the 7-day rule would hide this mail; Gmail and iCloud declare one, which also switches it off).
+  it("Microsoft: a mail received a year before the connection, moved back into the Inbox, is recorded", async () => {
+    const id = await conn("microsoft", {
+      createdDaysAgo: 30,
+      loaded: 30,
+      cursor: {
+        inbox: `${GRAPH}/me/mailFolders/inbox/messages/delta?$deltatoken=MB1`,
+        sentitems: `${GRAPH}/me/mailFolders/sentitems/messages/delta?$deltatoken=MB2`,
+      },
+    });
+    const { registerConnector } = await import("../sync/index.js");
+    registerConnector(new MicrosoftConnector());
+    const old = { ...MSG_INBOX_1, id: "AAMkInvented-moved-back", receivedDateTime: new Date(BASE - 400 * DAY).toISOString() };
+    globalThis.fetch = vi.fn(async (url: string) =>
+      Response.json(String(url).includes("$deltatoken=MB1") ? deltaPageWithDelta("inbox", [old], "MB3") : deltaPageWithDelta("sentitems", [], "MB4")),
+    ) as unknown as typeof globalThis.fetch;
+    expect(said(await during(id, () => run(id)))).toEqual(["appeared AAMkInvented-moved-back"]);
   });
 
   // Mutation: keepsCursorOnWindowChange always true (an old-shape or a Graph cursor survives, and the
