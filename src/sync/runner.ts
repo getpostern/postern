@@ -11,7 +11,8 @@ import { REGISTRY } from "../core/schema.js";
 import { reconcileFinance } from "../core/finance-dedup.js";
 import { pool } from "../db.js";
 import { resolveAccessToken } from "../oauth/refresh.js";
-import { classifySyncError, type SyncErrorClass } from "./retryability.js";
+import { classifySyncError, explainSyncError, type SyncErrorClass } from "./retryability.js";
+import { recordedMessage } from "./recorded.js";
 import { getConnector } from "./registry.js";
 import { finishFullRead, startFullRead } from "../changes/first-load.js";
 import { claimRefusal, declaresAppeared, registryEntryOf, writeClaimed, type ClaimWriter } from "../changes/claim.js";
@@ -941,12 +942,18 @@ export async function syncConnection(connectionId: string, opts?: SyncOptions): 
   // status='syncing' (ADR 0016 — the scheduler keeps re-polling, the next run resumes from the
   // checkpointed cursor, deriveFreshness maps it to the quiet 'syncing' state) while still recording
   // the reason. TERMINAL stays status='error' (today's behaviour) so the Console offers Reconnect.
-  const error = lastErr instanceof Error ? lastErr.message : String(lastErr);
-  const errorClass = classifySyncError(ctxOut.provider, lastErr);
+  // A terminal failure that is the source REFUSING the credential also stamps refused_at, and the
+  // scheduler then stops sending it (src/sync/scheduler.ts) until the person acts.
+  // What is RECORDED (and returned: fetch_live's errors[], "Sync now") is the connector's own sentence about
+  // the source, or the one fixed sentence for anything else (src/sync/recorded.ts, the closed list), with
+  // the detail in the log: a database driver's message carries a host and a port.
+  const error = recordedMessage(ctxOut.provider, connectionId, lastErr);
+  const verdict = explainSyncError(ctxOut.provider, lastErr);
+  const errorClass = verdict.class;
   if (errorClass === "transient") {
     await markSyncing(connectionId, error);
   } else {
-    await markError(connectionId, error);
+    await markError(connectionId, error, { refused: verdict.refused });
   }
   return {
     connectionId,
@@ -1067,16 +1074,26 @@ export function maskError(msg: string): string {
  * reason is supplied it is MASKED (secret-free) and recorded with a timestamp into last_error /
  * last_error_at (cleared by the next successful sync write-back). Exported (#39) for the HA
  * connector's mid-run terminal auth death — status='error' is what makes the Console offer Reconnect.
+ *
+ * `refused` (migration 0025): the source refused the credential for good (explainSyncError). It is
+ * written on EVERY call, now() or null, so refused_at always speaks for the failure that put the row in
+ * 'error': the scheduler does not poll a row that is 'error' with refused_at set. Any write that moves
+ * the row out of 'error' (a good run, a reconnect, a resume) ends that without touching the column.
  */
-export async function markError(connectionId: string, error?: string): Promise<void> {
+export async function markError(
+  connectionId: string,
+  error?: string,
+  opts?: { refused?: boolean },
+): Promise<void> {
   try {
     const masked = error != null && error !== "" ? maskError(error) : null;
     await pool.query(
       // status guard: an event-driven writer (HA mid-run death) can race an operator pause/revoke —
       // the operator verb must win, and a revoked row must never re-enter the push scan via 'error'.
-      `update connectors set status = 'error', last_error = $2, last_error_at = now()
+      `update connectors set status = 'error', last_error = $2, last_error_at = now(),
+              refused_at = case when $3::boolean then now() else null end
         where id = $1 and status not in ('paused', 'revoked')`,
-      [connectionId, masked],
+      [connectionId, masked, opts?.refused === true],
     );
   } catch {
     // best-effort only — never let bookkeeping escape syncConnection

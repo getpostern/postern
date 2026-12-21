@@ -13,6 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Client as ModernClient, StreamableHTTPClientTransport as ModernHttpTransport } from "@modelcontextprotocol/client";
 import { AccessDenied, type AuthContext } from "../auth/index.js";
+import { INTERNAL_ERROR_MESSAGE } from "../core/errors.js";
 
 const resolveBearerMock = vi.fn<(token: string) => Promise<AuthContext>>();
 const queryMock = vi.fn();
@@ -926,12 +927,15 @@ describe("the security review's nits", () => {
     }
   });
 
-  it("a tool that throws something unexpected reaches the caller as its message only: no stack, no file paths (nit 2)", async () => {
+  // small-debts item 3 changed this cell: it pinned the error's own message reaching the caller. An error
+  // that is not one of the caller's (src/core/errors.ts) now reaches it as the one fixed sentence.
+  it("a tool that throws something unexpected reaches the caller as the fixed sentence only: no message, no stack, no file paths (nit 2)", async () => {
     const boom = new Error("unexpected failure");
     getRecordMock.mockRejectedValueOnce(boom);
     const m = await messageOf(await callTool("get_record", { sector: "finance.transaction", id: "r1" }));
     expect(m.result?.isError).toBe(true);
-    expect((m.result?.content as { text: string }[])[0].text).toBe("unexpected failure");
+    expect((m.result?.content as { text: string }[])[0].text).toBe(INTERNAL_ERROR_MESSAGE);
+    expect(JSON.stringify(m)).not.toContain("unexpected failure");
     expect(JSON.stringify(m)).not.toMatch(/\bat \S+ \(|\.ts:\d+|node_modules/);
   });
 });

@@ -39,6 +39,13 @@ interface TokenResponse {
  */
 export class TokenEndpointError extends Error {
   override name = "TokenEndpointError";
+  /**
+   * Set by the refresh path (src/oauth/refresh.ts) on an `invalid_grant`, once it has re-read the stored
+   * credential and seen that the refresh token it traded is still the one stored. Only then is the
+   * refusal the person's credential, and not another process that refreshed first and rotated the token
+   * (src/sync/retryability.ts holds the connection only then).
+   */
+  storedCredentialChecked?: boolean;
   constructor(
     public status: number,
     /** The provider's short error code (RFC 6749 / AADSTS), when present. */

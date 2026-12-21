@@ -22,7 +22,7 @@
 
 import { pool } from "../db.js";
 import { deleteSecret, open, seal } from "../secrets/index.js";
-import { refreshToken } from "./exchange.js";
+import { refreshToken, type TokenEndpointError } from "./exchange.js";
 import { isOAuthProvider, type OAuthProvider } from "./providers.js";
 
 /** Everything resolveAccessToken needs from a connector's credential row (no secret material). */
@@ -119,7 +119,23 @@ async function refreshLocked(cred: CredentialRef): Promise<ResolvedCredential> {
   // Still expired / expiring / unknown — trade the refresh token for a fresh access token.
   const rt = (await open(refreshRef, { userId, provider, purpose: "refresh" })).toString("utf8");
   // refreshToken throws on a non-2xx (status only, never the body) — let it propagate (→ markError).
-  const tokens = await refreshToken(provider as OAuthProvider, rt);
+  let tokens: Awaited<ReturnType<typeof refreshToken>>;
+  try {
+    tokens = await refreshToken(provider as OAuthProvider, rt);
+  } catch (err) {
+    // By name, not instanceof: refresh.test.ts replaces exchange.js with a partial mock.
+    const e = err as Partial<TokenEndpointError> | null;
+    if (e == null || typeof e !== "object" || e.name !== "TokenEndpointError" || e.code !== "invalid_grant") throw err;
+    // An `invalid_grant` is the person's grant only if the refresh token traded is still the one stored.
+    // The single-flight above is per process; another Postern process (each stdio process runs its own
+    // scheduler) can trade the same token first, and a provider that rotates refresh tokens then refuses
+    // the second trader. Re-read the row, waiting for a write in flight (FOR UPDATE): if its refresh token
+    // is no longer the one traded here, the other process won, and its tokens are the ones to use.
+    const current = await currentRefs(credentialId);
+    if (current && current.refreshRef !== refreshRef) return openAsResolved(userId, provider, current.secretRef);
+    e.storedCredentialChecked = true; // still the stored token: the source refused THIS credential
+    throw err;
+  }
 
   // Write back in ONE transaction, with the credential row locked, and only if the row still holds the
   // refs this refresh started from. A re-consent (the OAuth callback) that committed while the token was
@@ -167,6 +183,26 @@ async function refreshLocked(cred: CredentialRef): Promise<ResolvedCredential> {
     }
     await client.query("commit");
     return { token: tokens.accessToken, secretRef: newSecretRef };
+  } catch (e) {
+    await client.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * The credential row's current refs, read under its row lock so a refresh that is writing new refs is
+ * waited for, not read around. Null when the row is gone.
+ */
+async function currentRefs(credentialId: string): Promise<{ secretRef: string | null; refreshRef: string | null } | null> {
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const r = await client.query(`select secret_ref, refresh_ref from provider_credentials where id = $1 for update`, [credentialId]);
+    await client.query("commit");
+    const row = r.rows[0];
+    return row ? { secretRef: (row.secret_ref ?? null) as string | null, refreshRef: (row.refresh_ref ?? null) as string | null } : null;
   } catch (e) {
     await client.query("rollback").catch(() => {});
     throw e;

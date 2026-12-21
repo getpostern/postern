@@ -1,0 +1,22 @@
+-- 0025 — a credential that the source refused for good is not sent again until the person acts
+-- (docs/specs/small-debts-2026-12.md, item 1).
+--
+-- A rejected app password or a revoked consent puts the connection in status 'error'. The scheduler used
+-- to poll an 'error' row at its usual cadence, so every poll sent the refused credential again: for a
+-- Google app password that is three sign-ins (mail, calendar, contacts) every ten minutes, which is how an
+-- account gets locked. The runner now stamps this column when the source said that THIS credential is not
+-- valid (src/sync/retryability.ts explainSyncError), and the scheduler holds a row that is 'error' with it set
+-- for a day from the stamp, then makes one attempt (src/sync/scheduler.ts HELD_RETRY_MS): a hold is never
+-- for ever. Every other 'error' (the unknown default, ADR 0034 D3) keeps its polling.
+--
+-- markError writes it on every call (now() or NULL), so it always speaks for the failure that put the row
+-- in 'error'. It is read only together with status: a good run, a reconnect or a resume moves the row out
+-- of 'error', and that alone ends the hold; setting an OAuth provider's app again, or a completed Plaid
+-- re-approval, clears it. "Sync now" is one deliberate attempt that the scheduler does not gate. Nothing
+-- serves this column: the Console and describe_context show what they showed before.
+--
+-- A NEW COLUMN, like 0011 and 0019: separate from status (the scan, ingest and describe filters keep their
+-- meaning) and from last_error (the message, which the person and the agent read).
+--
+-- Additive + idempotent (re-applies safely on an existing volume; `add column if not exists` no-ops).
+alter table connectors add column if not exists refused_at timestamptz;

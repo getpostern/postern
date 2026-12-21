@@ -9,7 +9,9 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { RetryableError } from "./errors.js";
-import { classifySyncError, isTransientHttpStatus, PROVIDER_RETRYABILITY } from "./retryability.js";
+import { classifySyncError, explainSyncError, isTransientHttpStatus, PROVIDER_RETRYABILITY } from "./retryability.js";
+import { TokenEndpointError } from "../oauth/exchange.js";
+import { DavRefusedError, googleDeniedMessage, googleRefusalMessage } from "../connectors/dav-core.js";
 // The REAL class, not a look-alike literal: the whole point of the SecretAuthError test below is that
 // the real declaration carries no `override name`. A hand-built `{ name: "SecretAuthError" }` fixture
 // is exactly the "fixture carrying a shape the code never produces" defect (defect-catalog entry 12).
@@ -138,7 +140,97 @@ describe("classifySyncError — provider-declared vocabulary", () => {
     const gmail = PROVIDER_RETRYABILITY.find((p) => p.provider === "gmail")!;
     expect(google.terminal?.some((re) => re.test(API_DISABLED_MESSAGE.calendar))).toBe(true);
     expect(google.terminal?.some((re) => re.test(API_DISABLED_MESSAGE.people))).toBe(true);
-    expect(gmail.terminal?.some((re) => re.test(AUTH_REFUSED_MESSAGE))).toBe(true);
+    // The rejected app password is declared a REFUSAL (small-debts item 1): terminal, and not polled again.
+    expect(gmail.refused?.some((re) => re.test(AUTH_REFUSED_MESSAGE))).toBe(true);
+  });
+});
+
+// small-debts item 1: the scheduler stops polling only when the source REFUSED the credential, and only a
+// rule that recognizes a refusal may say so. Every message below is the real one, from its throw site.
+describe("explainSyncError — which terminal verdicts are a refusal of the credential", () => {
+  const refused = (provider: string, err: unknown) => explainSyncError(provider, err).refused;
+
+  // Mutations: drop `refused` from gmail's table entry; check `terminal` before `refused` → red.
+  it("Gmail by app password: the mail and the calendar/contacts sign-in refusals", () => {
+    expect(explainSyncError("gmail", new Error(AUTH_REFUSED_MESSAGE))).toEqual({ class: "terminal", refused: true });
+    for (const kind of ["caldav", "carddav"] as const) {
+      expect(explainSyncError("gmail", new DavRefusedError(googleRefusalMessage(kind)))).toEqual({ class: "terminal", refused: true });
+    }
+  });
+
+  // Review B1, rule 1: refused means the source said THIS credential is not valid.
+  // Mutations: step 4 holds an unchecked invalid_grant → red; step 4 holds no app code → red.
+  it("an OAuth refusal holds only when it is the person's grant (checked against the stored token) or the operator's app", () => {
+    for (const status of [400, 401, 503]) {
+      const unchecked = new TokenEndpointError(status, "invalid_grant", null);
+      expect(explainSyncError("google", unchecked), "unchecked").toEqual({ class: "terminal", refused: false });
+      const checked = Object.assign(new TokenEndpointError(status, "invalid_grant", null), { storedCredentialChecked: true });
+      expect(explainSyncError("google", checked), "checked").toEqual({ class: "terminal", refused: true });
+      for (const code of ["invalid_client", "unauthorized_client"]) {
+        expect(explainSyncError("google", new TokenEndpointError(status, code, null)), code).toEqual({ class: "terminal", refused: true });
+      }
+      for (const code of ["invalid_scope", "access_denied", "no_access_token"]) {
+        expect(explainSyncError("google", new TokenEndpointError(status, code, null)), code).toEqual({ class: "terminal", refused: false });
+      }
+    }
+  });
+
+  // Mutation: step 6 returns REFUSED for every universal word → red; returns TERMINAL for all → red.
+  it("of the universal words, only Plaid's two codes for a login or token that is no longer good are a refusal", () => {
+    expect(refused("plaid", new Error("plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED"))).toBe(true);
+    expect(refused("plaid", new Error("plaid transactions_sync failed: 400 INVALID_ACCESS_TOKEN"))).toBe(true);
+    for (const message of [
+      "token endpoint returned 400: invalid_grant (Token has been expired or revoked.)", // flattened: never checked
+      "microsoft: delta fetch returned 403 forbidden",
+      "whoop: /v2/recovery returned 401 unauthorized",
+      "credential not found: 00000000-0000-0000-0000-000000000009",
+    ]) {
+      expect(explainSyncError("google", new Error(message)), message).toEqual({ class: "terminal", refused: false });
+    }
+  });
+
+  it("a DAV 403 is declared terminal but is not a refused sign-in; a 401 is", () => {
+    expect(explainSyncError("gmail", new DavRefusedError(googleDeniedMessage("caldav")))).toEqual({ class: "terminal", refused: false });
+    expect(explainSyncError("gmail", new DavRefusedError(googleRefusalMessage("carddav")))).toEqual({ class: "terminal", refused: true });
+    const gmail = PROVIDER_RETRYABILITY.find((p) => p.provider === "gmail")!;
+    expect(gmail.terminal?.some((re) => re.test(googleDeniedMessage("carddav")))).toBe(true);
+  });
+
+  // Mutation: the unknown default (step 10) returns REFUSED → red. These are the providers whose refusal
+  // cannot be told from a blip: they reach terminal only by the default, so they keep polling.
+  it("a message that cannot tell a refusal from a blip is terminal but not a refusal", () => {
+    for (const [provider, message] of [
+      ["apple", "apple: DAV connect failed"],
+      ["apple", "apple: DAV account discovery failed"],
+      ["apple", "icloud-mail: sync failed"],
+      ["gmail", "gmail: sync failed"],
+      ["simplefin", "simplefin: account fetch failed"],
+      ["simplefin", "simplefin: account fetch returned 403"],
+      ["whoop", "whoop: /v2/recovery returned 401"],
+      ["google", "google: calendar fetch returned 401"],
+      ["microsoft", "microsoft: delta fetch returned 401"],
+    ] as const) {
+      expect(explainSyncError(provider, new Error(message)), message).toEqual({ class: "terminal", refused: false });
+    }
+  });
+
+  it("a terminal cause that never reaches the source, or needs another fix, is not a refusal", () => {
+    expect(refused("google", new SecretAuthError("vault: cannot open"))).toBe(false);
+    expect(refused("google", Object.assign(new Error("google: app not configured"), { name: "ConfigError" }))).toBe(false);
+    expect(refused("google", new Error(API_DISABLED_MESSAGE.calendar))).toBe(false);
+    expect(refused("google", new TokenEndpointError(400, null, null))).toBe(false);
+    expect(refused("fakeprov", new Error("boom"))).toBe(false);
+  });
+
+  it("a transient failure is never a refusal, and a refusal is always terminal", () => {
+    for (const err of [
+      new RetryableError("gmail: calendar server returned 503"),
+      new Error("plaid transactions_sync failed: 503"),
+      new TokenEndpointError(503, null, null),
+      Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+    ]) {
+      expect(explainSyncError("plaid", err)).toEqual({ class: "transient", refused: false });
+    }
   });
 });
 

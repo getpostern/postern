@@ -166,3 +166,63 @@ describe.skipIf(!HAS_DB)("resolveAccessToken DB round-trip (real vault + pool, m
     });
   }
 });
+
+// small-debts item 1, review B1: an invalid_grant is the person's grant only if the refresh token traded is
+// still the stored one. Two Postern processes can trade one token at once; a provider that rotates refresh
+// tokens refuses the second. Here the "other process" commits its rotation while this one's trade is in
+// flight, and the endpoint then answers invalid_grant.
+describe.skipIf(!HAS_DB)("resolveAccessToken: invalid_grant against the stored token (review B1)", () => {
+  async function setup(): Promise<{ credentialId: string; accessRef: string; refreshRef: string; expiresAt: Date }> {
+    const { pool } = await import("../db.js");
+    const { seal } = await import("../secrets/index.js");
+    await pool.query(`delete from provider_credentials where provider = $1 and user_id = $2`, [PROVIDER, SEED_USER]);
+    const accessRef = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "access" }, "stale-access");
+    const refreshRef = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "refresh" }, "traded-refresh");
+    const expiresAt = new Date(Date.now() + 60_000);
+    const ins = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody, secret_ref, refresh_ref, expires_at, status)
+         values ($1, $2, 'first_party', $3, $4, $5, 'active') returning id`,
+      [SEED_USER, PROVIDER, accessRef, refreshRef, expiresAt],
+    );
+    return { credentialId: ins.rows[0].id as string, accessRef, refreshRef, expiresAt };
+  }
+  const invalidGrant = () =>
+    new Response(JSON.stringify({ error: "invalid_grant", error_description: "refresh token already used" }), {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+
+  // Mutation: drop the re-read (treat every invalid_grant as the person's) → this throws instead.
+  it("another process rotated the token first: its tokens are used, and nothing is refused", async () => {
+    const { pool } = await import("../db.js");
+    const { seal } = await import("../secrets/index.js");
+    const { resolveAccessToken } = await import("./refresh.js");
+    const c = await setup();
+    globalThis.fetch = (async () => {
+      // The winner's write lands while this trade is in flight.
+      const newAccess = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "access" }, "winner-access");
+      const newRefresh = await seal({ userId: SEED_USER, provider: PROVIDER, purpose: "refresh" }, "winner-refresh");
+      await pool.query(`update provider_credentials set secret_ref = $1, refresh_ref = $2, expires_at = $3 where id = $4`, [
+        newAccess,
+        newRefresh,
+        new Date(Date.now() + 3_600_000),
+        c.credentialId,
+      ]);
+      return invalidGrant();
+    }) as unknown as typeof globalThis.fetch;
+    const resolved = await resolveAccessToken({ credentialId: c.credentialId, userId: SEED_USER, provider: PROVIDER, secretRef: c.accessRef, refreshRef: c.refreshRef, expiresAt: c.expiresAt });
+    expect(resolved.token).toBe("winner-access");
+  });
+
+  // Mutation: never set storedCredentialChecked → the classifier never holds a dead grant.
+  it("the stored token is the one refused: the error says it was checked, and the classifier holds it", async () => {
+    const { resolveAccessToken } = await import("./refresh.js");
+    const { explainSyncError } = await import("../sync/retryability.js");
+    const c = await setup();
+    globalThis.fetch = (async () => invalidGrant()) as unknown as typeof globalThis.fetch;
+    const err = await resolveAccessToken({ credentialId: c.credentialId, userId: SEED_USER, provider: PROVIDER, secretRef: c.accessRef, refreshRef: c.refreshRef, expiresAt: c.expiresAt }).catch((e: unknown) => e);
+    expect((err as { name?: string }).name).toBe("TokenEndpointError");
+    expect((err as { storedCredentialChecked?: boolean }).storedCredentialChecked).toBe(true);
+    expect(explainSyncError(PROVIDER, err)).toEqual({ class: "terminal", refused: true });
+  });
+});

@@ -61,6 +61,7 @@ import { AccessDenied, assertSector, sectorOf, ALL_SECTORS, type AuthContext } f
 import { timed } from "../obs/duration.js";
 import { REGISTRY } from "./schema.js";
 import { QueryValidationError, buildSelect } from "./query.js";
+import { CursorKeyUnavailable } from "./errors.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { aeadOpen, aeadSeal } from "../secrets/aead.js";
 import { purposeKey } from "../secrets/key.js";
@@ -234,17 +235,9 @@ export interface ChangeCursor {
   filter: CursorFilter;
 }
 
-/**
- * The cursor key. Resolving the vault's master key can fail (a key file of the wrong length, a file that
- * cannot be read or written, a malformed PCI_MASTER_KEY), and those errors name the key file's path. An
- * agent gets one fixed sentence instead; the operator's log gets the cause.
- */
-export class CursorKeyUnavailable extends Error {
-  override name = "CursorKeyUnavailable";
-  constructor() {
-    super("get_changes is unavailable: Postern cannot read its vault key. Tell the person who runs Postern.");
-  }
-}
+// The cursor key's failure is CursorKeyUnavailable (errors.ts, the closed list of the caller's errors): an
+// agent gets one fixed sentence; the operator's log gets the cause. Re-exported here.
+export { CursorKeyUnavailable };
 
 function cursorKey(): Buffer {
   try {

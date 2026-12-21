@@ -13,8 +13,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { gzipSync } from "node:zlib";
 import { ZodError } from "zod";
 import { AccessDenied } from "../auth/index.js";
-import { QueryValidationError } from "../core/query.js";
-import { NotFoundError, FetchLiveUnavailableError } from "../core/context.js";
+import {
+  CursorKeyUnavailable,
+  FetchLiveUnavailableError,
+  INTERNAL_ERROR_MESSAGE,
+  NotFoundError,
+  QueryValidationError,
+} from "../core/errors.js";
 import { ConfigError } from "../oauth/providers.js";
 import { ForbiddenHostError } from "./host-allowlist.js";
 import { CrossSiteRequestError, CROSS_SITE_REFUSAL } from "./cross-site.js";
@@ -401,7 +406,14 @@ export function sendJson(res: ServerResponse, status: number, body: unknown): vo
 
 /**
  * Map a thrown error to an HTTP status + a SAFE body. Internal errors (500) never leak their message
- * — only a generic "internal error" string — so secrets/stack detail can't escape via an error path.
+ * — only the fixed INTERNAL_ERROR_MESSAGE — so secrets/stack detail can't escape via an error path.
+ *
+ * Two kinds of message pass. The core's caller errors (src/core/errors.ts CALLER_ERRORS, the one closed
+ * list every edge reads): AccessDenied, QueryValidationError, NotFoundError, FetchLiveUnavailableError,
+ * CursorKeyUnavailable. And this edge's own: its transport errors (fixed text, or the shape of the
+ * request), and ConfigError for the loopback admin routes, where the operator sets an app up. The read
+ * mirror never lets a ConfigError reach here (src/rest/mirror.ts runAudited makes every non-caller error
+ * internal), so an agent gets the caller list and nothing else.
  */
 export function errorToStatus(err: unknown): { status: number; body: { error: string } } {
   if (err instanceof PayloadTooLargeError) return { status: 400, body: { error: "payload too large" } };
@@ -421,8 +433,9 @@ export function errorToStatus(err: unknown): { status: number; body: { error: st
   if (err instanceof AccessDenied) return { status: 403, body: { error: err.hint ? `access denied. ${err.hint}` : "access denied" } };
   if (err instanceof NotFoundError) return { status: 404, body: { error: err.message } };
   if (err instanceof FetchLiveUnavailableError) return { status: 502, body: { error: err.message } };
+  if (err instanceof CursorKeyUnavailable) return { status: 503, body: { error: err.message } };
   if (err instanceof ForbiddenHostError) return { status: 403, body: { error: "forbidden host" } };
   if (err instanceof CrossSiteRequestError) return { status: 403, body: { error: CROSS_SITE_REFUSAL } };
-  // Unknown: never surface the message (no internal/secret leak).
-  return { status: 500, body: { error: "internal error" } };
+  // Unknown: never surface the message (no internal/secret leak). The REST listener logs the detail.
+  return { status: 500, body: { error: INTERNAL_ERROR_MESSAGE } };
 }

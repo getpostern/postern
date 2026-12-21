@@ -187,6 +187,30 @@ describe("ConnectionDetail", () => {
     expect(screen.getByRole("button", { name: "Reconnect at Plaid" })).toBeTruthy();
   });
 
+  // small-debts item 1, review B2: a login Plaid refused is held from polling, and the re-approval's
+  // completion is what ends the hold. Mutation: the page never polls the re-approval → red.
+  it("Reconnect at Plaid opens the re-approval and polls it until Plaid says it is finished", async () => {
+    h.detail = detail({
+      connectionId: "plaid-chase", provider: "plaid", sector: "finance",
+      status: "error", freshness: fresh("error", { error: { message: "plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED", since: null } }),
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    h.banks = [];
+    const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+    vi.spyOn(api, "plaidRelink").mockResolvedValue({ linkToken: "link-tok-held", hostedLinkUrl: "https://link.example.invalid/h" });
+    const poll = vi
+      .spyOn(api, "plaidRelinkPoll")
+      .mockResolvedValueOnce({ complete: false })
+      .mockResolvedValue({ complete: true });
+    renderDetail();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect at Plaid" }));
+    await waitFor(() => expect(opened).toHaveBeenCalled());
+    await waitFor(() => expect(poll).toHaveBeenCalledTimes(2), { timeout: 8000 });
+    expect(poll).toHaveBeenCalledWith("link-tok-held");
+    await new Promise((r) => setTimeout(r, 3000)); // finished: the page stops asking
+    expect(poll).toHaveBeenCalledTimes(2);
+  }, 15_000);
+
   it("a live stream's Reconnect is drawn but disabled, with a reason in the reader's words (#73/#89/#106)", () => {
     h.detail = detail({
       connectionId: "ha1", provider: HOME_ASSISTANT_PROVIDER, sector: "home",
@@ -290,15 +314,32 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     ).toBeTruthy();
   });
 
-  it("a still-broken (unreachable) connection keeps the resumes-on-its-own reason", () => {
-    // The regression guard: the removal copy must NOT be over-applied to every broken state.
+  it("a still-broken (overdue) connection keeps the resumes-on-its-own reason", () => {
+    // The regression guard: the removal copy must NOT be over-applied to every broken state. (This cell
+    // used an `error` row until small-debts item 1: an `error` row no longer promises to resume on its own,
+    // because a refused sign-in is not polled again. The overdue alarm still does.)
     h.detail = detail({
-      connectionId: "c1", provider: "gmail", sector: "mail", status: "error",
-      freshness: fresh("error", { error: { message: "connection refused", since: null } }),
+      connectionId: "c1", provider: "gmail", sector: "mail", status: "active",
+      freshness: fresh("stale", { error: { message: "scheduled sync overdue by several cadences", since: null } }),
     });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
     expect(screen.getByText(/resumes on its own once the source answers again/)).toBeTruthy();
+    expect(screen.queryByText(/gone from the vault/)).toBeNull();
+  });
+
+  // small-debts item 1. Mutation: keep Sync now disabled while `error` (or keep the resumes-on-its-own
+  // sentence) → red. A refused sign-in is not polled again, so this click is the way back, and it must say so.
+  it("a connection in error keeps a live Sync now, and says it is the way back after a fix at the source", () => {
+    h.detail = detail({
+      connectionId: "c1", provider: "gmail", sector: "mail", status: "error",
+      freshness: fresh("error", { error: { message: "gmail: sign-in refused — Gmail did not accept the address or app password.", since: null } }),
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByText(/Once it is fixed at the source, Sync now tries once, right away\./)).toBeTruthy();
+    expect(screen.queryByText(/resumes on its own/)).toBeNull();
     expect(screen.queryByText(/gone from the vault/)).toBeNull();
   });
 
