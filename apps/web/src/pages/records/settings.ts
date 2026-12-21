@@ -522,3 +522,19 @@ export const SETUP_COMMAND_NOTE =
  */
 export const SETUP_WHY_443 =
   "Why 443, and not another port: Funnel opens exactly three — 443, 8443 and 10000 — and hosted clients reach out on 443 only. One number satisfies both. A Funnel on either of the others is reset before a request ever leaves the vendor’s network, so the client reports that it could not connect and your logs show nothing at all, because nothing arrived.";
+
+// ── Private callback origins (design note §8, §17) ─────────────────────────────────────────────────
+
+/**
+ * What the setting allows and what it never does, in one short text addressed to you. The second half is
+ * the part a reader must not miss: the list widens one thing only, and the gateway refuses the never-classes
+ * at every call whatever the list holds (`src/wake/address.ts`).
+ */
+export const PRIVATE_ORIGINS_TEXT =
+  "Your gate calls only public https addresses when it wakes an agent. An origin you list here may also be on your own network, for an agent at home that has its own https name. The list never allows plain http, this machine, or a link-local or cloud metadata address.";
+
+export const PRIVATE_ORIGINS_EMPTY = "No origin is listed, so your gate calls only public addresses.";
+export const PRIVATE_ORIGIN_PLACEHOLDER = "https://hooks.example.com:8443";
+export const privateOriginAdded = (origin: string): string => `Added. Your gate may now call ${origin} on your own network.`;
+export const privateOriginRemoved = (origin: string): string => `Removed. Calls to ${origin} stop from the next one.`;
+

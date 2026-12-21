@@ -893,3 +893,49 @@ export interface ExposureStatus {
 export interface HealthzResult {
   ok: boolean;
 }
+
+// ── Wake-ups (src/rest/wake-routes.ts; design note docs/specs/tell-the-agent.design.md §17) ──
+
+/** A delivery failure, as the extension names it. Never a status code, a message or an address. */
+export type WakeFailureCategory = "connection_refused" | "timeout" | "tls_error" | "http_4xx" | "http_5xx" | "challenge_failed";
+
+/** One saved request: an agent asked to be woken by a call to an address it named. */
+export interface WakeUpRequest {
+  /** The wire id the routes name it by. Not shown: it is an identifier, not something to read. */
+  id: string;
+  agentId: string;
+  /** Saved with the agent's key, or through a sign-in of the gate's own OAuth bridge. */
+  via: "key" | "sign-in";
+  /** The ORIGIN only. The full callback address can carry the receiver's token, so it never leaves the vault. */
+  delivery: { mode: "webhook"; origin: string };
+  /**
+   * What it asks for, exactly as stored. Today `sectors`, `kinds` and `intervalSeconds`; a later step adds
+   * conditions (`object`, `where`). Typed loosely on purpose: a key this Console does not know is shown as it
+   * is, never dropped and never a reason to fail.
+   */
+  arguments: Record<string, unknown>;
+  createdAt: string;
+  refreshedAt: string | null;
+  /** When it ends unless the agent renews it. */
+  expiresAt: string;
+  lastMatchAt: string | null;
+  lastDeliveryAt: string | null;
+  pausedAt: string | null;
+  /** A day of failed calls suspended it; only the agent's renewal resumes it. */
+  suspended: boolean;
+  failing: { category: WakeFailureCategory | null; since: string } | null;
+}
+
+/**
+ * `GET /api/wake-ups`. Saved requests only: open streams are not listed by this gateway (design note §17),
+ * and this Console says so beside the list rather than letting an empty list claim there are none.
+ */
+export interface WakeUps {
+  requests: WakeUpRequest[];
+}
+
+/** `DELETE /api/wake-ups/:id`. `told`: the agent's receiver accepted the end message. */
+export interface WakeUpRemoved {
+  removed: true;
+  told: boolean;
+}

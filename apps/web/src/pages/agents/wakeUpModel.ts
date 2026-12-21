@@ -1,0 +1,154 @@
+// The Wake-ups section's pure logic: what a saved request asks for, how its delivery is going, and the
+// words the section says. Kept out of the component so every state is testable without a DOM.
+//
+// Every value comes from `GET /api/wake-ups` (src/rest/wake-routes.ts). Nothing here is invented: a time
+// the gateway did not send is "none yet", an argument this Console does not know is printed as it is.
+
+import { ago } from "../../api/format";
+import { isSector, type Sector, type WakeFailureCategory, type WakeUpRequest } from "../../api/types";
+
+/** The arguments this Console reads in words. Any other key is shown as it is stored (`otherArguments`). */
+const KNOWN = new Set(["sectors", "kinds", "intervalSeconds", "object", "where"]);
+
+/**
+ * The help text above the list. Addressed to "you", plain and short, and true: a wake-up carries counts and a
+ * position, never your data; the gate tells and does not act; nothing is real time.
+ */
+export const WAKE_UPS_HELP = [
+  "An agent can ask your gate to tell it when something it reads has changed. Your gate then calls an address the agent named.",
+  "A wake-up carries only counts and a position, never your data. The agent reads the changes with its own key, and sees only what you allow. Your gate tells; it does not act.",
+  "Your gate sees a change when it syncs a source, so a wake-up comes some seconds to minutes later. It is not real time.",
+] as const;
+
+/** What the two actions do, said once under the list. */
+export const WAKE_UPS_ACTIONS_NOTE =
+  "Pause stops the calls and keeps the request. When you resume, the agent is told once about what matched in the meantime. Remove ends the request now and tells the agent. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
+
+/** Open streams are not listed by this gateway (design note §17): said in the "not served" register. */
+export const STREAMS_NOT_SERVED =
+  "Open streams aren’t listed here yet. A stream lasts an hour at most before the agent has to open it again, and revoking its key ends it at once.";
+
+/** The empty list, for the whole gate and for one agent. */
+export const NO_WAKE_UPS = "No agent has asked to be told about a change.";
+export const noWakeUpsFor = (agentId: string): string => `${agentId} has not asked to be told about a change.`;
+
+/** The words of a removal, for the confirm and the toast. */
+export const REMOVE_BLAST =
+  "The request and its secrets are deleted now, and a wake-up that waits is not sent. Your gate tells the agent once that the request ended. The agent can ask again.";
+export function removedToast(agentId: string, told: boolean): string {
+  return told
+    ? `Removed. ${agentId} was told that its request ended.`
+    : `Removed. ${agentId}'s address did not accept the message, so the agent was not told.`;
+}
+
+/** The sectors line: the granted-sector chips the page already draws, or the words for "all of them". */
+export function sectorsOf(args: Record<string, unknown>): { all: true } | { all: false; sectors: Sector[]; other: string[] } {
+  const s = args.sectors;
+  if (!Array.isArray(s) || s.length === 0) return { all: true };
+  const names = s.map((x) => String(x));
+  return { all: false, sectors: names.filter(isSector), other: names.filter((x) => !isSector(x)) };
+}
+
+/** "at most one wake-up every 10 s" — the interval the agent chose, in the units a person reads. */
+export function intervalWords(seconds: unknown): string | null {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const s = Math.round(seconds);
+  const unit =
+    s % 86_400 === 0 ? `${s / 86_400} ${s === 86_400 ? "day" : "days"}` : s % 3600 === 0 ? `${s / 3600} h` : s % 60 === 0 ? `${s / 60} min` : `${s} s`;
+  return `at most one wake-up every ${unit}`;
+}
+
+/** The kinds of change, as the agent named them; none named is every kind. */
+export function kindsWords(kinds: unknown): string {
+  if (!Array.isArray(kinds) || kinds.length === 0) return "every kind of change";
+  return kinds.map((k) => String(k)).join(", ");
+}
+
+/** A stored value, as it is: text stays text, anything else is its JSON. Never throws. */
+export function asStored(v: unknown): string {
+  if (typeof v === "string") return v;
+  try {
+    const t = JSON.stringify(v);
+    return t === undefined ? String(v) : t;
+  } catch {
+    return String(v);
+  }
+}
+
+/**
+ * The lines under the sectors: the kinds and the interval, then a condition in words where it is one this
+ * Console knows (`object`, `where`), then every other key exactly as it is stored.
+ */
+export function detailLines(args: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const interval = intervalWords(args.intervalSeconds);
+  out.push(interval ? `${kindsWords(args.kinds)} · ${interval}` : kindsWords(args.kinds));
+  if (args.intervalSeconds !== undefined && interval === null) out.push(`intervalSeconds: ${asStored(args.intervalSeconds)}`);
+  if (args.object !== undefined && args.object !== null) out.push(`only ${asStored(args.object)} records`);
+  if (args.where !== undefined && args.where !== null) out.push(`when ${asStored(args.where)}`);
+  for (const [k, v] of Object.entries(args)) if (!KNOWN.has(k)) out.push(`${k}: ${asStored(v)}`);
+  return out;
+}
+
+/** A delivery failure in plain words. The category is the extension's own; nothing more is known. */
+export const FAILURE_WORDS: Record<WakeFailureCategory, string> = {
+  connection_refused: "the address refused the connection",
+  timeout: "the address did not answer in time",
+  tls_error: "its certificate was not accepted",
+  http_4xx: "the receiver refused the call (4xx)",
+  http_5xx: "the receiver failed (5xx)",
+  challenge_failed: "the address did not confirm",
+};
+
+export type WakeState = "delivering" | "failing" | "suspended" | "paused";
+
+/** Paused is the person's own act and comes first; then a suspension; then failing calls. */
+export function stateOf(r: WakeUpRequest): WakeState {
+  if (r.pausedAt !== null) return "paused";
+  if (r.suspended) return "suspended";
+  if (r.failing !== null) return "failing";
+  return "delivering";
+}
+
+export const STATE_WORD: Record<WakeState, string> = {
+  delivering: "Delivering",
+  failing: "Failing",
+  suspended: "Suspended",
+  paused: "Paused",
+};
+
+/** The line under the state word: why, and since when. */
+export function stateDetail(r: WakeUpRequest, now: Date = new Date()): string {
+  const failure = r.failing?.category ? FAILURE_WORDS[r.failing.category] : "its calls fail";
+  switch (stateOf(r)) {
+    case "paused":
+      return `by you, ${ago(r.pausedAt, now)}${r.suspended ? " · also suspended" : ""}`;
+    case "suspended":
+      return `${failure}, since ${ago(r.failing?.since ?? null, now)} · it resumes when the agent renews it`;
+    case "failing":
+      return `${failure}, since ${ago(r.failing?.since ?? null, now)} · tried again later`;
+    case "delivering":
+      return r.lastDeliveryAt ? "calls are accepted" : "no wake-up sent yet";
+  }
+}
+
+/** Less than this left and the end is said in ink: the request ends soon unless the agent renews it. */
+export const ENDS_SOON_MS = 86_400_000;
+
+export function endsWords(r: WakeUpRequest, now: Date = new Date()): { text: string; soon: boolean } {
+  const left = Date.parse(r.expiresAt) - now.getTime();
+  return { text: `ends ${ago(r.expiresAt, now)} unless the agent renews it`, soon: Number.isFinite(left) && left < ENDS_SOON_MS };
+}
+
+/** The last match and the last accepted wake-up, or that none has happened yet. */
+export function lastMatchWords(r: WakeUpRequest, now: Date = new Date()): string {
+  return r.lastMatchAt ? `matched ${ago(r.lastMatchAt, now)}` : "no match yet";
+}
+export function lastDeliveryWords(r: WakeUpRequest, now: Date = new Date()): string {
+  return r.lastDeliveryAt ? `delivered ${ago(r.lastDeliveryAt, now)}` : "nothing delivered yet";
+}
+
+/** How it is delivered: a call to the origin (never the path), saved with a key or through a sign-in. */
+export function deliveryWords(r: WakeUpRequest): string {
+  return r.via === "sign-in" ? "a call to this origin · saved through a sign-in" : "a call to this origin";
+}

@@ -80,10 +80,12 @@ export function sectorFilterCaveat(sector: string): string | null {
 }
 
 /**
- * The MCP tool vocabulary — the core primitives. There is no served "distinct tools"
- * endpoint, so the Tool filter offers this fixed contract list (the same posture as `SECTOR_OBJECTS`
- * in types.ts: a compile-time contract, not an invented runtime value). If a primitive is added,
- * this list and the core change together.
+ * The MCP tool vocabulary — the core primitives, then the Events methods an agent calls to be woken
+ * (`events_poll`, `events_stream`, `events_subscribe`, `events_unsubscribe`) and the gate's own record of
+ * each call it made to an agent's address (`events_deliver`), as `src/audit/index.ts` names them. There is
+ * no served "distinct tools" endpoint, so the Tool filter offers this fixed contract list (the same posture
+ * as `SECTOR_OBJECTS` in types.ts: a compile-time contract, not an invented runtime value). If a primitive
+ * or an audited method is added, this list and the server change together.
  */
 export const AUDIT_TOOLS = [
   "query",
@@ -94,6 +96,11 @@ export const AUDIT_TOOLS = [
   "get_changes",
   "list_actions",
   "invoke_action",
+  "events_poll",
+  "events_stream",
+  "events_subscribe",
+  "events_unsubscribe",
+  "events_deliver",
 ] as const;
 
 /**

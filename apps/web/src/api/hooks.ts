@@ -40,6 +40,8 @@ export const qk = {
   record: (sector: string | undefined, id: string | undefined) => ["record", sector, id] as const,
   coverage: (sector: Sector) => ["coverage", sector] as const,
   exposure: () => ["exposure"] as const,
+  wakeUps: (agentId?: string) => (agentId === undefined ? (["wake-ups"] as const) : (["wake-ups", agentId] as const)),
+  privateOrigins: () => ["private-origins"] as const,
 } as const;
 
 /** Gateway liveness — polled so the shell's gate-status footer stays honest. */
@@ -105,6 +107,32 @@ export function useInvalidateExposure() {
   return () => {
     void qc.invalidateQueries({ queryKey: qk.exposure() });
   };
+}
+
+/**
+ * What agents asked to be told (design note §17), all of them or one agent's. It POLLS like the freshness
+ * reads: whether a request is failing, and when it last matched, change without anyone touching the Console.
+ */
+export function useWakeUps(agentId?: string) {
+  return useQuery({
+    queryKey: qk.wakeUps(agentId),
+    queryFn: () => api.listWakeUps(agentId),
+    refetchInterval: FRESHNESS_POLL_MS,
+    staleTime: 0,
+  });
+}
+
+/** Re-read every wake-up list (the whole gate's and each agent's) after a pause, resume or remove. */
+export function useInvalidateWakeUps() {
+  const qc = useQueryClient();
+  return () => {
+    void qc.invalidateQueries({ queryKey: ["wake-ups"] });
+  };
+}
+
+/** The private callback origins. Changes only when the person changes it, so it does not poll. */
+export function usePrivateOrigins() {
+  return useQuery({ queryKey: qk.privateOrigins(), queryFn: () => api.privateOrigins() });
 }
 
 /** The agent grants (never returns key material). */

@@ -9,6 +9,9 @@
 // the ONE environment that gates a merge. Set before any Date is constructed.
 process.env.TZ = "America/Los_Angeles";
 
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { AUDIT_LIMIT_DEFAULT, AUDIT_LIMIT_MAX, SECTORS, type AuditRow } from "../../api/types";
 import {
@@ -253,12 +256,26 @@ describe("args rendering", () => {
   });
 
   // Mutation: leave get_changes out of the list (its audit rows can then not be filtered).
-  it("the tool vocabulary is the eight core primitives", () => {
+  it("the tool vocabulary is the eight core primitives and the five Events methods", () => {
     expect(AUDIT_TOOLS).toContain("query");
     expect(AUDIT_TOOLS).toContain("invoke_action");
     expect(AUDIT_TOOLS).toContain("fetch_live");
     expect(AUDIT_TOOLS).toContain("get_changes");
-    expect(AUDIT_TOOLS.length).toBe(8);
+    // The Events methods an agent calls to be woken, and the gate's record of each call it made out.
+    for (const t of ["events_poll", "events_stream", "events_subscribe", "events_unsubscribe", "events_deliver"]) expect(AUDIT_TOOLS).toContain(t);
+    expect(AUDIT_TOOLS.length).toBe(13);
+  });
+
+  // Mutation: leave one events_* name out of AUDIT_TOOLS, or add an events_* name to the server's audit
+  // vocabulary without adding it here. Read off the server's own declaration, so a new audited method that
+  // the filter cannot reach is a failure here, not rows nobody can find.
+  it("offers every events_* method the server audits (src/audit/index.ts)", () => {
+    const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../../../src/audit/index.ts"), "utf8");
+    const union = /export type AuditTool =([\s\S]*?);/.exec(src);
+    expect(union).not.toBeNull();
+    const events = [...union![1].matchAll(/"(events_[a-z_]+)"/g)].map((m) => m[1]);
+    expect(events.length).toBeGreaterThanOrEqual(5); // the scan found the union, not nothing
+    for (const e of events) expect(AUDIT_TOOLS, e).toContain(e);
   });
 });
 

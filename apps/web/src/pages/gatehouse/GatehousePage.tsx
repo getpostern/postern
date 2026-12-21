@@ -18,7 +18,7 @@ import { Skeleton } from "../../kit";
 import { Masthead, SectionRule } from "../../shell";
 import { useTick, ago } from "../../api/format";
 import { freshnessRollup } from "../../api/freshness";
-import { useConnectors, useAgents, useAudit } from "../../api/hooks";
+import { useConnectors, useAgents, useAudit, useWakeUps } from "../../api/hooks";
 import { SECTORS } from "../../api/types";
 import type { ConnectorStatus } from "../../api/types";
 import { isKeyHolder } from "../agents/helpers";
@@ -27,6 +27,7 @@ import {
   composeHeadline,
   agentsClause,
   verdictLead,
+  wakeUpsClause,
 } from "./helpers";
 // The two grains, the ONE tally, and the ONE revoked filter both this page and Sources read (#91).
 import { liveConnectors, numberWord, sourceCounts, type GrainCounts } from "../sources/grain";
@@ -62,24 +63,38 @@ function VerdictSub({
   attentionCount,
   agentCount,
   lastHeard,
+  wakeUpCount,
 }: {
   counts: GrainCounts;
   attentionCount: number;
   agentCount: number;
   lastHeard: string | null;
+  /** Saved wake-up requests, gate-wide; 0 or not yet read draws no clause (design note §17). */
+  wakeUpCount: number;
 }): JSX.Element {
   const agents = (
     <Link to="/agents" className={styles.agentsLink}>
       {agentsClause(agentCount)}
     </Link>
   );
+  // The ONE place the Gatehouse names wake-ups: a count, linked to the list where each can be paused or
+  // removed. Like the agents clause, it is config said once, not a table.
+  const wakeUps =
+    wakeUpCount > 0 ? (
+      <>
+        {" · "}
+        <Link to="/agents#wake-ups" className={styles.agentsLink}>
+          {wakeUpsClause(wakeUpCount)}
+        </Link>
+      </>
+    ) : null;
 
   if (attentionCount === 0) {
     return (
       <>
         {verdictLead(counts)}
-        {lastHeard ? ` · last heard ${ago(lastHeard)}` : ""} · {agents} · nothing needs your
-        attention.
+        {lastHeard ? ` · last heard ${ago(lastHeard)}` : ""} · {agents}
+        {wakeUps} · nothing needs your attention.
       </>
     );
   }
@@ -87,7 +102,8 @@ function VerdictSub({
   return (
     <>
       {verdictLead(counts)} · {numberWord(attentionCount)} need{attentionCount === 1 ? "s" : ""} your
-      attention · {agents}.
+      attention · {agents}
+      {wakeUps}.
     </>
   );
 }
@@ -108,6 +124,7 @@ export function Gatehouse(): JSX.Element {
   const connectorsQ = useConnectors();
   const agentsQ = useAgents();
   const auditQ = useAudit();
+  const wakeUpsQ = useWakeUps();
 
   const cs: ConnectorStatus[] | undefined = connectorsQ.data;
   const agents = agentsQ.data;
@@ -183,6 +200,7 @@ export function Gatehouse(): JSX.Element {
             attentionCount={attention.length}
             agentCount={agentCount}
             lastHeard={lastHeard}
+            wakeUpCount={wakeUpsQ.data?.requests.length ?? 0}
           />
         }
         right={
