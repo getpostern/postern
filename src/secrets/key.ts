@@ -6,7 +6,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync } from "node:fs";
 import { dirname } from "node:path";
-import { randomBytes } from "node:crypto";
+import { hkdfSync, randomBytes } from "node:crypto";
 import { config } from "../config.js";
 import { MasterKeyError } from "./index.js";
 
@@ -83,6 +83,29 @@ export function keyById(keyId: string): MasterKey {
   }
 
   throw new MasterKeyError(`no master key available for key_id '${keyId}'`);
+}
+
+// ── Keys for one purpose, derived from the master key ─────────────────────────────────────────────
+
+/** Derived keys, by purpose, with the master key each came from (a rotation in-process derives again). */
+const derived = new Map<string, { from: Buffer; key: Buffer }>();
+
+/**
+ * A 32-byte key for ONE purpose of this installation, derived from the ACTIVE master key with
+ * HKDF-SHA256 (RFC 5869, `node:crypto`): the master key is the input key, the purpose is the `info`. No
+ * salt: the master key is already 32 uniformly random bytes. Nothing is stored and nothing new is managed:
+ * every process that opens this vault derives the same key, and a rotation of the master key changes it.
+ * Distinct purposes give independent keys, and none of them is the master key, so what one purpose seals
+ * no other purpose (and not the vault) can open. NEVER logged; resolving the master key may throw
+ * MasterKeyError, whose words carry no key material.
+ */
+export function purposeKey(purpose: string): Buffer {
+  const { key } = activeKey();
+  const hit = derived.get(purpose);
+  if (hit && hit.from === key) return hit.key;
+  const out = Buffer.from(hkdfSync("sha256", key, Buffer.alloc(0), `postern purpose key: ${purpose}`, KEY_BYTES));
+  derived.set(purpose, { from: key, key: out });
+  return out;
 }
 
 function decodeEnvKey(b64: string): Buffer {

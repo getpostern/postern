@@ -2,8 +2,10 @@
 //
 // One core primitive over the record of changes. The adapters (MCP `get_changes`, REST `POST /api/changes`)
 // call this and decide nothing. The agent keeps the position (`cursor`); Postern keeps no state per agent,
-// so a cursor survives a restart, a new session and a rotated key, and gives no access by itself: every
-// statement is scoped to the CALLER's user and to the sectors the caller is granted NOW.
+// so a cursor survives a restart, a new session and a rotated agent key, and gives no access by itself:
+// every statement is scoped to the CALLER's user and to the sectors the caller is granted NOW. Nor does it
+// tell anything: it is sealed, opens only for the user it was made for, and holds the database's counters
+// out of the agent's sight (THE CURSOR, below).
 //
 // THE CONTRACT
 //   in:  cursor?  a cursor from an earlier answer. Absent or null: start from now (no changes, a cursor).
@@ -18,8 +20,10 @@
 //                          (pruning, or a time before the record began): some of their changes are gone.
 //                          Everything still held comes as usual; read those sectors' current state. Said
 //                          ONCE per cursor walk: the cursor carries the prune it was told about.
-//                 reset    the cursor is from no record this store holds (a restore from a backup, or not a
-//                          cursor Postern gave). No changes; `cursor` is a fresh one from now.
+//                 reset    the cursor is from no record this store holds (a restore from a backup), or it
+//                          is not a cursor Postern gave this user (changed, made up, another user's, sealed
+//                          before a rotation of the vault's key). One answer for all of them. No changes;
+//                          `cursor` is a fresh one from now.
 //        truncated  status is not ok (the poll-mode flag).
 //        changes, count, cursor, has_more (ask again now), held_back (newer changes wait behind an open
 //        write: ask again LATER, not now), held_since (with held_back: since when), message (plain words).
@@ -57,10 +61,11 @@ import { timed } from "../obs/duration.js";
 import { REGISTRY } from "./schema.js";
 import { QueryValidationError, buildSelect } from "./query.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
+import { aeadOpen, aeadSeal } from "../secrets/aead.js";
+import { purposeKey } from "../secrets/key.js";
 import {
   examinePosition,
   isSeqText,
-  isXid8Text,
   maxXid8Text,
   positionAtTime,
   positionNow,
@@ -122,7 +127,10 @@ export interface ChangesResult {
   cursor: string;
   has_more: boolean;
   held_back: boolean;
-  /** With held_back: since when changes have been held (ISO time). */
+  /**
+   * With held_back: since when the first change this read would give has waited (ISO time): the caller's own
+   * change, never the start of the write that holds it, which may be another user's.
+   */
   held_since?: string;
 }
 
@@ -139,43 +147,72 @@ const RECORDED_SECTORS = new Set(Object.keys(REGISTRY).map((k) => k.split(".")[0
 
 // ── The cursor ──────────────────────────────────────────────────────────────────────────────────────
 //
-// `c1.<generation>.<txid>.<seq>.<told>.<toldFor>.<sectors>.<kinds>`. Opaque to an agent; stable for us.
-//   generation, txid, seq  the position (src/changes/position.ts).
-//   told     the newest horizon move this cursor was already told about (0: none), so a prune is
-//            reported once per cursor walk.
-//   toldFor  the sectors `told` speaks for, as a bit mask in hex (CURSOR_SECTOR_BITS). Under `*` the
-//            sectors asked change with the grants; a sector granted later was told nothing, whatever
-//            `told` says, so its older prunes are still reported.
-//   sectors  `*` (the default: every sector granted at each call) or the sorted names, comma-separated.
-//   kinds    `*` (every kind) or the sorted kinds, comma-separated.
+// SEALED (plan: "A position tells nothing about what the caller may not read"; design note, section 20).
+// A position is the database's own counters: a transaction id of the whole Postgres server and the record's
+// entry number, which move with every user's and every sector's writes. So the agent never sees them, and
+// cannot make one up: a cursor is `base64url(version ‖ nonce ‖ AES-256-GCM(fields) ‖ tag)`, sealed with the
+// vault's AEAD (src/secrets/aead.ts: a fresh random 96-bit nonce, a 128-bit tag) under a key derived from
+// the vault's master key for this purpose alone (src/secrets/key.ts `purposeKey`). The form's version and
+// the USER are its associated data, so a cursor opens only for the user it was made for. A cursor that
+// does not open, whatever is wrong with it, is `null`, and the read answers it as `reset`: one answer. The
+// length is fixed (75 bytes, so 100 characters, every one carrying six bits), and two cursors for one
+// position share nothing. A rotation of the master key makes every cursor before it a `reset`.
+//
+// The sealed fields, 46 bytes, numbers big-endian:
+//   generation 16, txid 8, seq 8   the position (src/changes/position.ts).
+//   told 8      the newest horizon move this cursor was already told about (0: none), so a prune is
+//               reported once per cursor walk.
+//   toldFor 2   the sectors `told` speaks for, as bits of CURSOR_SECTOR_BITS. Under `*` the sectors asked
+//               change with the grants; a sector granted later was told nothing, whatever `told` says.
+//   flags 1     bit 0: the sectors are `*` (the default: every sector granted at each call); bit 1: the
+//               kinds are `*` (every kind).
+//   sectors 2   otherwise the sectors followed, as bits of CURSOR_SECTOR_BITS.
+//   kinds 1     otherwise the kinds followed, as bits of CURSOR_KIND_BITS.
+// In a ChangeCursor the sectors and kinds are `*` or the sorted names, comma-separated (CursorFilter).
 
-const CURSOR_PREFIX = "c1";
-const MAX_CURSOR_CHARS = 512;
+/** The form's version, the first byte of every cursor. 1 was the first build's text form (never released). */
+const CURSOR_VERSION = 2;
+/** What the cursor key is derived for (src/secrets/key.ts `purposeKey`): no other purpose shares it. */
+const CURSOR_PURPOSE = "get_changes cursor";
+const FIELDS_BYTES = 46;
+const NONCE_BYTES = 12;
+const TAG_BYTES = 16;
+const SEALED_BYTES = 1 + NONCE_BYTES + FIELDS_BYTES + TAG_BYTES; // 75, a multiple of 3: no padding, no spare bits
+/** Every cursor's length. Below MAX_CURSOR_CHARS, the bound stated to the code that keeps cursors. */
+export const CURSOR_CHARS = (SEALED_BYTES / 3) * 4;
+export const MAX_CURSOR_CHARS = 512;
+const CURSOR_TEXT = /^[A-Za-z0-9_-]+$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const SECTOR_LIST = /^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$/;
 const ALL = "*";
-const MASK = /^[0-9a-f]{1,4}$/;
+const ALL_SECTORS_FLAG = 1;
+const ALL_KINDS_FLAG = 2;
 
 /**
- * Each sector's bit in a cursor's `toldFor` mask. APPEND ONLY: cursors in agents' hands name sectors by
- * these bits, so a sector moved to another bit would make a cursor look told about a sector it never
- * was. A sector missing here is never in a mask, so it is weighed as told nothing (a prune may be said
- * twice, never not at all); a unit test fails until a new sector is added at the end.
+ * Each sector's bit in a cursor. APPEND ONLY: cursors in agents' hands name sectors by these bits, so a
+ * sector moved to another bit would make a cursor follow, or look told about, a sector it never did. A
+ * sector missing here cannot be followed by a cursor (encodeCursor throws) and is never in a `toldFor`
+ * mask, so it is weighed as told nothing (a prune may be said twice, never not at all); a unit test fails
+ * until a new sector is added at the end.
  */
 export const CURSOR_SECTOR_BITS: readonly string[] = ["finance", "health", "mail", "contacts", "calendar", "home"];
+/** Each kind's bit in a cursor. APPEND ONLY, for the same reason; a unit test pins it. */
+export const CURSOR_KIND_BITS: readonly string[] = ["appeared", "changed", "removed", "returned", "replaced"];
 
-function encodeMask(sectors: readonly string[]): string {
+/** The bits of `names` in `table`. `strict`: a name with no bit is a bug here, never a silent drop. */
+function toBits(names: readonly string[], table: readonly string[], strict: boolean): number {
   let m = 0;
-  for (const s of sectors) {
-    const bit = CURSOR_SECTOR_BITS.indexOf(s);
+  for (const n of names) {
+    const bit = table.indexOf(n);
     if (bit >= 0) m |= 1 << bit;
+    else if (strict) throw new Error(`change cursor: '${n}' has no bit (add it at the end of the cursor's bit table)`);
   }
-  return m.toString(16);
+  return m;
 }
 
-function decodeMask(hex: string): string[] {
-  const m = parseInt(hex, 16);
-  return CURSOR_SECTOR_BITS.filter((_s, bit) => (m & (1 << bit)) !== 0);
+/** The names of the bits of `m`, in table order; null when `m` has a bit the table does not name. */
+function fromBits(m: number, table: readonly string[]): string[] | null {
+  if (m >>> table.length !== 0) return null;
+  return table.filter((_n, bit) => (m & (1 << bit)) !== 0);
 }
 
 /** What a cursor follows: `*` or a sorted, comma-separated list, for sectors and for kinds. */
@@ -192,23 +229,79 @@ export interface ChangeCursor {
   filter: CursorFilter;
 }
 
-export function encodeCursor(c: ChangeCursor): string {
-  const p = c.position;
-  const toldFor = c.toldFor ?? (c.filter.sectors === ALL ? [] : c.filter.sectors.split(","));
-  return [CURSOR_PREFIX, p.generation, p.txid, p.seq, c.told, encodeMask(toldFor), c.filter.sectors, c.filter.kinds].join(".");
+/** The associated data of a cursor: the form's version, and the user it opens for. */
+function cursorAad(userId: string): string {
+  return `postern ${CURSOR_PURPOSE} v${CURSOR_VERSION} user ${userId}`;
 }
 
-/** null for anything that is not a cursor Postern could have given (the caller answers that as a reset). */
-export function decodeCursor(s: string): ChangeCursor | null {
-  if (s.length > MAX_CURSOR_CHARS) return null;
-  const parts = s.split(".");
-  if (parts.length !== 8 || parts[0] !== CURSOR_PREFIX) return null;
-  const [, generation, txid, seq, told, mask, sectors, kinds] = parts;
-  if (!UUID.test(generation) || !isXid8Text(txid) || !isSeqText(seq) || !isXid8Text(told) || !MASK.test(mask)) return null;
-  // Only sectors this build knows: a cursor Postern gave names nothing else.
-  if (sectors !== ALL && (!SECTOR_LIST.test(sectors) || !sectors.split(",").every((x) => ALL_SECTORS.includes(x)))) return null;
-  if (kinds !== ALL && !kinds.split(",").every((k) => (CHANGE_KINDS as readonly string[]).includes(k))) return null;
-  return { position: { generation, txid, seq }, told, toldFor: decodeMask(mask), filter: { sectors, kinds } };
+/**
+ * Seal a cursor for `userId`. `key` is for tests; the read always uses the installation's cursor key.
+ * Throws only on a cursor Postern cannot have made (a number past 64 bits, a sector or kind with no bit).
+ */
+export function encodeCursor(c: ChangeCursor, userId: string, key?: Buffer): string {
+  const p = c.position;
+  if (!UUID.test(p.generation)) throw new Error("change cursor: the generation is not a uuid");
+  const toldFor = c.toldFor ?? (c.filter.sectors === ALL ? [] : c.filter.sectors.split(","));
+  const f = Buffer.alloc(FIELDS_BYTES);
+  Buffer.from(p.generation.replace(/-/g, ""), "hex").copy(f, 0);
+  f.writeBigUInt64BE(BigInt(p.txid), 16);
+  f.writeBigUInt64BE(BigInt(p.seq), 24);
+  f.writeBigUInt64BE(BigInt(c.told), 32);
+  f.writeUInt16BE(toBits(toldFor, CURSOR_SECTOR_BITS, false), 40);
+  const allSectors = c.filter.sectors === ALL;
+  const allKinds = c.filter.kinds === ALL;
+  f[42] = (allSectors ? ALL_SECTORS_FLAG : 0) | (allKinds ? ALL_KINDS_FLAG : 0);
+  f.writeUInt16BE(allSectors ? 0 : toBits(c.filter.sectors.split(","), CURSOR_SECTOR_BITS, true), 43);
+  f[45] = allKinds ? 0 : toBits(c.filter.kinds.split(","), CURSOR_KIND_BITS, true);
+  const { ciphertext, nonce } = aeadSeal(key ?? purposeKey(CURSOR_PURPOSE), f, cursorAad(userId));
+  const sealed = Buffer.concat([Buffer.of(CURSOR_VERSION), nonce, ciphertext]);
+  if (sealed.length !== SEALED_BYTES) throw new Error("change cursor: unexpected sealed length");
+  return sealed.toString("base64url");
+}
+
+/**
+ * The cursor `s` holds, when Postern made it for `userId` with this installation's key; null for anything
+ * else, whatever is wrong with it (the caller answers that as a reset). The checks before the seal is opened
+ * only spare the work; the seal decides. `key` is for tests.
+ */
+export function decodeCursor(s: string, userId: string, key?: Buffer): ChangeCursor | null {
+  if (typeof s !== "string" || s.length !== CURSOR_CHARS || !CURSOR_TEXT.test(s)) return null;
+  const sealed = Buffer.from(s, "base64url");
+  if (sealed.length !== SEALED_BYTES || sealed[0] !== CURSOR_VERSION || sealed.toString("base64url") !== s) return null;
+  const k = key ?? purposeKey(CURSOR_PURPOSE); // outside the try: a vault with no usable key is loud, not a reset
+  let f: Buffer;
+  try {
+    f = aeadOpen(k, sealed.subarray(1 + NONCE_BYTES), sealed.subarray(1, 1 + NONCE_BYTES), cursorAad(userId));
+  } catch {
+    return null; // not sealed by this key for this user: changed, made up, another user's, another key's
+  }
+  if (f.length !== FIELDS_BYTES) return null;
+  const hex = f.subarray(0, 16).toString("hex");
+  const generation = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  const seq = f.readBigUInt64BE(24).toString();
+  if (!isSeqText(seq)) return null; // a bigint holds less than 64 bits; Postern never seals more
+  const toldFor = fromBits(f.readUInt16BE(40), CURSOR_SECTOR_BITS);
+  const flags = f[42];
+  const sectorBits = f.readUInt16BE(43);
+  const kindBits = f[45];
+  if (toldFor === null || (flags & ~(ALL_SECTORS_FLAG | ALL_KINDS_FLAG)) !== 0) return null;
+  const named = (all: boolean, bits: number, table: readonly string[]): string | null => {
+    if (all) return bits === 0 ? ALL : null;
+    const names = fromBits(bits, table);
+    return names && names.length > 0 ? [...names].sort().join(",") : null;
+  };
+  const sectors = named((flags & ALL_SECTORS_FLAG) !== 0, sectorBits, CURSOR_SECTOR_BITS);
+  const kinds = named((flags & ALL_KINDS_FLAG) !== 0, kindBits, CURSOR_KIND_BITS);
+  if (sectors === null || kinds === null) return null;
+  // Only sectors this build knows: a cursor of a build that had a sector this one lacks is a reset.
+  if (sectors !== ALL && !sectors.split(",").every((x) => ALL_SECTORS.includes(x))) return null;
+  if (kinds !== ALL && !kinds.split(",").every((x) => (CHANGE_KINDS as readonly string[]).includes(x))) return null;
+  return {
+    position: { generation, txid: f.readBigUInt64BE(16).toString(), seq },
+    told: f.readBigUInt64BE(32).toString(),
+    toldFor,
+    filter: { sectors, kinds },
+  };
 }
 
 function describeFilter(f: CursorFilter): string {
@@ -307,7 +400,7 @@ interface ChangesRequest {
 /** Validate everything, then check every named sector. Throws before any SQL; nothing unchecked goes on. */
 function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest {
   // Decoded first (no SQL), so that a refusal under a cursor can say how that cursor goes on.
-  const given = typeof params.cursor === "string" ? decodeCursor(params.cursor) : null;
+  const given = typeof params.cursor === "string" ? decodeCursor(params.cursor, ctx.userId) : null;
   const givenSectors = given && given.filter.sectors !== ALL ? given.filter.sectors.split(",") : null;
   let named: string[] | undefined;
   if (params.sectors !== undefined) {
@@ -319,8 +412,9 @@ function resolveRequest(ctx: AuthContext, params: ChangesParams): ChangesRequest
       try {
         assertSector(ctx, s); // the permission check, first, for every named sector
       } catch (err) {
-        // Under a cursor, a real sector that is not granted (any more) is refused with the way on.
-        if (err instanceof AccessDenied && given && err.sector && ALL_SECTORS.includes(err.sector)) {
+        // Under a cursor, a real sector that is not granted (any more) is refused with the way on. In the
+        // same words whether or not the cursor opened: which refusal comes says nothing about the cursor.
+        if (err instanceof AccessDenied && typeof params.cursor === "string" && err.sector && ALL_SECTORS.includes(err.sector)) {
           if (givenSectors && !givenSectors.some((x) => ctx.grantedSectors.has(x))) throw noSectorLeft(givenSectors);
           throw new AccessDenied(err.sector, undefined, goOnWithout(err.sector));
         }
@@ -424,8 +518,8 @@ function tooOldMessage(sectors: string[]): string {
 }
 
 const RESET_MESSAGE =
-  "This cursor is not from the record this store holds now (the store was restored from a backup, or the cursor " +
-  "is not one Postern gave). Read the current state of the sectors you follow with query, then continue from cursor.";
+  "This cursor is not one that this store gave you (the store was restored from a backup or its key was changed, " +
+  "or the cursor was changed). Read the current state of the sectors you follow with query, then continue from cursor.";
 
 /** The words for a hold that lasts too long to be a sync (CHANGE_BOUNDS.heldWarnAfterMs). */
 export function heldTooLongMessage(since: Date, nowMs: number): string {
@@ -535,7 +629,7 @@ async function readInOneSnapshot(
 ): Promise<ChangesResult> {
   const { sectors, kinds, limit, filter, start } = req;
   const fresh = async (): Promise<string> =>
-    encodeCursor({ position: await positionNow(q), told: "0", toldFor: sectors, filter });
+    encodeCursor({ position: await positionNow(q), told: "0", toldFor: sectors, filter }, ctx.userId);
   const empty = (cursor: string): ChangesResult => ({
     status: "ok",
     truncated: false,
@@ -598,7 +692,7 @@ async function readInOneSnapshot(
     truncated: tooOld.length > 0,
     count: changes.length,
     changes,
-    cursor: encodeCursor({ position: page.next, told, toldFor, filter }),
+    cursor: encodeCursor({ position: page.next, told, toldFor, filter }, ctx.userId),
     has_more: page.more,
     held_back: heldBack,
   };
