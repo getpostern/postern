@@ -103,6 +103,8 @@ A review blocked the first build on six defects. Four of them were gaps in this 
 - **The upgrade is quiet.** A database that ran the build with staging only holds staged rows that were never judged, first loads included. They are dropped at the upgrade, not published. A review showed 301 entries at the first reconcile, 291 of them history.
 - **A second provider that joins a loaded one changes ids, and the agent is told.** Each joined record gives one `replaced` entry. For a year of transactions that is about a thousand entries, once. This is kept on purpose: without them the agent holds ids that are no longer served and nothing tells it. The entries are not bank news, and the read's text says so: a `replaced` entry with no changed fields is a change of id only. One entry for the whole event belongs to the next plan (entries about a connection).
 
+- **As built.** Plaid's history line is the first load, not the moment the connection was made (it is also right after an erase), and it is the UTC day before that load, because Plaid dates are days. The open state lasts at most 7 days, and `describe_context` shows it as `history_loading`. When the posted transaction arrives before its pending one is removed, the `replaced` entry comes at once, while the pending row is still served. A pending transaction that arrives after its posted one gets no entry until its removal. A change of the dedup rules in a later version gives one `changed` entry for each merged record that it moves.
+
 ### Home Assistant (pull request 3a)
 
 The over-report in Home Assistant is not a window. It is a race between writers, and it also leaves stale values in the cache today.
