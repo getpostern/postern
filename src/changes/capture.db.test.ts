@@ -732,20 +732,40 @@ describe.skipIf(!HAS_DB)("change record: first load and history", () => {
   });
 
   // Mutations: drop the history rule; widen it (compare with created_at + grace instead of minus).
+  // (A workout, not a mail: mail has no history date any more, see the next test.)
   it("history: an appearance dated before the connection (minus the grace) is not news; a late arrival is", async () => {
-    const conn = await makeConn("mail", "chg_mail_history", { loaded: true, createdDaysAgo: 30 });
-    const src = await mailSource(conn, "chg_mail_history");
-    src.set([
-      mailRec("old", { subject: "From the wider window", received_at: ago(60) }), // 30 days before the connection
-      mailRec("late", { subject: "Arrived late", received_at: ago(33) }), // 3 days before it: inside the grace
-      mailRec("now", { subject: "Today", received_at: ago(0) }),
-    ]);
-    await src.sync();
+    const conn = await makeConn("health", "chg_workout_history", { loaded: true, createdDaysAgo: 30 });
+    const { registerConnector, syncConnection } = await import("../sync/index.js");
+    let feed: RawRecord[] = [];
+    const workout = (id: string, sport: string, at: string): RawRecord => ({ object: "workout", externalId: id, raw: { sport, at } });
+    registerConnector(
+      fakeConnector("chg_workout_history", "health", "workout", () => feed, (r) => {
+        const w = r.raw as { sport: string; at: string };
+        return { source_object_id: r.externalId, sport: w.sport, started_at: w.at };
+      }),
+    );
+    const sync = async () => expect((await syncConnection(conn, { attempts: 1 })).ok).toBe(true);
+    feed = [
+      workout("old", "run", ago(60)), // 30 days before the connection
+      workout("late", "swim", ago(33)), // 3 days before it: inside the grace
+      workout("now", "ride", ago(0)),
+    ];
+    await sync();
     expect((await entries(conn)).map((e) => e.source_object_id).sort()).toEqual(["late", "now"]);
     // The old one changes later: that IS news (the rule is for appearances only).
-    src.set([mailRec("old", { subject: "From the wider window", received_at: ago(60), is_read: true })]);
-    await src.sync();
+    feed = [workout("old", "trail run", ago(60))];
+    await sync();
     expect((await entries(conn)).map((e) => `${e.kind}:${e.source_object_id}`)).toContain("changed:old");
+  });
+
+  // Mutation: put `historyTime: "received_at"` back on the REGISTRY mail entry. The rule hid an old mail
+  // moved back into the inbox; the mail connectors now tell loaded history themselves (section 11).
+  it("mail has no 7-day rule: an old mail that appears on a connection made long after it is news", async () => {
+    const conn = await makeConn("mail", "chg_mail_history", { loaded: true, createdDaysAgo: 30 });
+    const src = await mailSource(conn, "chg_mail_history");
+    src.set([mailRec("old", { subject: "Moved back into the inbox", received_at: ago(400) })]);
+    await src.sync();
+    expect((await entries(conn)).map((e) => `${e.kind}:${e.source_object_id}`)).toEqual(["appeared:old"]);
   });
 
   // Mutation: the erase's wipe without resetFirstLoad.

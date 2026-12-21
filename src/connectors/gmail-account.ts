@@ -102,6 +102,11 @@ export class GmailAccountConnector implements Connector {
     return this.forSector(ctx.sector).sync(ctx);
   }
 
+  /** Only a mail cursor can survive a window change (the window is a mail concept). */
+  keepsCursorOnWindowChange(cursor: string, sector: string): boolean {
+    return sector === "mail" && this.mail.keepsCursorOnWindowChange?.(cursor, sector) === true;
+  }
+
   normalize(rec: RawRecord): unknown {
     return this.forObject(rec.object).normalize(rec);
   }

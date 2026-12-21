@@ -14,6 +14,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { heldInFolder, rekeyFolder } from "../sync/rekey.js";
 import type { RawRecord, SyncContext } from "./types.js";
 import { IcloudMailConnector, type MailMessageRow } from "./icloud-mail.js";
 import {
@@ -44,6 +45,15 @@ vi.mock("../sync/runner.js", () => ({
   reconcileObjectSnapshot: vi.fn(async () => 0),
 }));
 const reconcileMock = vi.mocked(reconcileObjectSnapshot);
+// DB-free: the re-key of a reset folder (src/sync/rekey.ts). By default Postern holds no row of the
+// folder, so nothing is re-keyed; the re-key tests set what is held and read what was asked. Its effect
+// on the record of changes is proven against real Postgres in the connector's changes db test.
+vi.mock("../sync/rekey.js", () => ({
+  heldInFolder: vi.fn(async () => ({ rows: 0, oldest: null })),
+  rekeyFolder: vi.fn(async () => ({ parked: 0, matched: 0, removed: 0 })),
+}));
+const heldMock = vi.mocked(heldInFolder);
+const rekeyMock = vi.mocked(rekeyFolder);
 
 beforeEach(() => {
   reconcileMock.mockClear();
@@ -894,3 +904,47 @@ describe("IcloudMailConnector — secret hygiene", () => {
     await expect(collect(c.sync(ctx({ secret: null })))).rejects.toThrow(/icloud-mail: missing/);
   });
 });
+
+describe("IcloudMailConnector — a reset folder is re-keyed before its new generation is written", () => {
+  beforeEach(() => {
+    heldMock.mockClear();
+    rekeyMock.mockClear();
+  });
+
+  // Mutations: identify by the UID; keep a Message-ID two new mails share; take a mail with none.
+  it("matches by a Message-ID that only one new mail has, and a mail without one matches nothing", async () => {
+    heldMock.mockResolvedValueOnce({ rows: 4, oldest: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000) });
+    const shared = (uid: number) => ({ ...msgAt(uid, 2), envelope: { ...msgAt(uid, 2).envelope, messageId: "<shared@icloud.example.com>" } });
+    const none = { ...msgAt(704, 2), envelope: { ...msgAt(704, 2).envelope, messageId: undefined } };
+    const fake = makeFakeImap({
+      rounds: [
+        {
+          folders: [
+            {
+              path: INBOX_PATH,
+              specialUse: "\\Inbox",
+              uidValidity: 77_777n,
+              highestModseq: 120n,
+              messages: [msgAt(701, 2), shared(702), shared(703), none],
+            },
+          ],
+        },
+      ],
+    });
+    const cursor = JSON.stringify({ inbox: { uidValidity: UIDVALIDITY_INBOX.toString(), modseq: "55" } });
+    await collect(new IcloudMailConnector(fake.factory).sync(ctx({ windowDays: 180, cursor })));
+    const arg = rekeyMock.mock.calls[0][0];
+    expect(arg.identity).toEqual({ column: "message_id_header" });
+    expect(arg.generation).toBe(UIDVALIDITY_INBOX.toString());
+    expect([...arg.found]).toEqual([["<synthetic-701@icloud.example.com>", "inbox:701"]]);
+  });
+
+  // Mutation: drop the parked-key answer.
+  it("fetch_live on a parked key answers gone without asking IMAP", async () => {
+    const fake = makeFakeImap({ rounds: [{ folders: [] }] });
+    const c = new IcloudMailConnector(fake.factory, warmPool());
+    await expect(c.fetchRecordLive(ctx(), "sent:9@40000")).resolves.toBeNull();
+    expect(fake.connects).toBe(0);
+  });
+});
+

@@ -378,7 +378,9 @@ export const REGISTRY: Record<string, SectorSchema> = {
       // labels: text[] in the store; queryable once query() supports array containment.
     },
     jsonb: ["raw"],
-    changes: { historyTime: "received_at" },
+    // No `historyTime` (ADR 0042, design note section 11): the 7-day rule hid an old mail moved back into
+    // the inbox. Only the mail connectors write this table, and they cover its cases themselves (a reset
+    // re-keys in place, a wider window claims by MODSEQ, or records).
   },
 
   // ── CONTACTS (Google People + Microsoft Graph) ──

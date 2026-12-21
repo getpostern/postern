@@ -487,7 +487,13 @@ export function makeFakeImap(config: FakeImapConfig): FakeImapHandle {
         handle.fetches.push({ path: f?.path ?? null, range, changedSince: fetchOpts?.changedSince });
         // Production-realistic: yield only the messages whose uid falls inside the requested range
         // ("1:*" matches everything), so exact-UID-set windowed fetches are meaningfully asserted.
-        const msgs = (f?.messages ?? []).filter((m) => uidInRange(m.uid, range));
+        // CHANGEDSINCE (RFC 7162) is honoured for a message that carries a MODSEQ: only one changed after
+        // the given value is returned. A message without one is returned as before, so fixtures written
+        // before MODSEQ mattered keep their meaning (the round lists what changed).
+        const since = fetchOpts?.changedSince;
+        const msgs = (f?.messages ?? []).filter(
+          (m) => uidInRange(m.uid, range) && (since == null || m.modseq == null || m.modseq > since),
+        );
         return (async function* () {
           for (const m of msgs) yield m;
         })();

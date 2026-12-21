@@ -251,6 +251,15 @@ export interface Connector<TNormalized = unknown> {
   fetchRecordLive?(ctx: SyncContext, sourceObjectId: string): Promise<unknown>;
 
   /**
+   * Does this connection's cursor survive a change of its recency window (`setSyncWindow`)? Absent or
+   * false: the cursor is cleared, and the next run reads the new window afresh. True only for a
+   * connector that notices the change itself (it keeps the window it read with in its cursor) and needs
+   * what else the cursor holds to tell loaded history from news (the IMAP mail watch line, ADR 0042).
+   * `sector` is the connection's. Pure: no I/O.
+   */
+  keepsCursorOnWindowChange?(cursor: string, sector: string): boolean;
+
+  /**
    * Decode a pushed webhook payload into RawRecords for ingestRecords. Push-ingest connectors
    * implement this; pull connectors omit it. Pure: no I/O, no secrets. The connector owns its
    * payload shape (and, for sources without native ids, synthesizes a deterministic externalId so

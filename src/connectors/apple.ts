@@ -21,7 +21,7 @@ import type {
   ActionSpec,
   ActionResult,
 } from "./types.js";
-import { IcloudMailConnector } from "./icloud-mail.js";
+import { ICLOUD_MAIL_BACKFILL_CLAIM, IcloudMailConnector } from "./icloud-mail.js";
 import { IcloudCalendarConnector } from "./icloud-calendar.js";
 import { IcloudContactsConnector } from "./icloud-contacts.js";
 
@@ -56,6 +56,8 @@ export class AppleConnector implements Connector {
     minIntervalSec: 300,
     freshnessToleranceSec: 600,
     supportsIncremental: true,
+    // The record of changes: the mail part's one claim (src/connectors/icloud-mail.ts, WATCH_KEY).
+    claims: { message: { appeared: ICLOUD_MAIL_BACKFILL_CLAIM } },
   };
 
   // Read-only across all three sectors (CalDAV/CardDAV writes + SMTP send are deferred follow-ons).
@@ -83,6 +85,11 @@ export class AppleConnector implements Connector {
     if (object === "calendar_event") return this.calendar;
     if (object === "contact") return this.contacts;
     return this.mail;
+  }
+
+  /** Only a mail cursor can survive a window change (the window is a mail concept). */
+  keepsCursorOnWindowChange(cursor: string, sector: string): boolean {
+    return sector === "mail" && this.mail.keepsCursorOnWindowChange?.(cursor, sector) === true;
   }
 
   /** Delegate the sync stream to the sub-connector for the connection's sector. */

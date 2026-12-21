@@ -20,8 +20,9 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { heldInFolder, rekeyFolder } from "../sync/rekey.js";
 import type { RawRecord, SyncContext } from "./types.js";
-import { GmailConnector, type MailMessageRow } from "./gmail.js";
+import { GmailConnector, MAIL_BACKFILL_CLAIM, type MailMessageRow } from "./gmail.js";
 import {
   WarmImapPool,
   credentialFingerprint,
@@ -51,6 +52,15 @@ vi.mock("../sync/runner.js", () => ({
   reconcileObjectSnapshot: vi.fn(async () => 0),
 }));
 const reconcileMock = vi.mocked(reconcileObjectSnapshot);
+// DB-free: the re-key of a reset folder (src/sync/rekey.ts). By default Postern holds no row of the
+// folder, so nothing is re-keyed; the re-key tests set what is held and read what was asked. Its effect
+// on the record of changes is proven against real Postgres in the connector's changes db test.
+vi.mock("../sync/rekey.js", () => ({
+  heldInFolder: vi.fn(async () => ({ rows: 0, oldest: null })),
+  rekeyFolder: vi.fn(async () => ({ parked: 0, matched: 0, removed: 0 })),
+}));
+const heldMock = vi.mocked(heldInFolder);
+const rekeyMock = vi.mocked(rekeyFolder);
 
 // The BLOCK-fold census warn (folder enum only, ZERO error detail) — spied so tests assert the
 // masked shape and the suite's output stays clean.
@@ -135,6 +145,7 @@ describe("GmailConnector — declared shape", () => {
       minIntervalSec: 300, // ADR 0025 — the cadence floor (IMAP connection/bandwidth caps)
       freshnessToleranceSec: 600,
       supportsIncremental: true,
+      claims: { message: { appeared: MAIL_BACKFILL_CLAIM } },
     });
   });
   it("execute() throws (mail is read-only this wave)", async () => {
@@ -1260,7 +1271,7 @@ describe("GmailConnector.sync — daily census + window-scoped sweep", () => {
     expect(fake.searches).toHaveLength(1); // garbage clock ⇒ census due
     expect(reconcileMock).toHaveBeenCalledTimes(1);
     const cur = JSON.parse(recs[recs.length - 1].cursor!) as Record<string, unknown>;
-    expect(Object.keys(cur).sort()).toEqual(["_census", "inbox"]);
+    expect(Object.keys(cur).sort()).toEqual(["_census", "_window", "inbox"]);
     expect((cur._census as { at?: string }).at).toBeTypeOf("string"); // re-stamped as a real clock
   });
 
@@ -1343,9 +1354,9 @@ describe("GmailConnector.sync — daily census + window-scoped sweep", () => {
     expect(recs).toHaveLength(1);
     expect(recs[0].deleted).toBe(true);
     expect(recs[0].externalId).toBe("inbox:101");
-    // The cursor (folder map + the round-tripped clock) rides the deletion record.
+    // The cursor (folder map + the round-tripped clock + the window) rides the deletion record.
     const cur = JSON.parse(recs[0].cursor!) as Record<string, unknown>;
-    expect(Object.keys(cur).sort()).toEqual(["_census", "inbox"]);
+    expect(Object.keys(cur).sort()).toEqual(["_census", "_window", "inbox"]);
   });
 
   it("a zero-record census run sweeps but cannot stamp (cursor unchanged — re-census next run accepted)", async () => {
@@ -1450,3 +1461,53 @@ describe("GmailConnector.sync — daily census + window-scoped sweep", () => {
     expect(reconcileMock).not.toHaveBeenCalled();
   });
 });
+
+describe("GmailConnector — a reset folder is re-keyed before its new generation is written", () => {
+  beforeEach(() => {
+    heldMock.mockClear();
+    rekeyMock.mockClear();
+  });
+
+  // Mutations: identify by the UID (or by the Message-ID) instead of X-GM-MSGID; keep an identity that
+  // two mails of the new generation share; re-key after the new generation's records.
+  it("matches by X-GM-MSGID over the dates held, drops a shared one, and runs before the folder's records", async () => {
+    heldMock.mockResolvedValueOnce({ rows: 3, oldest: new Date(Date.now() - 400 * 24 * 60 * 60 * 1000) });
+    const twin = { ...msgAt(503, 2), emailId: "GM-MSGID-502" };
+    const fake = makeFakeImap(inboxOnly({ uidValidity: 99_999n, messages: [msgAt(501, 2), msgAt(502, 3), twin] }));
+    const order: string[] = [];
+    rekeyMock.mockImplementationOnce(async () => {
+      order.push("rekey");
+      return { parked: 3, matched: 1, removed: 0 };
+    });
+    const c = new GmailConnector(fake.factory);
+    const cursor = JSON.stringify({ inbox: { uidValidity: UIDVALIDITY_INBOX.toString(), modseq: "55" } });
+    for await (const r of c.sync(ctx({ windowDays: 180, cursor }))) order.push(r.externalId);
+
+    expect(heldMock).toHaveBeenCalledWith(expect.objectContaining({ prefix: "inbox:", generation: UIDVALIDITY_INBOX.toString() }));
+    const arg = rekeyMock.mock.calls[0][0];
+    expect(arg.identity).toEqual({ rawKey: "emailId" });
+    expect([...arg.found]).toEqual([["GM-MSGID-501", "inbox:501"]]);
+    // The re-key removes only inside the span the run reads again: the window's own search date.
+    expect(arg.removeFrom.getTime()).toBe((fake.searches[1].query.since as Date).getTime());
+    // The identity scan reached back to the oldest held row (400 days), past the 180-day window.
+    expect((fake.searches[0].query.since as Date).getTime()).toBeLessThan(Date.now() - 400 * 24 * 60 * 60 * 1000);
+    expect(order[0]).toBe("rekey");
+  });
+
+  it("a folder whose UIDVALIDITY did not move is not re-keyed; nothing is asked of the database", async () => {
+    const fake = makeFakeImap(inboxOnly({ messages: [msgAt(501, 2)] }));
+    const cursor = JSON.stringify({ inbox: { uidValidity: UIDVALIDITY_INBOX.toString(), modseq: "55" } });
+    await collect(new GmailConnector(fake.factory).sync(ctx({ windowDays: 180, cursor })));
+    expect(heldMock).not.toHaveBeenCalled();
+    expect(rekeyMock).not.toHaveBeenCalled();
+  });
+
+  // Mutation: drop the parked-key answer (the drill would ask IMAP for a UID of a dead generation).
+  it("fetch_live on a parked key answers gone without asking IMAP", async () => {
+    const fake = makeFakeImap({ rounds: [{ folders: [] }], bodyByUid: { 5: MESSAGE_BODY_RESULT } });
+    const c = new GmailConnector(fake.factory, warmPool());
+    await expect(c.fetchRecordLive(ctx(), "inbox:5@10000")).resolves.toBeNull();
+    expect(fake.connects).toBe(0);
+  });
+});
+
