@@ -184,6 +184,14 @@ describe("summarizeBanks (pure)", () => {
     expect(banks[0].health).toBe("action_required");
   });
 
+  // small-debts item 2. Mutation: summarizeBanks derives its own health again (transient → error) → red.
+  it("a Plaid Item whose institution is down (transient) is not a lapsed consent: health follows the connection", () => {
+    const banks = summarizeBanks([
+      acct({ id: "p", connection_id: "cp", provider: "plaid", mask: "3003", org_domain: "citi.com", item_status: "transient", institution_name: "Citi" }),
+    ]);
+    expect(banks[0].health).toBe("ok");
+  });
+
   it("same mask, disagreeing institution -> unmergedDuplicate on BOTH groups", () => {
     const banks = summarizeBanks([
       acct({ id: "a", connection_id: "c1", provider: "simplefin", mask: "7777", org_domain: "alpha.example", institution_name: "Alpha" }),

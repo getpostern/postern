@@ -145,6 +145,54 @@ export function pushKindOf(
   return null;
 }
 
+/**
+ * The row's own word about itself: a status that is not 'active' wins outright (ADR 0023). Shared by
+ * deriveFreshness and financeHealth, so the two can never read a status differently.
+ */
+function statusWord(status: string): "disconnected" | "paused" | "error" | "syncing" | null {
+  if (status === "revoked") return "disconnected";
+  if (status === "paused") return "paused";
+  if (status === "error") return "error";
+  if (status === "syncing") return "syncing";
+  return null;
+}
+
+/** A finance connection's standing in the banks view (GET /api/finance/banks): the Console's consent cell. */
+export type FinanceHealth = "ok" | "action_required" | "error" | "unknown";
+
+/**
+ * A finance connection's standing, derived HERE and nowhere else (small-debts item 2): it used to be a
+ * second derivation in src/rest/finance-routes.ts, which read a passing fault as one that needs the person.
+ * A Plaid Item's own health (src/plaid/health.ts classifyItemError) joins the connection's status word:
+ *  - `action_required` (a login or consent the person must renew) → action_required: "Reconnect";
+ *  - `dead` (the Item is gone: a fresh Link is needed) → error;
+ *  - `ok` → ok;
+ *  - `transient` (the institution is down or not answering, a rate limit: it heals by itself) → NO word of
+ *    its own. The connection decides, as for any provider: an errored or removed connection reads error, a
+ *    paused one unknown, anything else ok. A bank that is down never asks the person to reconnect.
+ *  - no Item health yet → the connection decides, and a connection that is fine reads unknown (just linked).
+ * Every other provider has no Item health: the connection decides (error/removed → error; paused → unknown;
+ * else ok).
+ */
+export function financeHealth(input: { provider: string; status: string; itemStatus: string | null }): FinanceHealth {
+  const word = statusWord(input.status);
+  const fromConnection = (fine: FinanceHealth): FinanceHealth =>
+    word === "error" || word === "disconnected" ? "error" : word === "paused" ? "unknown" : fine;
+  if (input.provider !== "plaid") return fromConnection("ok");
+  switch (input.itemStatus) {
+    case "action_required":
+      return "action_required";
+    case "dead":
+      return "error";
+    case "ok":
+      return "ok";
+    case "transient":
+      return fromConnection("ok");
+    default:
+      return word === "error" || word === "disconnected" ? "error" : "unknown";
+  }
+}
+
 export function deriveFreshness(
   input: {
     status: string;
@@ -188,14 +236,13 @@ export function deriveFreshness(
   });
 
   // ── Non-active statuses win outright (the row's own word about itself). ──
-  if (input.status === "revoked") return tuple("disconnected");
-  if (input.status === "paused") return tuple("paused");
-  if (input.status === "error") {
+  const word = statusWord(input.status);
+  if (word === "error") {
     return tuple("error", {
       error: { message: input.lastError ?? "sync failed", since: toIso(input.lastErrorAt) },
     });
   }
-  if (input.status === "syncing") return tuple("syncing");
+  if (word != null) return tuple(word);
 
   // ── active + never-heard fallback (shared): first sync running vs never started. ──
   const neverHeard = (): Freshness =>
