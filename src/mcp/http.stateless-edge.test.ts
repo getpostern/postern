@@ -352,6 +352,8 @@ describe("lying about the era gains nothing: never served without the right key,
     expect(r.status).toBe(200);
     expect(r.headers.get("mcp-session-id")).toBeTruthy();
     await r.text();
+    // Its bearer was checked once, by the stateless edge's look, and that check is the one the session used.
+    expect(resolveBearerMock).toHaveBeenCalledTimes(1);
   });
 
   it("JSON that is not JSON-RPC: without a sign of the modern revision it gets the session edge's answer, as before; with one, the modern edge's", async () => {
@@ -870,14 +872,29 @@ describe("the security review's nits", () => {
     });
   }
 
+  /** A POST whose header bytes go out exactly as given, one byte per character (Node's client would send UTF-8). */
+  async function latin1Post(headers: Record<string, string>, body: string): Promise<number> {
+    const { connect } = await import("node:net");
+    return new Promise((resolve) => {
+      const sock = connect(edge.port, "127.0.0.1");
+      let got = "";
+      sock.on("data", (c: Buffer) => (got += c.toString("latin1")));
+      sock.on("close", () => resolve(Number(/^HTTP\/1\.1 (\d+)/.exec(got)?.[1] ?? 0)));
+      const all = { host: "127.0.0.1", connection: "close", "content-length": String(Buffer.byteLength(body)), ...headers };
+      const head = Object.entries(all).map(([k, v]) => `${k}: ${v}`).join("\r\n");
+      sock.write(Buffer.from(`POST /mcp HTTP/1.1\r\n${head}\r\n\r\n${body}`, "latin1"));
+    });
+  }
+
   it("the header is read exactly as the package reads it: only spaces and tabs are stripped (nit 1)", async () => {
     const legacyShaped = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-    // A non-breaking space is not stripped by the package, and " …" sorts after "2026-07-28": both call it modern.
-    for (const header of [" 1999-01-01", " \t2026-07-28\t "]) {
-      const anonymous = await rawPost({ ...H, "mcp-protocol-version": header }, legacyShaped);
-      expect(anonymous.status, JSON.stringify(header)).toBe(401);
-      const withKey = await rawPost({ ...H, "mcp-protocol-version": header, authorization: `Bearer ${ALICE}` }, legacyShaped);
-      expect(withKey.status, JSON.stringify(header)).toBe(400); // the package's own refusal, after the bearer
+    // A non-breaking space (one byte, 0xA0) is not stripped by the package, and it sorts after "2", so the
+    // package calls "<NBSP>1999-01-01" a modern header: the stateless edge must answer it, bearer first.
+    // JavaScript's trim() would strip it and read "1999-01-01": the disagreement this cell pins away.
+    for (const header of ["\u00a01999-01-01", " \t2026-07-28\t "]) {
+      expect(await latin1Post({ ...H, "mcp-protocol-version": header }, legacyShaped), JSON.stringify(header)).toBe(401);
+      // With a key: the package's own refusal (a modern header with no envelope), after the bearer.
+      expect(await latin1Post({ ...H, "mcp-protocol-version": header, authorization: `Bearer ${ALICE}` }, legacyShaped), JSON.stringify(header)).toBe(400);
     }
     // Spaces around a legacy revision: legacy for both, so the session edge answers.
     const legacy = await rawPost({ ...H, "mcp-protocol-version": "  2025-06-18  " }, legacyShaped);
@@ -922,7 +939,7 @@ describe("the security review's nits", () => {
 
 describe("a long stateless call keeps its connection alive", () => {
   it("headers come at once, a keep-alive comment while it runs, then the result: no gap longer than the interval (C3)", async () => {
-    await restartEdge({ statelessKeepAliveMs: 200 });
+    await restartEdge({ statelessKeepAliveMs: 600 });
     let release!: () => void;
     queryMock.mockImplementationOnce(async () => {
       await new Promise<void>((r) => (release = r));
@@ -939,16 +956,17 @@ describe("a long stateless call keeps its connection alive", () => {
         `mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/call\r\nmcp-name: query\r\nauthorization: Bearer ${ALICE}\r\n` +
         `connection: close\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
     );
-    await new Promise((r) => setTimeout(r, 1_100));
+    await new Promise((r) => setTimeout(r, 2_000));
     release();
     await new Promise<void>((r) => sock.once("close", () => r()));
     const all = arrivals.map((a) => a.text).join("");
-    expect(arrivals[0].at).toBeLessThan(500); // the headers, long before the result
+    expect(arrivals[0].text.startsWith("HTTP/1.1 200")).toBe(true);
+    expect(arrivals[0].at).toBeLessThan(300); // the head at once, long before the first keep-alive
     expect(all.startsWith("HTTP/1.1 200")).toBe(true);
-    expect(all.match(/^: keepalive$/gm)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(all.match(/^: keepalive$/gm)?.length ?? 0).toBeGreaterThanOrEqual(2);
     expect(all).toContain('"result"');
     const gaps = arrivals.slice(1).map((a, i) => a.at - arrivals[i].at);
-    expect(Math.max(...gaps)).toBeLessThan(600); // never silent much longer than the 200 ms interval
+    expect(Math.max(...gaps)).toBeLessThan(1_000); // never silent much longer than the 600 ms interval
   });
 });
 

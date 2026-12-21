@@ -47,16 +47,20 @@ export interface SessionEvictor {
 }
 
 /**
- * Per-session bearer auth + ctx store. The agent's AuthContext is resolved ONCE at session init
- * (`authorize` → `resolveBearer`, the only DB hit) and cached by `Mcp-Session-Id`; every later tool
- * call reads the cached ctx — an in-memory lookup, no per-call DB and no per-call bearer.
+ * Per-session bearer auth + ctx store, for the SESSION edge (clients of MCP revisions before
+ * 2026-07-28). The agent's AuthContext is resolved ONCE at session init (`authorize` → `resolveBearer`,
+ * the only DB hit) and cached by `Mcp-Session-Id`; every later tool call of that session reads the cached
+ * ctx — an in-memory lookup, no per-call DB and no per-call bearer.
  *
  * Revocation (#99): because the ctx is cached, a `revoked_at` written after the session initialized
  * would never be seen — the MCP edge and the REST mirror (which re-resolves the bearer on EVERY
- * request, mirror.ts:47-50) disagreed about what Revoke means. The fix is a PUSH, not a per-call
- * read: an operator verb calls `endAgentSessions`, which sweeps this map. The per-call DB hit stays
- * explicitly rejected — the grant check must remain an in-memory Set membership test
- * (auth/resolve.ts:6-9).
+ * request, mirror.ts:47-50) disagreed about what Revoke means. The fix for sessions is a PUSH, not a
+ * per-call read: an operator verb calls `endAgentSessions`, which sweeps this map.
+ *
+ * The STATELESS edge (revision 2026-07-28, ADR 0045) has no session to cache in: it calls this same
+ * `authorize()` on every request, with no cache, so a revoke, an expiry or a narrowed grant takes effect
+ * on its next request with no sweep (http.ts, `checkBearer`). After that one lookup the grant check is
+ * the same in-memory Set membership test (auth/resolve.ts).
  */
 export interface SessionAuth extends SessionEvictor {
   /** Resolve a presented bearer to its AuthContext. Throws AccessDenied on a missing/unknown/revoked key. */

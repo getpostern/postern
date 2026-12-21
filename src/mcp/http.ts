@@ -577,7 +577,11 @@ export function startHttpEdge(opts: {
     const writeHead = res.writeHead.bind(res) as (status: number, headers?: OutgoingHttpHeaders) => ServerResponse;
     res.writeHead = ((status: number, headers?: OutgoingHttpHeaders) => {
       if (headers && typeof headers === "object") delete headers.connection;
-      return writeHead(status, headers);
+      const written = writeHead(status, headers);
+      // The adapter writes the head but leaves it buffered until the first byte of the body, which on a
+      // long call is the first keep-alive, 15 s later. Send a stream's head at once, as the session edge does.
+      if (String(headers?.["content-type"] ?? "").includes("text/event-stream")) res.flushHeaders();
+      return written;
     }) as typeof res.writeHead;
     await serveModern(req, res, body);
   }
