@@ -471,16 +471,52 @@ describe("record: failed answers", () => {
   });
 
   it("syncCollection: after a refused token, the refused token is never handed back", async () => {
+    // The fallback decides the position only when nothing else gives one: the read from the start
+    // answers with no entries and no token, and the position read after it fails. (The first form
+    // of this test let the restarted report carry a token, so its fallback was never reached and
+    // the mutation "keep the refused token" stayed green: review of pull request 1, finding 6.)
+    server.answer((r) => {
+      if (isReport(CAL_HOME, "sync-collection")(r)) {
+        return r.body.includes("HwoQ-home-expired")
+          ? invalidSyncToken()
+          : new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<multistatus xmlns="DAV:"></multistatus>`, {
+              status: 207,
+              headers: { "content-type": "text/xml; charset=UTF-8" },
+            });
+      }
+      if (r.method === "PROPFIND" && r.url === CAL_HOME && r.body.includes("sync-token")) return httpError(503);
+      return undefined;
+    });
+    const out = await t.syncCollection(CAL_HOME, "HwoQ-home-expired");
+    expect(out.changed).toEqual([]);
+    expect(out.nextToken).toBe("");
+  });
+
+  it("syncCollection: a server error on a report from a token fails the call; it is not read again from the start", async () => {
     server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
-    // The position read after the report fails, so the fallback decides the position.
+    server.answer((r) => (isReport(CAL_HOME, "sync-collection")(r) ? httpError(503) : undefined));
+    server.clearLog();
+    await expect(t.syncCollection(CAL_HOME, server.currentToken(CAL_HOME))).rejects.toThrow(
+      "apple: sync-collection failed",
+    );
+    expect(server.lines().filter((l) => l.includes("sync-collection"))).toHaveLength(1);
+  });
+
+  it("syncCollection: a refusal that does not name the sync-token precondition fails the call; no restart", async () => {
+    server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
     server.answer((r) =>
-      r.method === "PROPFIND" && r.url === CAL_HOME && r.body.includes("sync-token")
-        ? httpError(503)
+      isReport(CAL_HOME, "sync-collection")(r)
+        ? new Response(`<?xml version="1.0" encoding="UTF-8"?>\n<error xmlns="DAV:"><need-privileges/></error>`, {
+            status: 403,
+            headers: { "content-type": "text/xml; charset=UTF-8" },
+          })
         : undefined,
     );
-    const out = await t.syncCollection(CAL_HOME, "HwoQ-home-expired");
-    expect(out.changed).toHaveLength(1);
-    expect(out.nextToken).not.toBe("HwoQ-home-expired");
+    server.clearLog();
+    await expect(t.syncCollection(CAL_HOME, server.currentToken(CAL_HOME))).rejects.toThrow(
+      "apple: sync-collection failed",
+    );
+    expect(server.lines().filter((l) => l.includes("sync-collection"))).toHaveLength(1);
   });
 
   it("syncCollection: a refused token is read again from the start only once", async () => {
@@ -857,7 +893,10 @@ describe("syncCollection: a list of changes in parts", () => {
     server.answer((r) =>
       isReport(CAL_HOME, "sync-collection")(r) ? cutAnswer(`HwoQ-loop-${++n}`) : undefined,
     );
-    await expect(t.syncCollection(CAL_HOME, "HwoQ-home-1")).rejects.toThrow("apple: sync-collection failed");
+    // The failure says what happened (pull request 2, review finding 4), and nothing is stored.
+    await expect(t.syncCollection(CAL_HOME, "HwoQ-home-1")).rejects.toThrow(
+      "apple: calendar list of changes too long — one calendar sent more than 200 parts",
+    );
     expect(reportLines()).toHaveLength(200);
   });
 
@@ -891,5 +930,139 @@ describe("syncCollection: a list of changes in parts", () => {
     server.answer(null);
     const next = await t.syncCollection(CAL_HOME, out.nextToken);
     expect(next.changed.map((o) => o.href)).toEqual(["/123456789/calendars/home/evt-9.ics"]);
+  });
+});
+
+// ── Review of pull request 1: findings folded into pull request 2 ────────────────────────
+//
+// Each test below failed on the code pull request 1 merged, and turns red again under the mutation
+// named in pull request 2.
+
+/** Rewrite the fake server's answers for the rest of one test (the answer is made, then changed). */
+function rewriteAnswers(fn: (url: string, init: RequestInit | undefined, text: string) => string | null): void {
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
+    const resp = await server.fetch(input, init);
+    const text = await resp.clone().text();
+    const out = fn(url, init, text);
+    if (out == null) return resp;
+    const r = new Response(out, { status: resp.status, headers: resp.headers });
+    Object.defineProperty(r, "url", { value: url });
+    return r;
+  }) as typeof fetch;
+}
+
+const trackedHrefs = (cursor: string | undefined, url: string): string[] =>
+  Object.keys((JSON.parse(cursor ?? "{}") as { collections: Record<string, { hrefSoids: object }> }).collections[url].hrefSoids);
+
+describe("review of pull request 1", () => {
+  it("an event removed while the position was stale is removed: the read from the start is seen as one", async () => {
+    const conn = new IcloudCalendarConnector(undefined, { now: () => NOW });
+    const h1 = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON));
+    const first = await drain(conn.sync(ctx("calendar")));
+    const c1 = cursorOf(first);
+    const stale = (JSON.parse(c1 as string) as { collections: Record<string, { syncToken: string }> }).collections[CAL_HOME]
+      .syncToken;
+    server.remove(CAL_HOME, "evt-2.ics");
+    server.put(CAL_HOME, "evt-3.ics", singleEventIcs("EVT-3", SOON));
+    // The server no longer accepts the stored position.
+    server.answer((r) =>
+      isReport(CAL_HOME, "sync-collection")(r) && r.body.includes(`>${stale}<`) ? invalidSyncToken() : undefined,
+    );
+    const second = await drain(conn.sync(ctx("calendar", c1)));
+    expect(second.filter((r) => r.deleted).map((r) => String(r.externalId))).toEqual([
+      expect.stringContaining("EVT-2"),
+    ]);
+    expect(second.some((r) => !r.deleted && String(r.externalId).includes("EVT-3"))).toBe(true);
+    expect(trackedHrefs(cursorOf(second), CAL_HOME).sort()).toEqual(
+      [h1, "/123456789/calendars/home/evt-3.ics"].sort(),
+    );
+  });
+
+  it("dav-core marks a read from the start, and lists every member it named", async () => {
+    const h1 = server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    const out = await t.syncCollection(CAL_HOME, "HwoQ-home-expired");
+    expect(out.fullRead).toBe(true);
+    expect(out.members).toEqual([h1]);
+    const incremental = await t.syncCollection(CAL_HOME, out.nextToken);
+    expect(incremental.fullRead).toBeUndefined();
+  });
+
+  it("a change made while the bodies are fetched is read on the next poll, not skipped by the tag gate", async () => {
+    const conn = new IcloudCalendarConnector(undefined, { now: () => NOW });
+    server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    const c1 = cursorOf(await drain(conn.sync(ctx("calendar"))));
+    server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON));
+    let booked = false;
+    server.answer((r) => {
+      if (!booked && isReport(CAL_HOME, "calendar-multiget")(r) && r.body.includes("evt-2")) {
+        booked = true;
+        server.put(CAL_HOME, "evt-9.ics", singleEventIcs("EVT-9", SOON, "Booked meanwhile"));
+      }
+      return undefined;
+    });
+    const second = await drain(conn.sync(ctx("calendar", c1)));
+    expect(second.some((r) => String(r.externalId).includes("EVT-9"))).toBe(false);
+    server.answer(null);
+    const third = await drain(conn.sync(ctx("calendar", cursorOf(second) ?? c1)));
+    expect(third.map((r) => String(r.externalId))).toEqual([expect.stringContaining("EVT-9")]);
+  });
+
+  for (const line of ["HTTP/1.1 507", "HTTP/1.1 507 "]) {
+    it(`a 507 status line with no reason phrase is a cut (${JSON.stringify(line)})`, async () => {
+      const from = server.currentToken(CAL_HOME);
+      const hrefs = [1, 2, 3, 4, 5].map((i) => server.put(CAL_HOME, `evt-${i}.ics`, singleEventIcs(`EVT-${i}`, SOON)));
+      server.cutReportsAt(CAL_HOME, 2);
+      rewriteAnswers((_u, init, text) =>
+        String(init?.body ?? "").includes("sync-collection") ? text.replace("HTTP/1.1 507 Insufficient Storage", line) : null,
+      );
+      server.clearLog();
+      const out = await t.syncCollection(CAL_HOME, from);
+      expect(out.changed.map((o) => o.href)).toEqual(hrefs);
+      expect(out.nextToken).toBe(server.currentToken(CAL_HOME));
+      expect(reportLines()).toHaveLength(3);
+    });
+  }
+
+  it("a 403 on one entry of a change report is not a removal: the event stays", async () => {
+    const conn = new IcloudCalendarConnector(undefined, { now: () => NOW });
+    server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON));
+    server.put(CAL_HOME, "evt-2.ics", singleEventIcs("EVT-2", SOON));
+    const c1 = cursorOf(await drain(conn.sync(ctx("calendar"))));
+    server.put(CAL_HOME, "evt-1.ics", singleEventIcs("EVT-1", SOON, "moved"));
+    rewriteAnswers((_u, init, text) =>
+      String(init?.body ?? "").includes("sync-collection")
+        ? text.replace(
+            /<response><href>([^<]*evt-1\.ics)<\/href><propstat>.*?<\/propstat><\/response>/,
+            "<response><href>$1</href><status>HTTP/1.1 403 Forbidden</status></response>",
+          )
+        : null,
+    );
+    const second = await runToEnd(conn.sync(ctx("calendar", c1)));
+    expect(second.error).toBeNull();
+    expect(second.records.filter((r) => r.deleted)).toEqual([]);
+  });
+
+  it("a 403 on one member of a contacts listing is not a removal: the contact stays", async () => {
+    const conn = new IcloudContactsConnector();
+    server.put(CARD_BOOK, "card-1.vcf", fullVcard("CARD-1"));
+    server.put(CARD_BOOK, "card-2.vcf", fullVcard("CARD-2"));
+    const first = await drain(conn.sync(ctx("contacts")));
+    server.put(CARD_BOOK, "card-3.vcf", fullVcard("CARD-3"));
+    rewriteAnswers((url, init, text) =>
+      url === CARD_BOOK && init?.method === "PROPFIND" && new Headers(init?.headers).get("depth") === "1"
+        ? text.replace(
+            /(<response><href>[^<]*card-2\.vcf<\/href><propstat><prop>.*?<\/prop><status>)HTTP\/1\.1 200 OK/,
+            "$1HTTP/1.1 403 Forbidden",
+          )
+        : null,
+    );
+    const second = await drain(conn.sync(ctx("contacts", cursorOf(first))));
+    expect(second.filter((r) => r.deleted)).toEqual([]);
+    expect(second.map((r) => String(r.externalId))).toEqual(["CARD-3"]);
+    // The member is still tracked, so a later good listing does not read it as new.
+    const book = (JSON.parse(cursorOf(second) as string) as { books: Record<string, { hrefEtags: object }> }).books[CARD_BOOK];
+    expect(Object.keys(book.hrefEtags).some((h) => h.endsWith("card-2.vcf"))).toBe(true);
   });
 });

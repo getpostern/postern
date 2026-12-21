@@ -48,6 +48,7 @@ import {
   getAudit,
   deleteConnectorRoute,
 } from "./admin.js";
+import { postGoogleOnboard } from "./google-onboard.js";
 import {
   listConnectorsEnrichedRoute,
   connectionDetailRoute,
@@ -236,6 +237,8 @@ function buildRouter(deps: RestDeps): Router {
   router.post("/api/connectors", localOnly((ctx) => withBody(ctx, postConnector)));
   // Apple / iCloud one-step fan-out (#26): one ASP credential → mail + calendar + contacts connectors.
   router.post("/api/onboard/apple", localOnly((ctx) => withBody(ctx, postAppleOnboard)));
+  // Google by one app password (ADR 0043): checks with Google, asks before a sector is read twice.
+  router.post("/api/onboard/google", localOnly((ctx) => withBody(ctx, postGoogleOnboard)));
   router.get("/api/connectors", localOnly(listConnectorsEnrichedRoute));
   router.post("/api/agents", localOnly((ctx) => withBody(ctx, postAgent)));
   router.get("/api/agents", localOnly(listAgents));
@@ -255,7 +258,7 @@ function buildRouter(deps: RestDeps): Router {
   router.get("/api/connectors/:connectionId", localOnly(connectionDetailRoute));
   router.delete("/api/connectors/:connectionId", localOnly((ctx) => withBody(ctx, deleteConnectorRoute))); // #18 Disconnect (destructive; confirm-token in body)
   router.post("/api/connectors/:connectionId/pause", localOnly(pauseRoute));
-  router.post("/api/connectors/:connectionId/resume", localOnly(resumeRoute));
+  router.post("/api/connectors/:connectionId/resume", localOnly((ctx) => withBody(ctx, resumeRoute)));
   router.post("/api/connectors/:connectionId/sync", localOnly(syncNowRoute));
   router.post(
     "/api/connectors/:connectionId/sync-window",

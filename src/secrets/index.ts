@@ -7,7 +7,9 @@
 import { randomUUID } from "node:crypto";
 import { aeadSeal, aeadOpen } from "./aead.js";
 import { activeKey, keyById } from "./key.js";
-import { insertSecret, selectSecret, deleteSecret as deleteSecretRow } from "./store.js";
+import { insertSecret, selectSecret, deleteSecret as deleteSecretRow, type SecretDb } from "./store.js";
+
+export type { SecretDb } from "./store.js";
 
 // Key custody + fail-closed vault verification (#97). Re-exports ONLY — the implementations live in
 // key.ts / verify.ts, which import from each other directly (never through this barrel).
@@ -49,14 +51,18 @@ function deriveAad(ctx: SecretContext): string {
   return `${ctx.userId}|${ctx.provider}|${ctx.purpose}`;
 }
 
-/** Seal a plaintext secret. Writes one `secrets` row, returns its opaque ref ('sec_<uuid>'). */
-export async function seal(ctx: SecretContext, plaintext: string | Buffer): Promise<string> {
+/**
+ * Seal a plaintext secret. Writes one `secrets` row, returns its opaque ref ('sec_<uuid>'). Pass `db`
+ * (a client inside the caller's transaction) to make the secret commit with the row that points to
+ * it: a refusal or a crash before commit then leaves nothing in the vault.
+ */
+export async function seal(ctx: SecretContext, plaintext: string | Buffer, db?: SecretDb): Promise<string> {
   const aad = deriveAad(ctx);
   const pt = typeof plaintext === "string" ? Buffer.from(plaintext, "utf8") : plaintext;
   const { keyId, key } = activeKey();
   const { ciphertext, nonce } = aeadSeal(key, pt, aad);
   const ref = "sec_" + randomUUID();
-  await insertSecret({ ref, userId: ctx.userId, ciphertext, nonce, keyId, aad });
+  await insertSecret({ ref, userId: ctx.userId, ciphertext, nonce, keyId, aad }, db);
   return ref;
 }
 
@@ -65,8 +71,8 @@ export async function seal(ctx: SecretContext, plaintext: string | Buffer): Prom
  * credential to a freshly-sealed ref, so the superseded row doesn't linger. Idempotent (an absent
  * ref is a no-op). There is no plaintext here — only the opaque ref — so nothing sensitive is logged.
  */
-export async function deleteSecret(ref: string): Promise<void> {
-  await deleteSecretRow(ref);
+export async function deleteSecret(ref: string, db?: SecretDb): Promise<void> {
+  await deleteSecretRow(ref, db);
 }
 
 /**

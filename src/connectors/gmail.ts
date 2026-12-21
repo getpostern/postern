@@ -70,6 +70,12 @@ import type {
 // ── IMAP constants ───────────────────────────────────────────────────────────────
 const IMAP_HOST = "imap.gmail.com";
 const IMAP_PORT = 993;
+/**
+ * The connect-time sign-in check gives up after this long, counted ONCE over the whole check: the
+ * connection, the greeting, the LOGIN and the LOGOUT. A server that stalls at any step cannot hold the
+ * person's request longer than this.
+ */
+export const SIGN_IN_CHECK_TIMEOUT_MS = 20_000;
 
 // Fixed synced set this wave (operator-decided: INBOX + Sent only, matching the Outlook connector).
 // INBOX is the well-known root path; the Sent path is DISCOVERED via the RFC-6154 SPECIAL-USE flag
@@ -385,6 +391,15 @@ function isImapAuthRefusal(err: unknown): boolean {
   if (typeof code === "string" && code.toUpperCase() === "AUTHENTICATIONFAILED") return true;
   const response = (err as { response?: unknown }).response;
   return typeof response === "string" && response.length > 0;
+}
+
+/** Cut the socket at once (no round trip); best effort, for a check that ran out of time. */
+function closeHard(client: ImapClient): void {
+  try {
+    client.close?.();
+  } catch {
+    // the connection is being thrown away
+  }
 }
 
 /** Best-effort logout; never lets a teardown failure escape (and never logs a secret). */
@@ -892,6 +907,49 @@ export class GmailConnector implements Connector<MailMessageRow> {
       if (isImapAuthRefusal(err)) throw new Error(AUTH_REFUSED_MESSAGE);
       if (err instanceof Error && err.message.startsWith("gmail:")) throw err;
       throw new Error("gmail: live record fetch failed");
+    }
+  }
+
+  /**
+   * The connect-time check (POST /api/onboard/google): one IMAP login and logout with this address
+   * and app password, nothing selected or read. "refused" means the server refused the credential
+   * (the same evidence rule as sync, isImapAuthRefusal); anything else that stops the login is
+   * "failed" (unreachable, timed out, a server that would not speak IMAP). Bounded in time, because
+   * a person is waiting on it. Throws nothing and logs nothing.
+   */
+  async checkSignIn(address: string, password: string): Promise<"ok" | "refused" | "failed"> {
+    let client: ImapClient;
+    try {
+      client = this.makeClient({
+        ...buildClientOptions(address, password),
+        connectionTimeout: SIGN_IN_CHECK_TIMEOUT_MS,
+        greetingTimeout: SIGN_IN_CHECK_TIMEOUT_MS,
+      });
+    } catch {
+      return "failed";
+    }
+    // One deadline for the whole check (the library's own timeouts end at the greeting).
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), SIGN_IN_CHECK_TIMEOUT_MS);
+    });
+    try {
+      const signedIn = client.connect().then(
+        () => "ok" as const,
+        (err: unknown) => (isImapAuthRefusal(err) ? ("refused" as const) : ("failed" as const)),
+      );
+      const outcome = await Promise.race([signedIn, deadline]);
+      if (outcome === "timeout") {
+        closeHard(client);
+        return "failed";
+      }
+      // The answer is known; the goodbye gets what is left of the deadline, then the socket is cut.
+      if ((await Promise.race([safeLogout(client).then(() => "done" as const), deadline])) === "timeout") {
+        closeHard(client);
+      }
+      return outcome;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

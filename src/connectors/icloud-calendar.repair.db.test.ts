@@ -17,7 +17,7 @@ import {
   seriesIcs,
   type CalRound,
 } from "./icloud-calendar.fixtures.js";
-import type { DavObject } from "./dav-core.js";
+import { davHrefKey, type DavObject } from "./dav-core.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 const TEST_USER = "00000000-0000-0000-0000-00000000ca02";
@@ -221,7 +221,10 @@ describe.skipIf(!HAS_DB)("iCloud calendar: an existing install repairs itself (D
     // The saved cursor now carries a due date for each event that can still gain occurrences.
     const cur = await pool.query(`select cursor from connectors where id = $1`, [connectionId]);
     const parsed = JSON.parse(cur.rows[0].cursor as string);
-    expect(Object.keys(parsed.collections[URL].rereadAt).sort()).toEqual([BDAY.href, REVIEW.href].sort());
+    // (named by each href's key: one form of the href, whatever form the server wrote)
+    expect(Object.keys(parsed.collections[URL].rereadAt).sort()).toEqual(
+      [BDAY.href, REVIEW.href].map((h) => davHrefKey(h, URL)).sort(),
+    );
   });
 
   it("an hour later, an unchanged calendar writes nothing", async () => {

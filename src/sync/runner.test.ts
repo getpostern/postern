@@ -466,7 +466,7 @@ describe("syncConnection — deletion records (tombstones)", () => {
     const writeBack = query.mock.calls.find(
       ([sql]) => typeof sql === "string" && sql.includes("update connectors set cursor"),
     );
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "c-del-only"]);
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "c-del-only", null]); // no entry it could not read
   });
 
   it("a no-op deletion (unknown / already-tombstoned id, rowCount 0) is NOT counted", async () => {
@@ -642,7 +642,7 @@ describe("syncConnection — happy path bookkeeping", () => {
       ([sql]) => typeof sql === "string" && sql.includes("cursor = coalesce($2, cursor)"),
     );
     expect(writeBack).toBeTruthy();
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "c3"]);
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "c3", null]); // no entry it could not read
   });
 });
 
@@ -1005,7 +1005,7 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
       ([sql]) => typeof sql === "string" && sql.includes("cursor = coalesce($2, cursor)"),
     );
     expect(writeBack).toBeTruthy();
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "c2"]);
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "c2", null]); // no entry it could not read
   });
 
   it("DEFAULT (no flag): a mid-stream upsert failure leaves connectors.cursor UNTOUCHED (no skip-on-resume)", async () => {
@@ -1068,7 +1068,7 @@ describe("syncConnection — incremental cursor checkpointing + retryable classi
     const writeBack = query.mock.calls.find(
       ([sql]) => typeof sql === "string" && sql.includes("cursor = coalesce($2, cursor)"),
     );
-    expect((writeBack as unknown[])[1]).toEqual([CONN, "final"]);
+    expect((writeBack as unknown[])[1]).toEqual([CONN, "final", null]); // no entry it could not read
   });
 
   it("a RetryableError from sync -> status='syncing' (+last_error), NOT status='error', NO success write-back", async () => {
