@@ -72,7 +72,7 @@ export class Seeds {
   async dropRequests(): Promise<void> {
     if (this.users.length === 0) return;
     await this.pool.query(`delete from wake_requests where user_id = any($1::uuid[])`, [this.users]);
-    await this.pool.query(`delete from secrets where user_id = any($1::uuid[]) and aad like '%|wake|webhook secret'`, [this.users]);
+    await this.pool.query(`delete from secrets where user_id = any($1::uuid[]) and aad like '%|wake|webhook %'`, [this.users]);
   }
 
   /** Everything made, gone: requests and their vault rows first, then the rest. */
@@ -81,6 +81,7 @@ export class Seeds {
       await this.pool.query(`delete from wake_requests where user_id = $1`, [u]);
       await this.pool.query(`delete from secrets where user_id = $1`, [u]);
       await this.pool.query(`delete from change_log where user_id = $1`, [u]);
+      await this.pool.query(`delete from change_log_horizon where user_id = $1`, [u]);
       await this.pool.query(`delete from connectors where user_id = $1`, [u]);
       await this.pool.query(`delete from provider_credentials where user_id = $1`, [u]);
       await this.pool.query(`delete from agent_grants where user_id = $1`, [u]);

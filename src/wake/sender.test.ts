@@ -1,7 +1,8 @@
 // The webhook sender against real sockets on loopback, DB-free (design note §8, the threat table). The
 // sender is the real one; only the network is the test's: a resolver it controls (it never patches the
-// system's) and a dial that routes the test's "public" addresses to HTTPS receivers on loopback and dials
-// any other address for real, so a check that let one through would reach a real listener and be counted.
+// system's) and a dial that routes the test's "public" addresses to HTTPS receivers on loopback, reaches
+// loopback only on the test's own listeners (a counting one, so a check that let loopback through is seen),
+// and refuses every other address without a packet (src/test-support/wake-net.ts).
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { createServer } from "node:http";
@@ -9,8 +10,8 @@ import { networkInterfaces } from "node:os";
 import { verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { createRestApp } from "../rest/index.js";
 import { __setWakeNetworkForTests } from "./network.js";
-import { __setAttemptMsForTests, ATTEMPT_MS, CALLS_PER_ORIGIN, CALLS_PER_PROCESS, CATEGORIES, categoryOf, post, READ_BYTES, takeSlot, type Outcome } from "./sender.js";
-import { classOfAddress, mayConnect } from "./address.js";
+import { __setAttemptMsForTests, ATTEMPT_MS, LOOKUPS_AT_ONCE, CALLS_PER_KEY, CALLS_PER_ORIGIN, CALLS_PER_PROCESS, CATEGORIES, categoryOf, post, READ_BYTES, takeSlot, type Outcome } from "./sender.js";
+import { __setOwnInterfacesForTests, classOfAddress, mayConnect } from "./address.js";
 import { parseCallbackUrl, type CallbackUrl } from "./url.js";
 import { newWebhookId, secretKey, signature } from "./sign.js";
 import { NAMES, PUBLIC_A, PUBLIC_B, startCounter, startReceiver, TestNet, type Counter, type Receiver } from "../test-support/wake-net.js";
@@ -41,10 +42,12 @@ beforeEach(async () => {
   receiver = await startReceiver(undefined, CERTS);
   net.route(PUBLIC_A, receiver.port);
   net.route(PUBLIC_B, receiver.port);
+  net.ownLoopback(counter.port); // a wrong dial to loopback reaches the counting listener, and only it
 });
 afterEach(async () => {
   __setWakeNetworkForTests(null);
   __setAttemptMsForTests(null);
+  __setOwnInterfacesForTests(null);
   await receiver.close();
 });
 
@@ -149,6 +152,50 @@ describe("private, loopback, link-local, metadata, unspecified, multicast, mappe
   });
 });
 
+describe("the home network as this machine sees it, and every IPv6 form that carries an IPv4 address", () => {
+  it("an address in an on-link prefix of any interface (IPv4 and IPv6, by the interface's own mask) is called only for a listed origin; own addresses never", async () => {
+    __setOwnInterfacesForTests(() => [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+      { address: "81.2.69.10", cidr: "81.2.69.10/24" }, // a public address on the LAN
+      { address: "2a02:1810:0:1::10", cidr: "2a02:1810:0:1::10/64" }, // a global IPv6 /64, shielded from outside
+    ]);
+    for (const a of ["81.2.69.20", "81.2.69.254", "::ffff:81.2.69.20", "2a02:1810:0:1::99", "2a02:1810:0:1:ffff::1"]) {
+      expect(mayConnect(a, false), a).toBe(false);
+      expect(mayConnect(a, true), `${a}, listed`).toBe(true);
+    }
+    for (const a of ["81.2.69.10", "2a02:1810:0:1::10"]) {
+      expect(mayConnect(a, false), a).toBe(false);
+      expect(mayConnect(a, true), `${a}, listed`).toBe(false);
+    }
+    for (const a of ["81.2.70.1", "2a02:1810:0:2::1"]) expect(mayConnect(a, false), a).toBe(true); // the next prefix: the internet
+    // Through the sender: the name answers a LAN address; no connection without the list.
+    net.answer("lan.hooks.test", ["81.2.69.20"]);
+    expect(await send(`https://lan.hooks.test:${counter.port}/`)).toEqual({ error: "connection_refused" });
+    expect(net.dials).toEqual([]);
+  });
+
+  it("IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 and ISATAP forms are judged by the IPv4 address they carry", () => {
+    for (const [a, k] of [
+      ["::ffff:127.0.0.1", "never"],
+      ["::ffff:10.1.2.3", "private"],
+      ["::ffff:0:127.0.0.1", "never"], // IPv4-translated (::ffff:0:0:0/96)
+      ["::ffff:0:10.1.2.3", "private"],
+      ["::ffff:0:169.254.169.254", "never"],
+      ["::ffff:0:81.2.69.20", "public"],
+      ["::127.0.0.1", "never"],
+      ["64:ff9b::a9fe:a9fe", "never"], // NAT64 of the metadata address
+      ["64:ff9b::10.1.2.3", "private"],
+      ["2a02:1810::5efe:127.0.0.1", "never"], // ISATAP
+      ["2a02:1810::200:5efe:169.254.169.254", "never"],
+      ["2a02:1810::5efe:10.1.2.3", "never"],
+    ] as const) {
+      expect(classOfAddress(a), a).toBe(k);
+    }
+    expect(mayConnect("::ffff:0:10.1.2.3", true)).toBe(true); // listed, like the private address it carries
+    expect(mayConnect("2a02:1810::5efe:10.1.2.3", true)).toBe(false); // an ISATAP form of a private address: never
+  });
+});
+
 describe("redirects, schemes, credentials", () => {
   it("a 302 to a loopback listener is not followed: the listener sees nothing, and the attempt is a failure", async () => {
     receiver.behave = (_s, res) => res.writeHead(302, { location: `https://127.0.0.1:${counter.port}/` }).end();
@@ -198,6 +245,7 @@ describe("Postern's own admin API is never reached", () => {
     rest.on("connection", () => connections++);
     await new Promise<void>((r) => rest.listen(0, "127.0.0.1", r));
     const port = (rest.address() as { port: number }).port;
+    net.ownLoopback(port); // a wrong dial to loopback would reach the real admin app, and be counted
     try {
       const own = Object.values(networkInterfaces()).flat().filter((i): i is NonNullable<typeof i> => !!i && !i.internal).map((i) => i.address);
       net.answer("admin.hooks.test", ["127.0.0.1"]);
@@ -222,6 +270,29 @@ describe("Postern's own admin API is never reached", () => {
     } finally {
       await new Promise((r) => rest.close(r));
     }
+  });
+});
+
+describe("the system resolver, for a listed origin", () => {
+  it("a lookup that never comes back ends at the attempt's limit; no more than a few are ever left on the resolver's threads", async () => {
+    __setAttemptMsForTests(200);
+    net.hangingLookups.add("hang.hooks.test");
+    const stuck = await Promise.all(Array.from({ length: LOOKUPS_AT_ONCE }, () => send("https://hang.hooks.test/in", true)));
+    expect(stuck).toEqual(Array(LOOKUPS_AT_ONCE).fill({ error: "timeout" }));
+    expect(net.lookupCalls.get("hang.hooks.test")).toBe(LOOKUPS_AT_ONCE);
+    // Those threads are still taken: the next listed lookup is not started at all.
+    const t0 = Date.now();
+    expect(await send("https://c.hooks.test/in", true)).toEqual({ error: "timeout" });
+    expect(Date.now() - t0).toBeLessThan(100);
+    expect(net.lookupCalls.get("c.hooks.test")).toBeUndefined();
+    // An unlisted name uses the DNS query, which is cancelled by the deadline: not held by them.
+    net.answer("hooks.test", [PUBLIC_A]);
+    expect(await send("https://hooks.test/in")).toMatchObject({ status: 200 });
+    // When the threads come back, a listed lookup is made again.
+    net.endHangingLookups();
+    await new Promise((r) => setTimeout(r, 10));
+    net.answer("c.hooks.test", [PUBLIC_A]);
+    expect(await send("https://c.hooks.test/in", true)).toMatchObject({ status: 200 });
   });
 });
 
@@ -265,15 +336,24 @@ describe("slow, endless and huge receivers", () => {
     expect(Date.now() - t1).toBeLessThan(1_000);
   });
 
-  it("at most 2 calls at once per origin and 8 in the process; a slow origin does not hold another one", async () => {
+  it("at most 2 calls at once per key, 2 per origin, 8 in the process; a key at its own limit is told so, a full origin or process only waits", async () => {
     __setAttemptMsForTests(800);
     const held: (() => void)[] = [];
-    for (let i = 0; i < CALLS_PER_ORIGIN; i++) held.push(takeSlot("https://slow.hooks.test")!);
-    expect(takeSlot("https://slow.hooks.test")).toBeNull();
-    for (let i = 0; i < CALLS_PER_PROCESS - CALLS_PER_ORIGIN; i++) held.push(takeSlot(`https://o${i}.hooks.test`)!);
-    expect(held.every(Boolean)).toBe(true);
-    expect(takeSlot("https://other.hooks.test")).toBeNull();
+    const take = (key: string, origin: string) => {
+      const t = takeSlot(key, origin);
+      if (typeof t === "function") held.push(t);
+      return t;
+    };
+    expect(typeof take("key-a", "https://a1.hooks.test")).toBe("function");
+    expect(typeof take("key-a", "https://a2.hooks.test")).toBe("function");
+    expect(take("key-a", "https://a3.hooks.test")).toBe("key"); // its own limit
+    expect(typeof take("key-b", "https://a1.hooks.test")).toBe("function");
+    expect(take("key-c", "https://a1.hooks.test")).toBe("wait"); // the origin is full: wait, not refused
+    for (let i = 0; held.length < CALLS_PER_PROCESS; i++) take(`key-${i}`, `https://o${i}.hooks.test`);
+    expect(take("key-z", "https://z.hooks.test")).toBe("wait"); // the process is full: wait
     for (const h of held) h();
+    expect(CALLS_PER_KEY).toBe(2);
+    expect(CALLS_PER_ORIGIN).toBe(2);
     // Two silent calls to one origin; a call to another origin answers at once beside them.
     receiver.behave = (s, res) => (s.headers.host?.startsWith("slow.") ? undefined : res.writeHead(200).end());
     net.answer("slow.hooks.test", [PUBLIC_A]);

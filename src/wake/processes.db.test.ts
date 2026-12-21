@@ -13,11 +13,12 @@ import { resolveBearer } from "../auth/index.js";
 import { getChanges } from "../core/changes.js";
 import { startHttpEdge } from "../mcp/http.js";
 import { __setWakeNetworkForTests } from "./network.js";
-import { __resetVerificationLimitsForTests } from "./requests.js";
 import { ACCEPT, NAMES, PUBLIC_A, PUBLIC_B, PUBLIC_C, startReceiver, TestNet, type Receiver, type Seen } from "../test-support/wake-net.js";
 import { testCerts } from "../test-support/tls.js";
 import { fakeSecret, NAME, rpc, Seeds, sleep } from "../test-support/wake-db.js";
 import { assertNoOpenSessions } from "../test-support/sessions.js";
+import { postedBodyErrors } from "../test-support/schema-check.js";
+import { WAKE_PAYLOAD_SCHEMA } from "../mcp/events.js";
 import { lockTestResource } from "../test-support/advisory-lock.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
@@ -74,12 +75,13 @@ beforeEach(async () => {
   for (const n of NAMES) net.answer(n, [PUBLIC_A]);
   net.route(PUBLIC_A, receiver.port);
   __setWakeNetworkForTests(net);
-  __resetVerificationLimitsForTests();
 });
 afterEach(async () => {
   if (!HAS_DB) return;
-  await seeds.dropRequests();
   for (const p of [...children]) await kill(p);
+  // Every body posted in the test holds to what is published (a wake-up's data to the payload schema).
+  for (const s of receiver.seen) expect(postedBodyErrors(s.body, WAKE_PAYLOAD_SCHEMA), s.body.slice(0, 120)).toEqual([]);
+  await seeds.dropRequests();
   __setWakeNetworkForTests(null);
   await receiver.close();
 });

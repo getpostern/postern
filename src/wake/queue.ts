@@ -1,6 +1,6 @@
-// THE QUEUE AND ITS SENDER (design note §5, §6). A sender loop in every process claims due deliveries with
-// `for update skip locked`, sets a lease longer than one attempt, and COMMITS before it calls out: no
-// transaction is open while a receiver is called. It re-authorizes the wake-up before the attempt (a
+// THE QUEUE AND ITS SENDER (design note §5, §6, §14). A sender loop in every process claims due deliveries,
+// fairly between keys and only while they are still due (one conditional update), sets a lease longer than
+// one attempt, and COMMITS before it calls out: no transaction is open while a receiver is called. It re-authorizes the wake-up before the attempt (a
 // revoke, rotation, expiry, sector loss or deleted grant between the match and the send drops it before any
 // byte is sent), signs it, posts it once on the hardened path, and records the outcome:
 //
@@ -20,10 +20,11 @@ import { audit } from "../audit/index.js";
 import { AccessDenied, resolveGrant } from "../auth/index.js";
 import { open } from "../secrets/index.js";
 import { bridgeTokensAcceptable } from "../mcp/oauth-bridge.js";
-import { categoryOf, CALLS_PER_PROCESS, type Category } from "./sender.js";
+import { categoryOf, CALLS_PER_KEY, CALLS_PER_PROCESS, type Category } from "./sender.js";
 import { deliverOnce } from "./deliver.js";
 import { secretKey } from "./sign.js";
-import { argsOf, deleteRequestIn, endRequest, wakeSecretContext, type EndReason } from "./requests.js";
+import { argsOf, deleteRequestIn, endRequest, wakeSecretContext, wakeUrlContext, type EndReason } from "./requests.js";
+import { bridgeFamilyAlive } from "./bridge.js";
 import { originOf } from "./url.js";
 
 export const LEASE_MS = 30_000;
@@ -48,6 +49,7 @@ export function __setRetryDelaysForTests(d: readonly number[] | null): void {
 interface Claimed {
   id: string;
   request_id: string;
+  life: string;
   kind: "event" | "terminated";
   webhook_id: string;
   body: string;
@@ -58,12 +60,14 @@ interface Claimed {
 
 interface Target {
   id: string;
+  life: string;
   user_id: string;
   agent_id: string | null;
   agent_grant_id: string;
   key_hash: string;
   via_bridge: boolean;
-  url: string;
+  bridge_token_id: string | null;
+  url_ref: string;
   secret_ref: string;
   prev_secret_ref: string | null;
   prev_secret_until: Date | null;
@@ -72,50 +76,118 @@ interface Target {
   failing_since: Date | null;
 }
 
-/** Claim what is due and send it. Returns how many deliveries were attempted. `now` is the clock (tests drive it). */
+/** Deliveries claimed by this process and not yet finished, per key (a grant): its share in flight. */
+const reserved = new Map<string, number>();
+let reservedTotal = 0;
+const reserve = (key: string, by: number) => {
+  const v = (reserved.get(key) ?? 0) + by;
+  if (v > 0) reserved.set(key, v);
+  else reserved.delete(key);
+  reservedTotal += by;
+};
+
+/**
+ * Claim what is due, fairly between keys, and send it. Returns how many deliveries were attempted. `now` is the
+ * clock (tests drive it). Fair: each key gets at most its own share of calls at once (2), taken in turn by the
+ * oldest due, within the process's free calls; a key whose receivers stall holds only its own share, so
+ * another key's wake-up waits at most for a free call, never for that key. Rounds may overlap: the loop does
+ * not wait for one round to end before the next looks (src/wake/index.ts).
+ */
 export async function sendDue(now = new Date(), limit = CALLS_PER_PROCESS): Promise<number> {
-  const claimed = (
-    await pool.query<Claimed>(
-      `with due as (
-         select d.id from wake_deliveries d
-          where d.next_attempt_at <= $1 and (d.claimed_until is null or d.claimed_until <= $1)
-          order by d.next_attempt_at
-          limit $2
-          for update skip locked)
-       update wake_deliveries d set claimed_until = $3, attempts = d.attempts + 1
-         from due where d.id = due.id
-       returning d.id::text as id, d.request_id, d.kind, d.webhook_id, d.body, d.sectors, d.position_to, d.attempts`,
-      [now, limit, new Date(now.getTime() + lease)],
+  const round = await startDue(now, limit);
+  await round.done;
+  return round.claimed;
+}
+
+/**
+ * Claim what is due and start sending it, without waiting for the answers: the sender loop looks again while
+ * calls are out, so a stalled receiver holds only its own calls, never the next round (src/wake/index.ts).
+ */
+export async function startDue(now = new Date(), limit = CALLS_PER_PROCESS): Promise<{ claimed: number; done: Promise<void> }> {
+  const none = { claimed: 0, done: Promise.resolve() };
+  const free = Math.min(limit, CALLS_PER_PROCESS - reservedTotal);
+  if (free <= 0) return none;
+  // Due: its time came, or it lies further ahead than any retry or lease can (the clock stepped back):
+  // a step back of the clock delays a retry or a lease by at most its own length.
+  const due = `(d.next_attempt_at <= $1 or d.next_attempt_at > $3) and (d.claimed_until is null or d.claimed_until <= $1 or d.claimed_until > $2)`;
+  const leaseEnds = new Date(now.getTime() + lease);
+  const farthest = new Date(now.getTime() + Math.max(...retryDelays) + BUSY_RETRY_MS * 5);
+  const candidates = (
+    await pool.query<{ id: string; key: string }>(
+      `select d.id::text as id, r.agent_grant_id::text as key
+         from wake_deliveries d join wake_requests r on r.id = d.request_id and r.life = d.life
+        where ${due}
+        order by d.next_attempt_at
+        limit 200`,
+      [now, leaseEnds, farthest],
     )
   ).rows;
-  if (claimed.length === 0) return 0;
-  const targets = new Map(
-    (
-      await pool.query<Target>(
-        `select r.id, r.user_id, g.agent_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.url, r.secret_ref, r.prev_secret_ref,
-                r.prev_secret_until, r.arguments, r.ended_at, r.failing_since
-           from wake_requests r left join agent_grants g on g.id = r.agent_grant_id
-          where r.id = any($1)`,
-        [claimed.map((c) => c.request_id)],
-      )
-    ).rows.map((t) => [t.id, t]),
-  );
-  await Promise.all(
+  // In turn across keys: a key's first due, then the next key's, and so on, each within its free share.
+  const byKey = new Map<string, string[]>();
+  for (const c of candidates) byKey.set(c.key, [...(byKey.get(c.key) ?? []), c.id]);
+  const picked: { id: string; key: string }[] = [];
+  for (let round = 0; picked.length < free && round < CALLS_PER_KEY; round++) {
+    for (const [key, ids] of byKey) {
+      if (picked.length >= free) break;
+      if ((reserved.get(key) ?? 0) + picked.filter((p) => p.key === key).length >= CALLS_PER_KEY) continue;
+      const id = ids[round];
+      if (id) picked.push({ id, key });
+    }
+  }
+  if (picked.length === 0) return none;
+  // Claimed only if still due: a row another process took meanwhile is not taken twice.
+  const claimed = (
+    await pool.query<Claimed>(
+      `update wake_deliveries d set claimed_until = $2, attempts = d.attempts + 1
+        where d.id = any($4::bigint[]) and ${due}
+       returning d.id::text as id, d.request_id, d.life::text as life, d.kind, d.webhook_id, d.body, d.sectors, d.position_to, d.attempts`,
+      [now, leaseEnds, farthest, picked.map((p) => p.id)],
+    )
+  ).rows;
+  if (claimed.length === 0) return none;
+  const keyOf = new Map(picked.map((p) => [p.id, p.key]));
+  for (const c of claimed) reserve(keyOf.get(c.id)!, 1);
+  let targets: Map<string, Target>;
+  try {
+    targets = await targetsOf(claimed);
+  } catch (e) {
+    for (const c of claimed) reserve(keyOf.get(c.id)!, -1);
+    throw e;
+  }
+  const done = Promise.all(
     claimed.map((d) =>
-      attempt(d, targets.get(d.request_id), now).catch(async () => {
-        // A fault of Postern's own (the database, the vault): no attempt is counted, it is tried again soon.
-        // Nothing of the receiver, the URL or the secret is logged.
-        process.stderr.write(`[pci-gateway] a wake-up delivery could not be attempted; it is tried again\n`);
-        await pool
-          .query(`update wake_deliveries set claimed_until = null, attempts = greatest(attempts - 1, 0), next_attempt_at = $2 where id = $1`, [
-            d.id,
-            new Date(now.getTime() + BUSY_RETRY_MS * 5),
-          ])
-          .catch(() => {});
-      }),
+      attempt(d, targets.get(d.request_id), now)
+        .catch(async () => {
+          // A fault of Postern's own (the database, the vault): no attempt is counted, it is tried again soon.
+          // Nothing of the receiver, the URL or the secret is logged.
+          process.stderr.write(`[pci-gateway] a wake-up delivery could not be attempted; it is tried again\n`);
+          await pool
+            .query(`update wake_deliveries set claimed_until = null, attempts = greatest(attempts - 1, 0), next_attempt_at = $2 where id = $1`, [
+              d.id,
+              new Date(now.getTime() + BUSY_RETRY_MS * 5),
+            ])
+            .catch(() => {});
+        })
+        .finally(() => reserve(keyOf.get(d.id)!, -1)),
     ),
+  ).then(() => undefined);
+  return { claimed: claimed.length, done };
+}
+
+async function targetsOf(claimed: Claimed[]): Promise<Map<string, Target>> {
+  const r = await pool.query<Target>(
+    `select r.id, r.life::text as life, r.user_id, g.agent_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.bridge_token_id,
+            r.url_ref, r.secret_ref, r.prev_secret_ref, r.prev_secret_until, r.arguments, r.ended_at, r.failing_since
+       from wake_requests r left join agent_grants g on g.id = r.agent_grant_id
+      where r.id = any($1)`,
+    [claimed.map((c) => c.request_id)],
   );
-  return claimed.length;
+  return new Map(r.rows.map((t) => [t.id, t]));
+}
+
+/** Diagnostics and tests: this process's calls out now, per key. */
+export function inFlightByKey(): Record<string, number> {
+  return Object.fromEntries(reserved);
 }
 
 function endOf(e: AccessDenied): EndReason {
@@ -124,7 +196,14 @@ function endOf(e: AccessDenied): EndReason {
   return "revoked";
 }
 
+let beforePost: ((d: { id: string; requestId: string }) => Promise<void>) | null = null;
+/** Test seam: run just before the last look at a claimed delivery, before its post. */
+export function __beforePostForTests(f: typeof beforePost): void {
+  beforePost = f;
+}
+
 async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<void> {
+  if (t && t.life !== d.life) t = undefined; // a later life of the same id: this delivery is not for it
   if (!t) {
     await pool.query(`delete from wake_deliveries where id = $1`, [d.id]);
     return;
@@ -145,7 +224,7 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       }
       throw e;
     }
-    if (t.via_bridge && !bridgeTokensAcceptable()) {
+    if (t.via_bridge && (!bridgeTokensAcceptable() || !(await bridgeFamilyAlive(t.bridge_token_id)))) {
       await endRequest(t.id, "bridge", now);
       return;
     }
@@ -154,7 +233,7 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       // A sector it names is no longer granted: this wake-up goes unsent; the next tick counts again from the
       // unchanged position, without that sector.
       await pool.query(`delete from wake_deliveries where id = $1`, [d.id]);
-      await pool.query(`update wake_requests set waiting_since = coalesce(waiting_since, $2) where id = $1`, [t.id, now]);
+      await pool.query(`update wake_requests set waiting_since = coalesce(waiting_since, $2) where id = $1 and life = $3::uuid`, [t.id, now, d.life]);
       return;
     }
   }
@@ -165,11 +244,22 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
     const k = secretKey((await open(ref, wakeSecretContext(t.user_id))).toString("utf8"));
     if (k) keys.push(k);
   }
-  const outcome = await deliverOnce(t.url, t.id, keys, d.webhook_id, d.body);
-  if (outcome === "busy") {
+  // The last look, in the same breath as the re-authorization: the delivery is still there (an erase or a
+  // disconnect did not drop it) and its life of the request is still alive.
+  await beforePost?.({ id: d.id, requestId: d.request_id });
+  const still = await pool.query(
+    `select 1 from wake_deliveries d join wake_requests r on r.id = d.request_id and r.life = d.life
+      where d.id = $1 and (d.kind = 'terminated' or r.ended_at is null)`,
+    [d.id],
+  );
+  if (!still.rowCount) return;
+  const url = (await open(t.url_ref, wakeUrlContext(t.user_id))).toString("utf8");
+  const outcome = await deliverOnce(t.agent_grant_id, url, t.id, keys, d.webhook_id, d.body);
+  if (outcome === "key" || outcome === "wait") {
+    // No turn now (its key's share, the origin's, or the process's): not an attempt; it waits its turn.
     await pool.query(
       `update wake_deliveries set claimed_until = null, attempts = attempts - 1, next_attempt_at = $2 where id = $1`,
-      [d.id, new Date(now.getTime() + BUSY_RETRY_MS)],
+      [d.id, new Date(now.getTime() + (outcome === "key" ? BUSY_RETRY_MS : 250))],
     );
     return;
   }
@@ -184,20 +274,20 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       sector: null,
       decision: "allow",
       outcome: result === "delivered" || result === "declined" ? "ok" : "error",
-      args: { kind: d.kind, origin: originOf(t.url), attempt: d.attempts, result },
+      args: { kind: d.kind, origin: originOf(url), attempt: d.attempts, result },
     });
   if (!failed || declined) {
     const q = await pool.connect();
     try {
       await q.query("begin");
       const own = await q.query(`delete from wake_deliveries where id = $1 returning id`, [d.id]);
-      if (d.kind === "terminated") await deleteRequestIn(q, t.id);
+      if (d.kind === "terminated") await deleteRequestIn(q, t.id, d.life);
       else if (own.rowCount) {
         await q.query(
           failed
-            ? `update wake_requests set position = $2 where id = $1`
-            : `update wake_requests set position = $2, last_delivery_at = $3, failing_since = null, last_error = null where id = $1`,
-          failed ? [t.id, d.position_to] : [t.id, d.position_to, now],
+            ? `update wake_requests set position = $2 where id = $1 and life = $3::uuid`
+            : `update wake_requests set position = $2, last_delivery_at = $4, failing_since = null, last_error = null where id = $1 and life = $3::uuid`,
+          failed ? [t.id, d.position_to, d.life] : [t.id, d.position_to, d.life, now],
         );
       }
       await q.query("commit");
@@ -217,7 +307,7 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       [d.id, new Date(now.getTime() + retryDelays[Math.min(d.attempts, retryDelays.length) - 1]), failed],
     );
     if (d.kind === "event") {
-      await pool.query(`update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3 where id = $1`, [t.id, now, failed]);
+      await pool.query(`update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3 where id = $1 and life = $4::uuid`, [t.id, now, failed, d.life]);
     }
     record(failed);
     return;
@@ -227,12 +317,18 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
   try {
     await q.query("begin");
     await q.query(`delete from wake_deliveries where id = $1`, [d.id]);
-    if (d.kind === "terminated") await deleteRequestIn(q, t.id);
+    if (d.kind === "terminated") await deleteRequestIn(q, t.id, d.life);
     else {
+      // Given up, it is not forgotten: the request stays armed, and the burst rule tells it again from the
+      // unchanged position at its next interval, with whatever came meanwhile. While a receiver stays down that
+      // is one wake-up (five attempts) per interval or per retry cycle, whichever is longer, until it has
+      // failed for a day and is suspended.
       const since = t.failing_since ?? now;
       await q.query(
-        `update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3, suspended = $4 where id = $1`,
-        [t.id, now, failed, now.getTime() - since.getTime() >= SUSPEND_AFTER_MS],
+        `update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3, suspended = $4,
+                                  waiting_since = coalesce(waiting_since, $2)
+          where id = $1 and life = $5::uuid`,
+        [t.id, now, failed, now.getTime() - since.getTime() >= SUSPEND_AFTER_MS, d.life],
       );
     }
     await q.query("commit");

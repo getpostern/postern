@@ -6,10 +6,13 @@
 //     (src/wake/settings.ts), for that name and port only.
 //   - never: loopback, unspecified, link-local (cloud metadata lives there), multicast, broadcast and the
 //     reserved ranges, documentation and benchmarking ranges, the transition prefixes that carry an IPv4
-//     address (an IPv4-mapped, IPv4-compatible, NAT64, 6to4 or Teredo address is judged by what it
-//     carries, and the prefixes that cannot be read are never allowed), and every address of this
+//     address (an IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 or ISATAP address is judged by what
+//     it carries; 6to4, Teredo and local-use NAT64 are never allowed), and every address of this
 //     machine's own interfaces (Postern's admin API trusts loopback and, in a container, listens on all
 //     addresses). No setting allows these.
+//   - the home network: an address in a prefix that is on-link for one of this machine's interfaces is
+//     treated like a private range (only for a listed origin). What this cannot know: a network behind
+//     another router, or this host's public address on an interface it does not have.
 //
 // Only literal addresses come here: the caller resolves a name first and judges every address it got.
 
@@ -103,8 +106,17 @@ const V6_NEVER = v6([
   "fec0::/10", // site-local (deprecated)
   "ff00::/8", // multicast
 ]);
-/** IPv6 prefixes that carry an IPv4 address in their last 32 bits: judged by that address. */
-const V6_EMBEDS_V4 = v6(["::ffff:0:0/96", "::/96", "64:ff9b::/96"]);
+/**
+ * IPv6 prefixes that carry an IPv4 address in their last 32 bits: judged by that address. IPv4-mapped,
+ * IPv4-compatible, IPv4-translated (SIIT) and the well-known NAT64 prefix. (6to4, Teredo and local-use NAT64
+ * are never called at all, above; an ISATAP interface id is judged by the IPv4 address it carries, below.)
+ */
+const V6_EMBEDS_V4 = v6(["::ffff:0:0/96", "::/96", "::ffff:0:0:0/96", "64:ff9b::/96"]);
+/** An ISATAP interface id (`0:5efe` or `200:5efe` before the last 32 bits), in any prefix. */
+const isIsatap = (b: bigint): boolean => {
+  const mid = (b >> 32n) & 0xffffffffn;
+  return mid === 0x00005efen || mid === 0x02005efen;
+};
 
 function classOfV4(n: bigint): AddressClass {
   if (within(n, V4_NEVER)) return "never";
@@ -120,6 +132,7 @@ export function classOfAddress(ip: string): AddressClass {
   if (b === undefined) return "never"; // not an address Postern can judge: never called
   if (within(b, V6_EMBEDS_V4)) return classOfV4(b & 0xffffffffn);
   if (within(b, V6_NEVER)) return "never";
+  if (isIsatap(b) && classOfV4(b & 0xffffffffn) !== "public") return "never";
   if (within(b, V6_PRIVATE)) return "private";
   return "public";
 }
@@ -134,32 +147,60 @@ export function canonicalAddress(ip: string): string | undefined {
   return `6:${b}`;
 }
 
-let ownCache: { at: number; set: Set<string> } | null = null;
-let ownSeam: (() => string[]) | null = null;
+/** One of this machine's interface addresses, with its prefix length (the interface's own mask). */
+export interface OwnInterface {
+  address: string;
+  cidr: string | null;
+}
 
-/** Test seam: this machine's own addresses (null: read the interfaces). */
-export function __setOwnAddressesForTests(f: (() => string[]) | null): void {
+let ownCache: { at: number; set: Set<string>; links: { v6: boolean; prefix: bigint; shift: bigint }[] } | null = null;
+let ownSeam: (() => OwnInterface[]) | null = null;
+
+/** Test seam: this machine's own interfaces (null: read them). */
+export function __setOwnInterfacesForTests(f: (() => OwnInterface[]) | null): void {
   ownSeam = f;
   ownCache = null;
 }
 
-/** Every address of this machine's own interfaces, read again at most once a minute. */
-export function ownAddresses(): Set<string> {
-  const now = Date.now();
-  if (ownCache && now - ownCache.at < 60_000) return ownCache.set;
-  const set = new Set<string>();
-  const list = ownSeam
+function readOwn(): NonNullable<typeof ownCache> {
+  const now = performance.now();
+  if (ownCache && now - ownCache.at < 60_000) return ownCache;
+  const list: OwnInterface[] = ownSeam
     ? ownSeam()
     : Object.values(networkInterfaces())
         .flat()
         .filter((i): i is NonNullable<typeof i> => !!i)
-        .map((i) => i.address);
-  for (const ip of list) {
-    const c = canonicalAddress(ip);
+        .map((i) => ({ address: i.address, cidr: i.cidr }));
+  const set = new Set<string>();
+  const links: NonNullable<typeof ownCache>["links"] = [];
+  for (const i of list) {
+    const c = canonicalAddress(i.address);
     if (c) set.add(c);
+    // The prefix that is on-link for this interface: the home network, from the interface's own mask.
+    const bits = i.cidr ? Number(i.cidr.split("/")[1]) : NaN;
+    const v4 = parseIpv4(i.address);
+    const v6addr = v4 === undefined ? parseIpv6(i.address) : undefined;
+    if (v4 !== undefined && bits >= 0 && bits <= 32) links.push({ v6: false, prefix: v4 >> BigInt(32 - bits), shift: BigInt(32 - bits) });
+    else if (v6addr !== undefined && bits >= 0 && bits <= 128) links.push({ v6: true, prefix: v6addr >> BigInt(128 - bits), shift: BigInt(128 - bits) });
   }
-  ownCache = { at: now, set };
-  return set;
+  ownCache = { at: now, set, links };
+  return ownCache;
+}
+
+/** Every address of this machine's own interfaces, read again at most once a minute. */
+export function ownAddresses(): Set<string> {
+  return readOwn().set;
+}
+
+/** Whether `ip` lies in a prefix that is on-link for one of this machine's interfaces (the home network). */
+export function onLink(ip: string): boolean {
+  const links = readOwn().links;
+  const a = parseIpv4(ip);
+  const b = a === undefined ? parseIpv6(ip) : undefined;
+  const v4 = a ?? (b !== undefined && within(b, V6_EMBEDS_V4) ? b & 0xffffffffn : undefined);
+  if (v4 !== undefined) return links.some((l) => !l.v6 && v4 >> l.shift === l.prefix);
+  if (b === undefined) return false;
+  return links.some((l) => l.v6 && b >> l.shift === l.prefix);
 }
 
 /**
@@ -171,7 +212,10 @@ export function mayConnect(ip: string, listed: boolean): boolean {
   const c = canonicalAddress(ip);
   if (c === undefined || ownAddresses().has(c)) return false;
   const k = classOfAddress(ip);
-  if (k === "public") return true;
-  if (k === "private") return listed;
-  return false;
+  if (k === "never") return false;
+  // The home network, as this machine sees it (an on-link prefix of any interface, IPv4 or IPv6, a global
+  // IPv6 /64 included: a home device's global address is shielded from outside, reachable from inside):
+  // only for a listed origin, like a private range.
+  if (k === "private" || onLink(ip)) return listed;
+  return true;
 }

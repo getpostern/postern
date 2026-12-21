@@ -22,6 +22,18 @@ export function newWebhookId(control?: "verification" | "terminated"): string {
   return control ? `msg_${control}_${r}` : `msg_${r}`;
 }
 
+/**
+ * THE CHOICE OF A QUEUED DELIVERY'S ID, in one place (its one call site: `insertDelivery`, src/wake/requests.ts).
+ * The specification: unique per message, kept across retries, never derived from the event's id; so it is
+ * random. If a client people use turned out to need the event's id here, this is the one line to change:
+ * return `eventId` for an event. The consequence then: a wake-up that is given up and told again from the
+ * same position, over the same changes, would carry the same id as the first, and a receiver that drops a
+ * repeated id would drop it.
+ */
+export function deliveryId(kind: "event" | "terminated", _eventId: string | null): string {
+  return newWebhookId(kind === "terminated" ? "terminated" : undefined);
+}
+
 /** The `webhook-signature` header for `body`, signed by each key. */
 export function signature(keys: readonly Buffer[], webhookId: string, timestampSeconds: number, body: string): string {
   return keys.map((k) => `v1,${createHmac("sha256", k).update(`${webhookId}.${timestampSeconds}.${body}`).digest("base64")}`).join(" ");

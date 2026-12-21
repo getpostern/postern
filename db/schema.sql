@@ -736,19 +736,22 @@ on conflict (id) do nothing;
 -- migration 0024. Idempotent. ──
 create table if not exists wake_requests (
   id                text primary key,            -- the wire id: 'sub_' + a digest of grant id, key hash, url, name and arguments
+  life              uuid not null default gen_random_uuid(), -- this life of the id: a `terminated` ends the life it was queued for, never a later one
   user_id           uuid not null references users(id) on delete cascade,
   agent_grant_id    uuid not null references agent_grants(id) on delete cascade,
   key_hash          text not null,               -- the grant's key hash when saved (a hash, not a secret): a rotation ends the request
   via_bridge        boolean not null default false, -- saved through the OAuth bridge: ends when the bridge is turned off
+  bridge_token_id   uuid,                        -- the newest known row of the bridge's refresh-token family it was saved through
   name              text not null,
   arguments         jsonb not null,              -- as validated: sectors, kinds, intervalSeconds
-  url               text not null,               -- the callback, read only by the sender
-  origin            text not null,               -- https://host[:port]: what the audit, the caps and the Console see
+  url_ref           text not null,               -- the callback URL, sealed in the vault (its path may carry the receiver's token)
+  origin            text not null,               -- https://host[:port]: all that is shown, logged or audited
   secret_ref        text not null,
   prev_secret_ref   text,                        -- the secret before the last rotation, also signing until prev_secret_until
   prev_secret_until timestamptz,
   position          text not null,               -- a get_changes cursor: where the next wake-up starts
   examined_to       text not null,               -- a get_changes cursor: how far the matcher has looked
+  examined_at       timestamptz,                 -- when examined_to was last written
   waiting_since     timestamptz,                 -- the first match not yet told
   last_match_at     timestamptz,
   last_sent_at      timestamptz,                 -- the last wake-up queued (the interval counts from it)
@@ -773,6 +776,7 @@ create index if not exists wake_requests_live on wake_requests (user_id)
 create table if not exists wake_deliveries (
   id              bigint generated always as identity primary key,
   request_id      text not null references wake_requests(id) on delete cascade,
+  life            uuid not null,                 -- the request's life it was queued for
   user_id         uuid not null references users(id) on delete cascade,
   kind            text not null check (kind in ('event', 'terminated')),
   webhook_id      text not null,                 -- random, kept across retries, never the event's id
@@ -789,6 +793,14 @@ create table if not exists wake_deliveries (
 -- At most one wake-up per request is queued or in flight; matches gather meanwhile.
 create unique index if not exists wake_deliveries_one_per_request on wake_deliveries (request_id);
 create index if not exists wake_deliveries_due on wake_deliveries (next_attempt_at);
+
+-- Every verification attempt a key made, for its budget (a few a minute and a few hundred a day, whatever
+-- the names or addresses). Rows older than a day are swept.
+create table if not exists wake_attempts (
+  agent_grant_id uuid not null references agent_grants(id) on delete cascade,
+  at             timestamptz not null default now()
+);
+create index if not exists wake_attempts_grant on wake_attempts (agent_grant_id, at);
 
 -- The person's list of private callback origins (exact `https://host:port` origins). One row, empty by
 -- default; set only from the Console (its step), read again at every call.

@@ -9,7 +9,9 @@
 //     verification off. A redirect is never followed: a 3xx is a failure.
 //   - One deadline for the whole attempt (lookup, connect, TLS, answer): 5 s. At most 4 KiB of the answer
 //     is read, then the connection is closed.
-//   - At most 8 calls at once in the process and 2 per origin, so one slow receiver cannot hold the rest.
+//   - At most 2 calls at once per key, 2 per origin and 8 in the process (each Postern process). A key at
+//     its own limit waits for itself; the process's and an origin's limits only make work wait its turn,
+//     shared fairly between keys (src/wake/queue.ts): what one key does never refuses another.
 //
 // What it says about an attempt is one of six categories (the extension's own list), never a status
 // code, a message, an address or a time: those would let a caller map a network it cannot see. Every
@@ -25,6 +27,9 @@ export const ATTEMPT_MS = 5_000;
 export const READ_BYTES = 4_096;
 export const CALLS_PER_PROCESS = 8;
 export const CALLS_PER_ORIGIN = 2;
+export const CALLS_PER_KEY = 2;
+/** At most this many lookups on the system resolver's threads at once (listed origins): a slow one cannot pile them up. */
+export const LOOKUPS_AT_ONCE = 4;
 
 export const CATEGORIES = ["connection_refused", "timeout", "tls_error", "http_4xx", "http_5xx", "challenge_failed"] as const;
 export type Category = (typeof CATEGORIES)[number];
@@ -39,29 +44,53 @@ let attemptMs = ATTEMPT_MS;
 export function __setAttemptMsForTests(ms: number | null): void {
   attemptMs = ms ?? ATTEMPT_MS;
 }
+/** One attempt's deadline now (5 s, unless a test set another). */
+export function attemptDeadlineMs(): number {
+  return attemptMs;
+}
 
-const slots = { total: 0, byOrigin: new Map<string, number>() };
+const slots = { total: 0, byOrigin: new Map<string, number>(), byKey: new Map<string, number>() };
+const bump = (m: Map<string, number>, k: string, by: number) => {
+  const v = (m.get(k) ?? 0) + by;
+  if (v > 0) m.set(k, v);
+  else m.delete(k);
+};
 
-/** A call slot for `origin`, or null when the process or the origin has its most calls at once. */
-export function takeSlot(origin: string): (() => void) | null {
-  const mine = slots.byOrigin.get(origin) ?? 0;
-  if (slots.total >= CALLS_PER_PROCESS || mine >= CALLS_PER_ORIGIN) return null;
+/**
+ * A call slot for `key` (a grant) and `origin`. "key": this key has its most calls at once (its own limit:
+ * it waits for itself). "wait": the process or the origin is full; the work waits its turn, nothing refuses.
+ * `over`: take it past the process's and the origin's limits (a verification that has waited its turn for
+ * one attempt's deadline goes then: what other keys do never refuses it); never past the key's own.
+ */
+export function takeSlot(key: string, origin: string, over = false): (() => void) | "key" | "wait" {
+  if ((slots.byKey.get(key) ?? 0) >= CALLS_PER_KEY) return "key";
+  if (!over && (slots.total >= CALLS_PER_PROCESS || (slots.byOrigin.get(origin) ?? 0) >= CALLS_PER_ORIGIN)) return "wait";
   slots.total++;
-  slots.byOrigin.set(origin, mine + 1);
+  bump(slots.byOrigin, origin, 1);
+  bump(slots.byKey, key, 1);
   let given = false;
   return () => {
     if (given) return;
     given = true;
     slots.total--;
-    const left = (slots.byOrigin.get(origin) ?? 1) - 1;
-    if (left > 0) slots.byOrigin.set(origin, left);
-    else slots.byOrigin.delete(origin);
+    bump(slots.byOrigin, origin, -1);
+    bump(slots.byKey, key, -1);
   };
 }
 
-/** Diagnostics and tests: calls in flight now. */
-export function callsInFlight(): { total: number; byOrigin: Record<string, number> } {
-  return { total: slots.total, byOrigin: Object.fromEntries(slots.byOrigin) };
+/** Diagnostics, fair scheduling and tests: calls in flight now. */
+export function callsInFlight(): { total: number; byOrigin: Record<string, number>; byKey: Record<string, number> } {
+  return { total: slots.total, byOrigin: Object.fromEntries(slots.byOrigin), byKey: Object.fromEntries(slots.byKey) };
+}
+
+let lookupsInFlight = 0;
+/** A system lookup, at most LOOKUPS_AT_ONCE at once; its thread is counted until it really returns. */
+function boundedLookup(f: () => Promise<string[]>): Promise<string[]> | null {
+  if (lookupsInFlight >= LOOKUPS_AT_ONCE) return null;
+  lookupsInFlight++;
+  const p = f();
+  void p.finally(() => lookupsInFlight--).catch(() => {});
+  return p;
 }
 
 /** Whether every address may be called (and there is one). The decision of the whole attempt. */
@@ -83,7 +112,10 @@ export async function post(target: { url: CallbackUrl; listed: boolean }, header
   let rawSocket: { destroy(): void } | undefined;
   try {
     // 1. One lookup, and the decision on what it gave.
-    const addresses = url.literal ? [url.hostname] : await withDeadline(listed ? net.lookup(url.hostname) : net.resolve(url.hostname), ac.signal);
+    let lookup: Promise<string[]> | null = null;
+    if (!url.literal) lookup = listed ? boundedLookup(() => net.lookup(url.hostname)) : net.resolve(url.hostname);
+    if (!url.literal && lookup === null) return { error: "timeout" }; // the system resolver's threads are all busy
+    const addresses = url.literal ? [url.hostname] : await withDeadline(lookup as Promise<string[]>, ac.signal);
     if (ac.signal.aborted) return { error: "timeout" };
     if (!allowed(addresses, listed)) return { error: "connection_refused" };
     // 2. Connect to those very addresses, in turn.

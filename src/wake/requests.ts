@@ -10,15 +10,21 @@ import { pool } from "../db.js";
 import { seal, deleteSecret } from "../secrets/index.js";
 import type { AuthContext, GrantRef } from "../auth/index.js";
 import { countChanges } from "../core/changes.js";
-import { CATEGORIES, categoryOf, type Category } from "./sender.js";
+import { attemptDeadlineMs, CATEGORIES, categoryOf, type Category } from "./sender.js";
 import { deliverOnce } from "./deliver.js";
-import { newWebhookId, secretKey } from "./sign.js";
+import { deliveryId, newWebhookId, secretKey } from "./sign.js";
 import { parseCallbackUrl } from "./url.js";
 import type { WakeArgs } from "./event.js";
 
-/** The vault context of a webhook secret: its own provider and purpose, so a sweep touches nothing else. */
-export const wakeSecretContext = (userId: string) => ({ userId, provider: "wake", purpose: "webhook secret" });
-/** The end of the associated data of every wake-up secret (`<user>|wake|webhook secret`). */
+/**
+ * The vault contexts of a saved request: the signing secret and the callback URL (its path may carry the
+ * receiver's token), each sealed for the user under provider `wake`, a name the credentials route refuses
+ * (src/rest/admin.ts), so the sweep, which matches these exact contexts, can never touch a credential.
+ */
+export const WAKE_PROVIDER = "wake";
+export const wakeSecretContext = (userId: string) => ({ userId, provider: WAKE_PROVIDER, purpose: "webhook secret" });
+export const wakeUrlContext = (userId: string) => ({ userId, provider: WAKE_PROVIDER, purpose: "webhook url" });
+/** The end of the associated data of a wake-up secret (`<user>|wake|webhook secret`). */
 export const WAKE_SECRET_AAD_SUFFIX = "|wake|webhook secret";
 
 export const REQUESTS_PER_KEY = 16;
@@ -27,8 +33,13 @@ export const REQUESTS_TOTAL = 256;
 export const LIFETIME_MS = { min: 60_000, max: 7 * 86_400_000 } as const;
 /** After a refresh rotates the secret, the one before it still signs for this long. */
 export const ROTATION_GRACE_MS = 5 * 60_000;
-/** Verifications: at most this many a minute per host, and this many at once per key. */
-export const VERIFICATIONS = { perHostPerMinute: 10, perKeyAtOnce: 3, windowMs: 60_000 } as const;
+/**
+ * A key's budget for calling an address that has not yet shown it wants the calls: verification attempts
+ * per minute and per day, whatever the names or addresses (kept in the database, so every process and a
+ * restart count them together). With 2 calls at once per key, this is all one key can make Postern send
+ * to addresses that never agreed.
+ */
+export const VERIFICATIONS = { perMinute: 10, perDay: 300 } as const;
 
 /** The Events error codes this module refuses with. */
 export const WAKE_CODES = { invalidParams: -32602, notFound: -32023, forbidden: -32024, resourceExhausted: -32025, unsupported: -32026, callbackEndpointError: -32027 } as const;
@@ -85,43 +96,56 @@ export interface SubscribeInput {
   cursor?: string | null;
 }
 
-// ── Verification limits (per process: a key's verifications are made where its requests arrive) ──────
+// ── The verification budget (per key, in the database) ─────────────────────────────────────────────
 
-const hostSent = new Map<string, number[]>();
-const keyHeld = new Map<string, number>();
+/** In-memory spans are measured on a clock that never steps back. */
+const monotonic = (): number => performance.now();
 
-function claimVerification(grantId: string, host: string, now: number): () => void {
-  const held = keyHeld.get(grantId) ?? 0;
-  if (held >= VERIFICATIONS.perKeyAtOnce) throw verificationLimit(1_000);
-  const since = now - VERIFICATIONS.windowMs;
-  const sent = (hostSent.get(host) ?? []).filter((t) => t > since);
-  if (sent.length >= VERIFICATIONS.perHostPerMinute) throw verificationLimit(Math.max(1, sent[0] - since));
-  sent.push(now);
-  hostSent.set(host, sent);
-  if (hostSent.size > 4_096) hostSent.delete(hostSent.keys().next().value as string);
-  keyHeld.set(grantId, held + 1);
-  let given = false;
-  return () => {
-    if (given) return;
-    given = true;
-    const left = (keyHeld.get(grantId) ?? 1) - 1;
-    if (left > 0) keyHeld.set(grantId, left);
-    else keyHeld.delete(grantId);
-  };
+/** Count one verification attempt against the key's budget, or refuse with when the budget allows again. */
+async function spendAttempt(grantId: string): Promise<void> {
+  const q = await pool.connect();
+  try {
+    await q.query("begin");
+    await q.query(`select pg_advisory_xact_lock(hashtext('wake attempts'), hashtext($1))`, [grantId]);
+    const r = (
+      await q.query<{ minute: number; day: number; minute_free_ms: number | null; day_free_ms: number | null }>(
+        `select count(*) filter (where at > now() - interval '1 minute')::int as minute,
+                count(*)::int as day,
+                (extract(epoch from min(at) filter (where at > now() - interval '1 minute') + interval '1 minute' - now()) * 1000)::int as minute_free_ms,
+                (extract(epoch from min(at) + interval '1 day' - now()) * 1000)::int as day_free_ms
+           from wake_attempts where agent_grant_id = $1 and at > now() - interval '1 day'`,
+        [grantId],
+      )
+    ).rows[0];
+    if (r.minute >= VERIFICATIONS.perMinute || r.day >= VERIFICATIONS.perDay) {
+      await q.query("rollback");
+      const wait = r.day >= VERIFICATIONS.perDay ? (r.day_free_ms ?? 60_000) : (r.minute_free_ms ?? 1_000);
+      throw verificationLimit(Math.max(1, wait));
+    }
+    await q.query(`insert into wake_attempts (agent_grant_id) values ($1)`, [grantId]);
+    await q.query("commit");
+  } catch (e) {
+    await q.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    q.release();
+  }
 }
 
 function verificationLimit(retryAfterMs: number): WakeRefusal {
-  return new WakeRefusal(WAKE_CODES.resourceExhausted, "Too many webhook endpoint verifications", { limit: "verification", retryAfterMs });
+  return new WakeRefusal(WAKE_CODES.resourceExhausted, "Too many webhook endpoint verifications for this key", { limit: "verification", retryAfterMs });
 }
 
-/** Test seam: forget the verification limits' memory. */
-export function __resetVerificationLimitsForTests(): void {
-  hostSent.clear();
-  keyHeld.clear();
-}
-
-function endpointError(reason: Category): WakeRefusal {
-  return new WakeRefusal(WAKE_CODES.callbackEndpointError, `Webhook endpoint verification failed: ${reason}`, { reason });
+/**
+ * The one answer for an address that has not proven it wants the calls: it could not be verified. No
+ * category (which would map a network the caller cannot see), and never sooner than one attempt's deadline
+ * after the attempt began, whatever happened: a closed port, a refusal by rule and a name that does not
+ * resolve all answer alike and at the same time.
+ */
+async function notVerified(startedAt: number): Promise<never> {
+  const left = attemptDeadlineMs() - (monotonic() - startedAt);
+  if (left > 0) await new Promise((r) => setTimeout(r, left));
+  throw new WakeRefusal(WAKE_CODES.callbackEndpointError, "The callback could not be verified");
 }
 
 /** Did the answer echo the challenge (a 2xx, JSON `{"challenge": …}`, compared in constant time)? */
@@ -145,6 +169,22 @@ function lifetimeOf(ttlMs: number | null | undefined): number {
 }
 
 /**
+ * How long the authorization that saves a request still has: the grant's own expiry and, through the OAuth
+ * bridge, the refresh-token family's (the consent it acts on). A request never outlives it.
+ */
+async function authorizationEnds(ctx: AuthContext): Promise<number | null> {
+  const r = await pool.query<{ grant_ends: Date | null; family_ends: Date | null }>(
+    `select g.expires_at as grant_ends,
+            (select t.refresh_expires_at from oauth_bridge_tokens t where t.id = $2::uuid and t.agent_grant_id = g.id) as family_ends
+       from agent_grants g where g.id = $1::uuid`,
+    [ctx.grant!.id, ctx.grant!.bridgeTokenId ?? null],
+  );
+  const row = r.rows[0];
+  const ends = [row?.grant_ends, ctx.grant!.bridgeTokenId ? (row?.family_ends ?? new Date(0)) : null].filter((d): d is Date => d instanceof Date).map((d) => d.getTime());
+  return ends.length > 0 ? Math.min(...ends) : null;
+}
+
+/**
  * `events/subscribe` with a webhook: a new saved request (verified first), or the refresh of the caller's
  * own (same key, callback, event and arguments): later expiry, the new secret (the old one signs for the
  * grace), a suspended request resumed, and its delivery status said.
@@ -155,60 +195,55 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
   if (typeof u === "string") throw new WakeRefusal(WAKE_CODES.invalidParams, "delivery.url must be an https URL with no user name or password");
   const key = typeof input.secret === "string" ? secretKey(input.secret) : undefined;
   if (!key) throw new WakeRefusal(WAKE_CODES.invalidParams, "delivery.secret must be a Standard Webhooks secret: whsec_ and base64 of 24 to 64 bytes");
-  const lifetime = lifetimeOf(input.ttlMs);
   const grant: GrantRef = { id: ctx.grant.id, keyHash: ctx.grant.keyHash };
+  const ends = await authorizationEnds(ctx);
+  const lifetime = Math.min(lifetimeOf(input.ttlMs), ends === null ? Infinity : ends - now.getTime());
+  if (lifetime <= 0) throw new WakeRefusal(WAKE_CODES.forbidden, "this authorization has no time left to save a request on");
   const id = requestIdOf(grant, u.href, input.name, input.args);
   // The read's own rules: every named sector checked now; a cursor of this user, or start from now.
   const c = await countChanges(ctx, { cursor: input.cursor ?? null, sectors: input.args.sectors, kinds: input.args.kinds });
   const existing = await pool.query<{ ended_at: Date | null }>(`select ended_at from wake_requests where id = $1 and agent_grant_id = $2`, [id, grant.id]);
   if (existing.rows[0] && existing.rows[0].ended_at === null) {
-    const refreshed = await refresh(id, grant.id, input.secret as string, ctx.userId, lifetime, now);
+    const refreshed = await refresh(id, grant.id, input.secret as string, ctx, lifetime, now);
     if (refreshed) return { ...refreshed, origin: u.origin };
   }
-  // A new request: the caps, then the endpoint's consent.
-  const counts = (
-    await pool.query<{ mine: number; total: number }>(
-      `select count(*) filter (where agent_grant_id = $1)::int as mine, count(*)::int as total from wake_requests where ended_at is null`,
-      [grant.id],
-    )
-  ).rows[0];
-  if (counts.mine >= REQUESTS_PER_KEY) {
-    throw new WakeRefusal(WAKE_CODES.resourceExhausted, `Subscription limit reached: at most ${REQUESTS_PER_KEY} saved requests per key`, { limit: "keySubscriptions", max: REQUESTS_PER_KEY });
-  }
-  if (counts.total >= REQUESTS_TOTAL) {
-    throw new WakeRefusal(WAKE_CODES.resourceExhausted, `Subscription limit reached: at most ${REQUESTS_TOTAL} saved requests`, { limit: "subscriptions", max: REQUESTS_TOTAL });
-  }
-  const done = claimVerification(grant.id, u.hostname.toLowerCase(), now.getTime());
-  let outcome;
+  if (existing.rows[0]) await settleEndedLife(id); // ended before this subscribe, or while it refreshed
+  // A new request: the caps (checked here to spare a call, and again where the row is saved), the key's
+  // verification budget, then the endpoint's consent.
+  await checkCaps(pool, grant.id);
+  await spendAttempt(grant.id);
   const challenge = randomBytes(32).toString("base64url");
-  try {
-    outcome = await deliverOnce(u.href, id, [key], newWebhookId("verification"), JSON.stringify({ type: "verification", challenge }));
-  } finally {
-    done();
-  }
-  if (outcome === "busy") throw verificationLimit(1_000);
-  const failed = categoryOf(outcome);
-  if (failed) throw endpointError(failed);
-  if (!("body" in outcome) || !echoes(outcome.body, challenge)) throw endpointError("challenge_failed");
+  // Its turn in the process and at the origin is waited for (at most one deadline, then it goes): the wait is
+  // the load of others, the same whatever the target, and the answer is timed from the attempt's start.
+  let startedAt = monotonic();
+  const outcome = await deliverOnce(grant.id, u.href, id, [key], newWebhookId("verification"), JSON.stringify({ type: "verification", challenge }), {
+    waitMs: attemptDeadlineMs(),
+    onPost: () => (startedAt = monotonic()),
+  });
+  // The key's own calls at once are all in use: its own limit, said as such (it says nothing of the target).
+  if (outcome === "key") throw verificationLimit(1_000);
+  if (outcome === "wait" || categoryOf(outcome) !== null || !("body" in outcome) || !echoes(outcome.body, challenge)) return notVerified(startedAt);
   const position = input.cursor != null && c.status !== "reset" ? c.from : c.cursor;
   const expires = new Date(now.getTime() + lifetime);
   const q = await pool.connect();
   try {
     await q.query("begin");
+    await checkCaps(q, grant.id, true);
     // An ended request of the same id (its `terminated` still queued) gives way to the new one.
     await deleteRequestIn(q, id);
     const ref = await seal(wakeSecretContext(ctx.userId), input.secret as string, q);
+    const urlRef = await seal(wakeUrlContext(ctx.userId), u.href, q);
     const ins = await q.query(
-      `insert into wake_requests (id, user_id, agent_grant_id, key_hash, via_bridge, name, arguments, url, origin, secret_ref,
+      `insert into wake_requests (id, user_id, agent_grant_id, key_hash, via_bridge, bridge_token_id, name, arguments, url_ref, origin, secret_ref,
                                   position, examined_to, expires_at, verified_at, created_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12, $13, $13)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $14)
        on conflict (id) do nothing returning id`,
-      [id, ctx.userId, grant.id, grant.keyHash, ctx.grant.bridgeTokenId !== undefined, input.name, JSON.stringify(canonicalArgs(input.args)), u.href, u.origin, ref, position, expires, now],
+      [id, ctx.userId, grant.id, grant.keyHash, ctx.grant.bridgeTokenId !== undefined, ctx.grant.bridgeTokenId ?? null, input.name, JSON.stringify(canonicalArgs(input.args)), urlRef, u.origin, ref, position, expires, now],
     );
     if (ins.rowCount === 0) {
       // Saved meanwhile by an identical subscribe: this one is a refresh of it.
       await q.query("rollback");
-      const refreshed = await refresh(id, grant.id, input.secret as string, ctx.userId, lifetime, now);
+      const refreshed = await refresh(id, grant.id, input.secret as string, ctx, lifetime, now);
       if (refreshed) return { ...refreshed, origin: u.origin };
       throw new WakeRefusal(WAKE_CODES.notFound, "the subscription ended while it was saved: subscribe again");
     }
@@ -222,7 +257,55 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
   return { id, refreshBefore: expires.toISOString(), cursor: position, truncated: c.truncated, created: true, origin: u.origin };
 }
 
-async function refresh(id: string, grantId: string, secret: string, userId: string, lifetime: number, now: Date): Promise<Omit<SubscribeAnswer, "origin"> | null> {
+/**
+ * The caps: per key, and in all. `locked`: inside the saving transaction, under one lock, so that saves at
+ * once cannot pass the cap together.
+ */
+async function checkCaps(q: Pick<PoolClient, "query">, grantId: string, locked = false): Promise<void> {
+  if (locked) await q.query(`select pg_advisory_xact_lock(hashtext('postern'), hashtext('wake caps'))`);
+  const counts = (
+    await q.query<{ mine: number; total: number }>(
+      `select count(*) filter (where agent_grant_id = $1)::int as mine, count(*)::int as total from wake_requests where ended_at is null`,
+      [grantId],
+    )
+  ).rows[0];
+  if (counts.mine >= REQUESTS_PER_KEY) {
+    throw new WakeRefusal(WAKE_CODES.resourceExhausted, `Subscription limit reached: at most ${REQUESTS_PER_KEY} saved requests per key`, { limit: "keySubscriptions", max: REQUESTS_PER_KEY });
+  }
+  if (counts.total >= REQUESTS_TOTAL) {
+    throw new WakeRefusal(WAKE_CODES.resourceExhausted, `Subscription limit reached: at most ${REQUESTS_TOTAL} saved requests`, { limit: "subscriptions", max: REQUESTS_TOTAL });
+  }
+}
+
+/**
+ * A subscribe for an id whose last life has ended, its `terminated` not yet done. The order on the wire must
+ * stay true: if that `terminated` is in flight now, wait for its answer (one attempt is at most 5 s), so the
+ * client hears the old life end before the new one begins; if it is only waiting for a retry, it is cancelled:
+ * the client, subscribing again, has already moved on, and is never told afterwards that its new life ended.
+ */
+async function settleEndedLife(id: string): Promise<void> {
+  const until = monotonic() + attemptDeadlineMs() + 1_000;
+  for (;;) {
+    const now = new Date(); // the senders' clock: they set the lease from it
+    const r = await pool.query<{ id: string; in_flight: boolean }>(
+      `select d.id::text as id, (d.claimed_until is not null and d.claimed_until > $2) as in_flight
+         from wake_deliveries d join wake_requests w on w.id = d.request_id and w.life = d.life
+        where w.id = $1 and w.ended_at is not null and d.kind = 'terminated'`,
+      [id, now],
+    );
+    const t = r.rows[0];
+    if (!t) return;
+    if (!t.in_flight) {
+      await pool.query(`delete from wake_deliveries where id = $1 and (claimed_until is null or claimed_until <= $2)`, [t.id, now]);
+      return;
+    }
+    if (monotonic() > until) return;
+    await new Promise((res) => setTimeout(res, 50));
+  }
+}
+
+async function refresh(id: string, grantId: string, secret: string, ctx: AuthContext, lifetime: number, now: Date): Promise<Omit<SubscribeAnswer, "origin"> | null> {
+  const userId = ctx.userId;
   const q = await pool.connect();
   try {
     await q.query("begin");
@@ -244,17 +327,22 @@ async function refresh(id: string, grantId: string, secret: string, userId: stri
       `update wake_requests
           set secret_ref = $2, prev_secret_ref = $3, prev_secret_until = $4, expires_at = $5,
               suspended = false, failing_since = case when suspended then null else failing_since end,
-              refreshed_at = $6
+              -- Resumed: what it examined and was not told is told again, from its position, with no new change.
+              waiting_since = case when suspended then coalesce(waiting_since, $6) else waiting_since end,
+              refreshed_at = $6,
+              -- Through the bridge: the newest token of the family it acts on.
+              bridge_token_id = coalesce($7::uuid, bridge_token_id)
         where id = $1`,
-      [id, ref, row.secret_ref, new Date(now.getTime() + ROTATION_GRACE_MS), expires, now],
+      [id, ref, row.secret_ref, new Date(now.getTime() + ROTATION_GRACE_MS), expires, now, ctx.grant?.bridgeTokenId ?? null],
     );
     await q.query("commit");
+    // The state after this refresh: a suspended request is delivering again; the last failure's category stays.
     const status: DeliveryStatus = {
-      active: row.suspended !== true,
+      active: true,
       lastDeliveryAt: row.last_delivery_at ? new Date(row.last_delivery_at).toISOString() : null,
       lastError: (CATEGORIES as readonly string[]).includes(row.last_error) ? (row.last_error as Category) : null,
     };
-    if (row.failing_since) status.failedSince = new Date(row.failing_since).toISOString();
+    if (row.failing_since && row.suspended !== true) status.failedSince = new Date(row.failing_since).toISOString();
     return { id, refreshBefore: expires.toISOString(), cursor: row.position as string, truncated: false, deliveryStatus: status, created: false };
   } catch (e) {
     await q.query("rollback").catch(() => {});
@@ -264,18 +352,21 @@ async function refresh(id: string, grantId: string, secret: string, userId: stri
   }
 }
 
-/** `events/unsubscribe`: the caller's own saved request (same key, callback, event, arguments), at once. */
+/**
+ * `events/unsubscribe`: the caller's own saved request (same key, callback, event, arguments), at once.
+ * Idempotent: a request of the caller's that is already gone is answered as removed, as a second removal of
+ * the same thing; nothing is said about requests that are not the caller's.
+ */
 export async function unsubscribe(ctx: AuthContext, input: { name: string; args: WakeArgs; url: unknown }): Promise<{ origin: string }> {
   if (!ctx.grant) throw new WakeRefusal(WAKE_CODES.unsupported, "webhook delivery is offered only to a caller with a key");
   const u = parseCallbackUrl(input.url);
   if (typeof u === "string") throw new WakeRefusal(WAKE_CODES.invalidParams, "delivery.url must be an https URL with no user name or password");
   const id = requestIdOf({ id: ctx.grant.id, keyHash: ctx.grant.keyHash }, u.href, input.name, input.args);
   const q = await pool.connect();
-  let gone = false;
   try {
     await q.query("begin");
     const own = await q.query(`select 1 from wake_requests where id = $1 and agent_grant_id = $2 and user_id = $3 for update`, [id, ctx.grant.id, ctx.userId]);
-    if (own.rowCount) gone = await deleteRequestIn(q, id);
+    if (own.rowCount) await deleteRequestIn(q, id);
     await q.query("commit");
   } catch (e) {
     await q.query("rollback").catch(() => {});
@@ -283,18 +374,23 @@ export async function unsubscribe(ctx: AuthContext, input: { name: string; args:
   } finally {
     q.release();
   }
-  if (!gone) throw new WakeRefusal(WAKE_CODES.notFound, "no such subscription");
   return { origin: u.origin };
 }
 
-/** Delete a request and both of its secrets, inside the caller's transaction. Its deliveries go by cascade. */
-export async function deleteRequestIn(q: PoolClient, id: string): Promise<boolean> {
-  const r = await q.query<{ secret_ref: string; prev_secret_ref: string | null }>(
-    `delete from wake_requests where id = $1 returning secret_ref, prev_secret_ref`,
-    [id],
+/**
+ * Delete a request and both of its secrets, inside the caller's transaction. Its deliveries go by cascade.
+ * `life`: only that life of the id (a `terminated` ends the life it was queued for, never one saved after it).
+ */
+export async function deleteRequestIn(q: PoolClient, id: string, life?: string): Promise<boolean> {
+  const r = await q.query<{ secret_ref: string; prev_secret_ref: string | null; url_ref: string }>(
+    life === undefined
+      ? `delete from wake_requests where id = $1 returning secret_ref, prev_secret_ref, url_ref`
+      : `delete from wake_requests where id = $1 and life = $2::uuid returning secret_ref, prev_secret_ref, url_ref`,
+    life === undefined ? [id] : [id, life],
   );
   for (const row of r.rows) {
     await deleteSecret(row.secret_ref, q);
+    await deleteSecret(row.url_ref, q);
     if (row.prev_secret_ref) await deleteSecret(row.prev_secret_ref, q);
   }
   return (r.rowCount ?? 0) > 0;
@@ -323,8 +419,11 @@ export async function endRequest(id: string, reason: EndReason, now = new Date()
   const q = await pool.connect();
   try {
     await q.query("begin");
-    const r = await q.query<{ user_id: string }>(
-      `update wake_requests set ended_at = $2, end_reason = $3 where id = $1 and ended_at is null returning user_id`,
+    const r = await q.query<{ user_id: string; life: string }>(
+      // A lifetime ends only if a refresh did not lengthen it meanwhile.
+      `update wake_requests set ended_at = $2, end_reason = $3
+        where id = $1 and ended_at is null and ($3 <> 'lifetime' or expires_at <= $2)
+        returning user_id, life::text as life`,
       [id, now, reason],
     );
     if (r.rowCount === 0) {
@@ -332,10 +431,7 @@ export async function endRequest(id: string, reason: EndReason, now = new Date()
       return false;
     }
     await q.query(`delete from wake_deliveries where request_id = $1`, [id]);
-    await q.query(
-      `insert into wake_deliveries (request_id, user_id, kind, webhook_id, body, next_attempt_at) values ($1, $2, 'terminated', $3, $4, $5)`,
-      [id, r.rows[0].user_id, newWebhookId("terminated"), terminatedBody(reason), now],
-    );
+    await insertDelivery(q, { requestId: id, life: r.rows[0].life, userId: r.rows[0].user_id, kind: "terminated", eventId: null, sectors: [], body: terminatedBody(reason), positionTo: null, at: now });
     await q.query("commit");
     return true;
   } catch (e) {
@@ -347,7 +443,23 @@ export async function endRequest(id: string, reason: EndReason, now = new Date()
 }
 
 /**
- * The sweep, at each tick: requests past their lifetime end; secrets past their rotation grace go; and
+ * Queue one delivery for a life of a request: the one place a queued delivery is made, and so the one place
+ * its id is chosen (`deliveryId`). At most one per request (a unique index): false when one is there already.
+ */
+export async function insertDelivery(
+  q: Pick<PoolClient, "query">,
+  d: { requestId: string; life: string; userId: string; kind: "event" | "terminated"; eventId: string | null; sectors: string[]; body: string; positionTo: string | null; at: Date },
+): Promise<boolean> {
+  const r = await q.query(
+    `insert into wake_deliveries (request_id, life, user_id, kind, webhook_id, event_id, sectors, body, position_to, next_attempt_at)
+     values ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (request_id) do nothing`,
+    [d.requestId, d.life, d.userId, d.kind, deliveryId(d.kind, d.eventId), d.eventId, d.sectors, d.body, d.positionTo, d.at],
+  );
+  return (r.rowCount ?? 0) > 0;
+}
+
+/**
+ * The sweep (every few minutes, by the tick): requests past their lifetime end; secrets past their rotation grace go; and
  * vault rows sealed for wake-ups that no request names (a grant deleted by cascade takes its requests but
  * not their vault rows) are deleted. ONLY those: the `secrets` table holds the sources' credentials too.
  */
@@ -355,6 +467,7 @@ export async function sweep(now = new Date()): Promise<{ expired: number; rotate
   const expired = await pool.query<{ id: string }>(`select id from wake_requests where ended_at is null and expires_at <= $1 limit 500`, [now]);
   let n = 0;
   for (const r of expired.rows) if (await endRequest(r.id, "lifetime", now)) n++;
+  // (The tick also ends a request past its lifetime as soon as it reads the row; this is for any it missed.)
   const past = await pool.query<{ id: string }>(`select id from wake_requests where prev_secret_until <= $1 limit 500`, [now]);
   let rotated = 0;
   for (const r of past.rows) {
@@ -375,11 +488,17 @@ export async function sweep(now = new Date()): Promise<{ expired: number; rotate
       q.release();
     }
   }
+  // Only the exact contexts a saved request seals with (`<user>|wake|webhook secret` and `…|webhook url`):
+  // the credentials route refuses the provider `wake` and any `|`, so no credential can have one. And, should
+  // one ever, a row that any credential, client app or Plaid app points at is never an orphan.
   const orphans = await pool.query(
     `delete from secrets s
-      where right(s.aad, length($1::text)) = $1::text
-        and not exists (select 1 from wake_requests r where r.secret_ref = s.ref or r.prev_secret_ref = s.ref)`,
-    [WAKE_SECRET_AAD_SUFFIX],
+      where (s.aad = s.user_id::text || '|wake|webhook secret' or s.aad = s.user_id::text || '|wake|webhook url')
+        and not exists (select 1 from wake_requests r where r.secret_ref = s.ref or r.prev_secret_ref = s.ref or r.url_ref = s.ref)
+        and not exists (select 1 from provider_credentials c where s.ref in (c.secret_ref, c.refresh_ref, c.client_app_ref))
+        and not exists (select 1 from oauth_provider_apps a where a.client_secret_ref = s.ref)
+        and not exists (select 1 from plaid_app a where a.client_secret_ref = s.ref)`,
   );
+  await pool.query(`delete from wake_attempts where at < now() - interval '1 day'`);
   return { expired: n, rotated, orphans: orphans.rowCount ?? 0 };
 }

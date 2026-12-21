@@ -11,11 +11,16 @@ import { resolveBearer } from "../auth/index.js";
 import { __setWakeNetworkForTests } from "./network.js";
 import { tick } from "./matcher.js";
 import { sendDue } from "./queue.js";
-import { __resetVerificationLimitsForTests, LIFETIME_MS } from "./requests.js";
+import { __setAttemptMsForTests } from "./sender.js";
+import { __setWakeClockForTests } from "./deliver.js";
+import { CHANGE_BOUNDS } from "../changes/bounds.js";
+import { LIFETIME_MS } from "./requests.js";
 import { ACCEPT, NAMES, PUBLIC_A, startReceiver, TestNet, type Receiver, type Seen } from "../test-support/wake-net.js";
 import { testCerts } from "../test-support/tls.js";
 import { fakeSecret, NAME, rpc, Seeds, sleep } from "../test-support/wake-db.js";
 import { assertNoOpenSessions } from "../test-support/sessions.js";
+import { postedBodyErrors } from "../test-support/schema-check.js";
+import { WAKE_PAYLOAD_SCHEMA } from "../mcp/events.js";
 import { lockTestResource } from "../test-support/advisory-lock.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
@@ -75,10 +80,13 @@ beforeEach(async () => {
   for (const n of NAMES) net.answer(n, [PUBLIC_A]);
   net.route(PUBLIC_A, receiver.port);
   __setWakeNetworkForTests(net);
-  __resetVerificationLimitsForTests();
 });
 afterEach(async () => {
+  __setAttemptMsForTests(null);
+  __setWakeClockForTests(null);
   if (!HAS_DB) return;
+  // Every body posted in the test holds to what is published (a wake-up's data to the payload schema).
+  for (const s of receiver.seen) expect(postedBodyErrors(s.body, WAKE_PAYLOAD_SCHEMA), s.body.slice(0, 120)).toEqual([]);
   await seeds.dropRequests();
   __setWakeNetworkForTests(null);
   await receiver.close();
@@ -149,15 +157,37 @@ describe.skipIf(!HAS_DB)("each client departure of §7, by its fixture", () => {
     expect(receiver.seen).toEqual([]);
   });
 
-  it("delivery id: random, kept on retry, never the event's id (A's page is not met: the specification is followed); B dedupes on eventId alone", async () => {
+  it("delivery id: random, kept on a real retry with a new timestamp, never the event's id, never shared by two wake-ups (A's page is not met: the specification is followed); B dedupes on eventId alone", async () => {
     const u = await seeds.user();
     const mc = await seeds.conn(u, "mail");
     const grant = await seeds.grant(u, ["mail"]);
-    await wokenOnce(grant.key, u, mc);
-    const first = events(receiver)[0];
+    let failFirst = true;
+    receiver.behave = (seen, res) => {
+      if (seen.body.includes('"verification"') || !failFirst) return ACCEPT(seen, res);
+      failFirst = false;
+      res.writeHead(503).end();
+    };
+    let calls = 0;
+    __setWakeClockForTests(() => Date.now() + ++calls * 1_000); // each attempt in a new second, without waiting
+    const { t } = await wokenOnce(grant.key, u, mc);
+    await sendDue(new Date(t + 6_000)); // the first retry, 5 s on
+    const [first, retry] = events(receiver);
+    expect(retry.headers["webhook-id"]).toBe(first.headers["webhook-id"]);
+    expect(retry.headers["webhook-timestamp"]).not.toBe(first.headers["webhook-timestamp"]);
+    expect(retry.body).toBe(first.body);
     expect(A_EXPECTS_ID_IS_EVENT_ID(first)).toBe(false);
     expect(first.headers["webhook-id"]).toMatch(/^msg_[A-Za-z0-9_-]{20,}$/);
     expect(B_DEDUPE_KEY(first)).toMatch(/^wk_/);
+    // A second wake-up: a new delivery id.
+    await seeds.mail(u, mc, 1);
+    for (let i = 1; i < 40 && events(receiver).length < 3; i++) {
+      await tick(new Date(t + 6_000 + i * 5_000));
+      await sendDue(new Date(t + 6_000 + i * 5_000));
+      await sleep(30);
+    }
+    expect(events(receiver)).toHaveLength(3);
+    expect(events(receiver)[2].headers["webhook-id"]).not.toBe(first.headers["webhook-id"]);
+    expect(B_DEDUPE_KEY(events(receiver)[2])).not.toBe(B_DEDUPE_KEY(first));
   });
 
   it("control bodies: B answers 400 to them; it gets one terminated and never a gap", async () => {
@@ -178,21 +208,75 @@ describe.skipIf(!HAS_DB)("each client departure of §7, by its fixture", () => {
     expect(receiver.seen.filter((s) => s.body.includes('"gap"'))).toHaveLength(0);
   });
 
-  it("an event without a cursor: B refuses it; every body Postern posts carries a string cursor", async () => {
-    const u = await seeds.user();
-    const mc = await seeds.conn(u, "mail");
-    const grant = await seeds.grant(u, ["mail"]);
-    await wokenOnce(grant.key, u, mc);
-    expect(events(receiver).length).toBeGreaterThan(0);
+  it("an event without a cursor: B refuses it; every kind of event body Postern posts (ok, more, too old) carries a string cursor", async () => {
+    const kinds: Record<string, unknown>[] = [];
+    // ok
+    {
+      const u = await seeds.user();
+      const mc = await seeds.conn(u, "mail");
+      await wokenOnce((await seeds.grant(u, ["mail"])).key, u, mc);
+    }
+    // more: past the walk's budget, the count is a lower bound
+    const bounds = CHANGE_BOUNDS as { readScanEntries: number };
+    const was = bounds.readScanEntries;
+    bounds.readScanEntries = 3;
+    try {
+      const u = await seeds.user();
+      const mc = await seeds.conn(u, "mail");
+      const grant = await seeds.grant(u, ["mail"]);
+      const before = events(receiver).length;
+      const s = await rpc(base, grant.key, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: "https://hooks.test/in", secret: fakeSecret("more") } });
+      expect(s.error).toBeUndefined();
+      await seeds.mail(u, mc, 5);
+      let t = Date.now();
+      for (let i = 0; i < 40 && events(receiver).length === before; i++) {
+        t += 5_000;
+        await tick(new Date(t));
+        await sendDue(new Date(t));
+        await sleep(30);
+      }
+    } finally {
+      bounds.readScanEntries = was;
+    }
+    // too old: the record no longer reaches back to the request's position (a prune planted far ahead)
+    {
+      const u = await seeds.user();
+      const mc = await seeds.conn(u, "mail");
+      const grant = await seeds.grant(u, ["mail"]);
+      const before = events(receiver).length;
+      const s = await rpc(base, grant.key, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: "https://hooks.test/in", secret: fakeSecret("old") } });
+      expect(s.error).toBeUndefined();
+      await seeds.mail(u, mc, 1);
+      await pool.query(
+        `insert into change_log_horizon (user_id, sector, txid, seq, seen_at, moved_by)
+         values ($1, 'mail', (pg_snapshot_xmax(pg_current_snapshot())::text::numeric + 1000000)::text::xid8, 1, now(), pg_current_xact_id())`,
+        [u],
+      );
+      let t = Date.now();
+      for (let i = 0; i < 40 && events(receiver).length === before; i++) {
+        t += 5_000;
+        await tick(new Date(t));
+        await sendDue(new Date(t));
+        await sleep(30);
+      }
+    }
+    for (const e of events(receiver)) kinds.push((JSON.parse(e.body) as { data: Record<string, unknown> }).data);
+    expect(kinds.map((d) => [d.status, d.more])).toEqual([
+      ["ok", false],
+      ["ok", true],
+      ["too_old", false],
+    ]);
     for (const e of events(receiver)) expect(B_EVENT_CHECK(e)).toBe(true);
+    for (const e of events(receiver)) expect(typeof (JSON.parse(e.body) as { cursor: unknown }).cursor).toBe("string");
   });
 
-  it("error codes: a failed verification is -32027 with the category in data.reason (A's -32015 is not sent; A's subscribe fails either way)", async () => {
+  it("error codes: a failed verification is -32027 and says nothing more (A's -32015 is not sent; A's subscribe fails either way)", async () => {
+    __setAttemptMsForTests(200);
     const u = await seeds.user();
     const grant = await seeds.grant(u, ["mail"]);
     receiver.behave = (_s, res) => res.writeHead(200).end("{}");
     const r = await rpc(base, grant.key, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: "https://hooks.test/in", secret: fakeSecret("a") } });
-    expect(r.error).toMatchObject({ code: -32027, data: { reason: "challenge_failed" } });
+    expect(r.error).toEqual({ code: -32027, message: "The callback could not be verified" });
     expect(r.error?.code).not.toBe(A_VERIFICATION_ERROR.code);
   });
 
@@ -203,7 +287,7 @@ describe.skipIf(!HAS_DB)("each client departure of §7, by its fixture", () => {
     await wokenOnce(grant.key, u, mc);
     const ev = JSON.parse(events(receiver)[0].body) as { timestamp: string };
     const read = await getChanges(await resolveBearer(grant.key), { since: ev.timestamp });
-    expect(read.changes.length).toBeGreaterThanOrEqual(2);
+    expect(read.changes).toHaveLength(2); // exactly the two mails, nothing before them
   });
 
   it("requested lifetimes: one hour, a day, none, too short, too long; each granted within 60 s to 7 days, durable", async () => {
@@ -228,13 +312,14 @@ describe.skipIf(!HAS_DB)("each client departure of §7, by its fixture", () => {
   });
 
   it("public https receivers: F's plain-http loopback origin is refused, also when listed; an https loopback entry calls nothing", async () => {
+    __setAttemptMsForTests(200);
     const u = await seeds.user();
     const grant = await seeds.grant(u, ["mail"]);
     await pool.query(`update wake_settings set private_origins = $1`, [[F_DEV_ORIGIN, "https://127.0.0.1:8443"]]);
     const http = await rpc(base, grant.key, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: `${F_DEV_ORIGIN}/in`, secret: fakeSecret("f") } });
     expect(http.error?.code).toBe(-32602);
     const https = await rpc(base, grant.key, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: "https://127.0.0.1:8443/in", secret: fakeSecret("f") } });
-    expect(https.error).toMatchObject({ code: -32027, data: { reason: "connection_refused" } });
+    expect(https.error).toEqual({ code: -32027, message: "The callback could not be verified" });
     expect(net.dials).toEqual([]);
   });
 });

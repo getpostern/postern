@@ -78,15 +78,21 @@ export async function mintWebhookSecret(ctx: RouteContext): Promise<void> {
 
 // ── Validation schemas (zod; bodies validated before any DB/vault write) ──
 
+/**
+ * A credential's vault context is `<user>|<provider>|<purpose>`. The provider `wake` is the webhook way's
+ * own (src/wake/requests.ts): a credential may never take it, and no name may hold a `|`, so no credential's
+ * context can ever be one that the wake-ups' sweep of orphaned vault rows matches.
+ */
+const vaultName = z.string().min(1).refine((v) => !v.includes("|"), "may not contain |");
 const credentialBody = z.object({
-  provider: z.string().min(1),
+  provider: vaultName.refine((v) => v.trim().toLowerCase() !== "wake", "is reserved"),
   secret: z.string().min(1),
   username: z.string().min(1).optional(),
   // Per-instance address (Home Assistant WebSocket URL). Validated but optional; only HA reads it,
   // other providers accept-and-ignore it. Not a secret — persisted plainly on the credential, never
   // echoed in the response.
   instanceUrl: z.string().url().optional(),
-  purpose: z.string().min(1).optional(),
+  purpose: vaultName.optional(),
 });
 
 const connectorBody = z.object({

@@ -1,9 +1,11 @@
 // Test-only: a network the tests control, for the webhook sender (src/wake/network.ts). A resolver that
-// answers what a test says (and counts its calls), and a dial that records every address it is asked for:
-// a "public" test address is routed to a listener on loopback; any other address is dialled for real, so
-// a sender that wrongly dialled loopback would reach the real listener there and be seen. Receivers are
-// HTTPS servers on loopback with a throwaway certificate (src/test-support/tls.ts). Nothing leaves the
-// machine. Imported ONLY from *.test.ts files.
+// answers what a test says (and counts its calls), and a dial that records every address it is asked for
+// and, BY CONSTRUCTION, connects only to the test's own listeners on loopback: a test address routed to one,
+// or loopback itself on a port the test registered as its own (so a sender that wrongly dialled loopback
+// reaches that listener and is seen). Any other address is refused without a packet: a regression of the
+// sender, or a mutation run, can never send anything to a private, metadata or other real address.
+// Receivers are HTTPS servers on loopback with a throwaway certificate (src/test-support/tls.ts).
+// Imported ONLY from *.test.ts files.
 
 import { connect, createServer as createTcpServer, type Server as TcpServer, type Socket } from "node:net";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
@@ -24,6 +26,8 @@ export class TestNet implements WakeNetwork {
   readonly lookupCalls = new Map<string, number>();
   readonly dials: { address: string; port: number }[] = [];
   readonly routes = new Map<string, number>();
+  /** Loopback ports that are the test's own listeners: a dial to loopback reaches only these. */
+  readonly ownLoopbackPorts = new Set<number>();
   ca: string;
 
   constructor(certs: TestCerts) {
@@ -46,15 +50,31 @@ export class TestNet implements WakeNetwork {
     return this.next(name, this.resolveCalls);
   }
 
+  /** Names whose system lookup does not come back until `endHangingLookups` (a resolver thread that hangs). */
+  readonly hangingLookups = new Set<string>();
+  private readonly hung: ((a: string[]) => void)[] = [];
+
   async lookup(name: string): Promise<string[]> {
+    if (this.hangingLookups.has(name)) {
+      this.lookupCalls.set(name, (this.lookupCalls.get(name) ?? 0) + 1);
+      return new Promise<string[]>((resolve) => this.hung.push(resolve));
+    }
     return this.next(name, this.lookupCalls);
+  }
+
+  /** The hanging lookups come back at last (with no address). */
+  endHangingLookups(): void {
+    for (const r of this.hung.splice(0)) r([]);
   }
 
   dial(address: string, port: number, signal: AbortSignal): Promise<Socket> {
     this.dials.push({ address, port });
     const local = this.routes.get(address);
+    const loopback = address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+    const target = local !== undefined ? local : loopback && this.ownLoopbackPorts.has(port) ? port : undefined;
+    if (target === undefined) return Promise.reject(new Error("the test network reaches only the test's own listeners"));
     return new Promise((resolve, reject) => {
-      const s = local !== undefined ? connect({ host: "127.0.0.1", port: local }) : connect({ host: address, port });
+      const s = connect({ host: "127.0.0.1", port: target });
       const onAbort = () => {
         s.destroy();
         reject(new Error("aborted"));
@@ -74,6 +94,11 @@ export class TestNet implements WakeNetwork {
   /** Route a test address to a receiver's port on loopback. */
   route(address: string, port: number): void {
     this.routes.set(address, port);
+  }
+
+  /** A loopback port that is the test's own listener (a dial to loopback may reach it, and is counted there). */
+  ownLoopback(port: number): void {
+    this.ownLoopbackPorts.add(port);
   }
 
   resolvesOf(name: string): number {

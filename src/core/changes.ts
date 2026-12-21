@@ -958,8 +958,11 @@ export interface ExamineRequest {
 }
 
 export type Examined =
-  /** `matched`: entries past its position in its sectors and kinds; `seen`: of any kind (a reason to move on). */
-  | { status: "ok"; matched: number; seen: number; more: boolean; next: string }
+  /**
+   * `matched`: entries past its position in its sectors and kinds; `seen`: in its sectors, of any kind;
+   * `passed`: of any sector the walk read (the walk went past it: a reason to move its position on).
+   */
+  | { status: "ok"; matched: number; seen: number; passed: number; more: boolean; next: string }
   | { status: "reset"; next: string }
   | { status: "denied"; error: unknown };
 
@@ -976,7 +979,7 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
       const req = resolveRequest(r.ctx, { cursor: r.cursor, sectors: r.sectors, kinds: r.kinds }, true);
       if (req.start.from !== "cursor" || !req.start.cursor) resets.push(i);
       else live.push({ i, req, cursor: req.start.cursor });
-      if (req.start.from === "cursor" && req.start.cursor) out[i] = { status: "ok", matched: 0, seen: 0, more: false, next: r.cursor };
+      if (req.start.from === "cursor" && req.start.cursor) out[i] = { status: "ok", matched: 0, seen: 0, passed: 0, more: false, next: r.cursor };
     } catch (e) {
       out[i] = { status: "denied", error: e };
     }
@@ -1004,9 +1007,11 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
         const own = l.cursor.position;
         let matched = 0;
         let seen = 0;
+        let passed = 0;
         for (const e of walk.entries) {
-          if (!l.req.sectors.includes(e.sector)) continue;
           if (comparePositions({ generation: own.generation, txid: e.txid, seq: e.seq }, own) <= 0) continue;
+          passed++;
+          if (!l.req.sectors.includes(e.sector)) continue;
           seen++;
           if (l.req.kinds && !l.req.kinds.includes(e.kind as ChangeKind)) continue;
           matched++;
@@ -1016,6 +1021,7 @@ export async function examineChanges(userId: string, requests: ExamineRequest[])
           status: "ok",
           matched,
           seen,
+          passed,
           more: walk.more,
           next: encodeCursor({ position: next, told: l.cursor.told, toldFor: l.cursor.toldFor, filter: l.req.filter }, userId),
         };

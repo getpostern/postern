@@ -12,19 +12,25 @@ import { startAuditWriter } from "../audit/index.js";
 import { startHttpEdge } from "../mcp/http.js";
 import type { EdgeAudit } from "../mcp/server.js";
 import { getChanges } from "../core/changes.js";
-import { resolveBearer } from "../auth/index.js";
+import { resolveBearer, resolveGrant } from "../auth/index.js";
+import { examineChanges } from "../core/changes.js";
+import { noteBridgeMount } from "../mcp/oauth-bridge.js";
+import { postCredential } from "../rest/admin.js";
+import type { Connector, RawRecord } from "../connectors/types.js";
 import { seal } from "../secrets/index.js";
 import { __setWakeNetworkForTests } from "./network.js";
 import { __setWakeClockForTests } from "./deliver.js";
-import { __setAttemptMsForTests } from "./sender.js";
-import { tick } from "./matcher.js";
-import { sendDue, MAX_ATTEMPTS, RETRY_DELAYS_MS, SUSPEND_AFTER_MS, __setRetryDelaysForTests } from "./queue.js";
-import { __resetVerificationLimitsForTests, REQUESTS_PER_KEY, REQUESTS_TOTAL, ROTATION_GRACE_MS, sweep, WAKE_SECRET_AAD_SUFFIX } from "./requests.js";
+import { __setAttemptMsForTests, CALLS_PER_PROCESS, takeSlot } from "./sender.js";
+import { __betweenCountAndQueueForTests, PASSED_WRITE_ENTRIES, PASSED_WRITE_MS, tick } from "./matcher.js";
+import { __beforePostForTests, inFlightByKey, sendDue, startDue, MAX_ATTEMPTS, RETRY_DELAYS_MS, SUSPEND_AFTER_MS, __setRetryDelaysForTests } from "./queue.js";
+import { endRequest, REQUESTS_PER_KEY, REQUESTS_TOTAL, ROTATION_GRACE_MS, subscribe as saveRequest, sweep, WAKE_SECRET_AAD_SUFFIX } from "./requests.js";
 import { forgetChanges } from "../changes/forget.js";
 import { ACCEPT, NAMES, PUBLIC_A, PUBLIC_B, PUBLIC_C, startCounter, startReceiver, TestNet, type Receiver, type Seen } from "../test-support/wake-net.js";
 import { testCerts } from "../test-support/tls.js";
 import { fakeSecret, NAME, rpc, Seeds, sleep } from "../test-support/wake-db.js";
 import { assertNoOpenSessions, openSessions } from "../test-support/sessions.js";
+import { postedBodyErrors } from "../test-support/schema-check.js";
+import { WAKE_PAYLOAD_SCHEMA } from "../mcp/events.js";
 import { lockTestResource } from "../test-support/advisory-lock.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
@@ -99,7 +105,6 @@ beforeEach(async () => {
   if (!HAS_DB) return;
   net = new TestNet(CERTS);
   __setWakeNetworkForTests(net);
-  __resetVerificationLimitsForTests();
   receiver = await startReceiver(ACCEPT, CERTS);
   for (const a of [PUBLIC_A, PUBLIC_B, PUBLIC_C]) net.route(a, receiver.port);
   for (const n of NAMES) net.answer(n, [PUBLIC_A]);
@@ -108,11 +113,16 @@ beforeEach(async () => {
 
 afterEach(async () => {
   if (!HAS_DB) return;
+  // Every body posted in the test holds to what is published (a wake-up's data to the payload schema).
+  for (const s of receiver.seen) expect(postedBodyErrors(s.body, WAKE_PAYLOAD_SCHEMA), s.body.slice(0, 120)).toEqual([]);
   await seeds.dropRequests();
   __setWakeNetworkForTests(null);
   __setAttemptMsForTests(null);
   __setRetryDelaysForTests(null);
   __setWakeClockForTests(null);
+  __betweenCountAndQueueForTests(null);
+  __beforePostForTests(null);
+  noteBridgeMount(null);
   await receiver.close();
   await pool.query(`update wake_settings set private_origins = '{}'`);
 });
@@ -152,7 +162,8 @@ describe.skipIf(!HAS_DB)("the package's 2.x client is woken by a webhook", () =>
     const sub = await ce.subscribe({ name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery: "webhook" });
     expect(sub.deliveryMode).toBe("webhook");
     expect(receiver.seen.map((s) => JSON.parse(s.body).type)).toEqual(["verification"]); // nothing before the echo
-    const row = (await pool.query(`select id, origin, url from wake_requests where user_id = $1`, [u])).rows[0];
+    const row = (await pool.query(`select id, origin, url_ref from wake_requests where user_id = $1`, [u])).rows[0];
+    expect(row.url_ref).toMatch(/^sec_/); // the URL is sealed; only its origin is in the row
     expect(row.origin).toBe("https://hooks.test");
     const it = sub[Symbol.asyncIterator]();
     await seeds.mail(u, mc, 3);
@@ -176,100 +187,147 @@ describe.skipIf(!HAS_DB)("the package's 2.x client is woken by a webhook", () =>
 
 // ── 2. Consent: nothing before the echo, and the limits on knocking ────────────────────────────────
 
+const NOT_VERIFIED = { code: -32027, message: "The callback could not be verified" };
+/** Forget a key's verification attempts (where a test saves more requests than the budget, to test something else). */
+const spentNothing = (grantId: string) => pool.query(`delete from wake_attempts where agent_grant_id = $1`, [grantId]);
+
 describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, and verification cannot knock on a third party", () => {
-  it("no echo, a wrong echo, a 302 and a 500: refused with -32027 and the category; no row, no further POST", async () => {
-    const u = await seeds.user();
-    const grant = await seeds.grant(u, ["mail"]);
-    const cases: [Receiver["behave"], string][] = [
-      [(_s, res) => res.writeHead(200).end("{}"), "challenge_failed"],
-      [(_s, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ challenge: "not it" })), "challenge_failed"],
-      [(_s, res) => res.writeHead(302, { location: "https://127.0.0.1/" }).end(), "http_4xx"],
-      [(_s, res) => res.writeHead(500).end("an invented message"), "http_5xx"],
-    ];
-    for (const [behave, reason] of cases) {
-      receiver.behave = behave;
-      const r = await subscribe(grant.key, { args: { sectors: ["mail"], intervalSeconds: 10 + receiver.seen.length } });
-      expect(r.error).toEqual({ code: -32027, message: `Webhook endpoint verification failed: ${reason}`, data: { reason } });
-    }
-    expect(receiver.seen.every((s) => JSON.parse(s.body).type === "verification")).toBe(true);
-    expect((await pool.query(`select count(*)::int as n from wake_requests where user_id = $1`, [u])).rows[0].n).toBe(0);
-    expect((await pool.query(`select count(*)::int as n from secrets where user_id = $1`, [u])).rows[0].n).toBe(0);
-  });
-
-  it("10 verifications a minute per host, 3 at once per key; a caller without a key causes nothing", async () => {
-    const u = await seeds.user();
-    const [g1, g2] = [await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"])];
-    for (let i = 0; i < 10; i++) expect((await subscribe(i % 2 ? g1.key : g2.key, { args: { intervalSeconds: 10 + i } })).error, `#${i}`).toBeUndefined();
-    const eleventh = await subscribe(g1.key, { args: { intervalSeconds: 100 } });
-    expect(eleventh.error).toMatchObject({ code: -32025, data: { limit: "verification" } });
-    expect(typeof eleventh.error?.data?.retryAfterMs).toBe("number");
-    expect(receiver.seen).toHaveLength(10); // the 11th knocked on nothing
-    // Another host is not held by that one; three at once per key, the fourth refused before a call.
-    __resetVerificationLimitsForTests();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    receiver.behave = (seen, res) => void gate.then(() => ACCEPT(seen, res));
-    const before = receiver.seen.length;
-    // (three hosts: one origin has at most two calls at once, whatever the key)
-    const at = ["a.hooks.test", "b.hooks.test", "c.hooks.test"].map((h, i) => subscribe(g1.key, { url: hookUrl(h), args: { intervalSeconds: 200 + i } }));
-    await sleep(300);
-    const fourth = await subscribe(g1.key, { url: hookUrl("slow.hooks.test"), args: { intervalSeconds: 300 } });
-    expect(fourth.error).toMatchObject({ code: -32025, data: { limit: "verification" } });
-    release();
-    expect((await Promise.all(at)).map((r) => r.error)).toEqual([undefined, undefined, undefined]);
-    expect(receiver.seen.length - before).toBe(3);
-    // Without a key: 401, and nothing is called.
-    const anon = await rpc(base, null, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: hookUrl(), secret: fakeSecret("x") } });
-    expect(anon.status).toBe(401);
-    const wrong = await rpc(base, randomBytes(32).toString("base64url"), "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: hookUrl(), secret: fakeSecret("x") } });
-    expect(wrong.status).toBe(401);
-    expect(receiver.seen.length - before).toBe(3);
-  });
-
-  it("a private name and a name that does not resolve are refused alike, before any connection", async () => {
+  it("before an address has agreed, every failure is one answer, after one attempt's deadline, whatever happened (real time)", async () => {
+    __setAttemptMsForTests(1_000); // the deadline is the constant; 1 s here, 5 s in Postern
     const u = await seeds.user();
     const grant = await seeds.grant(u, ["mail"]);
     net.answer("private.hooks.test", ["10.9.8.7"]);
+    net.answer("loop.hooks.test", ["127.0.0.1"]);
     const counter = await startCounter();
+    net.ownLoopback(counter.port);
     try {
-      net.answer("loop.hooks.test", ["127.0.0.1"]);
-      const a = await subscribe(grant.key, { url: `https://private.hooks.test:${counter.port}/in` });
-      const b = await subscribe(grant.key, { url: `https://nowhere.hooks.test:${counter.port}/in` });
-      const c = await subscribe(grant.key, { url: `https://loop.hooks.test:${counter.port}/in` });
-      expect(a.error).toEqual({ code: -32027, message: "Webhook endpoint verification failed: connection_refused", data: { reason: "connection_refused" } });
-      expect(b.error).toEqual(a.error);
-      expect(c.error).toEqual(a.error);
-      expect(net.dials).toEqual([]);
+      const cases: [string, Receiver["behave"] | null][] = [
+        [hookUrl(), (_s, res) => res.writeHead(200).end("{}")], // no echo
+        [hookUrl("a.hooks.test"), (_s, res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ challenge: "not it" }))],
+        [hookUrl("b.hooks.test"), (_s, res) => res.writeHead(302, { location: "https://127.0.0.1/" }).end()],
+        [hookUrl("c.hooks.test"), (_s, res) => res.writeHead(500).end("an invented message")],
+        [`https://private.hooks.test:${counter.port}/in`, null], // refused by rule
+        [`https://nowhere.hooks.test:${counter.port}/in`, null], // does not resolve
+        [`https://loop.hooks.test:${counter.port}/in`, null], // loopback
+      ];
+      const times: number[] = [];
+      for (const [url, behave] of cases) {
+        if (behave) receiver.behave = behave;
+        const t0 = Date.now();
+        const r = await subscribe(grant.key, { url, args: { sectors: ["mail"], intervalSeconds: 10 + times.length } });
+        times.push(Date.now() - t0);
+        expect(r.error, url).toEqual(NOT_VERIFIED); // no category, no status, no address
+      }
+      for (const ms of times) expect(ms).toBeGreaterThanOrEqual(990);
+      expect(Math.max(...times) - Math.min(...times)).toBeLessThan(300);
       expect(counter.connections).toBe(0);
-      // plain http and credentials: invalid arguments, before anything; the same words.
+      expect(net.dials.every((d) => d.address !== "127.0.0.1" && d.address !== "10.9.8.7")).toBe(true);
+      expect(receiver.seen.every((x) => JSON.parse(x.body).type === "verification")).toBe(true);
+      expect((await pool.query(`select count(*)::int as n from wake_requests where user_id = $1`, [u])).rows[0].n).toBe(0);
+      expect((await pool.query(`select count(*)::int as n from secrets where user_id = $1`, [u])).rows[0].n).toBe(0);
+      // plain http and credentials: invalid arguments, at once (they say nothing about any network).
       for (const url of ["http://hooks.test/in", "https://user:pass@hooks.test/in", "not a url"]) {
         const r = await subscribe(grant.key, { url });
         expect(r.error, url).toEqual({ code: -32602, message: "delivery.url must be an https URL with no user name or password" });
       }
-      expect(receiver.seen).toEqual([]);
     } finally {
       await counter.close();
+    }
+  }, 30_000);
+
+  it("the budget is the key's: its 11th attempt in a minute is refused, whatever the names; another key and another user are not touched", async () => {
+    __setAttemptMsForTests(200);
+    const u = await seeds.user();
+    const other = await seeds.user();
+    const [a, b, c] = [await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"]), await seeds.grant(other, ["mail"])];
+    receiver.behave = (_s, res) => res.writeHead(404).end(); // every verification of key A fails
+    for (let i = 0; i < 10; i++) {
+      // Names in turn, a name that does not resolve among them: the budget counts attempts, whatever the target.
+      const name = i === 5 ? "nowhere.hooks.test" : NAMES[i % NAMES.length];
+      expect((await subscribe(a.key, { url: `https://${name}/in`, args: { intervalSeconds: 10 + i } })).error, `#${i}`).toEqual(NOT_VERIFIED);
+    }
+    const posted = receiver.seen.length;
+    expect(posted).toBe(9);
+    const eleventh = await subscribe(a.key, { url: "https://b.hooks.test/in", args: { intervalSeconds: 99 } });
+    expect(eleventh.error).toMatchObject({ code: -32025, data: { limit: "verification" } });
+    expect(typeof eleventh.error?.data?.retryAfterMs).toBe("number");
+    expect(receiver.seen.length).toBe(posted); // the 11th knocked on nothing
+    receiver.behave = ACCEPT;
+    for (const [k, label] of [[b.key, "another key of the same user"], [c.key, "another user's key"]] as const) {
+      expect((await subscribe(k, { url: "https://b.hooks.test/in" })).error, label).toBeUndefined();
+    }
+    // The day: a few hundred attempts in all, then refused until the oldest is a day old.
+    await pool.query(`insert into wake_attempts (agent_grant_id, at) select $1, now() - interval '2 hours' from generate_series(1, 300)`, [b.id]);
+    const day = await subscribe(b.key, { url: "https://hooks.test/day", args: { intervalSeconds: 77 } });
+    expect(day.error).toMatchObject({ code: -32025, data: { limit: "verification" } });
+    expect(Number(day.error?.data?.retryAfterMs)).toBeGreaterThan(20 * 3_600_000);
+    // Without a key: 401, and nothing is called.
+    const before = receiver.seen.length;
+    expect((await rpc(base, null, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: hookUrl(), secret: fakeSecret("x") } })).status).toBe(401);
+    expect((await rpc(base, randomBytes(32).toString("base64url"), "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: hookUrl(), secret: fakeSecret("x") } })).status).toBe(401);
+    expect(receiver.seen.length).toBe(before);
+  });
+
+  it("2 calls at once per key: a key's third verification at once is refused on its own share; another key's is not held", async () => {
+    const u = await seeds.user();
+    const [a, b] = [await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"])];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    receiver.behave = (seen, res) => (seen.headers.host?.startsWith("slow.") || seen.headers.host?.startsWith("a.") ? void gate.then(() => ACCEPT(seen, res)) : ACCEPT(seen, res));
+    const held = ["slow.hooks.test", "a.hooks.test"].map((h, i) => subscribe(a.key, { url: hookUrl(h), args: { intervalSeconds: 200 + i } }));
+    await sleep(300);
+    const third = await subscribe(a.key, { url: hookUrl("b.hooks.test"), args: { intervalSeconds: 300 } });
+    expect(third.error).toMatchObject({ code: -32025, data: { limit: "verification" } });
+    const t0 = Date.now();
+    expect((await subscribe(b.key, { url: hookUrl("c.hooks.test") })).error).toBeUndefined();
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    release();
+    expect((await Promise.all(held)).map((r) => r.error)).toEqual([undefined, undefined]);
+  });
+
+  it("other keys' calls filling the process and the origin make a verification wait its turn, never refuse it", async () => {
+    __setAttemptMsForTests(400);
+    const u = await seeds.user();
+    const grant = await seeds.grant(u, ["mail"]);
+    // Other keys hold every call of the process, two of them at this very origin.
+    const held: (() => void)[] = [];
+    for (let i = 0; held.length < CALLS_PER_PROCESS; i++) {
+      const t = takeSlot(`other-key-${i % 4}`, i < 2 ? "https://hooks.test" : `https://o${i}.hooks.test`);
+      if (typeof t === "function") held.push(t);
+    }
+    try {
+      const t0 = Date.now();
+      const r = await subscribe(grant.key);
+      expect(r.error).toBeUndefined(); // it waited one deadline for a turn, then went
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(390);
+      expect(controls(receiver, "verification")).toHaveLength(1);
+    } finally {
+      for (const h of held) h();
     }
   });
 
   it("a listed private origin is called; an entry for loopback, a plain-http entry, or a name of this machine is never", async () => {
+    __setAttemptMsForTests(200);
     const u = await seeds.user();
     const grant = await seeds.grant(u, ["mail"]);
     net.answer("c.hooks.test", ["10.20.30.40"]);
     net.route("10.20.30.40", receiver.port);
-    expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toMatchObject({ data: { reason: "connection_refused" } });
+    expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toEqual(NOT_VERIFIED);
     // An entry that is not an exact origin (a path) lists nothing.
     await pool.query(`update wake_settings set private_origins = $1`, [["https://c.hooks.test/a/path"]]);
-    expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toMatchObject({ data: { reason: "connection_refused" } });
+    expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toEqual(NOT_VERIFIED);
     await pool.query(`update wake_settings set private_origins = $1`, [["https://c.hooks.test", "http://hooks.test", "https://127.0.0.1:443", "https://loop.hooks.test"]]);
     // A listed origin is exact: the same name on another port is not listed.
-    expect((await subscribe(grant.key, { url: "https://c.hooks.test:8443/in" })).error).toMatchObject({ data: { reason: "connection_refused" } });
+    expect((await subscribe(grant.key, { url: "https://c.hooks.test:8443/in" })).error).toEqual(NOT_VERIFIED);
+    __setAttemptMsForTests(null);
     expect((await subscribe(grant.key, { url: hookUrl("c.hooks.test") })).error).toBeUndefined();
+    __setAttemptMsForTests(200);
     net.answer("loop.hooks.test", ["127.0.0.1"]);
-    expect((await subscribe(grant.key, { url: hookUrl("loop.hooks.test") })).error).toMatchObject({ data: { reason: "connection_refused" } });
-    expect((await subscribe(grant.key, { url: "https://127.0.0.1/in" })).error).toMatchObject({ data: { reason: "connection_refused" } });
+    expect((await subscribe(grant.key, { url: hookUrl("loop.hooks.test") })).error).toEqual(NOT_VERIFIED);
+    expect((await subscribe(grant.key, { url: "https://127.0.0.1/in" })).error).toEqual(NOT_VERIFIED);
     expect((await subscribe(grant.key, { url: "http://hooks.test/in" })).error).toMatchObject({ code: -32602 });
     expect(net.dials.map((d) => d.address)).toEqual(["10.20.30.40"]);
+    __setAttemptMsForTests(null);
     // The list is read again at every call: an origin taken off it is called no more, from the next attempt.
     const mc = await seeds.conn(u, "mail");
     await pool.query(`update wake_settings set private_origins = '{}'`);
@@ -277,7 +335,27 @@ describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, a
     const clock = new Clock();
     await clock.until(async () => (await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1 and attempts > 0`, [u])).rows[0].n > 0);
     expect(net.dials.map((d) => d.address)).toEqual(["10.20.30.40"]);
+    // A verified address: its failures have categories (deliveryStatus), and only it.
     expect((await pool.query(`select last_error from wake_requests where user_id = $1`, [u])).rows[0].last_error).toBe("connection_refused");
+  });
+
+  it("a named sector the key is not granted is refused at subscribe, as the read refuses it, before any call", async () => {
+    const u = await seeds.user();
+    const grant = await seeds.grant(u, ["mail"]);
+    const r = await subscribe(grant.key, { args: { sectors: ["mail", "contacts"], intervalSeconds: 10 } });
+    expect(r.error?.code).toBe(-32024);
+    expect(receiver.seen).toEqual([]);
+  });
+
+  it("the secret must be the specification's form: whsec_ and base64 of 24 to 64 random bytes", async () => {
+    const u = await seeds.user();
+    const grant = await seeds.grant(u, ["mail"]);
+    for (const secret of ["whsec_" + Buffer.from("x").toString("base64"), "whsec_" + Buffer.alloc(65, 1).toString("base64"), "whsec_not base64!", Buffer.alloc(32, 1).toString("base64"), ""]) {
+      const r = await subscribe(grant.key, { secret });
+      expect(r.error?.code, secret).toBe(-32602);
+    }
+    expect((await subscribe(grant.key, { secret: "whsec_" + Buffer.alloc(24, 7).toString("base64") })).error).toBeUndefined();
+    expect(receiver.seen).toHaveLength(1);
   });
 });
 
@@ -333,6 +411,8 @@ describe.skipIf(!HAS_DB)("matching: one wake-up per burst and per interval, coun
   });
 
   it("the tick runs in one process at a time: while another holds its lock, a tick does nothing", async () => {
+    const u = await seeds.user();
+    await subscribe((await seeds.grant(u, ["mail"])).key);
     const other = await pool.connect();
     try {
       expect((await other.query(`select pg_try_advisory_lock(hashtext('postern'), hashtext('wake tick')) as ok`)).rows[0].ok).toBe(true);
@@ -421,16 +501,18 @@ describe.skipIf(!HAS_DB)("retries keep the id and renew the timestamp; failing f
     const clock = new Clock();
     await clock.until(async () => (await pool.query(`select suspended from wake_requests where user_id = $1`, [u])).rows[0].suspended === true, 40, 1_000);
     const n = events(receiver).length;
-    await seeds.mail(u, mc, 1);
-    await clock.step();
-    await clock.step();
+    await clock.step(60_000);
+    await clock.step(60_000);
     expect(events(receiver).length).toBe(n); // suspended: nothing
     receiver.behave = ACCEPT;
     const r = await subscribe(grant.key, { secret: newSecret });
-    expect(r.result?.deliveryStatus).toEqual({ active: false, lastDeliveryAt: null, lastError: "http_5xx", failedSince: expect.any(String) });
+    // The state after the refresh: delivering again; the last failure's category is still said.
+    expect(r.result?.deliveryStatus).toEqual({ active: true, lastDeliveryAt: null, lastError: "http_5xx" });
     expect(JSON.stringify(r.result)).not.toContain("503");
     expect(JSON.stringify(r.result)).not.toContain("invented message");
+    // What it missed is told, with no new change: one wake-up of the one mail it never had accepted.
     await clock.until(() => events(receiver).length > n);
+    expect(JSON.parse(events(receiver).at(-1)!.body).data.count).toBe(1);
     const p = events(receiver).at(-1)!;
     expect(String(p.headers["webhook-signature"]).split(" ")).toHaveLength(2); // both secrets sign during the grace
     for (const secret of [oldSecret, newSecret]) {
@@ -439,13 +521,16 @@ describe.skipIf(!HAS_DB)("retries keep the id and renew the timestamp; failing f
     }
     const refs = await pool.query(`select secret_ref, prev_secret_ref from wake_requests where user_id = $1`, [u]);
     expect(refs.rows[0].prev_secret_ref).toBeTruthy();
-    await sweep(new Date(Date.now() + ROTATION_GRACE_MS + 1_000));
-    expect((await pool.query(`select count(*)::int as n from secrets where ref = $1`, [refs.rows[0].prev_secret_ref])).rows[0].n).toBe(0);
-    expect((await pool.query(`select prev_secret_ref from wake_requests where user_id = $1`, [u])).rows[0].prev_secret_ref).toBeNull();
+    // Past the grace, before any sweep: the old secret signs no more.
+    clock.t = Date.now() + ROTATION_GRACE_MS + 1_000;
     await seeds.mail(u, mc, 1);
     const m = events(receiver).length;
     await clock.until(() => events(receiver).length > m);
     expect(String(events(receiver).at(-1)!.headers["webhook-signature"]).split(" ")).toHaveLength(1);
+    expect((await pool.query(`select prev_secret_ref from wake_requests where user_id = $1`, [u])).rows[0].prev_secret_ref).toBeTruthy(); // not swept yet
+    await sweep(clock.at());
+    expect((await pool.query(`select count(*)::int as n from secrets where ref = $1`, [refs.rows[0].prev_secret_ref])).rows[0].n).toBe(0);
+    expect((await pool.query(`select prev_secret_ref from wake_requests where user_id = $1`, [u])).rows[0].prev_secret_ref).toBeNull();
   }, 60_000);
 
   it("terminated: sent once; a receiver that answers 400 to it gets it once; no gap is ever posted", async () => {
@@ -528,16 +613,17 @@ describe.skipIf(!HAS_DB)("a match is authorized at every tick and before every a
     expect(un.error).toBeUndefined();
     expect((await pool.query(`select count(*)::int as n from wake_requests where user_id = $1`, [u])).rows[0].n).toBe(0);
     expect((await pool.query(`select count(*)::int as n from secrets where user_id = $1`, [u])).rows[0].n).toBe(0);
+    // Idempotent: the caller's own request, already gone, is answered as removed.
     const again = await rpc(base, grant.key, "events/unsubscribe", { name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 20 }, delivery: { url: hookUrl() } });
-    expect(again.error?.code).toBe(-32023);
+    expect(again.error).toBeUndefined();
   });
 
-  it("unsubscribe removes only the caller's own: another key of the same user with the same arguments is refused", async () => {
+  it("unsubscribe removes only the caller's own: another key of the same user with the same arguments removes nothing", async () => {
     const u = await seeds.user();
     const [g1, g2] = [await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"])];
     await subscribe(g1.key);
     const r = await rpc(base, g2.key, "events/unsubscribe", { name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery: { url: hookUrl() } });
-    expect(r.error?.code).toBe(-32023);
+    expect(r.error).toBeUndefined(); // idempotent, and it says nothing about another key's requests
     expect((await pool.query(`select count(*)::int as n from wake_requests where user_id = $1`, [u])).rows[0].n).toBe(1);
   });
 
@@ -558,7 +644,11 @@ describe.skipIf(!HAS_DB)("a match is authorized at every tick and before every a
     expect((await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n).toBe(0);
     await sendDue(clock.at());
     expect(events(receiver)).toHaveLength(0);
-    expect((await pool.query(`select count(*)::int as n from wake_requests where user_id = $1 and ended_at is null`, [u])).rows[0].n).toBe(1);
+    // Re-armed, it counts again from its position: nothing is left there, so nothing is posted (a wake-up
+    // never counts zero), and its position moves past what was erased.
+    for (let i = 0; i < 6; i++) await clock.step();
+    expect(events(receiver)).toHaveLength(0);
+    expect((await pool.query(`select count(*)::int as n from wake_requests where user_id = $1 and ended_at is null and waiting_since is null`, [u])).rows[0].n).toBe(1);
   });
 });
 
@@ -569,10 +659,10 @@ describe.skipIf(!HAS_DB)("the caps, each a clear resourceExhausted", () => {
     const u = await seeds.user();
     const [g1, g2] = [await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"])];
     for (let i = 0; i < REQUESTS_PER_KEY; i++) {
-      if (i > 0 && i % 9 === 0) __resetVerificationLimitsForTests();
+      if (i > 0 && i % 9 === 0) await spentNothing(g1.id); // the verification budget is not what is tested here
       expect((await subscribe(g1.key, { args: { intervalSeconds: 10 + i } })).error, `#${i}`).toBeUndefined();
     }
-    __resetVerificationLimitsForTests();
+    await spentNothing(g1.id);
     const over = await subscribe(g1.key, { args: { intervalSeconds: 99 } });
     expect(over.error).toEqual({ code: -32025, message: `Subscription limit reached: at most ${REQUESTS_PER_KEY} saved requests per key`, data: { limit: "keySubscriptions", max: REQUESTS_PER_KEY } });
     expect((await subscribe(g2.key)).error).toBeUndefined();
@@ -581,14 +671,38 @@ describe.skipIf(!HAS_DB)("the caps, each a clear resourceExhausted", () => {
     const g3 = await seeds.grant(u, ["mail"]);
     const ref = await seal({ userId: u, provider: "wake", purpose: "webhook secret" }, fakeSecret("planted"));
     await pool.query(
-      `insert into wake_requests (id, user_id, agent_grant_id, key_hash, name, arguments, url, origin, secret_ref, position, examined_to, expires_at, verified_at)
-       select 'sub_planted_' || g, $1, $2, 'h', 'changes.matched', '{}', 'https://hooks.test/x', 'https://hooks.test', $3, 'c', 'c', now() + interval '1 day', now()
+      `insert into wake_requests (id, user_id, agent_grant_id, key_hash, name, arguments, url_ref, origin, secret_ref, position, examined_to, expires_at, verified_at)
+       select 'sub_planted_' || g, $1, $2, 'h', 'changes.matched', '{}', $3, 'https://hooks.test', $3, 'c', 'c', now() + interval '1 day', now()
          from generate_series(1, $4::int) g`,
       [u, g3.id, ref, Math.max(0, REQUESTS_TOTAL - have)],
     );
     const total = await subscribe((await seeds.grant(u, ["mail"])).key);
     expect(total.error).toMatchObject({ code: -32025, data: { limit: "subscriptions", max: REQUESTS_TOTAL } });
     await pool.query(`delete from wake_requests where agent_grant_id = $1`, [g3.id]);
+  });
+
+  it("the cap holds against saves at once: a key with 15 saved and 3 subscribes at once ends with 16", async () => {
+    const u = await seeds.user();
+    const g = await seeds.grant(u, ["mail"]);
+    const ref = await seal({ userId: u, provider: "wake", purpose: "webhook secret" }, fakeSecret("planted"));
+    await pool.query(
+      `insert into wake_requests (id, user_id, agent_grant_id, key_hash, name, arguments, url_ref, origin, secret_ref, position, examined_to, expires_at, verified_at)
+       select 'sub_race_' || g || '_' || $4, $1, $2, 'h', 'changes.matched', '{}', $3, 'https://hooks.test', $3, 'c', 'c', now() + interval '1 day', now()
+         from generate_series(1, $5::int) g`,
+      [u, g.id, ref, RUN, REQUESTS_PER_KEY - 1],
+    );
+    // The three verify at once (three origins, so no origin's share holds one back); all pass the first look.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    receiver.behave = (seen, res) => void gate.then(() => ACCEPT(seen, res));
+    const at = ["a.hooks.test", "b.hooks.test", "c.hooks.test"].map((h, i) => subscribe(g.key, { url: hookUrl(h), args: { intervalSeconds: 400 + i } }));
+    await sleep(300);
+    release();
+    const errors = (await Promise.all(at)).map((r) => r.error?.data?.limit ?? null);
+    expect(errors.filter((e) => e === null)).toHaveLength(1);
+    expect((await pool.query(`select count(*)::int as n from wake_requests where agent_grant_id = $1 and ended_at is null`, [g.id])).rows[0].n).toBe(REQUESTS_PER_KEY);
+    expect((await pool.query(`select count(*)::int as n from secrets where user_id = $1`, [u])).rows[0].n).toBe(1 + 2); // the planted one, and one request's secret and URL
+    await pool.query(`delete from wake_requests where agent_grant_id = $1`, [g.id]);
   });
 });
 
@@ -617,12 +731,12 @@ describe.skipIf(!HAS_DB)("the secret and the callback path are nowhere but where
     for (const t of tables) {
       const rows = await pool.query(`select row_to_json(x)::text as j from ${t.replace(/[^a-z0-9_]/g, "")} x`);
       for (const r of rows.rows) {
-        const j = t === "wake_requests" ? (r.j as string).replace(/"url":"[^"]*"/, '"url":""') : (r.j as string);
+        const j = r.j as string; // no column of any table holds the path, the saved request's own included
         if (j.includes(secret) || j.includes(fakeSecret("grep-me-2")) || j.includes(path)) found.push(t);
       }
     }
     expect(found).toEqual([]);
-    expect((await pool.query(`select url from wake_requests where user_id = $1`, [u])).rows[0].url).toBe(`https://hooks.test${path}`); // the one place
+    expect((await pool.query(`select origin from wake_requests where user_id = $1`, [u])).rows[0].origin).toBe("https://hooks.test");
     // The deliveries' own audit rows name the origin only.
     const delivered = await pool.query(`select args from audit_log where user_id = $1 and tool = 'events_deliver'`, [u]);
     expect(delivered.rows.length).toBeGreaterThan(0);
@@ -644,6 +758,494 @@ describe.skipIf(!HAS_DB)("the secret and the callback path are nowhere but where
     await sweep();
     expect((await pool.query(`select count(*)::int as n from secrets where user_id = $1 and right(aad, length($2::text)) = $2::text`, [u, WAKE_SECRET_AAD_SUFFIX])).rows[0].n).toBe(0);
     expect((await pool.query(`select count(*)::int as n from secrets where ref = $1`, [credential])).rows[0].n).toBe(1);
+  });
+});
+
+// ── 9. Told without a new change; a change in flight; each life its own; quiet requests ─────────────
+
+/** Tick only (the sender does not run) until a wake-up of `kind` is queued for `u`. */
+async function tickUntilQueued(clock: Clock, u: string, kind = "event"): Promise<void> {
+  for (let i = 0; i < 40; i++) {
+    clock.t += 5_000;
+    await tick(clock.at());
+    if ((await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1 and kind = $2`, [u, kind])).rows[0].n > 0) return;
+    await sleep(30);
+  }
+  throw new Error("nothing was queued");
+}
+const count = (s: Seen) => (JSON.parse(s.body) as { data: { count: number } }).data.count;
+const liveRows = async (u: string) => (await pool.query(`select life::text as life, ended_at from wake_requests where user_id = $1`, [u])).rows as { life: string; ended_at: Date | null }[];
+
+describe.skipIf(!HAS_DB)("what was examined and not accepted is told, with no new change", () => {
+  it("given up, it is told again at its next interval: one round of five attempts per interval while the receiver stays down, never a tight loop", async () => {
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key, { args: { sectors: ["mail"], intervalSeconds: 60 } });
+    __setRetryDelaysForTests([1, 1, 1, 1]);
+    receiver.behave = (seen, res) => (seen.body.includes('"verification"') ? ACCEPT(seen, res) : res.writeHead(503).end());
+    await seeds.mail(u, mc, 1);
+    const clock = new Clock();
+    await clock.until(() => events(receiver).length > 0);
+    const t0 = clock.t;
+    await clock.until(() => events(receiver).length >= MAX_ATTEMPTS);
+    expect(events(receiver)).toHaveLength(MAX_ATTEMPTS); // one a step: given up after the fifth
+    expect((await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n).toBe(0);
+    while (clock.t + 5_000 < t0 + 60_000) await clock.step();
+    expect(events(receiver)).toHaveLength(MAX_ATTEMPTS); // nothing until the interval since the last wake-up
+    await clock.step();
+    expect(events(receiver)).toHaveLength(MAX_ATTEMPTS + 1);
+    const [first, again] = [events(receiver)[0], events(receiver)[MAX_ATTEMPTS]];
+    expect(count(again)).toBe(1);
+    expect(JSON.parse(again.body).eventId).toBe(JSON.parse(first.body).eventId); // the same range, the same event
+    expect(again.headers["webhook-id"]).not.toBe(first.headers["webhook-id"]); // a new delivery
+    // Accepted at last: the position moves, and nothing more is sent.
+    receiver.behave = ACCEPT;
+    await clock.step();
+    const n = events(receiver).length;
+    for (let i = 0; i < 15; i++) await clock.step();
+    expect(events(receiver)).toHaveLength(n);
+  }, 60_000);
+
+  it("an erase or a lost sector drops a queued wake-up of two sectors: the other sector's change is told at the next interval, with no new change", async () => {
+    for (const drop of ["erase", "sector"] as const) {
+      const u = await seeds.user();
+      const [mc, cc] = [await seeds.conn(u, "mail"), await seeds.conn(u, "contacts")];
+      const grant = await seeds.grant(u, ["mail", "contacts"]);
+      await subscribe(grant.key, { args: { sectors: ["mail", "contacts"], intervalSeconds: 10 } });
+      await seeds.mail(u, mc, 1);
+      await seeds.contact(u, cc);
+      const clock = new Clock();
+      await tickUntilQueued(clock, u);
+      if (drop === "erase") await forgetChanges(pool, u, { kind: "connection", connectionId: mc, sector: "mail" });
+      else await pool.query(`update agent_grants set sectors = '{contacts}' where id = $1`, [grant.id]);
+      const before = events(receiver).length;
+      await clock.until(() => events(receiver).length > before);
+      const told = events(receiver).slice(before);
+      expect(told, drop).toHaveLength(1);
+      expect(JSON.parse(told[0].body).data, drop).toMatchObject({ count: 1, sectors: ["contacts"] });
+    }
+  }, 60_000);
+
+  it("a change while a wake-up is in flight is told after it, by itself: wake-ups of 1 and 1, the first never counted again", async () => {
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key);
+    await seeds.mail(u, mc, 1);
+    const clock = new Clock();
+    await tickUntilQueued(clock, u);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    receiver.behave = (seen, res) => (seen.body.includes('"verification"') ? ACCEPT(seen, res) : void gate.then(() => ACCEPT(seen, res)));
+    const sending = sendDue(clock.at());
+    for (let i = 0; i < 100 && events(receiver).length === 0; i++) await sleep(20);
+    expect(events(receiver)).toHaveLength(1); // in flight
+    await seeds.mail(u, mc, 1);
+    // Were the in-flight one looked past, a count would be made now and the first answered right after it.
+    __betweenCountAndQueueForTests(async () => {
+      release();
+      await sending;
+    });
+    for (let i = 0; i < 4; i++) {
+      clock.t += 5_000;
+      await tick(clock.at());
+    }
+    release();
+    await sending;
+    await clock.until(() => events(receiver).length > 1);
+    expect(events(receiver).map(count)).toEqual([1, 1]);
+  });
+
+  it("the last look before a post: an erase or an unsubscribe after the claim, and nothing is sent", async () => {
+    for (const what of ["erase", "unsubscribe"] as const) {
+      const u = await seeds.user();
+      const mc = await seeds.conn(u, "mail");
+      const grant = await seeds.grant(u, ["mail"]);
+      await subscribe(grant.key);
+      await seeds.mail(u, mc, 1);
+      const clock = new Clock();
+      await tickUntilQueued(clock, u);
+      __beforePostForTests(async () => {
+        if (what === "erase") await forgetChanges(pool, u, { kind: "connection", connectionId: mc, sector: "mail" });
+        else await rpc(base, grant.key, "events/unsubscribe", { name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery: { url: hookUrl() } });
+      });
+      await sendDue(clock.at());
+      __beforePostForTests(null);
+      expect(events(receiver), what).toHaveLength(0);
+    }
+  });
+
+  it("a first load, driven through the sync runner, wakes nobody; the next sync's new mail wakes once", async () => {
+    const { registerConnector, syncConnection } = await import("../sync/index.js");
+    const u = await seeds.user();
+    const provider = `wake_first_${RUN}`;
+    let feed: RawRecord[] = [];
+    const connector: Connector = {
+      provider,
+      sector: "mail",
+      objectType: "message",
+      policy: { mode: "poll", defaultIntervalSec: 3600, freshnessToleranceSec: 3600, supportsIncremental: true },
+      actions: [],
+      async *sync() {
+        for (const r of feed) yield r;
+      },
+      normalize: (raw) => ({ source_object_id: raw.externalId, subject: "invented subject", from_address: "sender@example.test", received_at: (raw.raw as { at: string }).at, is_read: false, folder: "inbox" }),
+      strongKeys: () => ({}),
+      execute: async () => ({ ok: true }),
+    };
+    registerConnector(connector);
+    const cred = await pool.query(`insert into provider_credentials (user_id, provider, custody, external_item_id) values ($1, $2, 'static_token', $3) returning id`, [u, provider, randomUUID()]);
+    const conn = (await pool.query(`insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, 'mail', $3, 'active') returning id`, [u, cred.rows[0].id, provider])).rows[0].id as string;
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key);
+    const at = new Date().toISOString(); // the same instant at every sync: an unchanged record is no change
+    const rec = (id: string): RawRecord => ({ externalId: id, raw: { at }, cursor: `c-${id}` });
+    feed = [rec("m1"), rec("m2"), rec("m3")];
+    expect((await syncConnection(conn, { attempts: 1 })).ok).toBe(true); // the first load
+    const clock = new Clock();
+    for (let i = 0; i < 6; i++) await clock.step();
+    expect(events(receiver)).toHaveLength(0);
+    feed = [...feed, rec("m4")];
+    expect((await syncConnection(conn, { attempts: 1 })).ok).toBe(true);
+    await clock.until(() => events(receiver).length > 0);
+    expect(events(receiver).map(count)).toEqual([1]);
+  });
+});
+
+describe.skipIf(!HAS_DB)("a step of the clock, and a fault of one request", () => {
+  it("the clock steps back an hour: the next wake-up comes within its interval, and a retry within its delay, never an hour later", async () => {
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key);
+    const ahead = new Clock();
+    ahead.t += 3_600_000;
+    await seeds.mail(u, mc, 1);
+    await ahead.until(() => events(receiver).length > 0); // sent with the clock an hour ahead
+    // A failure an hour ahead leaves a retry due an hour ahead.
+    receiver.behave = (seen, res) => (seen.body.includes('"verification"') ? ACCEPT(seen, res) : res.writeHead(503).end());
+    await seeds.mail(u, mc, 1);
+    ahead.t += 10_000;
+    await ahead.until(() => events(receiver).length > 1);
+    // The clock is set back to the true time.
+    receiver.behave = ACCEPT;
+    const back = new Clock();
+    const n = events(receiver).length;
+    await back.until(() => events(receiver).length > n, 4); // the retry: at once, not in an hour
+    expect(events(receiver).length).toBe(n + 1);
+    await seeds.mail(u, mc, 1);
+    const m = events(receiver).length;
+    await back.until(() => events(receiver).length > m, 6); // the next wake-up: within its 10 s interval
+    expect(events(receiver).length).toBe(m + 1);
+  });
+
+  it("a fault in one user's request, or its unsubscribe racing the tick, never costs another user its wake-up", async () => {
+    const users = [await seeds.user(), await seeds.user()].sort();
+    const keys: string[] = [];
+    for (const u of users) {
+      const mc = await seeds.conn(u, "mail");
+      const g = await seeds.grant(u, ["mail"]);
+      keys.push(g.key);
+      await subscribe(g.key);
+      await seeds.mail(u, mc, 1);
+    }
+    const queued = async (u: string) => (await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n as number;
+    const clock = new Clock();
+    for (const race of ["fault", "unsubscribe"] as const) {
+      let calls = 0;
+      __betweenCountAndQueueForTests(async () => {
+        if (calls++ > 0) return;
+        if (race === "fault") throw new Error("an invented fault");
+        await rpc(base, keys[0], "events/unsubscribe", { name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery: { url: hookUrl() } });
+      });
+      const before = logged.length;
+      for (let i = 0; i < 20 && (await queued(users[1])) === 0; i++) {
+        clock.t += 5_000;
+        await tick(clock.at());
+        await sleep(30);
+      }
+      __betweenCountAndQueueForTests(null);
+      expect(await queued(users[1]), race).toBe(1);
+      expect(await queued(users[0]), race).toBe(0);
+      const faults = logged.slice(before).filter((l) => l.includes("the tick skipped"));
+      expect(faults.length, race).toBe(race === "fault" ? 1 : 0); // an unsubscribe is no fault at all
+      await pool.query(`delete from wake_deliveries where user_id = any($1::uuid[])`, [users]);
+      if (race === "fault") {
+        const mc = (await pool.query(`select id from connectors where user_id = $1`, [users[1]])).rows[0].id as string;
+        await seeds.mail(users[1], mc, 1);
+      }
+    }
+  });
+});
+
+describe.skipIf(!HAS_DB)("a terminated ends the life it was queued for, and nothing else", () => {
+  it("a subscribe while its ended request's terminated is in flight waits for that answer: the client hears the end first, then gets its new request, which lives on", async () => {
+    const u = await seeds.user();
+    await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key, { ttlMs: 60_000 });
+    const clock = new Clock();
+    clock.t += 61_000;
+    await tick(clock.at()); // its lifetime has passed: ended, its terminated queued
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    receiver.behave = (seen, res) => (seen.body.includes('"terminated"') ? void gate.then(() => res.writeHead(200).end()) : ACCEPT(seen, res));
+    const sending = sendDue(clock.at());
+    for (let i = 0; i < 100 && controls(receiver, "terminated").length === 0; i++) await sleep(20);
+    const again = subscribe(grant.key);
+    await sleep(400);
+    expect(controls(receiver, "verification")).toHaveLength(1); // the new one waits for the old one's answer
+    release();
+    await sending;
+    const r = await again;
+    expect(r.error).toBeUndefined();
+    const order = receiver.seen.map((x) => JSON.parse(x.body).type ?? "event");
+    expect(order).toEqual(["verification", "terminated", "verification"]);
+    for (let i = 0; i < 3; i++) await clock.step(60_000);
+    expect((await liveRows(u)).map((x) => x.ended_at)).toEqual([null]);
+    expect(controls(receiver, "terminated")).toHaveLength(1);
+  });
+
+  it("a subscribe before its ended request's terminated is sent cancels it: the client is never told that its new request ended", async () => {
+    const u = await seeds.user();
+    await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key, { ttlMs: 60_000 });
+    const clock = new Clock();
+    clock.t += 61_000;
+    await tick(clock.at());
+    expect((await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1 and kind = 'terminated'`, [u])).rows[0].n).toBe(1);
+    expect((await subscribe(grant.key)).error).toBeUndefined();
+    for (let i = 0; i < 3; i++) await clock.step(60_000);
+    expect(controls(receiver, "terminated")).toHaveLength(0);
+    expect((await liveRows(u)).map((x) => x.ended_at)).toEqual([null]);
+  });
+
+  it("a terminated answered after a new life began (a sender whose clock runs behind) ends only its own life", async () => {
+    const u = await seeds.user();
+    await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key, { ttlMs: 60_000 });
+    const clock = new Clock();
+    clock.t += 61_000;
+    await tick(clock.at());
+    const old = (await liveRows(u))[0].life;
+    __setRetryDelaysForTests([1, 1, 1, 1]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    receiver.behave = (seen, res) => (seen.body.includes('"terminated"') ? void gate.then(() => res.writeHead(200).end()) : ACCEPT(seen, res));
+    // The other process's clock is two minutes behind: its lease looks long over to this one.
+    const sending = sendDue(new Date(Date.now() - 120_000));
+    for (let i = 0; i < 100 && controls(receiver, "terminated").length === 0; i++) await sleep(20);
+    expect(controls(receiver, "terminated")).toHaveLength(1);
+    expect((await subscribe(grant.key)).error).toBeUndefined(); // a new life, saved while the old terminated is out
+    const now = await liveRows(u);
+    expect(now).toHaveLength(1);
+    expect(now[0].life).not.toBe(old);
+    release();
+    await sending;
+    expect((await liveRows(u)).map((x) => [x.life, x.ended_at])).toEqual([[now[0].life, null]]);
+    expect((await pool.query(`select count(*)::int as n from secrets where user_id = $1`, [u])).rows[0].n).toBe(2); // the new life's secret and URL
+  });
+
+  it("a lifetime lengthened by a refresh is not ended by an end decided before it", async () => {
+    const u = await seeds.user();
+    const grant = await seeds.grant(u, ["mail"]);
+    const r = await subscribe(grant.key, { ttlMs: 60_000 });
+    await subscribe(grant.key, { ttlMs: null }); // the refresh: seven days
+    expect(await endRequest(r.result!.id as string, "lifetime", new Date(Date.now() + 61_000))).toBe(false);
+    expect((await liveRows(u)).map((x) => x.ended_at)).toEqual([null]);
+  });
+});
+
+describe.skipIf(!HAS_DB)("a request on a quiet sector is moved on behind a busy one", () => {
+  it(`its examined position is written when the walk passed it, at most once a minute (${PASSED_WRITE_MS / 1000} s), or at ${PASSED_WRITE_ENTRIES} entries passed`, async () => {
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail", "contacts"]);
+    await subscribe(grant.key, { args: { sectors: ["mail"], intervalSeconds: 10 } }); // busy
+    await subscribe(grant.key, { args: { sectors: ["contacts"], intervalSeconds: 10 } }); // quiet
+    const quiet = async () =>
+      (await pool.query(`select examined_at, examined_to from wake_requests where user_id = $1 and arguments->'sectors' = '["contacts"]'::jsonb`, [u])).rows[0] as { examined_at: Date | null; examined_to: string };
+    // What the matcher's next walk passes the quiet one by: one walk for both, as the tick makes it.
+    const passed = async () => {
+      const ctx = await resolveBearer(grant.key);
+      const busy = (await pool.query(`select examined_to from wake_requests where user_id = $1 and arguments->'sectors' = '["mail"]'::jsonb`, [u])).rows[0].examined_to as string;
+      const [, r] = await examineChanges(u, [
+        { ctx, cursor: busy, sectors: ["mail"] },
+        { ctx, cursor: (await quiet()).examined_to, sectors: ["contacts"] },
+      ]);
+      return r.status === "ok" ? r.passed : -1;
+    };
+    const t = Date.now();
+    await seeds.mail(u, mc, 3);
+    await tick(new Date(t));
+    const first = (await quiet()).examined_at;
+    expect(first).not.toBeNull(); // never written before: written now
+    await seeds.mail(u, mc, 3);
+    await tick(new Date(t + 5_000));
+    expect((await quiet()).examined_at).toEqual(first); // 3 passed, 5 s later: not yet
+    expect(await passed()).toBe(3); // the next walk starts past what was written
+    await tick(new Date(t + 5_000 + PASSED_WRITE_MS));
+    expect((await quiet()).examined_at!.getTime()).toBe(t + 5_000 + PASSED_WRITE_MS);
+    expect(await passed()).toBe(0);
+    // Many at once: written at the next tick, whatever the time.
+    await pool.query(
+      `insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, raw)
+       select $1, $2, 'mail-bulk-' || g || '-' || $3, 'invented subject', 'sender@example.test', now(), '{}' from generate_series(1, $4::int) g`,
+      [mc, u, RUN, PASSED_WRITE_ENTRIES],
+    );
+    await tick(new Date(t + 10_000 + PASSED_WRITE_MS));
+    expect((await quiet()).examined_at!.getTime()).toBe(t + 10_000 + PASSED_WRITE_MS);
+    expect(await passed()).toBe(0);
+  }, 60_000);
+});
+
+// ── 10. The OAuth bridge's own authorization; the per-key shares; the vault's marks ──────────────────
+
+describe.skipIf(!HAS_DB)("a request saved through the OAuth bridge belongs to the bridge's own authorization", () => {
+  async function bridgeCaller(grant: { id: string }, refreshEndsMs: number) {
+    const keyHash = (await pool.query(`select key_hash from agent_grants where id = $1`, [grant.id])).rows[0].key_hash as string;
+    const token = (
+      await pool.query(
+        `insert into oauth_bridge_tokens (agent_grant_id, client_id, access_hash, refresh_hash, access_expires_at, refresh_expires_at)
+         values ($1, 'client-a', $2, $3, now() + interval '1 hour', $4) returning id::text as id`,
+        [grant.id, randomBytes(16).toString("hex"), randomBytes(16).toString("hex"), new Date(Date.now() + refreshEndsMs)],
+      )
+    ).rows[0].id as string;
+    return { token, keyHash, ctx: await resolveGrant({ id: grant.id, keyHash, bridgeTokenId: token }) };
+  }
+  const save = (ctx: Awaited<ReturnType<typeof resolveGrant>>, tag: string) =>
+    saveRequest(ctx, { name: NAME, args: { sectors: ["mail"], intervalSeconds: 10 }, url: hookUrl("hooks.test", `/in/${tag}`), secret: fakeSecret(tag), ttlMs: null });
+
+  it("it outlives each new access token of its family, its lifetime never passes the family's, and it ends when the family is killed", async () => {
+    noteBridgeMount({ publicUrl: "https://gateway.example.test" } as Parameters<typeof noteBridgeMount>[0]);
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    const b = await bridgeCaller(grant, 2 * 86_400_000);
+    const saved = await save(b.ctx, "family");
+    expect(new Date(saved.refreshBefore).getTime()).toBeLessThanOrEqual(Date.now() + 2 * 86_400_000); // not seven days
+    // The client refreshes: a new pair from the old one; the old access token expires.
+    const next = (
+      await pool.query(
+        `insert into oauth_bridge_tokens (agent_grant_id, client_id, access_hash, refresh_hash, access_expires_at, refresh_expires_at, rotated_from)
+         values ($1, 'client-a', $2, $3, now() + interval '1 hour', now() + interval '30 days', $4) returning id::text as id`,
+        [grant.id, randomBytes(16).toString("hex"), randomBytes(16).toString("hex"), b.token],
+      )
+    ).rows[0].id as string;
+    await pool.query(`update oauth_bridge_tokens set access_expires_at = now() - interval '1 second', refresh_hash = null where id = $1`, [b.token]);
+    // The client then sleeps for more than an hour: no live access token at all, the family still open.
+    await pool.query(`update oauth_bridge_tokens set access_expires_at = now() - interval '1 second' where id = $1`, [next]);
+    await seeds.mail(u, mc, 1);
+    const clock = new Clock();
+    await clock.until(() => events(receiver).length > 0);
+    expect(events(receiver)).toHaveLength(1); // delivered after its access token was replaced
+    expect((await pool.query(`select bridge_token_id::text as t from wake_requests where user_id = $1`, [u])).rows[0].t).toBe(next);
+    // Reuse detection kills the family: it ends, told once.
+    await pool.query(`delete from oauth_bridge_tokens where agent_grant_id = $1`, [grant.id]);
+    await clock.step();
+    await clock.step();
+    expect(controls(receiver, "terminated")).toHaveLength(1);
+    expect(await liveRows(u)).toEqual([]);
+  });
+
+  it("it ends when the family's refresh window ends, or when the bridge is turned off; a queued wake-up is not sent then", async () => {
+    noteBridgeMount({ publicUrl: "https://gateway.example.test" } as Parameters<typeof noteBridgeMount>[0]);
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    const a = await bridgeCaller(grant, 86_400_000);
+    const savedA = await save(a.ctx, "window");
+    const b = await bridgeCaller(grant, 86_400_000);
+    const savedB = await save(b.ctx, "off");
+    const posted = (id: string) => events(receiver).filter((x) => x.headers["x-mcp-subscription-id"] === id).length;
+    await seeds.mail(u, mc, 1);
+    const clock = new Clock();
+    for (let i = 0; i < 40; i++) {
+      clock.t += 5_000;
+      await tick(clock.at());
+      if ((await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n >= 2) break;
+      await sleep(30);
+    }
+    // The bridge on, A's family past its refresh window: A's queued wake-up is not sent, B's is.
+    await pool.query(`update oauth_bridge_tokens set refresh_expires_at = now() - interval '1 second' where id = $1`, [a.token]);
+    await sendDue(clock.at());
+    expect([posted(savedA.id), posted(savedB.id)]).toEqual([0, 1]);
+    expect((await pool.query(`select end_reason from wake_requests where id = $1`, [savedA.id])).rows[0]?.end_reason ?? "gone").toMatch(/bridge|gone/);
+    // B's next wake-up is queued; then the bridge is turned off: it is not sent, and B ends.
+    await seeds.mail(u, mc, 1);
+    await tickUntilQueued(clock, u);
+    noteBridgeMount(null);
+    await sendDue(clock.at());
+    expect(posted(savedB.id)).toBe(1);
+    await clock.step();
+    await clock.step();
+    expect(await liveRows(u)).toEqual([]);
+  });
+});
+
+describe.skipIf(!HAS_DB)("what one key does never refuses another key", () => {
+  it("key A's receivers stall: A holds only its own two calls; key B's wake-up goes out in the same round, at once", async () => {
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const [a, b] = [await seeds.grant(u, ["mail"]), await seeds.grant(u, ["mail"])];
+    for (let i = 0; i < 6; i++) {
+      if (i > 0 && i % 5 === 0) await spentNothing(a.id);
+      expect((await subscribe(a.key, { url: hookUrl("slow.hooks.test", `/in/${i}`) })).error).toBeUndefined();
+    }
+    expect((await subscribe(b.key, { url: hookUrl("b.hooks.test") })).error).toBeUndefined();
+    receiver.behave = (seen, res) => (seen.body.includes('"verification"') || !seen.headers.host?.startsWith("slow.") ? ACCEPT(seen, res) : undefined); // A's never answer
+    await seeds.mail(u, mc, 1);
+    const clock = new Clock();
+    for (let i = 0; i < 40; i++) {
+      clock.t += 5_000;
+      await tick(clock.at());
+      if ((await pool.query(`select count(*)::int as n from wake_deliveries where user_id = $1`, [u])).rows[0].n >= 7) break;
+      await sleep(30);
+    }
+    // A's six are older than B's one.
+    await pool.query(`update wake_deliveries d set next_attempt_at = d.next_attempt_at - interval '1 minute' from wake_requests r where r.id = d.request_id and r.agent_grant_id = $1`, [a.id]);
+    __setAttemptMsForTests(1_500);
+    const t0 = performance.now();
+    const round = await startDue(clock.at());
+    expect(round.claimed).toBe(3); // A's two and B's one
+    expect(inFlightByKey()).toEqual({ [a.id]: 2, [b.id]: 1 });
+    for (let i = 0; i < 100 && !events(receiver).some((x) => x.headers.host?.startsWith("b.")); i++) await sleep(10);
+    const waited = performance.now() - t0;
+    expect(waited).toBeLessThan(1_000); // B's delay while A stalls: no wait for A at all
+    // Another round while A's calls are out: A gets none more; nothing else is held.
+    expect((await startDue(clock.at())).claimed).toBe(0);
+    await round.done;
+    expect(inFlightByKey()).toEqual({});
+  });
+});
+
+describe.skipIf(!HAS_DB)("the sweep can never touch a credential", () => {
+  it("the credentials route refuses the wake-ups' mark; a look-alike and a credential's row beside a real request's rows are kept", async () => {
+    for (const body of [
+      { provider: "wake", secret: "x", purpose: "webhook secret" },
+      { provider: "WAKE", secret: "x" },
+      { provider: "simplefin", secret: "x", purpose: "access|wake|webhook secret" },
+      { provider: "a|wake", secret: "x", purpose: "webhook secret" },
+    ]) {
+      await expect(postCredential({} as Parameters<typeof postCredential>[0], body), JSON.stringify(body)).rejects.toThrow("invalid request body");
+    }
+    const u = await seeds.user();
+    const grant = await seeds.grant(u, ["mail"]);
+    await subscribe(grant.key);
+    // As if written by some older or other path: one whose context ends like a wake-up secret's, and one with
+    // a wake-up secret's exact context that a credential points at.
+    const lookAlike = await seal({ userId: u, provider: "simplefin", purpose: "access|wake|webhook secret" }, "https://invented.example.test/a");
+    const exact = await seal({ userId: u, provider: "wake", purpose: "webhook secret" }, "an invented token");
+    await pool.query(`insert into provider_credentials (user_id, provider, custody, secret_ref, external_item_id) values ($1, 'invented', 'static_token', $2, $3)`, [u, exact, randomUUID()]);
+    await pool.query(`delete from agent_grants where id = $1`, [grant.id]); // the request's own rows are orphans now
+    await sweep();
+    const left = (await pool.query(`select ref from secrets where user_id = $1 order by ref`, [u])).rows.map((r) => r.ref);
+    expect(left.sort()).toEqual([lookAlike, exact].sort());
+    await pool.query(`delete from provider_credentials where user_id = $1 and provider = 'invented'`, [u]);
+    await pool.query(`delete from secrets where ref = any($1)`, [[lookAlike, exact]]);
   });
 });
 

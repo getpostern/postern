@@ -15,11 +15,12 @@
 import { pool } from "../db.js";
 import { AccessDenied, grantKey, resolveGrants, type AuthContext } from "../auth/index.js";
 import { ALL_SECTORS } from "../auth/index.js";
-import { countChanges, examineChanges, type ExamineRequest } from "../core/changes.js";
+import { countChanges, examineChanges, type Examined } from "../core/changes.js";
 import { bridgeTokensAcceptable } from "../mcp/oauth-bridge.js";
 import { occurrence, stillGranted, wakeOf } from "./event.js";
-import { argsOf, endRequest, sweep, type EndReason } from "./requests.js";
-import { newWebhookId } from "./sign.js";
+import { argsOf, endRequest, insertDelivery, sweep, type EndReason } from "./requests.js";
+import { nudgeSender } from "./nudge.js";
+import { bridgeFamilyHead } from "./bridge.js";
 
 export const TICK_MS = 5_000;
 const LOCK = "wake tick";
@@ -32,16 +33,20 @@ export function __setWakeSecondForTests(ms: number | null): void {
 
 interface Row {
   id: string;
+  life: string;
   user_id: string;
   agent_grant_id: string;
   key_hash: string;
   via_bridge: boolean;
+  bridge_token_id: string | null;
   arguments: { sectors?: string[] | null; kinds?: string[] | null; intervalSeconds: number };
   position: string;
   examined_to: string;
+  examined_at: Date | null;
   waiting_since: Date | null;
   last_match_at: Date | null;
   last_sent_at: Date | null;
+  expires_at: Date;
   queued: boolean;
 }
 
@@ -52,8 +57,30 @@ export interface TickResult {
   ended: number;
 }
 
+/** A request's examined position is written when the walk passed it by this many entries of other sectors... */
+export const PASSED_WRITE_ENTRIES = 1_000;
+/** ...or when it was last written longer ago than this (and the walk passed it at all). */
+export const PASSED_WRITE_MS = 60_000;
+/** The sweep of old secrets and orphaned vault rows runs at most this often in a process. */
+export const SWEEP_MS = 10 * 60_000;
+
+let betweenCountAndQueue: (() => Promise<void>) | null = null;
+/** Test seam: run between a due request's count and the transaction that queues its wake-up. */
+export function __betweenCountAndQueueForTests(f: typeof betweenCountAndQueue): void {
+  betweenCountAndQueue = f;
+}
+
+let lastSweep = -Infinity;
+/** Test seam: run the sweep at the next tick. */
+export function __sweepAtNextTickForTests(): void {
+  lastSweep = -Infinity;
+}
+
 /** One tick, if this process gets the lock. `now` is the tick's clock (tests drive it). */
 export async function tick(now = new Date()): Promise<TickResult> {
+  // An idle process: one indexed statement, and nothing else.
+  const live = (await pool.query<{ any: boolean }>(`select exists (select 1 from wake_requests where ended_at is null and paused_at is null and not suspended) as any`)).rows[0].any;
+  if (!live && performance.now() - lastSweep < SWEEP_MS) return { ran: false, requests: 0, queued: 0, ended: 0 };
   const lock = await pool.connect();
   try {
     const got = (await lock.query<{ ok: boolean }>(`select pg_try_advisory_lock(hashtext('postern'), hashtext($1)) as ok`, [LOCK])).rows[0].ok;
@@ -75,11 +102,23 @@ function endOf(e: AccessDenied): EndReason {
 }
 
 async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
-  await sweep(now);
+  if (performance.now() - lastSweep >= SWEEP_MS) {
+    lastSweep = performance.now();
+    await sweep(now);
+  }
+  // Spans are measured on this clock. A stored time ahead of it (the clock stepped back) counts as now, and is
+  // written so: a step back delays a wake-up by at most one interval, never by the size of the step.
+  await pool.query(
+    `update wake_requests
+        set last_sent_at = least(last_sent_at, $1), waiting_since = least(waiting_since, $1),
+            last_match_at = least(last_match_at, $1), examined_at = least(examined_at, $1)
+      where ended_at is null and (last_sent_at > $1 or waiting_since > $1 or last_match_at > $1 or examined_at > $1)`,
+    [now],
+  );
   const rows = (
     await pool.query<Row>(
-      `select r.id, r.user_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.arguments, r.position, r.examined_to,
-              r.waiting_since, r.last_match_at, r.last_sent_at,
+      `select r.id, r.life::text as life, r.user_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.bridge_token_id::text as bridge_token_id, r.arguments, r.position,
+              r.examined_to, r.examined_at, r.waiting_since, r.last_match_at, r.last_sent_at, r.expires_at,
               exists (select 1 from wake_deliveries d where d.request_id = r.id) as queued
          from wake_requests r
         where r.ended_at is null and r.paused_at is null and not r.suspended
@@ -88,99 +127,150 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
   ).rows;
   let ended = 0;
   let queued = 0;
+  const end = async (row: Row, reason: EndReason) => {
+    if (await endRequest(row.id, reason, now)) ended++;
+  };
   const grants = await resolveGrants(rows.map((r) => ({ id: r.agent_grant_id, keyHash: r.key_hash })));
   const byUser = new Map<string, { row: Row; ctx: AuthContext; sectors: string[] | undefined }[]>();
   for (const row of rows) {
-    const ctx = grants.get(grantKey({ id: row.agent_grant_id, keyHash: row.key_hash }));
-    if (!ctx || ctx instanceof AccessDenied) {
-      if (await endRequest(row.id, ctx instanceof AccessDenied ? endOf(ctx) : "revoked", now)) ended++;
-      continue;
-    }
-    if (row.via_bridge && !bridgeTokensAcceptable()) {
-      if (await endRequest(row.id, "bridge", now)) ended++;
-      continue;
-    }
-    const args = argsOf(row.arguments);
-    let sectors: string[] | undefined;
     try {
-      sectors = stillGranted(ctx, args.sectors);
-    } catch {
-      if (await endRequest(row.id, "sector", now)) ended++;
-      continue;
-    }
-    if (!sectors && ![...ctx.grantedSectors].some((s) => ALL_SECTORS.includes(s))) {
-      if (await endRequest(row.id, "sector", now)) ended++;
-      continue;
-    }
-    const list = byUser.get(row.user_id) ?? [];
-    list.push({ row, ctx, sectors });
-    byUser.set(row.user_id, list);
-  }
-  for (const [userId, list] of byUser) {
-    const asks: ExamineRequest[] = list.map((l) => ({ ctx: l.ctx, cursor: l.row.examined_to, sectors: l.sectors, kinds: argsOf(l.row.arguments).kinds }));
-    const results = await examineChanges(userId, asks);
-    for (const [i, l] of list.entries()) {
-      const r = results[i];
-      const { row } = l;
-      if (r.status === "denied") {
-        if (r.error instanceof AccessDenied && (await endRequest(row.id, "sector", now))) ended++;
+      if (row.expires_at.getTime() <= now.getTime()) {
+        await end(row, "lifetime");
         continue;
       }
-      if (r.status === "reset") {
-        await pool.query(`update wake_requests set position = $2, examined_to = $2, waiting_since = null where id = $1`, [row.id, r.next]);
+      const ctx = grants.get(grantKey({ id: row.agent_grant_id, keyHash: row.key_hash }));
+      if (!ctx || ctx instanceof AccessDenied) {
+        await end(row, ctx instanceof AccessDenied ? endOf(ctx) : "revoked");
         continue;
+      }
+      if (row.via_bridge) {
+        // The bridge's own authorization: on, and the refresh-token family alive; followed to its newest row,
+        // and the request never outlives the family's refresh window.
+        const head = bridgeTokensAcceptable() ? await bridgeFamilyHead(row.bridge_token_id) : null;
+        if (!head) {
+          await end(row, "bridge");
+          continue;
+        }
+        if (head.id !== row.bridge_token_id || head.ends < row.expires_at) {
+          await pool.query(`update wake_requests set bridge_token_id = $2::uuid, expires_at = least(expires_at, $3) where id = $1 and life = $4::uuid`, [row.id, head.id, head.ends, row.life]);
+        }
       }
       const args = argsOf(row.arguments);
-      const intervalMs = args.intervalSeconds * secondMs;
-      const fresh = r.matched > 0;
-      const waitingSince = row.waiting_since ?? (fresh ? now : null);
-      const spaced = row.last_sent_at === null || now.getTime() - row.last_sent_at.getTime() >= intervalMs;
-      const settled = !fresh || (waitingSince !== null && now.getTime() - waitingSince.getTime() >= intervalMs);
-      if (waitingSince !== null && spaced && settled && !row.queued && !r.more) {
-        if (await enqueue(row, l.ctx, l.sectors, args, r.next, now)) queued++;
+      let sectors: string[] | undefined;
+      try {
+        sectors = stillGranted(ctx, args.sectors);
+      } catch {
+        await end(row, "sector");
         continue;
       }
-      // Nothing of its sectors past its position: nothing to write (an idle tick writes no row).
-      if (r.seen === 0 && !r.more) continue;
-      await pool.query(
-        `update wake_requests set examined_to = $2, waiting_since = $3, last_match_at = case when $4 then $5::timestamptz else last_match_at end where id = $1`,
-        [row.id, r.next, waitingSince, fresh, now],
-      );
+      if (!sectors && ![...ctx.grantedSectors].some((x) => ALL_SECTORS.includes(x))) {
+        await end(row, "sector");
+        continue;
+      }
+      const list = byUser.get(row.user_id) ?? [];
+      list.push({ row, ctx, sectors });
+      byUser.set(row.user_id, list);
+    } catch {
+      faulted("a request's grant");
+    }
+  }
+  // One user at a time, one request at a time: a fault of one (a request removed meanwhile, the database
+  // briefly away) never costs another its wake-up.
+  for (const [userId, list] of byUser) {
+    let results;
+    try {
+      results = await examineChanges(userId, list.map((l) => ({ ctx: l.ctx, cursor: l.row.examined_to, sectors: l.sectors, kinds: argsOf(l.row.arguments).kinds })));
+    } catch {
+      faulted("a user's walk");
+      continue;
+    }
+    for (const [i, l] of list.entries()) {
+      try {
+        if (await decide(l.row, l.ctx, l.sectors, results[i], now)) queued++;
+      } catch {
+        faulted("a request");
+      }
     }
   }
   return { requests: rows.length, queued, ended };
+}
+
+function faulted(what: string): void {
+  process.stderr.write(`[pci-gateway] wake-ups: the tick skipped ${what} this time; it is looked at again at the next tick\n`);
+}
+
+/** The burst rule for one request after the walk. True when a wake-up was queued. */
+async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined, r: Examined, now: Date): Promise<boolean> {
+  if (r.status === "denied") {
+    if (r.error instanceof AccessDenied) await endRequest(row.id, "sector", now);
+    return false;
+  }
+  if (r.status === "reset") {
+    await pool.query(`update wake_requests set position = $2, examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, r.next, now, row.life]);
+    return false;
+  }
+  const args = argsOf(row.arguments);
+  const intervalMs = args.intervalSeconds * secondMs;
+  const fresh = r.matched > 0;
+  // Armed by a new match, or already armed: by an earlier match, or because a wake-up was given up, dropped,
+  // or its request resumed. Anything examined and not yet accepted is told, with no new change needed.
+  const waitingSince = row.waiting_since ?? (fresh ? now : null);
+  const spaced = row.last_sent_at === null || now.getTime() - row.last_sent_at.getTime() >= intervalMs;
+  const settled = !fresh || (waitingSince !== null && now.getTime() - waitingSince.getTime() >= intervalMs);
+  if (waitingSince !== null && spaced && settled && !row.queued && !r.more) return enqueue(row, ctx, sectors, args, r.next, now);
+  // The examined position: written when the walk found entries of its own sectors past it, or passed it by
+  // many entries of others, or passed it at all and it was last written a minute ago or more. An idle tick
+  // writes no row; a quiet request behind a busy one is moved on at least once a minute.
+  const stale = row.examined_at === null || now.getTime() - row.examined_at.getTime() >= PASSED_WRITE_MS;
+  if (!(r.seen > 0 || r.more || r.passed >= PASSED_WRITE_ENTRIES || (r.passed > 0 && stale)) && waitingSince === row.waiting_since) return false;
+  await pool.query(
+    `update wake_requests set examined_to = $2, examined_at = $6, waiting_since = $3,
+                              last_match_at = case when $4 then $5::timestamptz else last_match_at end
+      where id = $1 and life = $7::uuid`,
+    [row.id, r.next, waitingSince, fresh, now, now, row.life],
+  );
+  return false;
 }
 
 /** Count the due request exactly from its position, and queue its wake-up with the mark that it was sent. */
 async function enqueue(row: Row, ctx: AuthContext, sectors: string[] | undefined, args: ReturnType<typeof argsOf>, examined: string, now: Date): Promise<boolean> {
   const c = await countChanges(ctx, { cursor: row.position, sectors, kinds: args.kinds, widen: true });
   if (c.status === "reset") {
-    await pool.query(`update wake_requests set position = $2, examined_to = $2, waiting_since = null where id = $1`, [row.id, c.cursor]);
+    await pool.query(`update wake_requests set position = $2, examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, c.cursor, now, row.life]);
     return false;
   }
-  if (c.count === 0 && (c.too_old ?? []).length === 0) {
-    // Nothing to tell from the position after all (the matches were of a sector or kind the count does not
-    // take now): nothing is queued, and the position stays.
-    await pool.query(`update wake_requests set examined_to = $2, waiting_since = null where id = $1`, [row.id, examined]);
+  if (c.count === 0) {
+    // Nothing that matches from the position (what waited was of a sector or kind the count does not take
+    // now, or was erased): nothing is posted (a wake-up always counts at least one change, as its schema
+    // says), and the position moves past what was counted, which held no match. A prune found on the way is
+    // told by get_changes when the agent reads.
+    await pool.query(
+      `update wake_requests set position = $2, examined_to = $3, examined_at = $4, waiting_since = $5 where id = $1 and life = $6::uuid`,
+      [row.id, c.cursor, examined, now, c.more ? now : null, row.life],
+    );
     return false;
   }
   const body = JSON.stringify({ ...occurrence(args, wakeOf(c)), cursor: c.cursor });
+  await betweenCountAndQueue?.();
   const q = await pool.connect();
   try {
     await q.query("begin");
-    const ins = await q.query(
-      `insert into wake_deliveries (request_id, user_id, kind, webhook_id, event_id, sectors, body, position_to, next_attempt_at)
-       values ($1, $2, 'event', $3, $4, $5, $6, $7, $8) on conflict (request_id) do nothing`,
-      [row.id, row.user_id, newWebhookId(), (JSON.parse(body) as { eventId: string }).eventId, c.sectors, body, c.cursor, now],
-    );
-    await q.query(
-      `update wake_requests set examined_to = $2, last_sent_at = $3, last_match_at = coalesce(last_match_at, $3),
-                                waiting_since = $4
-        where id = $1`,
-      [row.id, examined, now, c.more ? now : null],
-    );
+    const own = await q.query(`select 1 from wake_requests where id = $1 and life = $2::uuid and ended_at is null for update`, [row.id, row.life]);
+    const queuedNow =
+      (own.rowCount ?? 0) > 0 &&
+      (await insertDelivery(q, { requestId: row.id, life: row.life, userId: row.user_id, kind: "event", eventId: (JSON.parse(body) as { eventId: string }).eventId, sectors: c.sectors, body, positionTo: c.cursor, at: now }));
+    // Marked sent only when it was queued: a wake-up already queued or in flight keeps this request armed,
+    // so what came meanwhile is told once that one is done.
+    if (queuedNow) {
+      await q.query(
+        `update wake_requests set examined_to = $2, examined_at = $3, last_sent_at = $3, last_match_at = coalesce(last_match_at, $3), waiting_since = $4
+          where id = $1`,
+        [row.id, examined, now, c.more ? now : null],
+      );
+    }
     await q.query("commit");
-    return (ins.rowCount ?? 0) > 0;
+    if (queuedNow) nudgeSender();
+    return queuedNow;
   } catch (e) {
     await q.query("rollback").catch(() => {});
     throw e;

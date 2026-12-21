@@ -111,9 +111,12 @@ export function payload(w: Wake): Record<string, unknown> {
 }
 
 /**
- * Stable for one range of one request (a replay of the same range gives the same id), and it tells nothing:
- * a one-way digest of the request and of what the wake-up counts, group by group (its sector, record type
- * and kind, how many, and the change ids of its first and last change). A cursor cannot serve: it is sealed
+ * Stable for one range (a replay of the same range gives the same id), and it tells nothing: a one-way
+ * digest of the event's name, the request's arguments (sectors and kinds) and of what the wake-up counts,
+ * group by group (its sector, record type and kind, how many, and the change ids of its first and last
+ * change). The request itself (its id, its callback) is not in it: two requests of one key with the same
+ * arguments and the same range get the same id. They differ only in their callback (otherwise they are one
+ * request), so they reach different receivers, and a receiver sees each range once. A cursor cannot serve: it is sealed
  * afresh at every answer, so one position never gives the same text twice. Change ids are random, and the
  * read gives the same caller these same ids, so the digest carries no counter of the database.
  */

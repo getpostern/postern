@@ -16,14 +16,34 @@ export function __setWakeClockForTests(f: (() => number) | null): void {
 export const SUBSCRIPTION_HEADER = "x-mcp-subscription-id";
 
 /**
- * POST `body` to `url`, signed with each of `keys` (the current secret and, during a rotation's grace, the
- * one before it). "busy": no call slot for the origin now (the caller tries again later; not an attempt).
+ * POST `body` to `url` for the key `grantId`, signed with each of `keys` (the current secret and, during a
+ * rotation's grace, the one before it). "key": the key has its most calls at once; "wait": no turn yet in the
+ * process or at the origin (the caller tries again soon; neither is an attempt). `verify`: a verification,
+ * which waits its turn for up to `waitMs` and then goes, past the process's and the origin's limits, so that
+ * what other keys do never refuses it; `onPost` is told when its attempt begins.
  */
-export async function deliverOnce(url: string, subscriptionId: string, keys: readonly Buffer[], webhookId: string, body: string): Promise<Outcome | "busy"> {
+export async function deliverOnce(
+  grantId: string,
+  url: string,
+  subscriptionId: string,
+  keys: readonly Buffer[],
+  webhookId: string,
+  body: string,
+  verify?: { waitMs: number; onPost: () => void },
+): Promise<Outcome | "key" | "wait"> {
   const u = parseCallbackUrl(url);
   if (typeof u === "string") return { error: "connection_refused" };
-  const release = takeSlot(u.origin);
-  if (!release) return "busy";
+  let release = takeSlot(grantId, u.origin);
+  if (verify) {
+    const until = performance.now() + verify.waitMs;
+    while (release === "wait" && performance.now() < until) {
+      await new Promise((r) => setTimeout(r, 50));
+      release = takeSlot(grantId, u.origin);
+    }
+    if (release === "wait") release = takeSlot(grantId, u.origin, true);
+  }
+  if (typeof release === "string") return release;
+  verify?.onPost();
   try {
     const listed = (await listedOrigins()).has(u.origin);
     const timestamp = Math.floor(clock() / 1000);

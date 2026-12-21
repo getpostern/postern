@@ -57,8 +57,14 @@ export type ForgetScope =
  * body names no data and stays.
  */
 async function dropQueuedWakeUps(q: Queryable, userId: string, sector: string | null): Promise<void> {
+  // The request whose wake-up went stays armed: the next tick counts again from its position, and so tells
+  // what is left there (another sector's changes) and nothing of what was erased.
   await q.query(
-    `delete from wake_deliveries where user_id = $1 and kind = 'event' and ($2::text is null or $2::text = any(sectors))`,
+    `with gone as (
+       delete from wake_deliveries where user_id = $1 and kind = 'event' and ($2::text is null or $2::text = any(sectors))
+       returning request_id, life)
+     update wake_requests r set waiting_since = coalesce(r.waiting_since, now())
+       from gone where r.id = gone.request_id and r.life = gone.life`,
     [userId, sector],
   );
 }

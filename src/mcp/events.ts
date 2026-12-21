@@ -110,7 +110,9 @@ export const WAKE_EVENT_DESCRIPTION =
   "another wake-up follows. `data.status: too_old` (with `data.too_old`), or `truncated: true` on a poll " +
   "answer or on a stream's `active`: some history is no longer held; get_changes says which sectors; read " +
   "their current state with query. A poll answer carries at most one wake-up; ask again after `nextPollMs`. " +
-  "A stream ends after an hour at most: open it again with its cursor. Arguments, all optional: `sectors` " +
+  "A stream ends after an hour at most: open it again with its cursor. By callback, a wake-up can come twice " +
+  "with the same `webhook-id` after a failure; an agent that keeps its own position loses nothing by it. A " +
+  "`terminated` message means the saved request is gone: subscribe again to go on. Arguments, all optional: `sectors` " +
   "(default: every sector you are granted at each look), `kinds` (appeared, changed, removed, returned, " +
   `replaced; default: all), \`intervalSeconds\` (at most one wake-up per this many seconds, ${INTERVAL_SECONDS.min} ` +
   `to ${INTERVAL_SECONDS.max}, default ${INTERVAL_SECONDS.default}). Postern sees a change when it syncs, so ` +
