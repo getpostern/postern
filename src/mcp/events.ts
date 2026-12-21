@@ -4,7 +4,8 @@
 // ONE EVENT TYPE, `changes.matched`: "changes you asked about were recorded; read them with get_changes".
 // A wake-up is a hint. It carries counts, kinds, sectors, record types and two positions, and no value of
 // the person's data. It counts exactly what get_changes returns from `data.from` (core `countChanges`).
-// Every cursor here is opaque text from the core: nothing in this file reads one, builds one or compares two.
+// Every cursor here is sealed text from the core: nothing in this file reads one, builds one, compares two,
+// or keys anything on one (one position never gives the same text twice).
 //
 // TWO WAYS ARE SERVED HERE: poll (`events/poll`) and push (`events/stream`). Webhook is not built yet:
 // `events/list` lists poll and push only, and `events/subscribe` / `events/unsubscribe` are not registered,
@@ -197,12 +198,16 @@ function requireEventName(name: unknown): void {
 
 // ── The wake-up ────────────────────────────────────────────────────────────────────────────────────
 
-/** What one wake-up says: figures, the two cursors (opaque text), and the sectors whose history was lost. */
+/**
+ * What one wake-up says: figures, the two cursors (sealed text), the sectors whose history was lost, and the
+ * groups it counts (with their first and last change ids, for its `eventId`).
+ */
 interface Wake {
   count: number;
   kinds: ChangesCount["kinds"];
   sectors: string[];
   objects: string[];
+  groups: readonly ChangesGroup[];
   more: boolean;
   from: string;
   cursor: string;
@@ -211,7 +216,7 @@ interface Wake {
 }
 
 function wakeOf(c: ChangesCount): Wake {
-  return { ...summarizeGroups(c.groups), more: c.more, from: c.from, cursor: c.cursor, tooOld: c.too_old ?? [], firstSeen: c.first_seen_at };
+  return { ...summarizeGroups(c.groups), groups: c.groups, more: c.more, from: c.from, cursor: c.cursor, tooOld: c.too_old ?? [], firstSeen: c.first_seen_at };
 }
 
 /** `data`, exactly as published. Only for a count above zero. */
@@ -231,11 +236,18 @@ function payload(w: Wake): Record<string, unknown> {
 
 /**
  * Stable for one range of one request (a replay of the same range gives the same id), and it tells nothing:
- * a one-way digest of the request and of the two cursors' texts as the core gave them.
+ * a one-way digest of the request and of what the wake-up counts, group by group (its sector, record type
+ * and kind, how many, and the change ids of its first and last change). A cursor cannot serve: it is sealed
+ * afresh at every answer, so one position never gives the same text twice. Change ids are random, and the
+ * read gives the same caller these same ids, so the digest carries no counter of the database.
  */
 function eventIdOf(args: WakeArgs, w: Wake): string {
+  const groups = [...w.groups]
+    .filter((g) => g.n > 0)
+    .map((g) => [g.sector, g.object ?? "", g.kind, g.n, g.first, g.last])
+    .sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1));
   const digest = createHash("sha256")
-    .update(JSON.stringify([WAKE_EVENT_NAME, args.sectors ?? "*", args.kinds ?? "*", w.from, w.cursor]))
+    .update(JSON.stringify([WAKE_EVENT_NAME, args.sectors ?? "*", args.kinds ?? "*", groups]))
     .digest("base64url");
   return `wk_${digest.slice(0, 22)}`;
 }
@@ -595,7 +607,9 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     const addGroups = (groups: readonly ChangesGroup[]): void => {
       for (const g of groups) {
         const k = groupKey(g);
-        waiting.set(k, { ...g, n: (waiting.get(k)?.n ?? 0) + g.n });
+        // Counts come in position order: the first change of a group is the one seen first, the last the newest.
+        const had = waiting.get(k);
+        waiting.set(k, had ? { ...had, n: had.n + g.n, last: g.last } : { ...g });
       }
     };
     const total = (): number => {
@@ -680,7 +694,8 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     };
 
     const send = (): void => {
-      const w: Wake = { ...summarizeGroups([...waiting.values()]), more, from, cursor: probe, tooOld: [...tooOld].sort(), firstSeen };
+      const groups = [...waiting.values()];
+      const w: Wake = { ...summarizeGroups(groups), groups, more, from, cursor: probe, tooOld: [...tooOld].sort(), firstSeen };
       events++;
       write("notifications/events/event", { ...occurrence(a, w), cursor: probe });
       from = probe;

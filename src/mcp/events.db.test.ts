@@ -611,7 +611,35 @@ describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key
     expect(long.body.error?.code).toBe(-32602);
   });
 
-  it("another user's changes never count, and a position made by one key counts only what the presenter may read", async () => {
+  // Point 6 of the sealed position (plan, "A position tells nothing about what the caller may not read").
+  // Mutations: the event id made from cursor text (every answer's cursor is sealed afresh, so a replay would
+  // get a new id); anything of another sector or user in the event.
+  it("a wake-up tells nothing of what the key may not read: the same range gives the same event, whatever other sectors and users write", async () => {
+    const [u, x] = [await newUser(), await newUser()];
+    const [mc, cc, xm] = [await conn(u, "mail"), await conn(u, "contacts"), await conn(x, "mail")];
+    const grant = await seedGrant(u, ["mail"]);
+    const cursor = await pollFromNow(grant.key, {});
+    await addMail(u, mc, 2);
+    const first = await pollUntilEvent(grant.key, {}, cursor);
+    const e1 = (first!.events as Occurrence[])[0];
+    // The same user's contacts (not granted to this key) and another user's mail, many of them.
+    for (let i = 0; i < 20; i++) await addContact(u, cc);
+    await addMail(x, xm, 30);
+    const again = (await poll(grant.key, {}, cursor)).body.result!;
+    const e2 = (again.events as Occurrence[])[0];
+    expect(again.cursor).not.toBe(first!.cursor); // sealed afresh
+    expect(e2.eventId).toBe(e1.eventId);
+    expect({ ...e2, data: { ...e2.data, from: "" } }).toEqual({ ...e1, data: { ...e1.data, from: "" } });
+    expect(e1.data).toEqual({ status: "ok", count: 2, more: false, kinds: { appeared: 2 }, sectors: ["mail"], objects: ["mail"], from: expect.any(String) });
+    // Another range is another event.
+    await addMail(u, mc, 1);
+    const later = (await pollUntilEvent(grant.key, {}, cursor))!;
+    for (let i = 0; i < 50 && (later.events as Occurrence[])[0].data.count !== 3; i++) Object.assign(later, (await poll(grant.key, {}, cursor)).body.result);
+    expect((later.events as Occurrence[])[0].data.count).toBe(3);
+    expect((later.events as Occurrence[])[0].eventId).not.toBe(e1.eventId);
+  });
+
+  it("another user's changes never count; a position is shared by the keys of one user, each counting what it may read; another user's key is told to start again", async () => {
     const [ux, uy] = [await newUser(), await newUser()];
     const [mx, cx, my] = [await conn(ux, "mail"), await conn(ux, "contacts"), await conn(uy, "mail")];
     const a = await seedGrant(ux, ["mail", "contacts"]);
@@ -625,10 +653,12 @@ describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key
     expect((asA!.events as Occurrence[])[0].data).toMatchObject({ count: 4 });
     const asB = await pollUntilEvent(b.key, {}, cursor);
     expect((asB!.events as Occurrence[])[0].data).toMatchObject({ count: 1, sectors: ["contacts"] });
-    // Another user with X's position: a position gives no access. C counts its own user's changes after it
-    // (Y's five), and none of X's four.
-    const asC = await pollUntilEvent(c.key, {}, cursor);
-    expect((asC!.events as Occurrence[])[0].data).toMatchObject({ count: 5, sectors: ["mail"] });
+    // Another user with X's position: a position is sealed for its user, so it is not one Postern gave this
+    // caller. The one answer: start again (truncated, a fresh position, no event), as the read answers it.
+    const asC = (await poll(c.key, {}, cursor)).body.result!;
+    expect(asC).toMatchObject({ events: [], truncated: true, hasMore: false });
+    const read = await rpc(c.key, "tools/call", { name: "get_changes", arguments: { cursor } });
+    expect(JSON.parse((read.body.result as { content: { text: string }[] }).content[0].text)).toMatchObject({ status: "reset", truncated: true, count: 0 });
   });
 
   it("revoked, rotated, expired between two polls: the next poll is refused", async () => {

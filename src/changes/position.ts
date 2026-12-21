@@ -502,7 +502,12 @@ export async function readChangesAfter(
 
 /** What a count of the record found: matching entries per (sector, object, kind), and where to go on from. */
 export interface ChangeCount {
-  groups: Array<{ sector: string; object: string | null; kind: string; n: number }>;
+  /**
+   * Per (sector, record type, kind): how many matched, and the change ids of the first and the last of them
+   * in position order. Change ids are random and are what the read gives the caller for these same entries,
+   * so they say nothing a read does not; with the counts they name one range the same way every time.
+   */
+  groups: Array<{ sector: string; object: string | null; kind: string; n: number; first: string; last: string }>;
   /** The earliest `seen_at` of a matching entry; null when nothing matched. */
   firstSeen: Date | null;
   /**
@@ -546,24 +551,27 @@ export async function countChangesAfter(
   const first = params.length + 1;
   for (const s of sectors) params.push(s);
   const rows = (
-    await q.query<{ part: string; sector: string | null; object: string | null; kind: string | null; n: number; first_seen: Date | null; txid: string | null; seq: string | null }>(
+    await q.query<{ part: string; sector: string | null; object: string | null; kind: string | null; n: number; first_seen: Date | null; txid: string | null; seq: string | null; first: string | null; last: string | null }>(
       `with w as materialized (
-         select v.txid, v.seq, v.sector, v.object, v.kind, v.seen_at, row_number() over (order by v.txid, v.seq) as rn
-           from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.object, l.kind, l.seen_at", ["$2", "$3"], "$4::xid8", "$5")}) v)
-       select 'm'::text as part, w.sector, w.object, w.kind, count(*)::int as n, min(w.seen_at) as first_seen,
-              null::text as txid, null::text as seq
-         from w
-        where w.rn <= $6 and ($7::text[] is null or w.kind = any($7::text[]))
-        group by w.sector, w.object, w.kind
+         select v.txid, v.seq, v.sector, v.object, v.kind, v.seen_at, v.change_id, row_number() over (order by v.txid, v.seq) as rn
+           from (${mergedWalk(sectors, first, "l.txid, l.seq, l.sector, l.object, l.kind, l.seen_at, l.change_id", ["$2", "$3"], "$4::xid8", "$5")}) v),
+       m as (
+         select w.sector, w.object, w.kind, count(*)::int as n, min(w.seen_at) as first_seen, min(w.rn) as r0, max(w.rn) as r1
+           from w
+          where w.rn <= $6 and ($7::text[] is null or w.kind = any($7::text[]))
+          group by w.sector, w.object, w.kind)
+       select 'm'::text as part, m.sector, m.object, m.kind, m.n, m.first_seen,
+              null::text as txid, null::text as seq, f.change_id::text as first, z.change_id::text as last
+         from m join w f on f.rn = m.r0 join w z on z.rn = m.r1
        union all
-       select 'e'::text, null, null, null, (select count(*)::int from w), null::timestamptz, e.txid::text, e.seq::text
+       select 'e'::text, null, null, null, (select count(*)::int from w), null::timestamptz, e.txid::text, e.seq::text, null, null
          from (select w.txid, w.seq from w where w.rn <= $6 order by w.rn desc limit 1) e`,
       params,
     )
   ).rows;
   const groups = rows
     .filter((r) => r.part === "m")
-    .map((r) => ({ sector: r.sector as string, object: r.object, kind: r.kind as string, n: r.n }));
+    .map((r) => ({ sector: r.sector as string, object: r.object, kind: r.kind as string, n: r.n, first: r.first as string, last: r.last as string }));
   const firstSeen = rows
     .filter((r) => r.part === "m" && r.first_seen !== null)
     .reduce<Date | null>((min, r) => (min === null || r.first_seen! < min ? r.first_seen : min), null);

@@ -44,7 +44,7 @@ const ctxOf = (agent: string, sectors: string[], over: Partial<AuthContext> = {}
 });
 
 // ── The fake record: entries in order; a position is an opaque name the fake hands out and looks up. ──
-let record: { sector: string; kind: ChangesGroup["kind"] }[] = [];
+let record: { id: string; sector: string; kind: ChangesGroup["kind"] }[] = [];
 const positions = new Map<string, number>();
 let named = 0;
 const positionAt = (i: number): string => {
@@ -53,7 +53,7 @@ const positionAt = (i: number): string => {
   return p;
 };
 const add = (n: number, sector = "mail", kind: ChangesGroup["kind"] = "appeared") => {
-  for (let i = 0; i < n; i++) record.push({ sector, kind });
+  for (let i = 0; i < n; i++) record.push({ id: `chg-${record.length}`, sector, kind });
 };
 /** What the core's count would answer over the fake record (the request rules that matter here). */
 async function fakeCount(ctx: AuthContext, p: CountChangesParams): Promise<ChangesCount> {
@@ -65,8 +65,9 @@ async function fakeCount(ctx: AuthContext, p: CountChangesParams): Promise<Chang
     for (const e of record.slice(at)) {
       if (!sectors.includes(e.sector) || (p.kinds && !p.kinds.includes(e.kind))) continue;
       const k = `${e.sector}/${e.kind}`;
-      const g = groups.get(k) ?? { sector: e.sector, object: e.sector, kind: e.kind, n: 0 };
+      const g = groups.get(k) ?? { sector: e.sector, object: e.sector, kind: e.kind, n: 0, first: e.id, last: e.id };
       g.n++;
+      g.last = e.id;
       groups.set(k, g);
     }
   }
@@ -216,10 +217,10 @@ describe("events/poll", () => {
         data: { status: "ok", count: 37, more: false, kinds: { appeared: 35, removed: 2 }, sectors: ["mail"], objects: ["mail"], from: cursor },
       },
     ]);
-    expect(r.cursor).not.toBe(cursor);
-    // The same range replays with the same id; another range does not.
-    countMock.mockImplementationOnce(async (c, p) => ({ ...(await fakeCount(c, p)), cursor: r.cursor as string }));
+    // The same range replays with the same id, though every answer's cursor is new text (as the core's
+    // sealed cursors are); another range does not.
     const again = await poll({ cursor, arguments: { sectors: ["mail"] } });
+    expect(again.cursor).not.toBe(r.cursor);
     expect((again.events as { eventId: string }[])[0].eventId).toBe((r.events as { eventId: string }[])[0].eventId);
     add(1);
     const later = await poll({ cursor, arguments: { sectors: ["mail"] } });

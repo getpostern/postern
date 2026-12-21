@@ -13,6 +13,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import pg from "pg";
 import type { AuthContext } from "../auth/index.js";
 import type { ChangesResult } from "./changes.js";
+import { capturing as capturingWith, examinedEveryPlan as examinedEveryPlanWith, type Sent } from "../test-support/plans.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 
@@ -707,44 +708,9 @@ describe.skipIf(!HAS_DB)("get_changes: it stays fast", () => {
 
 // ── 8. The fix round: inputs, cost, holds, cursors (design note, section 14) ───────────────────────────
 
-/** A statement as get_changes sent it, with the session statements it sent before it on that connection. */
-type Sent = [sql: string, values: unknown[], prelude: string[]];
 
-/**
- * Run `call` while recording every statement get_changes sends that `pick` accepts — of its LAST read only:
- * each read takes one connection, and `settled` may read again while another session on the shared test
- * server holds the gate, so the statements of an earlier try are dropped, not summed. With each statement
- * come the `begin` and `set local` statements the read sent before it, so `buffersOf` explains it under
- * the same settings the read ran it with, and under no others.
- */
-async function capturing<T>(call: () => Promise<T>, pick: (sql: string) => boolean): Promise<{ out: T; sent: Sent[] }> {
-  const realConnect = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
-  const sent: Sent[] = [];
-  const spy = vi.spyOn(pool, "connect").mockImplementation((async () => {
-    sent.length = 0;
-    const prelude: string[] = [];
-    const client = await realConnect();
-    const realQuery = client.query.bind(client) as (...a: unknown[]) => Promise<unknown>;
-    (client as unknown as { query: unknown }).query = async (...a: unknown[]) => {
-      if (typeof a[0] === "string") {
-        if (/^\s*begin\b|\bset local\b/i.test(a[0])) prelude.push(a[0]);
-        else if (pick(a[0])) sent.push([a[0], (a[1] as unknown[]) ?? [], [...prelude]]);
-      }
-      return realQuery(...a);
-    };
-    const realRelease = client.release.bind(client);
-    client.release = (e?: Error | boolean) => {
-      (client as unknown as { query: unknown }).query = realQuery;
-      return realRelease(e);
-    };
-    return client;
-  }) as unknown as typeof pool.connect);
-  try {
-    return { out: await call(), sent };
-  } finally {
-    spy.mockRestore();
-  }
-}
+/** Every statement a call sends that `pick` accepts (the shared instrument, src/test-support/plans.ts). */
+const capturing = <T>(call: () => Promise<T>, pick: (sql: string) => boolean) => capturingWith(pool, call, pick);
 
 /**
  * Run `f` with a smaller scan bound: for the tests of how a walk crosses windows and where a start lands,
@@ -1498,43 +1464,8 @@ async function examinedOf(sent: Sent[]): Promise<number> {
   return n;
 }
 
-/**
- * What a statement CAN touch, whatever plan the planner picks: each statement is replayed under the read's
- * own settings three times, as sent and with its joins forced each way (no nested loop; nested loop only).
- * `most`: the most entries any of those plans examined (summed over the statements). `conds`: the index
- * condition of every scan of change_log in every plan ("" for a scan with none).
- */
-async function examinedEveryPlan(sent: Sent[]): Promise<{ most: number; conds: string[] }> {
-  const ways = ["", "set local enable_nestloop = off", "set local enable_mergejoin = off; set local enable_hashjoin = off"];
-  const conds: string[] = [];
-  let most = 0;
-  for (const [sql, values, prelude] of sent) {
-    let top = 0;
-    for (const way of ways) {
-      let n = 0;
-      const walk = (node: Record<string, unknown>): void => {
-        if (node["Relation Name"] === "change_log") {
-          n += Number(node["Actual Rows"] ?? 0) * Number(node["Actual Loops"] ?? 1);
-          conds.push(String(node["Index Cond"] ?? ""));
-        }
-        for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? []) walk(child);
-      };
-      const client = await pool.connect();
-      try {
-        if (prelude.length === 0) await client.query("begin");
-        for (const p of prelude) await client.query(p);
-        if (way) await client.query(way);
-        walk((await client.query(`explain (analyze, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan);
-      } finally {
-        await client.query("rollback").catch(() => {});
-        client.release();
-      }
-      top = Math.max(top, n);
-    }
-    most += top;
-  }
-  return { most, conds };
-}
+/** What a statement CAN touch, whatever plan the planner picks (the shared instrument, src/test-support/plans.ts). */
+const examinedEveryPlan = (sent: Sent[]) => examinedEveryPlanWith(pool, sent);
 
 /** Follow a cursor to the end, as the contract says: again while has_more or held_back. */
 async function walkAll(ctx: AuthContext, cursor: string, opts: Record<string, unknown>) {

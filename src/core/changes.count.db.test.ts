@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import type { AuthContext } from "../auth/index.js";
 import type { ChangeOut, ChangesCount, CountChangesParams } from "./changes.js";
+import { capturing, examinedEveryPlan } from "../test-support/plans.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 
@@ -134,6 +135,14 @@ async function expectEqual(ctx: AuthContext, count: ChangesCount): Promise<Chang
   expect(count.kinds).toEqual(kinds);
   expect(count.sectors).toEqual([...new Set(read.map((r) => r.sector))].sort());
   expect(count.objects).toEqual([...new Set(read.map((r) => r.object).filter((o): o is string => o !== null))].sort());
+  // Each group's first and last change are the first and the last the read returns for it, in its order.
+  const ends = new Map<string, { first: string; last: string }>();
+  for (const r of read) {
+    const k = `${r.sector}/${r.object}/${r.kind}`;
+    const had = ends.get(k);
+    ends.set(k, { first: had?.first ?? r.change_id, last: r.change_id });
+  }
+  expect(new Map(count.groups.map((g) => [`${g.sector}/${g.object}/${g.kind}`, { first: g.first, last: g.last }]))).toEqual(ends);
   return read;
 }
 
@@ -283,8 +292,11 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     expect(c.count).toBe(1);
     expect(c.sectors).toEqual(["contacts"]);
     await expectEqual(narrowed, c);
-    // A key with none of the cursor's sectors is refused, as the read refuses it.
-    await expect(changes.countChanges(ctxFor(u, ["home"]), { cursor: start })).rejects.toThrow(/no longer granted/);
+    // A key with none of the cursor's sectors is refused, in the read's words, word for word.
+    const counted = await changes.countChanges(ctxFor(u, ["home"]), { cursor: start }).then(() => null, (e: Error) => e);
+    const read = await changes.getChanges(ctxFor(u, ["home"]), { cursor: start }).then(() => null, (e: Error) => e);
+    expect(counted?.message).toMatch(/access denied/);
+    expect(counted?.message).toBe(read?.message);
   });
 
   // Mutation: count past the budget (no limit on the window); move a full window's cursor to the gate.
@@ -314,4 +326,87 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     expect(few.count).toBe(budget / 1000);
     await expectEqual(ctx, few);
   }, 60_000);
+
+  // Mutation: the group's first and last change taken from the cursor (or from any counter) in place of the
+  // range's own entries. One position never gives the same cursor text twice, so a wake-up's id cannot come
+  // from a cursor; it comes from the groups, which are the same for one range every time.
+  it("one range, counted twice from the same cursor: new cursor texts, the same groups to the change", async () => {
+    const u = await newUser();
+    const [cc, mc] = [await conn(u, "contacts"), await conn(u, "mail")];
+    const ctx = ctxFor(u, ["contacts", "mail"]);
+    const start = await startNow(ctx);
+    await addContact(u, cc, "Ada");
+    await addMail(u, mc, "invented 1");
+    await addMail(u, mc, "invented 2");
+    const a = await countSettled(ctx, { cursor: start }, 3);
+    const b = await changes.countChanges(ctx, { cursor: start });
+    expect(a.cursor).not.toBe(b.cursor); // sealed afresh: the text says nothing, not even "the same position"
+    expect(a.from).not.toBe(b.from);
+    expect(b.groups).toEqual(a.groups);
+    await expectEqual(ctx, a);
+  });
+
+  // THE COUNT EXAMINES ONLY THE CALLER'S OWN READABLE ENTRIES (plan: "A position tells nothing about what the
+  // caller may not read"), in the shape of the read's own test and with its instrument: every statement is
+  // replayed with its joins forced each way, every scan of change_log must be bounded to this user AND one
+  // sector by its index condition, and the most entries any plan examined must not change when other sectors
+  // of the same user and another user hold far more. Mutations: the count walks every sector of the user and
+  // filters after; the cheap question asks over every sector.
+  it("the count and the cheap question examine the same entries beside 200,000 unreadable ones of another sector and 200,000 of another user", async () => {
+    const u = await newUser();
+    const other = await newUser();
+    const contacts = await conn(u, "contacts");
+    const mail = await conn(u, "mail");
+    const otherContacts = await conn(other, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const start = await startNow(ctx);
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
+       select $1, $2, 'contacts', 'contact', case when g % 4 = 0 then 'changed' else 'appeared' end, now() from generate_series(1, 100) g`,
+      [u, contacts],
+    );
+    const all = await countSettled(ctx, { cursor: start }, 100);
+    expect(all.count).toBe(100);
+    const atEnd = all.cursor;
+    const reads = (q: string) => q.includes("change_log l");
+    const shapes: Array<[string, () => Promise<unknown>]> = [
+      ["a count of 100", () => changes.countChanges(ctx, { cursor: start })],
+      ["a count under kinds", () => changes.countChanges(ctx, { cursor: start, kinds: ["changed"] })],
+      ["a count with nothing new", () => changes.countChanges(ctx, { cursor: atEnd })],
+      ["the cheap question, yes", () => changes.changesRecordedAfter(ctx, { cursor: start })],
+      ["the cheap question, no", () => changes.changesRecordedAfter(ctx, { cursor: atEnd })],
+    ];
+    const examined = async () => {
+      const out: number[] = [];
+      for (const [label, call] of shapes) {
+        const { sent } = await capturing(pool, call, reads);
+        expect(sent.length, `${label}: no statement captured`).toBeGreaterThan(0);
+        const every = await examinedEveryPlan(pool, sent);
+        for (const cond of every.conds) {
+          expect(cond, `${label}: a scan of change_log not bounded to one user and one sector`).toMatch(/\buser_id = /);
+          expect(cond, `${label}: a scan of change_log not bounded to one user and one sector`).toMatch(/\bsector = /);
+        }
+        out.push(every.most);
+      }
+      return out;
+    };
+    const quiet = await examined();
+    // The same user's mail and another user's contacts, interleaved with this key's own entries in the table:
+    // first with the statistics from before (as after a bulk load), then with fresh ones.
+    await pool.query(
+      `insert into change_log (user_id, connection_id, sector, object, kind, seen_at)
+       select case when g % 2 = 0 then $1::uuid else $3::uuid end, case when g % 2 = 0 then $2::uuid else $4::uuid end,
+              case when g % 2 = 0 then 'mail' else 'contacts' end, case when g % 2 = 0 then 'message' else 'contact' end, 'changed', now()
+         from generate_series(1, 400000) g`,
+      [u, mail, other, otherContacts],
+    );
+    const stale = await examined();
+    expect(stale, shapes.map(([l], i) => `${l}: ${quiet[i]} -> ${stale[i]}`).join("; ")).toEqual(quiet);
+    await pool.query("analyze change_log");
+    const busy = await examined();
+    expect(busy, shapes.map(([l], i) => `${l}: ${quiet[i]} -> ${busy[i]}`).join("; ")).toEqual(quiet);
+    // And the answers are the same answers: nothing of the others is counted.
+    expect((await changes.countChanges(ctx, { cursor: start })).count).toBe(100);
+    expect(await changes.changesRecordedAfter(ctx, { cursor: atEnd })).toBe(false);
+  }, 180_000);
 });

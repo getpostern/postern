@@ -782,12 +782,19 @@ export interface CountChangesParams {
   widen?: boolean;
 }
 
-/** Matching changes of one (sector, record type, kind). `object` is the REGISTRY key, null for none. */
+/**
+ * Matching changes of one (sector, record type, kind). `object` is the REGISTRY key, null for none. `first`
+ * and `last` are the `change_id`s of the group's first and last matching change in position order: what
+ * get_changes gives the same caller for the same entries, never a counter, and the same for one range every
+ * time (a cursor is not: it is sealed afresh at every answer). A wake-up's `eventId` is made from them.
+ */
 export interface ChangesGroup {
   sector: string;
   object: string | null;
   kind: ChangeKind;
   n: number;
+  first: string;
+  last: string;
 }
 
 export interface ChangesCount {
@@ -838,7 +845,7 @@ export async function countChanges(ctx: AuthContext, params: CountChangesParams 
 /**
  * THE CHEAP QUESTION a held stream asks before it counts: has anything been recorded for this caller, in
  * these sectors (each checked first, as the read checks it; default: every sector granted now), past this
- * cursor? One indexed statement, user-scoped, of any kind and with no gate: a yes is only a reason to count
+ * cursor? One indexed probe per sector, user-scoped, of any kind and with no gate: a yes is only a reason to count
  * (the count then applies the kinds, the gate and the position check), so a yes for an entry that the count
  * does not take yet costs one count and loses nothing. A cursor that is not this store's (a restore, or not
  * a cursor) answers yes, so that the count says reset.
@@ -856,13 +863,26 @@ export async function changesRecordedAfter(ctx: AuthContext, params: { cursor: s
     return `exists (select 1 from change_log l where l.user_id = $1 and l.sector = $${values.length}
                        and (l.txid, l.seq) > ($2::xid8, $3::bigint))`;
   });
-  const r = await pool.query<{ any: boolean; same: boolean | null }>(
-    `select (${probes.join(" or ")}) as any,
-            (select generation::text = $4 from change_log_meta where id = 1) as same`,
-    values,
-  );
-  const row = r.rows[0];
-  return row.same !== true || row.any === true;
+  // Under the walks' plan (WALK_PLAN), as the read and the count: the index probe is then the only way in, so
+  // what the question examines never follows other users' or other sectors' entries, whatever the
+  // statistics say (a sequential scan of a small table would read everyone's entries).
+  const q = await pool.connect();
+  try {
+    await q.query(`begin read only; ${WALK_PLAN}`);
+    const r = await q.query<{ any: boolean; same: boolean | null }>(
+      `select (${probes.join(" or ")}) as any,
+              (select generation::text = $4 from change_log_meta where id = 1) as same`,
+      values,
+    );
+    await q.query("commit");
+    const row = r.rows[0];
+    return row.same !== true || row.any === true;
+  } catch (err) {
+    await q.query("rollback").catch(() => {});
+    throw err;
+  } finally {
+    q.release();
+  }
 }
 
 async function countInOneSnapshot(q: PoolClient, ctx: AuthContext, req: ChangesRequest): Promise<ChangesCount> {
@@ -897,6 +917,8 @@ async function countInOneSnapshot(q: PoolClient, ctx: AuthContext, req: ChangesR
     object: g.object === null ? null : (KEY_BY_OBJECT.get(`${g.sector}\u0000${g.object}`) ?? null),
     kind: g.kind as ChangeKind,
     n: g.n,
+    first: g.first,
+    last: g.last,
   }));
   const result: ChangesCount = {
     status: tooOld.length > 0 ? "too_old" : "ok",
