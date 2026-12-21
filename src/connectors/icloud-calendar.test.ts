@@ -5,7 +5,13 @@
 
 import { describe, it, expect, vi, afterEach } from "vitest";
 import type { RawRecord, SyncContext } from "./types.js";
-import { IcloudCalendarConnector, expandCalendarObject, type CalendarEventRow } from "./icloud-calendar.js";
+import {
+  IcloudCalendarConnector,
+  decodeKeySet,
+  encodeKeySet,
+  expandCalendarObject,
+  type CalendarEventRow,
+} from "./icloud-calendar.js";
 import {
   CAL_COLLECTION,
   makeFakeCalFactory,
@@ -101,6 +107,7 @@ describe("expandCalendarObject", () => {
       gone: [],
       nextEntryMs: null,
       shortened: false,
+      implied: [],
     };
     expect(expandCalendarObject("not an ical", winStart, winEnd)).toEqual(none);
     expect(expandCalendarObject("", winStart, winEnd)).toEqual(none);
@@ -856,6 +863,72 @@ describe("expandCalendarObject — the work is bounded by counts, the same on ev
     expect(out.readable).toBe(true);
     expect(out.records.length).toBe(70);
     expect(rowOf(out.records[0]).starts_at).toBe("2026-09-23T17:00:00.000Z");
+  });
+});
+
+describe("expandCalendarObject — which occurrences are plain dates of the rule (the record of changes)", () => {
+  const series = (extra: string[], overrides: string[][] = []) =>
+    seriesIcs("PLAIN", ["DTSTART:20200101T170000Z", "DTEND:20200101T180000Z", "RRULE:FREQ=WEEKLY", ...extra], {
+      overrides,
+    });
+
+  // Mutations: every produced id is marked plain (the moved one and the RDATE are in the list); none is.
+  it("a plain date is implied; a moved or edited occurrence and an extra date (RDATE) are not", () => {
+    const out = expandCalendarObject(
+      series(
+        ["RDATE:20270114T170000Z"],
+        [["RECURRENCE-ID:20270113T170000Z", "DTSTART:20270113T190000Z", "DTEND:20270113T200000Z", "SUMMARY:Moved"]],
+      ),
+      WIN_START,
+      WIN_END,
+    );
+    expect(out.readable).toBe(true);
+    expect(out.soids).toContain("PLAIN::20270113T170000Z");
+    expect(out.soids).toContain("PLAIN::20270114T170000Z");
+    expect(out.implied).not.toContain("PLAIN::20270113T170000Z");
+    expect(out.implied).not.toContain("PLAIN::20270114T170000Z");
+    expect(new Set(out.implied)).toEqual(
+      new Set(out.soids.filter((s) => s !== "PLAIN::20270113T170000Z" && s !== "PLAIN::20270114T170000Z")),
+    );
+  });
+
+  it("a one-time event and an invitation to one occurrence imply nothing", () => {
+    expect(expandCalendarObject(singleEventIcs("SOLO", new Date("2027-02-01T15:00:00Z")), WIN_START, WIN_END).implied).toEqual([]);
+    const invite = seriesIcs("ALIEN", [], {}).replace(
+      /BEGIN:VEVENT[\s\S]*?END:VEVENT\r\n/,
+      ["BEGIN:VEVENT", "UID:ALIEN", "RECURRENCE-ID:20270301T100000Z", "DTSTART:20270301T100000Z", "DURATION:PT1H", "END:VEVENT", ""].join("\r\n"),
+    );
+    const out = expandCalendarObject(invite, WIN_START, WIN_END);
+    expect(out.soids).toEqual(["ALIEN::20270301T100000Z"]);
+    expect(out.implied).toEqual([]);
+  });
+});
+
+describe("how each event came, as the cursor stores it (encodeKeySet / decodeKeySet)", () => {
+  const keys = ["/1/cal/c.ics", "/1/cal/a.ics", "/1/cal/b.ics", "/1/cal/d.ics"];
+
+  it("a subset comes back as it was, whatever order the keys are given in", () => {
+    const v = encodeKeySet(keys, new Set(["/1/cal/a.ics", "/1/cal/d.ics"]));
+    expect(decodeKeySet(v, [...keys].reverse())).toEqual(["/1/cal/a.ics", "/1/cal/d.ics"]);
+    expect(decodeKeySet(encodeKeySet(keys, new Set()), keys)).toEqual([]);
+    expect(decodeKeySet(encodeKeySet([], new Set()), [])).toEqual([]);
+  });
+
+  // Mutation: a value that does not fit the keys marks every key (an arrival becomes history).
+  it("a value made for other keys, or a damaged one, marks none: in doubt, news", () => {
+    const v = encodeKeySet(keys, new Set(keys));
+    expect(decodeKeySet(v, [...keys, "/1/cal/e.ics"])).toEqual([]);
+    expect(decodeKeySet(v, keys.slice(1))).toEqual([]);
+    expect(decodeKeySet("4:!!", keys)).toEqual([]);
+    expect(decodeKeySet("4:AAAA", keys)).toEqual([]); // three bytes for four keys
+    expect(decodeKeySet("", keys)).toEqual([]);
+  });
+
+  it("5,000 events cost under 900 characters", () => {
+    const many = Array.from({ length: 5000 }, (_, i) => `/1234567890/calendars/home/${String(i).padStart(8, "0")}-AAAA-BBBB-CCCC-DDDDDDDDDDDD.ics`);
+    const v = encodeKeySet(many, new Set(many.filter((_k, i) => i % 3 !== 0)));
+    expect(v.length).toBe(841);
+    expect(decodeKeySet(v, many).length).toBe(many.filter((_k, i) => i % 3 !== 0).length);
   });
 });
 

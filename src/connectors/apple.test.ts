@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from "vitest";
 import { AppleConnector } from "./apple.js";
+import { IcloudCalendarConnector } from "./icloud-calendar.js";
 import { registerConnector, getConnector } from "../sync/registry.js";
 import type { Connector, RawRecord, SyncContext } from "./types.js";
 
@@ -67,6 +68,13 @@ describe("AppleConnector — shape", () => {
     expect(apple.policy.mode).toBe("poll");
     expect(apple.policy.minIntervalSec).toBe(300);
     expect(apple.policy.supportsIncremental).toBe(true);
+  });
+
+  // Mutation: the composite keeps a static policy with no claims (the runner refuses the calendar's claims).
+  it("declares exactly the claims its parts declare: the runner checks a claim against the registered connector", () => {
+    const apple = new AppleConnector();
+    expect(apple.policy.claims?.calendar_event).toEqual(new IcloudCalendarConnector().policy.claims?.calendar_event);
+    expect(Object.keys(apple.policy.claims ?? {})).toEqual(["calendar_event"]);
   });
 
   it("execute() throws (all three sectors are read-only in V0)", async () => {

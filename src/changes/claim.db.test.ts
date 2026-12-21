@@ -115,7 +115,9 @@ async function source(c: string, provider: string, policy: SyncPolicy, sector = 
     normalize: (rec) =>
       object === "calendar_event"
         ? { source_object_id: rec.externalId, summary: (rec.raw as { s: string }).s, starts_at: (rec.raw as { at: string }).at }
-        : { source_object_id: rec.externalId, display_name: (rec.raw as { name: string }).name },
+        : object === "workout"
+          ? { source_object_id: rec.externalId, sport: (rec.raw as { s: string }).s, started_at: (rec.raw as { at: string }).at }
+          : { source_object_id: rec.externalId, display_name: (rec.raw as { name: string }).name },
     strongKeys: () => ({}),
     async execute() {
       return { ok: true };
@@ -421,20 +423,21 @@ describe.skipIf(!HAS_DB)("claims: a page of mixed claims costs what an unclaimed
 });
 
 describe.skipIf(!HAS_DB)("claims: the 7-day history rule belongs to a writer that declared no claim", () => {
+  // On an object that still has a history date (the calendar object has none since the calendars claim).
   const event = (id: string, daysFromNow: number, claim?: RawRecord["claim"]): RawRecord => ({
-    object: "calendar_event",
+    object: "workout",
     externalId: id,
     raw: { s: `Invented ${id}`, at: new Date(Date.now() + daysFromNow * 86_400_000).toISOString() },
     ...(claim ? { claim } : {}),
   });
-  const OWNER: SyncPolicy = { ...POLL, claims: { calendar_event: { appeared: "an invented window move" } } };
+  const OWNER: SyncPolicy = { ...POLL, claims: { workout: { appeared: "an invented window move" } } };
 
   // Mutations: the batcher stamps only a batch that claims a row; the trigger keeps the rule under a stamp.
-  it("an event made today for a date 10 days back, on a connection made yesterday: recorded for a claimant, hidden for others", async () => {
-    const owner = await conn("calendar", "claim_fake_cal_owner", { createdDaysAgo: 1, watchedDaysAgo: 1 });
-    const plain = await conn("calendar", "claim_fake_cal_plain", { createdDaysAgo: 1, watchedDaysAgo: 1 });
-    const a = await source(owner, "claim_fake_cal_owner", OWNER, "calendar", "calendar_event");
-    const b = await source(plain, "claim_fake_cal_plain", POLL, "calendar", "calendar_event");
+  it("a workout logged today for a date 10 days back, on a connection made yesterday: recorded for a claimant, hidden for others", async () => {
+    const owner = await conn("health", "claim_fake_cal_owner", { createdDaysAgo: 1, watchedDaysAgo: 1 });
+    const plain = await conn("health", "claim_fake_cal_plain", { createdDaysAgo: 1, watchedDaysAgo: 1 });
+    const a = await source(owner, "claim_fake_cal_owner", OWNER, "health", "workout");
+    const b = await source(plain, "claim_fake_cal_plain", POLL, "health", "workout");
     a.set([event("past-10", -10), event("past-10-claimed", -10, "appeared")]);
     b.set([event("past-10", -10)]);
     expect((await a.sync()).ok).toBe(true);

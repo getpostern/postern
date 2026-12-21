@@ -149,6 +149,14 @@ A review blocked the first build on two points. Both were gaps in this plan and 
 
 - **As built, and what it changes for the next parts.** The 7-day history rule sits on a REGISTRY object that several connectors share, so it is switched off per writer that claims, not per object. Mail needs the same switch. Calendar rows already hold the source's own "last changed" time, so the rule "unchanged since before watching began" could be applied to every calendar by the record itself, with no claim from the connector. That is the first thing to weigh when the iCloud and Google calendars are done.
 
+#### After the review of the calendar build (iCloud, and Google by app password)
+
+- **The source's edit time is not proof of age.** The client that made the event writes it. An invitation that arrives today can carry the organizer's edit time from months ago, and a rule that trusted that time hid the invitation. What proves that an event was there before Postern watched is how it first reached Postern.
+- **The connector remembers how each event came.** An event that a change report brought, in a calendar that Postern had already read, arrived while Postern watched. Every part of it is news whenever its rows come into the window. The one exception is the next plain date of a series of which Postern already holds rows, read again while the calendar did not change.
+- **Only an event that Postern first met in a first read can be history** (the first load, or the first read of a calendar that is new to the account). There the source's edit time decides: last changed before watching began is quiet; later, or with no usable time, is recorded.
+- **What Postern knows about a calendar comes from what it stored.** The result of a run is the same with and without a restart before it.
+- **The 7-day history rule is gone for calendar events.** Every writer of calendar events is now covered another way, so an event made today for a past date is recorded.
+
 ### Mail (pull request 3c)
 
 - A folder whose ids were reset is not a folder of new mail. Use the id that survives the reset where the source gives one. Where a mail has none, say what the agent sees.

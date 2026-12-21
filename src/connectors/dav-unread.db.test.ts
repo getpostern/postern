@@ -267,11 +267,17 @@ describe.skipIf(!HAS_DB)("one entry that cannot be read, through the runner and 
   });
 
   // MUTATION: end the first load only once every entry is read → red (the late entry is not recorded).
-  it("calendar: an entry read late, after the first load ended, is recorded as appeared", async () => {
+  // An entry the first load listed and could not read is still of that first read when it is read: the
+  // source's own time decides (icloud-calendar.ts, CLAIMS). Lunch was last changed before watching began
+  // (quiet); Tea was changed at the source since (recorded).
+  it("calendar: an entry read late, after the first load ended, is recorded as appeared when the source changed it since watching began", async () => {
     const { syncConnection } = await import("../sync/index.js");
+    const utc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
     server.put(CAL_MAIN, "a.ics", googleOnceTokyo("a-1", "Dinner"));
     server.put(CAL_MAIN, "b.ics", googleOnceTokyo("b-1", "Lunch"));
+    server.put(CAL_MAIN, "t.ics", googleOnceTokyo("t-1", "Tea").replace("DTSTAMP:20260501T000000Z", `DTSTAMP:${utc(Date.now() + DAY)}`));
     failing.add("b.ics");
+    failing.add("t.ics");
     const runStart = Date.now();
     await syncConnection(calId);
     // The first load ended with this run, and watching began at its start (src/changes/first-load.ts).
@@ -284,6 +290,11 @@ describe.skipIf(!HAS_DB)("one entry that cannot be read, through the runner and 
     await syncConnection(calId);
     const c = await connection(calId);
     expect(c.unreadable_count).toBeNull();
-    expect(c.changes).toEqual([{ kind: "appeared", source_object_id: "b-1" }]);
+    expect(c.changes).toEqual([{ kind: "appeared", source_object_id: "t-1" }]);
+    const rows = await (await import("../db.js")).pool.query(
+      `select source_object_id from calendar_events where connection_id = $1 and deleted_at is null order by 1`,
+      [calId],
+    );
+    expect(rows.rows.map((r) => r.source_object_id)).toEqual(["a-1", "b-1", "t-1"]);
   });
 });
