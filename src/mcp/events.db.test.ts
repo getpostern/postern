@@ -11,11 +11,12 @@ import { randomBytes, createHash, randomUUID } from "node:crypto";
 import { Client as ModernClient, StreamableHTTPClientTransport as ModernHttpTransport } from "@modelcontextprotocol/client";
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 import { ReadBuffer, serializeMessage, type JSONRPCMessage } from "@modelcontextprotocol/server";
+import pg from "pg";
 import { pool } from "../db.js";
 import { startHttpEdge } from "./http.js";
 import { startStdioEdge } from "./stdio.js";
 import { endAgentSessions } from "./bearer.js";
-import { __setStreamTimingForTests, openStreamCount } from "./events.js";
+import { __resetRecentWakesForTests, __setStreamTimingForTests, openStreamCount, recentWakeCount } from "./events.js";
 import { parseTrustedProxies } from "./oauth-bridge.js";
 import { lockTestResource } from "../test-support/advisory-lock.js";
 import type { EdgeAudit } from "./server.js";
@@ -237,13 +238,14 @@ beforeAll(async () => {
 
 afterEach(() => {
   __setStreamTimingForTests({ checkMs: 100, heartbeatMinMs: 300, heartbeatMaxMs: 1_000 });
+  __resetRecentWakesForTests();
 });
 
 afterAll(async () => {
   if (!HAS_DB) return;
   __setStreamTimingForTests(null);
   await edge.close();
-  expect(openStreamCount()).toBe(0);
+  const left = openStreamCount(); // said after the cleanup, so that a failing run still leaves no rows behind
   await pool.query(`delete from agent_grants where agent_id like $1`, [`events-${RUN}-%`]);
   await pool.query(`delete from oauth_bridge_clients where client_name = 'events test client'`);
   for (const u of users) {
@@ -256,6 +258,7 @@ afterAll(async () => {
   for (const c of localConnectors) await pool.query(`delete from connectors where id = $1`, [c]);
   delete process.env.MCP_PUBLIC_URL;
   await releaseClientsLock?.();
+  expect(left).toBe(0);
 }, 60_000);
 
 // ── 1. The package's own client, end to end ─────────────────────────────────────────────────────────
@@ -289,12 +292,16 @@ async function nextWithin<T>(it: AsyncIterator<T>, ms: number): Promise<T> {
 
 type Occurrence = { eventId: string; name: string; timestamp: string; data: Record<string, unknown> };
 
-/** What a woken agent does: read from `data.from`, and (with no data) from `since`. Both must hold the writes. */
+/**
+ * What a woken agent with no position yet does, as the description says: read from `data.from` (its first
+ * wake-up). And an agent whose client dropped `data`: `since` set to the wake-up's `timestamp`. Both hold
+ * the writes.
+ */
 async function readAsWoken(call: (args: Record<string, unknown>) => Promise<Record<string, unknown>>, ev: Occurrence, written: string[]): Promise<void> {
   const fromRead = await call({ cursor: ev.data.from });
   const records = (fromRead.changes as { record_id: string; kind: string }[]).map((c) => c.record_id);
   expect(records.sort()).toEqual([...written].sort());
-  const sinceRead = await call({ since: ev.timestamp, sectors: ["mail"] });
+  const sinceRead = await call({ since: ev.timestamp });
   const sinceRecords = (sinceRead.changes as { record_id: string }[]).map((c) => c.record_id);
   for (const id of written) expect(sinceRecords).toContain(id);
 }
@@ -360,6 +367,141 @@ describe.skipIf(!HAS_DB)("the package's 2.x client is woken by Postern, and read
   }, 60_000);
 });
 
+// ── 1b. An agent that does what the description says ────────────────────────────────────────────────
+
+type ChangeRow = { change_id: string; record_id: string };
+async function getChanges(token: string, args: Record<string, unknown>): Promise<{ changes: ChangeRow[]; cursor: string; has_more: boolean; status: string }> {
+  const r = await rpc(token, "tools/call", { name: "get_changes", arguments: args });
+  const text = (r.body.result as { content: { text: string }[] }).content[0].text;
+  return JSON.parse(text) as { changes: ChangeRow[]; cursor: string; has_more: boolean; status: string };
+}
+
+/**
+ * An agent that follows WAKE_EVENT_DESCRIPTION to the letter: it keeps its own position (the cursor its last
+ * get_changes call returned) and reads from it, following has_more. With no position yet it starts from
+ * `data.from`, or, when its client dropped `data`, from `since` set to the wake-up's timestamp.
+ */
+function describedAgent(token: string, dropsData: boolean) {
+  let position: string | null = null;
+  const read: string[] = [];
+  let counted = 0;
+  return {
+    read,
+    counted: () => counted,
+    async woken(ev: Occurrence): Promise<void> {
+      counted += Number(ev.data.count ?? 0);
+      let args: Record<string, unknown> = position ? { cursor: position } : dropsData ? { since: ev.timestamp } : { cursor: ev.data.from };
+      for (;;) {
+        const r = await getChanges(token, { ...args, limit: 25 });
+        read.push(...r.changes.map((c) => c.change_id));
+        position = r.cursor;
+        if (!r.has_more) break;
+        args = { cursor: position };
+      }
+    },
+  };
+}
+
+/** Concurrent writers over two sectors: inserts, updates, and one writer that holds its transaction open. */
+async function busyWriters(u: string, mc: string, cc: string): Promise<void> {
+  const contacts = await Promise.all([addContact(u, cc), addContact(u, cc)]);
+  const held = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await held.connect();
+  await held.query("begin");
+  await held.query(
+    `insert into mail_messages (connection_id, user_id, source_object_id, subject, from_address, received_at, raw)
+     values ($1, $2, $3, 'held subject', 'sender@example.test', now(), '{}')`,
+    [mc, u, `mail-${randomUUID()}`],
+  );
+  const writer = async (w: number) => {
+    for (let i = 0; i < 15; i++) {
+      if (i % 3 === 0) {
+        await pool.query(`update contacts set display_name = $2 where id = $1`, [contacts[w % 2], `Invented ${w}-${i}`]);
+      } else {
+        await addMail(u, mc, 1);
+      }
+      await sleep(Math.floor(Math.random() * 60));
+    }
+  };
+  const writers = Promise.all([0, 1, 2, 3].map(writer));
+  try {
+    await sleep(1_500);
+  } finally {
+    await held.query("commit"); // the lowest transaction id, committed in the middle of the others
+    await held.end();
+  }
+  await writers;
+}
+
+describe.skipIf(!HAS_DB)("an agent that does what the event's description says reads every change exactly once", () => {
+  // D1. Mutations: tell `data.from` as the probe (a wake-up's range would start past what it counts); count a
+  // regained or reset range twice; any change of the description's model (from data.from at every wake-up
+  // reads past a wake-up's range; since from the agent's own clock misses a write that began before it).
+  it("over a busy record with concurrent writers, by push with data, by push without data, and by poll", async () => {
+    const u = await newUser();
+    const [mc, cc] = [await conn(u, "mail"), await conn(u, "contacts")];
+    const grant = await seedGrant(u, ["mail", "contacts"]);
+    const pushAgent = describedAgent(grant.key, false);
+    const bareAgent = describedAgent(grant.key, true);
+    const pollAgent = describedAgent(grant.key, false);
+    const push = await openStream(grant.key, { intervalSeconds: 10 });
+    const bare = await openStream(grant.key, { intervalSeconds: 11 });
+    await push.until((f) => f.method === "notifications/events/active");
+    await bare.until((f) => f.method === "notifications/events/active");
+    let pollCursor = await pollFromNow(grant.key, { intervalSeconds: 10 });
+    let stop = false;
+    const handled = new Set<Frame>();
+    const follow = async (st: typeof push, agent: ReturnType<typeof describedAgent>) => {
+      while (!stop) {
+        const f = st.frames.find((x) => isEvent(x) && !handled.has(x));
+        if (f) {
+          handled.add(f);
+          await agent.woken(f.params as unknown as Occurrence);
+        } else await sleep(50);
+      }
+    };
+    const polling = (async () => {
+      while (!stop) {
+        const r = (await poll(grant.key, { intervalSeconds: 10 }, pollCursor)).body.result!;
+        expect((r.events as unknown[]).length).toBeLessThanOrEqual(1);
+        for (const ev of r.events as Occurrence[]) await pollAgent.woken(ev);
+        pollCursor = r.cursor as string;
+        await sleep(Math.min(Number(r.nextPollMs), 1_000)); // sooner than asked, as a client may: still once each
+      }
+    })();
+    const agents = [follow(push, pushAgent), follow(bare, bareAgent)];
+    const truthFrom = (await getChanges(grant.key, {})).cursor; // "now", before any write
+    await busyWriters(u, mc, cc);
+    // The truth: every change this user has, read in one go after the writers are done.
+    let truth: string[] = [];
+    for (const end = Date.now() + 40_000; Date.now() < end; ) {
+      truth = [];
+      let args: Record<string, unknown> = { cursor: truthFrom };
+      for (;;) {
+        const r = await getChanges(grant.key, { ...args, limit: 500 });
+        truth.push(...r.changes.map((c) => c.change_id));
+        if (!r.has_more) break;
+        args = { cursor: r.cursor };
+      }
+      if (truth.length === 2 + 1 + 60 && [pushAgent, bareAgent, pollAgent].every((a) => a.read.length >= truth.length)) break;
+      await sleep(250);
+    }
+    stop = true;
+    await Promise.all([...agents, polling]);
+    expect(truth).toHaveLength(63);
+    for (const [name, agent] of [["push", pushAgent], ["push without data", bareAgent], ["poll", pollAgent]] as const) {
+      expect(new Set(agent.read).size, `${name}: read twice`).toBe(agent.read.length);
+      expect([...agent.read].sort(), `${name}: read all`).toEqual([...truth].sort());
+      expect(agent.counted(), `${name}: the wake-ups' counts`).toBe(truth.length);
+    }
+    for (const st of [push, bare]) {
+      expect(st.frames.filter((f) => f.method === "notifications/events/error" || isTerminated(f))).toEqual([]);
+      st.close();
+      await st.done;
+    }
+  }, 90_000);
+});
+
 // ── 2. Authorization on every path ──────────────────────────────────────────────────────────────────
 
 describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key may read now", () => {
@@ -382,7 +524,7 @@ describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key
     expect(openStreamCount()).toBe(0);
   });
 
-  it("a sector taken away between two polls is no longer counted; named with another it narrows; named alone it is refused", async () => {
+  it("a sector taken away between two polls is no longer counted by default; named, alone or with another, it is refused as get_changes refuses it", async () => {
     const u = await newUser();
     const [mc, cc] = [await conn(u, "mail"), await conn(u, "contacts")];
     const grant = await seedGrant(u, ["mail", "contacts"]);
@@ -393,9 +535,80 @@ describe.skipIf(!HAS_DB)("authorization: a wake-up never shows more than the key
     await addContact(u, cc);
     const r = await pollUntilEvent(grant.key, {}, cursor);
     expect((r!.events as Occurrence[])[0].data).toMatchObject({ count: 1, sectors: ["contacts"] });
-    const n = await pollUntilEvent(grant.key, { sectors: ["contacts", "mail"] }, named);
-    expect((n!.events as Occurrence[])[0].data).toMatchObject({ count: 1, sectors: ["contacts"] });
+    expect((await poll(grant.key, { sectors: ["contacts", "mail"] }, named)).body.error?.code).toBe(-32024);
     expect((await poll(grant.key, { sectors: ["mail"] }, cursor)).body.error?.code).toBe(-32024);
+  });
+
+  // B1. Mutations: refuse a wider sector under a cursor at a poll (the poll would be deaf for good); keep
+  // `covered` from the open (a stream would not follow the regained sector); end the stream at a narrowing.
+  it("a sector taken away and given back is followed again from then, by a poll with its old cursor and by a held stream; nothing else is lost or counted twice", async () => {
+    const u = await newUser();
+    const [mc, cc] = [await conn(u, "mail"), await conn(u, "contacts")];
+    const grant = await seedGrant(u, ["mail", "contacts"]);
+    const named = await pollFromNow(grant.key, { sectors: ["contacts", "mail"] });
+    const all = await pollFromNow(grant.key, {});
+    const s = await openStream(grant.key, { sectors: ["contacts", "mail"], intervalSeconds: 10 });
+    const d = await openStream(grant.key, { intervalSeconds: 10 });
+    await s.until((f) => f.method === "notifications/events/active");
+    await d.until((f) => f.method === "notifications/events/active");
+    // Taken away.
+    await pool.query(`update agent_grants set sectors = $2 where id = $1`, [grant.id, ["contacts"]]);
+    endAgentSessions(u, grant.agentId);
+    await sleep(300);
+    await addMail(u, mc, 2); // in the gap: not this key's to be told
+    await addContact(u, cc);
+    const gapNamed = await poll(grant.key, { sectors: ["contacts", "mail"] }, named);
+    expect(gapNamed.body.error?.code).toBe(-32024);
+    expect(gapNamed.body.error?.message).toContain("mail");
+    const gapAll = await pollUntilEvent(grant.key, {}, all);
+    expect((gapAll!.events as Occurrence[])[0].data).toMatchObject({ count: 1, sectors: ["contacts"] });
+    const [e1, e2] = [await s.until(isEvent, 15_000), await d.until(isEvent, 15_000)];
+    for (const e of [e1, e2]) expect((e.params as unknown as Occurrence).data).toMatchObject({ count: 1, sectors: ["contacts"] });
+    // Given back: followed again from then.
+    await pool.query(`update agent_grants set sectors = $2 where id = $1`, [grant.id, ["mail", "contacts"]]);
+    endAgentSessions(u, grant.agentId);
+    await sleep(500);
+    await addMail(u, mc, 3);
+    const back = await pollUntilEvent(grant.key, { sectors: ["contacts", "mail"] }, named);
+    // The old cursor (from before the gap) is answered: the contact of the gap, and the mail of the gap and
+    // after, are what a get_changes call with that cursor's sectors returns from it now.
+    expect((back!.events as Occurrence[])[0].data).toMatchObject({ status: "ok", count: 6, sectors: ["contacts", "mail"] });
+    const backAll = await pollUntilEvent(grant.key, {}, gapAll!.cursor as string);
+    expect((backAll!.events as Occurrence[])[0].data).toMatchObject({ count: 3, sectors: ["mail"] });
+    for (const [st, before] of [[s, e1], [d, e2]] as const) {
+      const next = await st.until((f) => isEvent(f) && f !== before, 25_000);
+      expect((next.params as unknown as Occurrence).data).toMatchObject({ count: 3, sectors: ["mail"] });
+      expect(st.frames.filter((f) => f.method === "notifications/events/error" || isTerminated(f))).toEqual([]);
+      st.close();
+      await st.done;
+    }
+  }, 60_000);
+
+  // Fix 1. Mutation: drop the named sectors of a later poll that are unknown or not granted (a silent drop).
+  it("every poll refuses a named sector that is unknown or not granted, as get_changes does, and a list too long before it is walked", async () => {
+    const u = await newUser();
+    await conn(u, "mail");
+    const grant = await seedGrant(u, ["mail"]);
+    const cursor = await pollFromNow(grant.key, { sectors: ["mail"] });
+    // A name is the caller's own text: it comes back to the caller, and goes into an audit row as a value
+    // (as get_changes's does), never into a log line.
+    const logged: string[] = [];
+    const spies = (["error", "log", "warn", "info"] as const).map((m) => vi.spyOn(console, m).mockImplementation((...a: unknown[]) => void logged.push(a.map(String).join(" "))));
+    try {
+      for (const sectors of [["mail", "contacts"], ["mail", "no-such-sector"], ["mail", "x\n[audit] forged line"]]) {
+        const r = await poll(grant.key, { sectors }, cursor);
+        expect(r.body.error?.code, JSON.stringify(sectors)).toBe(-32024);
+        const g = await rpc(grant.key, "tools/call", { name: "get_changes", arguments: { cursor, sectors } });
+        expect(JSON.stringify(g.body)).toContain(JSON.stringify(r.body.error!.message).slice(1, -1)); // the same words as get_changes
+        const row = auditEvents.filter((e) => e.agentId === grant.agentId && e.tool === "events_poll").at(-1)!;
+        expect(row.denyReason).toBe(r.body.error!.message);
+      }
+    } finally {
+      for (const sp of spies) sp.mockRestore();
+    }
+    expect(logged.filter((l) => l.includes("forged"))).toEqual([]);
+    const long = await poll(grant.key, { sectors: Array.from({ length: 10_000 }, (_, i) => `s${i}`) }, cursor);
+    expect(long.body.error?.code).toBe(-32602);
   });
 
   it("another user's changes never count, and a position made by one key counts only what the presenter may read", async () => {
@@ -514,26 +727,55 @@ describe.skipIf(!HAS_DB)("nothing is left behind, and nothing secret is said", (
     expect(edge.diagnostics()).toEqual({ sessions: 0, boundContexts: 0 });
   });
 
-  it("the cap of 4 per key holds against real streams, and a fifth is refused with the limit named", async () => {
+  // Fix 2 and M11. Mutations: count the cap per bearer token in place of per grant; refuse the fifth in place
+  // of replacing; replace the newest in place of the least recently active.
+  it("4 streams per grant, across its bridge tokens: a fifth replaces the least recently active one, which is told why", async () => {
     const u = await newUser();
     const grant = await seedGrant(u, ["mail"]);
+    const [t1, t2] = [(await mintPair(grant.id)).access_token, (await mintPair(grant.id)).access_token];
     const held = [];
-    for (let i = 0; i < 4; i++) {
-      const s = await openStream(grant.key, {});
+    for (const token of [t1, t2, t1, t2]) {
+      const s = await openStream(token, {});
       await s.until((f) => f.method === "notifications/events/active");
       held.push(s);
+      await sleep(20);
     }
     const fifth = await openStream(grant.key, {});
-    const refused = await fifth.until(() => true);
-    expect(refused.error).toMatchObject({ code: -32025, data: { limit: "keyStreams", max: 4 } });
+    await fifth.until((f) => f.method === "notifications/events/active");
+    const end = await held[0].until(isTerminated, 3_000);
+    expect(end.params?.error).toMatchObject({ code: -32025, data: { limit: "keyStreams", max: 4 } });
+    await held[0].done;
+    for (const h of held.slice(1)) expect(h.isClosed()).toBe(false);
+    expect(openStreamCount()).toBe(4);
+    // Another grant of the same user has its own 4.
     const other = await seedGrant(u, ["mail"]);
     const s = await openStream(other.key, {});
     await s.until((f) => f.method === "notifications/events/active");
-    for (const h of [...held, s]) h.close();
-    await Promise.all([...held, s].map((h) => h.done));
+    expect(openStreamCount()).toBe(5);
+    for (const h of [...held.slice(1), fifth, s]) h.close();
+    await Promise.all([...held, fifth, s].map((h) => h.done));
     for (let i = 0; i < 100 && openStreamCount() > 0; i++) await sleep(20);
     expect(openStreamCount()).toBe(0);
   });
+
+  it("over real counts: 50 streams ended by their client and 300 polls leave no stream, session or bound context, and a bounded reconnect memory", async () => {
+    const u = await newUser();
+    const mc = await conn(u, "mail");
+    const grant = await seedGrant(u, ["mail"]);
+    const start = await pollFromNow(grant.key, {});
+    await addMail(u, mc, 2);
+    for (let i = 0; i < 50; i++) {
+      const s = await openStream(grant.key, {}, start);
+      await s.until(i === 0 ? isEvent : (f) => f.method === "notifications/events/active"); // later ones: held to the interval
+      s.close();
+      await s.done;
+    }
+    for (let i = 0; i < 300; i++) expect((await poll(grant.key, {}, start)).status).toBe(200);
+    for (let i = 0; i < 100 && openStreamCount() > 0; i++) await sleep(20);
+    expect(openStreamCount()).toBe(0);
+    expect(edge.diagnostics()).toEqual({ sessions: 0, boundContexts: 0 });
+    expect(recentWakeCount()).toBe(1);
+  }, 60_000);
 
   it("no key or token in an audit row, a log line or a frame; a poll is audited like get_changes; a stream's open and end are audited", async () => {
     const logged: string[] = [];

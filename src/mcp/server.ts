@@ -7,7 +7,7 @@ import { listActions, invokeAction, ACTION_DISPATCH_WAIT_MS } from "../core/acti
 import { getChanges, changesAuditSector, CHANGE_KINDS } from "../core/changes.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { AccessDenied, sectorOf, type AuthContext } from "../auth/index.js";
-import { eventsExtension } from "./events.js";
+import { eventsExtension, type EventsDeps } from "./events.js";
 
 /**
  * Resolve *who is asking* for a given tool call. The package hands the handler its context
@@ -314,6 +314,8 @@ export function buildServer(deps: {
    * (events.ts `endStreams`). Absent: a stream ends with its client, its key or the process.
    */
   streamOwner?: object;
+  /** The flow of a held answer, for the Events streams' check that their client still reads (http.ts). */
+  flowOf?: EventsDeps["flowOf"];
 }): McpServer {
   // `name` is the wire identity an MCP client displays (serverInfo in the initialize result). It is
   // display-only — clients key their config by a user-chosen alias — so this is the ONE place the
@@ -327,7 +329,7 @@ export function buildServer(deps: {
           // package; the top-level `events` key is for deployed clients that read only that one (design note
           // section 7). Neither may appear on a legacy `initialize`: the extension does not exist there.
           capabilities: { tools: { listChanged: false }, events: {} } as ServerCapabilities,
-          extensions: [eventsExtension({ resolveCtx: deps.resolveCtx, audit: deps.audit, streamOwner: deps.streamOwner })],
+          extensions: [eventsExtension({ resolveCtx: deps.resolveCtx, audit: deps.audit, streamOwner: deps.streamOwner, flowOf: deps.flowOf })],
         }
       : { instructions: POSTERN_INSTRUCTIONS },
   );

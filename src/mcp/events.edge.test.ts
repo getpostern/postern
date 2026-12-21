@@ -6,6 +6,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { PassThrough } from "node:stream";
+import { request as httpRequest } from "node:http";
 import { AccessDenied, type AuthContext } from "../auth/index.js";
 import type { ChangesCount } from "../core/changes.js";
 
@@ -18,7 +19,7 @@ vi.mock("../auth/index.js", async (importOriginal) => {
 });
 vi.mock("../core/changes.js", async (importActual) => {
   const actual = await importActual<typeof import("../core/changes.js")>();
-  return { ...actual, countChanges: (...a: unknown[]) => countMock(...a) };
+  return { ...actual, countChanges: (...a: unknown[]) => countMock(...a), changesRecordedAfter: async () => false };
 });
 vi.mock("../core/query.js", async (importActual) => {
   const actual = await importActual<typeof import("../core/query.js")>();
@@ -41,7 +42,7 @@ const ENVELOPE = {
   "io.modelcontextprotocol/clientInfo": { name: "modern", version: "0" },
   "io.modelcontextprotocol/clientCapabilities": {},
 };
-const COUNT: ChangesCount = { status: "ok", truncated: false, count: 0, more: false, kinds: {}, sectors: [], objects: [], first_seen_at: null, from: "c0", cursor: "c0" };
+const COUNT: ChangesCount = { status: "ok", truncated: false, count: 0, more: false, kinds: {}, sectors: [], objects: [], groups: [], first_seen_at: null, from: "c0", cursor: "c0" };
 
 let edge: ReturnType<typeof startHttpEdge>;
 let url: string;
@@ -57,20 +58,6 @@ function request(method: string, params: Record<string, unknown>, opts: { signal
   };
   if (typeof params.name === "string") headers["mcp-name"] = params.name;
   return fetch(url, { method: "POST", signal: opts.signal, headers, body: JSON.stringify({ jsonrpc: "2.0", id: opts.id ?? 1, method, params: { ...params, _meta: ENVELOPE } }) });
-}
-
-/** Read a stream until its first frame, then hand back the reader. */
-async function firstFrame(r: Response): Promise<{ frame: Record<string, unknown>; reader: ReadableStreamDefaultReader<Uint8Array> }> {
-  const reader = r.body!.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
-  for (;;) {
-    const x = await reader.read();
-    if (x.done) throw new Error("ended before a frame");
-    buf += dec.decode(x.value, { stream: true });
-    const line = buf.split("\n").find((l) => l.startsWith("data: "));
-    if (line) return { frame: JSON.parse(line.slice(6)), reader };
-  }
 }
 
 beforeEach(async () => {
@@ -111,20 +98,32 @@ describe("polls keep nothing", () => {
 });
 
 describe("streams leave nothing, and end with their edge", () => {
-  /** Hold a stream open on the current edge; `rest` is everything it sends after its first frame. */
-  async function held(): Promise<{ rest: Promise<string> }> {
-    const r = await request("events/stream", { name: "changes.matched", cursor: null });
-    const { reader } = await firstFrame(r);
-    const rest = (async () => {
-      const dec = new TextDecoder();
-      let text = "";
-      for (;;) {
-        const x = await reader.read().catch(() => ({ done: true as const, value: undefined }));
-        if (x.done) return text;
-        text += dec.decode(x.value);
-      }
-    })();
-    return { rest };
+  /** One request on a connection of its own (no pooled or spare connections), read as it comes. */
+  function rawRequest(method: string, params: Record<string, unknown>): { text: () => string; ended: Promise<{ aborted: boolean }>; abort: () => void } {
+    let text = "";
+    const req = httpRequest(url, {
+      method: "POST",
+      agent: false,
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2026-07-28",
+        "mcp-method": method,
+        ...(typeof params.name === "string" ? { "mcp-name": params.name } : {}),
+        authorization: `Bearer ${ALICE}`,
+      },
+    });
+    const ended = new Promise<{ aborted: boolean }>((resolve) => {
+      req.on("response", (res) => {
+        res.on("data", (c: Buffer) => (text += c.toString("utf8")));
+        res.on("end", () => resolve({ aborted: false }));
+        res.on("aborted", () => resolve({ aborted: true }));
+        res.on("error", () => resolve({ aborted: true }));
+      });
+      req.on("error", () => resolve({ aborted: true }));
+    });
+    req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: ENVELOPE } }));
+    return { text: () => text, ended, abort: () => req.destroy() };
   }
   async function closeAndRestart(): Promise<number> {
     const c0 = Date.now();
@@ -132,30 +131,50 @@ describe("streams leave nothing, and end with their edge", () => {
     const ms = Date.now() - c0;
     edge = startHttpEdge({ port: 0, audit: (e) => void edgeAudits.push(e), bridge: null });
     for (let i = 0; i < 200 && edge.port === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    url = `http://127.0.0.1:${edge.port}/mcp`;
     return ms;
   }
+  const until = async (pred: () => boolean, ms = 3_000) => {
+    for (const end = Date.now() + ms; !pred() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
+  };
 
-  it("200 streams opened and closed by their client leave none, and the connections they leave do not hold the edge's close", async () => {
+  it("200 streams opened and closed by their client leave none, and their connections do not hold the edge's close", async () => {
     for (let i = 0; i < 200; i++) {
-      const ac = new AbortController();
-      const r = await request("events/stream", { name: "changes.matched", cursor: null }, { signal: ac.signal, id: i });
-      const { frame } = await firstFrame(r);
-      expect(frame.method).toBe("notifications/events/active");
-      ac.abort();
+      const s = rawRequest("events/stream", { name: "changes.matched", cursor: null });
+      await until(() => s.text().includes("notifications/events/active"));
+      expect(s.text()).toContain("notifications/events/active");
+      s.abort();
     }
-    for (let i = 0; i < 200 && openStreamCount() > 0; i++) await new Promise((r) => setTimeout(r, 10));
+    await until(() => openStreamCount() === 0);
     expect(openStreamCount()).toBe(0);
-    expect(await closeAndRestart()).toBeLessThan(3_000); // not the 60 s keep-alive of what the clients left open
+    expect(await closeAndRestart()).toBeLessThan(3_000);
   }, 60_000);
 
-  it("a stream held at shutdown ends with its edge at once, as a shutdown, with no `terminated` (a shutdown is not a refusal)", async () => {
-    const { rest } = await held();
-    expect(openStreamCount()).toBe(1);
-    expect(await closeAndRestart()).toBeLessThan(900); // ended by the edge, not cut after the grace
+  // What a tool call still running gets at shutdown did not change: the package's own close ends its answer
+  // at once (an empty answer, measured the same on the base before Events, after step 2, and now). The
+  // stream-socket cut must not add a reset to it.
+  it("at shutdown a stream is ended as a shutdown (no `terminated`) and its connection closed; a tool call running beside it ends as it did before streams, not reset", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    queryMock.mockImplementation(async () => {
+      await gate;
+      return { sector: "mail", object: "message", count: 0, rows: [] };
+    });
+    const call = rawRequest("tools/call", { name: "query", arguments: { sector: "mail" } });
+    const s = rawRequest("events/stream", { name: "changes.matched", cursor: null });
+    await until(() => s.text().includes("notifications/events/active") && queryMock.mock.calls.length > 0);
+    const closing = edge.close();
+    const streamEnd = await s.ended;
+    expect(streamEnd.aborted).toBe(false); // the stream's answer ended cleanly, its result sent
+    expect(s.text()).not.toContain("notifications/events/terminated");
     expect(openStreamCount()).toBe(0);
-    expect(await rest).not.toContain("notifications/events/terminated");
     const end = edgeAudits.find((e) => e.tool === "events_stream" && (e.args as { phase?: string }).phase === "end");
     expect((end?.args as { reason?: string }).reason).toBe("shutdown");
+    release();
+    expect((await call.ended).aborted).toBe(false); // the tool call's connection was not cut by the stream's
+    await closing;
+    edge = startHttpEdge({ port: 0, audit: (e) => void edgeAudits.push(e), bridge: null });
+    for (let i = 0; i < 200 && edge.port === 0; i++) await new Promise((r) => setTimeout(r, 5));
   });
 });
 

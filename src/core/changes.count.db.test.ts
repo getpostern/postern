@@ -4,7 +4,8 @@
 // held-back read, a too-old position, a reset, a sector taken away, and the read's budget of examined
 // entries. Entries come from real writes through the capture triggers, except where a test needs a prune
 // or 70,000 entries it cannot make otherwise; those plant entries, and say so. Each test has its own
-// invented user. All data is invented.
+// invented user. All data is invented. Every cursor is opaque text from the core here: the tests never read
+// one, build one, or compare two by their parts.
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { randomUUID } from "node:crypto";
@@ -16,14 +17,12 @@ const HAS_DB = !!process.env.DATABASE_URL;
 
 let pool: typeof import("../db.js").pool;
 let changes: typeof import("./changes.js");
-let position: typeof import("../changes/position.js");
 const made: string[] = [];
 
 beforeAll(async () => {
   if (!HAS_DB) return;
   pool = (await import("../db.js")).pool;
   changes = await import("./changes.js");
-  position = await import("../changes/position.js");
 });
 
 afterAll(async () => {
@@ -79,13 +78,17 @@ const addEvent = async (u: string, c: string, summary: string): Promise<string> 
     [c, u, `event-${randomUUID()}`, summary],
   )).rows[0].id as string;
 
-/** A "now" cursor past this user's own earlier writes (the gate is the cluster's; wait while it is held). */
+/**
+ * A "now" cursor past this user's own earlier writes. "Now" is the gate, the cluster's: while a write that
+ * began before those writes is still open anywhere, a "now" cursor is behind them. So ask until a count from
+ * the cursor finds nothing waiting for this user.
+ */
 async function startNow(ctx: AuthContext, params: CountChangesParams = {}): Promise<string> {
-  const last = (await pool.query(`select max(txid)::text as t from change_log where user_id = $1`, [ctx.userId])).rows[0].t as string | null;
   const end = Date.now() + 10_000;
   for (;;) {
     const cursor = (await changes.countChanges(ctx, params)).cursor;
-    if (last === null || BigInt(changes.decodeCursor(cursor)!.position.txid) > BigInt(last) || Date.now() > end) return cursor;
+    const waiting = await changes.countChanges(ctx, { ...params, cursor });
+    if ((waiting.count === 0 && !waiting.more) || Date.now() > end) return cursor;
     await sleep(100);
   }
 }
@@ -100,28 +103,26 @@ async function countSettled(ctx: AuthContext, params: CountChangesParams, expect
   }
 }
 
+/** Every change get_changes returns to `ctx` from `cursor`, paged as an agent pages, until nothing is left. */
+async function readAll(ctx: AuthContext, cursor: string): Promise<ChangeOut[]> {
+  const got: ChangeOut[] = [];
+  let c = cursor;
+  for (let i = 0; i < 1_000; i++) {
+    const a = await changes.getChanges(ctx, { cursor: c, limit: 500 });
+    got.push(...a.changes);
+    c = a.cursor;
+    if (!a.has_more) break;
+  }
+  return got;
+}
+
 /**
- * Everything get_changes returns to `ctx` from `count.from` up to `count.cursor`: paged as an agent pages
- * (following `has_more`), then cut at the count's cursor by the entries' own positions.
+ * Everything get_changes returns to `ctx` between `count.from` and `count.cursor`, with no look inside a
+ * cursor: what a read from `from` returns that a read from `cursor` does not (nothing is written meanwhile).
  */
 async function readRange(ctx: AuthContext, count: ChangesCount): Promise<ChangeOut[]> {
-  const end = changes.decodeCursor(count.cursor)!.position;
-  let cursor = count.from;
-  const got: ChangeOut[] = [];
-  for (let i = 0; i < 1_000; i++) {
-    const a = await changes.getChanges(ctx, { cursor, limit: 500 });
-    got.push(...a.changes);
-    cursor = a.cursor;
-    if (!a.has_more || position.comparePositions(changes.decodeCursor(cursor)!.position, end) >= 0) break;
-  }
-  if (got.length === 0) return got;
-  const inRange = new Set(
-    (await pool.query<{ change_id: string }>(
-      `select change_id::text from change_log where change_id = any($1::uuid[]) and (txid, seq) <= ($2::xid8, $3::bigint)`,
-      [got.map((g) => g.change_id), end.txid, end.seq],
-    )).rows.map((r) => r.change_id),
-  );
-  return got.filter((g) => inRange.has(g.change_id));
+  const after = new Set((await readAll(ctx, count.cursor)).map((c) => c.change_id));
+  return (await readAll(ctx, count.from)).filter((c) => !after.has(c.change_id));
 }
 
 /** THE EQUALITY: the count, the kinds, the sectors and the record types of the range, both ways. */
@@ -179,14 +180,18 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     const start = await startNow(ctx);
     const held = new pg.Client({ connectionString: process.env.DATABASE_URL });
     await held.connect();
-    await held.query("begin");
-    await addContact(u, cc, "Held", held); // the lowest transaction id, committed last
-    await addContact(u, cc, "After");
-    const during = await changes.countChanges(ctx, { cursor: start });
-    expect(during.count).toBe(0); // the gate is the held writer's id: nothing above it is counted
-    await expectEqual(ctx, during);
-    await held.query("commit");
-    await held.end();
+    let during: ChangesCount;
+    try {
+      await held.query("begin");
+      await addContact(u, cc, "Held", held); // the lowest transaction id, committed last
+      await addContact(u, cc, "After");
+      during = await changes.countChanges(ctx, { cursor: start });
+      expect(during.count).toBe(0); // the gate is the held writer's id: nothing above it is counted
+      await expectEqual(ctx, during);
+    } finally {
+      await held.query("commit").catch(() => {}); // never left open: it would hold every other test's gate
+      await held.end();
+    }
     const after = await countSettled(ctx, { cursor: during.cursor }, 2);
     expect(after.count).toBe(2);
     await expectEqual(ctx, after);
@@ -199,13 +204,13 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     const ctx = ctxFor(u, ["contacts"]);
     const start = await startNow(ctx);
     await addContact(u, cc, "Kept");
-    const s = changes.decodeCursor(start)!.position;
-    // A prune the test cannot wait for: the horizon past the start position (planted), and far enough past
-    // it that the count's own next cursor is still behind it, so only the `told` bookkeeping keeps the next
-    // count from saying too_old again.
+    // A prune the test cannot wait for: a horizon planted far past every position this cluster has handed
+    // out (read from the cluster, not from a cursor), so the count's own next cursor is still behind it and
+    // only the `told` bookkeeping keeps the next count from saying too_old again.
     await pool.query(
-      `insert into change_log_horizon (user_id, sector, txid, seq, seen_at, moved_by) values ($1, 'contacts', $2::xid8, 1, now(), pg_current_xact_id())`,
-      [u, (BigInt(s.txid) + 1_000_000n).toString()],
+      `insert into change_log_horizon (user_id, sector, txid, seq, seen_at, moved_by)
+       values ($1, 'contacts', (pg_snapshot_xmax(pg_current_snapshot())::text::numeric + 1000000)::text::xid8, 1, now(), pg_current_xact_id())`,
+      [u],
     );
     const c = await countSettled(ctx, { cursor: start }, 1);
     expect(c.status).toBe("too_old");
@@ -213,19 +218,55 @@ describe.skipIf(!HAS_DB)("a wake-up counts exactly what get_changes returns", ()
     const first = await changes.getChanges(ctx, { cursor: c.from });
     expect(first.status).toBe("too_old");
     await expectEqual(ctx, c);
-    // Said once: the count's cursor carries it (its position is still behind the horizon).
-    expect(BigInt(changes.decodeCursor(c.cursor)!.position.txid)).toBeLessThan(BigInt(s.txid) + 1_000_000n);
+    // Said once: the count's cursor carries it (and is still behind the horizon, which is far ahead).
     expect((await changes.countChanges(ctx, { cursor: c.cursor })).status).toBe("ok");
   });
 
-  it("reset: a cursor from no record this store holds counts nothing, as the read answers reset", async () => {
+  it("reset: text that is no cursor this store gave counts nothing, as the read answers reset", async () => {
     const u = await newUser();
     const ctx = ctxFor(u, ["contacts"]);
-    const foreign = changes.encodeCursor({ position: { generation: randomUUID(), txid: "5", seq: "5" }, told: "0", filter: { sectors: "*", kinds: "*" } });
-    const c = await changes.countChanges(ctx, { cursor: foreign });
-    expect(c).toMatchObject({ status: "reset", truncated: true, count: 0 });
-    expect((await changes.getChanges(ctx, { cursor: foreign })).status).toBe("reset");
-    expect((await changes.countChanges(ctx, { cursor: "not a cursor" })).status).toBe("reset");
+    for (const text of ["not a cursor", "x".repeat(600)]) {
+      const c = await changes.countChanges(ctx, { cursor: text });
+      expect(c).toMatchObject({ status: "reset", truncated: true, count: 0 });
+      expect((await changes.getChanges(ctx, { cursor: text })).status).toBe("reset");
+    }
+  });
+
+  // Mutation: weigh `too_old` over every recorded sector in place of those granted now.
+  it("too old is weighed only over sectors granted now: a prune in a sector the key cannot read is not told", async () => {
+    const u = await newUser();
+    const cc = await conn(u, "contacts");
+    const ctx = ctxFor(u, ["contacts"]);
+    const start = await startNow(ctx);
+    await addContact(u, cc, "Ada");
+    await pool.query(
+      `insert into change_log_horizon (user_id, sector, txid, seq, seen_at, moved_by)
+       values ($1, 'mail', (pg_snapshot_xmax(pg_current_snapshot())::text::numeric + 1000000)::text::xid8, 1, now(), pg_current_xact_id())`,
+      [u],
+    );
+    const c = await countSettled(ctx, { cursor: start }, 1);
+    expect(c.status).toBe("ok");
+    expect(c.too_old).toBeUndefined();
+    await expectEqual(ctx, c);
+  });
+
+  // Mutations: answer no for a cursor from another store; drop the user scope; drop the sector check.
+  it("the cheap question: no when nothing was recorded past the cursor for this user and these sectors, yes when something was", async () => {
+    const u = await newUser();
+    const [cc, mc] = [await conn(u, "contacts"), await conn(u, "mail")];
+    const ctx = ctxFor(u, ["contacts", "mail"]);
+    const start = await startNow(ctx);
+    expect(await changes.changesRecordedAfter(ctx, { cursor: start })).toBe(false);
+    const other = await newUser();
+    await addMail(other, await conn(other, "mail"), "not yours");
+    expect(await changes.changesRecordedAfter(ctx, { cursor: start })).toBe(false);
+    await addMail(u, mc, "invented");
+    expect(await changes.changesRecordedAfter(ctx, { cursor: start })).toBe(true);
+    expect(await changes.changesRecordedAfter(ctx, { cursor: start, sectors: ["contacts"] })).toBe(false);
+    await addContact(u, cc, "Ada");
+    expect(await changes.changesRecordedAfter(ctx, { cursor: start, sectors: ["contacts"] })).toBe(true);
+    expect(await changes.changesRecordedAfter(ctx, { cursor: "not a cursor" })).toBe(true); // the count then says reset
+    await expect(changes.changesRecordedAfter(ctxFor(u, ["contacts"]), { cursor: start, sectors: ["mail"] })).rejects.toThrow(/access denied/);
   });
 
   // Mutation: count the cursor's sectors instead of those granted now.

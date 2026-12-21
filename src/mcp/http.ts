@@ -14,7 +14,8 @@ import {
 import { AccessDenied, type AuthContext } from "../auth/index.js";
 import { noteReachedAt } from "../gateway/reached-at.js";
 import { buildServer, type CtxResolver, type EdgeAudit } from "./server.js";
-import { endStreams } from "./events.js";
+import { endStreams, type StreamFlow } from "./events.js";
+import type { Socket } from "node:net";
 import { extractBearer, sessionAuth, registerSessionStore } from "./bearer.js";
 import { createRevisionCounter, negotiatedLegacyRevision } from "./revisions.js";
 import {
@@ -27,8 +28,8 @@ import {
 } from "./oauth-bridge.js";
 
 const SESSION_HEADER = "mcp-session-id";
-/** How long the edge's close waits for its connections before it cuts the ones left (see close()). */
-const CLOSE_GRACE_MS = 1_000;
+/** How long the edge's close lets its ended Events streams flush before it cuts their connections (see close()). */
+const STREAM_CUT_GRACE_MS = 200;
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB cap — MCP JSON-RPC frames are small; this guards memory.
 
 /** Initialize-denial audit throttle defaults: per-minute cap with a coalesced overflow line, so a
@@ -541,7 +542,19 @@ export function startHttpEdge(opts: {
   // dispatching (an unknown method, say) keeps its plain JSON answer and HTTP status.
   // The Events streams this edge holds (events.ts) end at its shutdown; each also ends with its client or its key.
   const streamOwner = {};
-  const modern = createMcpHandler(() => buildServer({ resolveCtx: statelessResolver, audit: opts.audit, era: "modern", streamOwner }), {
+  // The flow of each held answer, by the AuthInfo Postern built for that request (as `statelessIdentity`):
+  // whether its client reads what is written, and how to cut it. Read only by a stream's own checks.
+  const statelessFlow = new WeakMap<AuthInfo, StreamFlow>();
+  const flowOf = (hctx: { http?: { authInfo?: AuthInfo } }): StreamFlow | undefined => {
+    const info = hctx.http?.authInfo;
+    return info ? statelessFlow.get(info) : undefined;
+  };
+  // The connections that carry an Events stream now. At shutdown the streams are ended, and a connection
+  // that still cannot finish its answer (a client that stopped reading) is cut after a short grace; no other
+  // connection is cut here. (A tool call still running is ended by the package's own close below, as it was
+  // before streams existed.)
+  const streamSockets = new Set<Socket>();
+  const modern = createMcpHandler(() => buildServer({ resolveCtx: statelessResolver, audit: opts.audit, era: "modern", streamOwner, flowOf }), {
     legacy: "reject",
     responseMode: "sse",
     ...(opts.statelessKeepAliveMs !== undefined ? { keepAliveMs: opts.statelessKeepAliveMs } : {}),
@@ -576,6 +589,14 @@ export function startHttpEdge(opts: {
     // could not survive concurrent requests (each one awaits between this set and its resolver's read),
     // and the interleaving test (two keys with different grants, concurrent) is what holds that.
     statelessIdentity.set(authInfo, ctx);
+    statelessFlow.set(authInfo, { backedUp: () => res.writableNeedDrain, cut: () => res.destroy() });
+    const socket = req.socket;
+    if (isPlainObject(body) && body.method === "events/stream") {
+      streamSockets.add(socket);
+      socket.once("close", () => streamSockets.delete(socket));
+    } else {
+      streamSockets.delete(socket); // a connection reused for anything else is that request's, as before
+    }
     (req as IncomingMessage & { auth?: AuthInfo }).auth = authInfo;
     // The package's streams name `Connection: keep-alive` themselves, over a client's `close`; leave the
     // connection header to Node, which honours what the client asked for once the answer is complete.
@@ -717,6 +738,11 @@ export function startHttpEdge(opts: {
       if (gcTimer) clearInterval(gcTimer);
       revisions.stop();
       endStreams(streamOwner);
+      if (streamSockets.size > 0) {
+        await new Promise((r) => setTimeout(r, STREAM_CUT_GRACE_MS)); // let the ended streams send their last bytes
+        for (const s of streamSockets) s.destroy();
+        streamSockets.clear();
+      }
       await modern.close().catch(() => {});
       for (const { transport } of transports.values()) {
         try {
@@ -727,17 +753,7 @@ export function startHttpEdge(opts: {
       }
       transports.clear();
       await new Promise<void>((resolve, reject) => {
-        // A connection that its client left open after it went away (seen with an Events stream whose
-        // client aborted: Node does not count it idle) would hold this close until its keep-alive ends,
-        // 60 s, past the shutdown's own deadline. Everything this edge serves has been ended above, so
-        // after a short grace what is left is cut.
-        const cut = setTimeout(() => httpServer.closeAllConnections(), CLOSE_GRACE_MS);
-        cut.unref?.();
-        httpServer.close((err) => {
-          clearTimeout(cut);
-          if (err) reject(err);
-          else resolve();
-        });
+        httpServer.close((err) => (err ? reject(err) : resolve()));
       });
     },
   };
