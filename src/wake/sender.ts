@@ -9,9 +9,12 @@
 //     verification off. A redirect is never followed: a 3xx is a failure.
 //   - One deadline for the whole attempt (lookup, connect, TLS, answer): 5 s. At most 4 KiB of the answer
 //     is read, then the connection is closed.
-//   - At most 2 calls at once per key, 2 per origin and 8 in the process (each Postern process). A key at
-//     its own limit waits for itself; the process's and an origin's limits only make work wait its turn,
-//     shared fairly between keys (src/wake/queue.ts): what one key does never refuses another.
+//   - Two pools of calls, in each Postern process, that never take from each other. Verifications: at most
+//     2 at once per key, and nothing shared between keys (the keys are the owner's own; a limit across them
+//     that refused would be a lockout lever, ADR 0035). Wake-ups and `terminated`: at most 2 at once per key,
+//     2 per origin and 8 in all; those last two only make a delivery wait its turn, claimed fairly between
+//     keys (src/wake/queue.ts). So what one key does never refuses another, and a key's slow wake-ups never
+//     cost it a verification.
 //
 // What it says about an attempt is one of six categories (the extension's own list), never a status
 // code, a message, an address or a time: those would let a caller map a network it cannot see. Every
@@ -49,7 +52,11 @@ export function attemptDeadlineMs(): number {
   return attemptMs;
 }
 
-const slots = { total: 0, byOrigin: new Map<string, number>(), byKey: new Map<string, number>() };
+export type Pool = "verify" | "deliver";
+const pools: Record<Pool, { total: number; byOrigin: Map<string, number>; byKey: Map<string, number> }> = {
+  verify: { total: 0, byOrigin: new Map(), byKey: new Map() },
+  deliver: { total: 0, byOrigin: new Map(), byKey: new Map() },
+};
 const bump = (m: Map<string, number>, k: string, by: number) => {
   const v = (m.get(k) ?? 0) + by;
   if (v > 0) m.set(k, v);
@@ -57,30 +64,31 @@ const bump = (m: Map<string, number>, k: string, by: number) => {
 };
 
 /**
- * A call slot for `key` (a grant) and `origin`. "key": this key has its most calls at once (its own limit:
- * it waits for itself). "wait": the process or the origin is full; the work waits its turn, nothing refuses.
- * `over`: take it past the process's and the origin's limits (a verification that has waited its turn for
- * one attempt's deadline goes then: what other keys do never refuses it); never past the key's own.
+ * A call slot of `pool` for `key` (a grant) and `origin`. "key": this key has its most calls at once in that
+ * pool (its own limit). "wait": the deliveries' process or origin share is full; the delivery waits its
+ * turn, nothing refuses. A verification is limited only by its key's own 2.
  */
-export function takeSlot(key: string, origin: string, over = false): (() => void) | "key" | "wait" {
-  if ((slots.byKey.get(key) ?? 0) >= CALLS_PER_KEY) return "key";
-  if (!over && (slots.total >= CALLS_PER_PROCESS || (slots.byOrigin.get(origin) ?? 0) >= CALLS_PER_ORIGIN)) return "wait";
-  slots.total++;
-  bump(slots.byOrigin, origin, 1);
-  bump(slots.byKey, key, 1);
+export function takeSlot(pool: Pool, key: string, origin: string): (() => void) | "key" | "wait" {
+  const p = pools[pool];
+  if ((p.byKey.get(key) ?? 0) >= CALLS_PER_KEY) return "key";
+  if (pool === "deliver" && (p.total >= CALLS_PER_PROCESS || (p.byOrigin.get(origin) ?? 0) >= CALLS_PER_ORIGIN)) return "wait";
+  p.total++;
+  bump(p.byOrigin, origin, 1);
+  bump(p.byKey, key, 1);
   let given = false;
   return () => {
     if (given) return;
     given = true;
-    slots.total--;
-    bump(slots.byOrigin, origin, -1);
-    bump(slots.byKey, key, -1);
+    p.total--;
+    bump(p.byOrigin, origin, -1);
+    bump(p.byKey, key, -1);
   };
 }
 
-/** Diagnostics, fair scheduling and tests: calls in flight now. */
-export function callsInFlight(): { total: number; byOrigin: Record<string, number>; byKey: Record<string, number> } {
-  return { total: slots.total, byOrigin: Object.fromEntries(slots.byOrigin), byKey: Object.fromEntries(slots.byKey) };
+/** Diagnostics, fair scheduling and tests: the calls of a pool in flight now (a verification's is held to its answer). */
+export function callsInFlight(pool: Pool = "deliver"): { total: number; byOrigin: Record<string, number>; byKey: Record<string, number> } {
+  const p = pools[pool];
+  return { total: p.total, byOrigin: Object.fromEntries(p.byOrigin), byKey: Object.fromEntries(p.byKey) };
 }
 
 let lookupsInFlight = 0;

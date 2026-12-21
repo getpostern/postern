@@ -19,18 +19,27 @@ import { pool } from "../db.js";
 import { audit } from "../audit/index.js";
 import { AccessDenied, resolveGrant } from "../auth/index.js";
 import { open } from "../secrets/index.js";
-import { bridgeTokensAcceptable } from "../mcp/oauth-bridge.js";
 import { categoryOf, CALLS_PER_KEY, CALLS_PER_PROCESS, type Category } from "./sender.js";
 import { deliverOnce } from "./deliver.js";
 import { secretKey } from "./sign.js";
 import { argsOf, deleteRequestIn, endRequest, wakeSecretContext, wakeUrlContext, type EndReason } from "./requests.js";
-import { bridgeFamilyAlive } from "./bridge.js";
+import { bridgeFamilyAlive, bridgeJudgement } from "./bridge.js";
 import { originOf } from "./url.js";
 
 export const LEASE_MS = 30_000;
 export const RETRY_DELAYS_MS = [5_000, 30_000, 120_000, 300_000] as const;
 export const MAX_ATTEMPTS = RETRY_DELAYS_MS.length + 1;
 export const SUSPEND_AFTER_MS = 24 * 3_600_000;
+/**
+ * After a round given up, the next round waits at least this long after it: 5 minutes, doubling at each
+ * round given up in a row, up to an hour. Worst case to a receiver that stays down: 25 rounds, 125 calls,
+ * in the day before the request is suspended (src/wake/queue.test.ts counts them).
+ */
+export const ROUND_BACKOFF_MS = { first: 5 * 60_000, most: 3_600_000 } as const;
+/** How long the round after `failedRounds` rounds given up in a row waits (1: the first). */
+export function roundBackoffMs(failedRounds: number): number {
+  return Math.min(ROUND_BACKOFF_MS.most, ROUND_BACKOFF_MS.first * 2 ** Math.max(0, failedRounds - 1));
+}
 /** How soon a delivery that found no free call slot is tried again (not an attempt). */
 const BUSY_RETRY_MS = 1_000;
 
@@ -116,10 +125,11 @@ export async function startDue(now = new Date(), limit = CALLS_PER_PROCESS): Pro
     await pool.query<{ id: string; key: string }>(
       `select d.id::text as id, r.agent_grant_id::text as key
          from wake_deliveries d join wake_requests r on r.id = d.request_id and r.life = d.life
-        where ${due}
+        where ${due} and (not r.via_bridge or $4::boolean)
         order by d.next_attempt_at
         limit 200`,
-      [now, leaseEnds, farthest],
+      // A process that cannot judge the bridge leaves the bridge's requests to one that can.
+      [now, leaseEnds, farthest, bridgeJudgement() !== "unknown"],
     )
   ).rows;
   // In turn across keys: a key's first due, then the next key's, and so on, each within its free share.
@@ -224,9 +234,17 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       }
       throw e;
     }
-    if (t.via_bridge && (!bridgeTokensAcceptable() || !(await bridgeFamilyAlive(t.bridge_token_id)))) {
-      await endRequest(t.id, "bridge", now);
-      return;
+    if (t.via_bridge) {
+      const judged = bridgeJudgement();
+      if (judged === "unknown") {
+        // Not this process's to judge: handed back untouched, not an attempt.
+        await pool.query(`update wake_deliveries set claimed_until = null, attempts = attempts - 1 where id = $1`, [d.id]);
+        return;
+      }
+      if (judged === "off" || !(await bridgeFamilyAlive(t.bridge_token_id))) {
+        await endRequest(t.id, "bridge", now);
+        return;
+      }
     }
     const named = argsOf(t.arguments).sectors;
     if (d.sectors.some((s) => !ctx.grantedSectors.has(s) || (named !== undefined && !named.includes(s)))) {
@@ -244,13 +262,25 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
     const k = secretKey((await open(ref, wakeSecretContext(t.user_id))).toString("utf8"));
     if (k) keys.push(k);
   }
-  // The last look, in the same breath as the re-authorization: the delivery is still there (an erase or a
-  // disconnect did not drop it) and its life of the request is still alive.
+  // The last look, in one statement just before the call: the delivery is still there (an erase or a
+  // disconnect did not drop it), its life of the request is still alive, its key is still the key (not
+  // revoked, rotated or expired) and, through the bridge, its family is still open. A `terminated` is sent
+  // whatever the key: it says the end.
   await beforePost?.({ id: d.id, requestId: d.request_id });
   const still = await pool.query(
-    `select 1 from wake_deliveries d join wake_requests r on r.id = d.request_id and r.life = d.life
-      where d.id = $1 and (d.kind = 'terminated' or r.ended_at is null)`,
-    [d.id],
+    `with recursive fam as (
+       select t.id, t.refresh_expires_at from oauth_bridge_tokens t
+        where t.id = (select bridge_token_id from wake_requests where id = $2 and life = $3::uuid)
+       union all
+       select t.id, t.refresh_expires_at from oauth_bridge_tokens t join fam on t.rotated_from = fam.id)
+     select 1 from wake_deliveries d join wake_requests r on r.id = d.request_id and r.life = d.life
+      where d.id = $1 and (d.kind = 'terminated' or (
+              r.ended_at is null
+              and exists (select 1 from agent_grants g
+                           where g.id = r.agent_grant_id and g.revoked_at is null and g.key_hash = r.key_hash
+                             and (g.expires_at is null or g.expires_at > now()))
+              and (not r.via_bridge or exists (select 1 from fam where fam.refresh_expires_at > now()))))`,
+    [d.id, d.request_id, d.life],
   );
   if (!still.rowCount) return;
   const url = (await open(t.url_ref, wakeUrlContext(t.user_id))).toString("utf8");
@@ -285,8 +315,9 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       else if (own.rowCount) {
         await q.query(
           failed
-            ? `update wake_requests set position = $2 where id = $1 and life = $3::uuid`
-            : `update wake_requests set position = $2, last_delivery_at = $4, failing_since = null, last_error = null where id = $1 and life = $3::uuid`,
+            ? `update wake_requests set position = $2, failed_rounds = 0, next_round_at = null where id = $1 and life = $3::uuid`
+            : `update wake_requests set position = $2, last_delivery_at = $4, failing_since = null, last_error = null, failed_rounds = 0, next_round_at = null
+                where id = $1 and life = $3::uuid`,
           failed ? [t.id, d.position_to, d.life] : [t.id, d.position_to, d.life, now],
         );
       }
@@ -320,15 +351,16 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
     if (d.kind === "terminated") await deleteRequestIn(q, t.id, d.life);
     else {
       // Given up, it is not forgotten: the request stays armed, and the burst rule tells it again from the
-      // unchanged position at its next interval, with whatever came meanwhile. While a receiver stays down that
-      // is one wake-up (five attempts) per interval or per retry cycle, whichever is longer, until it has
-      // failed for a day and is suspended.
+      // unchanged position, with whatever came meanwhile; but each round given up in a row makes the next one
+      // wait longer (5 minutes, doubling up to an hour), and a day of failing suspends the request.
       const since = t.failing_since ?? now;
       await q.query(
         `update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3, suspended = $4,
-                                  waiting_since = coalesce(waiting_since, $2)
+                                  waiting_since = coalesce(waiting_since, $2),
+                                  failed_rounds = failed_rounds + 1,
+                                  next_round_at = $2::timestamptz + make_interval(secs => least($6::float8, $7::float8 * power(2, failed_rounds)) / 1000)
           where id = $1 and life = $5::uuid`,
-        [t.id, now, failed, now.getTime() - since.getTime() >= SUSPEND_AFTER_MS, d.life],
+        [t.id, now, failed, now.getTime() - since.getTime() >= SUSPEND_AFTER_MS, d.life, ROUND_BACKOFF_MS.most, ROUND_BACKOFF_MS.first],
       );
     }
     await q.query("commit");

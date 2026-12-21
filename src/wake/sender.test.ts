@@ -10,7 +10,7 @@ import { networkInterfaces } from "node:os";
 import { verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { createRestApp } from "../rest/index.js";
 import { __setWakeNetworkForTests } from "./network.js";
-import { __setAttemptMsForTests, ATTEMPT_MS, LOOKUPS_AT_ONCE, CALLS_PER_KEY, CALLS_PER_ORIGIN, CALLS_PER_PROCESS, CATEGORIES, categoryOf, post, READ_BYTES, takeSlot, type Outcome } from "./sender.js";
+import { __setAttemptMsForTests, ATTEMPT_MS, LOOKUPS_AT_ONCE, CALLS_PER_KEY, CALLS_PER_ORIGIN, CALLS_PER_PROCESS, CATEGORIES, callsInFlight, categoryOf, post, READ_BYTES, takeSlot, type Outcome } from "./sender.js";
 import { __setOwnInterfacesForTests, classOfAddress, mayConnect } from "./address.js";
 import { parseCallbackUrl, type CallbackUrl } from "./url.js";
 import { newWebhookId, secretKey, signature } from "./sign.js";
@@ -196,6 +196,36 @@ describe("the home network as this machine sees it, and every IPv6 form that car
   });
 });
 
+describe("metadata addresses, and an IPv4 carried in any IPv6 form judged in full", () => {
+  it("cloud metadata and host addresses are never called, also for a listed origin, in any form", async () => {
+    const metadata = ["169.254.169.254", "169.254.170.2", "169.254.0.23", "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "fd20:ce::254"];
+    for (const a of [...metadata, "::ffff:100.100.100.200", "::ffff:0:168.63.129.16", "64:ff9b::6464:64c8", "2a02:1810::5efe:100.100.100.200"]) {
+      expect(classOfAddress(a), a).toBe("never");
+      expect(mayConnect(a, true), `${a}, listed`).toBe(false);
+    }
+    net.answer("md.hooks.test", ["fd00:ec2::254"]);
+    net.route("fd00:ec2::254", receiver.port);
+    expect(await send("https://md.hooks.test/in", true)).toEqual({ error: "connection_refused" });
+    expect(net.dials).toEqual([]);
+    // Their neighbours in a listable range stay listable.
+    expect(mayConnect("100.100.100.201", true)).toBe(true);
+    expect(mayConnect("fd00:ec2::253", true)).toBe(true);
+  });
+
+  it("an IPv4 address carried in an ISATAP or translated form is judged against this machine's own and on-link addresses too", () => {
+    __setOwnInterfacesForTests(() => [{ address: "81.2.69.10", cidr: "81.2.69.10/24" }]);
+    for (const a of ["2a02:1810::5efe:81.2.69.10", "2a02:1810::200:5efe:81.2.69.10", "::ffff:0:81.2.69.10"]) {
+      expect(mayConnect(a, false), a).toBe(false);
+      expect(mayConnect(a, true), `${a}, listed`).toBe(false); // this machine: never
+    }
+    for (const a of ["2a02:1810::5efe:81.2.69.20", "::ffff:0:81.2.69.20"]) {
+      expect(mayConnect(a, false), a).toBe(false); // the home network
+      expect(mayConnect(a, true), `${a}, listed`).toBe(true);
+    }
+    expect(mayConnect("2a02:1810::5efe:81.2.70.20", false)).toBe(true);
+  });
+});
+
 describe("redirects, schemes, credentials", () => {
   it("a 302 to a loopback listener is not followed: the listener sees nothing, and the attempt is a failure", async () => {
     receiver.behave = (_s, res) => res.writeHead(302, { location: `https://127.0.0.1:${counter.port}/` }).end();
@@ -336,21 +366,28 @@ describe("slow, endless and huge receivers", () => {
     expect(Date.now() - t1).toBeLessThan(1_000);
   });
 
-  it("at most 2 calls at once per key, 2 per origin, 8 in the process; a key at its own limit is told so, a full origin or process only waits", async () => {
+  it("two pools that never take from each other: deliveries 2 per key, 2 per origin, 8 in all; verifications 2 per key and nothing shared", async () => {
     __setAttemptMsForTests(800);
     const held: (() => void)[] = [];
-    const take = (key: string, origin: string) => {
-      const t = takeSlot(key, origin);
+    const take = (pool: "verify" | "deliver", key: string, origin: string) => {
+      const t = takeSlot(pool, key, origin);
       if (typeof t === "function") held.push(t);
       return t;
     };
-    expect(typeof take("key-a", "https://a1.hooks.test")).toBe("function");
-    expect(typeof take("key-a", "https://a2.hooks.test")).toBe("function");
-    expect(take("key-a", "https://a3.hooks.test")).toBe("key"); // its own limit
-    expect(typeof take("key-b", "https://a1.hooks.test")).toBe("function");
-    expect(take("key-c", "https://a1.hooks.test")).toBe("wait"); // the origin is full: wait, not refused
-    for (let i = 0; held.length < CALLS_PER_PROCESS; i++) take(`key-${i}`, `https://o${i}.hooks.test`);
-    expect(take("key-z", "https://z.hooks.test")).toBe("wait"); // the process is full: wait
+    expect(typeof take("deliver", "key-a", "https://a1.hooks.test")).toBe("function");
+    expect(typeof take("deliver", "key-a", "https://a2.hooks.test")).toBe("function");
+    expect(take("deliver", "key-a", "https://a3.hooks.test")).toBe("key"); // its own limit
+    expect(typeof take("deliver", "key-b", "https://a1.hooks.test")).toBe("function");
+    expect(take("deliver", "key-c", "https://a1.hooks.test")).toBe("wait"); // the origin is full: wait, not refused
+    for (let i = 0; callsInFlight("deliver").total < CALLS_PER_PROCESS; i++) take("deliver", `key-${i}`, `https://o${i}.hooks.test`);
+    expect(take("deliver", "key-z", "https://z.hooks.test")).toBe("wait"); // the process is full: wait
+    // The deliveries' pool full: a verification is not touched by it, nor by other keys' verifications.
+    expect(typeof take("verify", "key-a", "https://a1.hooks.test")).toBe("function");
+    expect(typeof take("verify", "key-a", "https://a1.hooks.test")).toBe("function");
+    expect(take("verify", "key-a", "https://a1.hooks.test")).toBe("key");
+    for (let i = 0; i < 40; i++) expect(typeof take("verify", `key-v${i}`, "https://a1.hooks.test")).toBe("function");
+    expect(callsInFlight("verify").total).toBe(42); // no total across keys, on purpose (ADR 0035)
+    expect(callsInFlight("deliver").total).toBe(CALLS_PER_PROCESS);
     for (const h of held) h();
     expect(CALLS_PER_KEY).toBe(2);
     expect(CALLS_PER_ORIGIN).toBe(2);

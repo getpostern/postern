@@ -4,6 +4,7 @@
 // reuse detection), when the family's refresh window ends, or when the bridge is turned off.
 
 import { pool } from "../db.js";
+import { bridgeMountNoted, bridgeTokensAcceptable } from "../mcp/oauth-bridge.js";
 
 /**
  * The newest live row of the family that `tokenId` belongs to, following each refresh forward from it, or
@@ -27,4 +28,29 @@ export async function bridgeFamilyHead(tokenId: string | null): Promise<{ id: st
 
 export async function bridgeFamilyAlive(tokenId: string | null): Promise<boolean> {
   return (await bridgeFamilyHead(tokenId)) !== null;
+}
+
+/**
+ * What this process can say of the bridge: "on" (it serves it, or its environment says so), "off" (it runs
+ * the MCP edge and serves no bridge), or "unknown" (it runs no MCP edge, so it cannot tell). A process that
+ * cannot judge a bridge request's authorization leaves the request alone: it never ends it, never sends it.
+ */
+export function bridgeJudgement(): "on" | "off" | "unknown" {
+  if (bridgeTokensAcceptable()) return "on";
+  return bridgeMountNoted() ? "off" : "unknown";
+}
+
+/** Whether two rows are of one refresh-token family (one is reached from the other by refreshes). */
+export async function sameFamily(a: string | null, b: string | null | undefined): Promise<boolean> {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const r = await pool.query<{ found: boolean }>(
+    `with recursive fam as (
+       select t.id, t.rotated_from from oauth_bridge_tokens t where t.id = $1::uuid
+       union
+       select t.id, t.rotated_from from oauth_bridge_tokens t join fam on (t.rotated_from = fam.id or t.id = fam.rotated_from))
+     select exists (select 1 from fam where id = $2::uuid) as found`,
+    [a, b],
+  );
+  return r.rows[0].found;
 }

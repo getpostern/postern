@@ -10,10 +10,11 @@ import { pool } from "../db.js";
 import { seal, deleteSecret } from "../secrets/index.js";
 import type { AuthContext, GrantRef } from "../auth/index.js";
 import { countChanges } from "../core/changes.js";
-import { attemptDeadlineMs, CATEGORIES, categoryOf, type Category } from "./sender.js";
-import { deliverOnce } from "./deliver.js";
+import { attemptDeadlineMs, CATEGORIES, categoryOf, takeSlot, type Category } from "./sender.js";
+import { sameFamily } from "./bridge.js";
+import { signedPost } from "./deliver.js";
 import { deliveryId, newWebhookId, secretKey } from "./sign.js";
-import { parseCallbackUrl } from "./url.js";
+import { parseCallbackUrl, type CallbackUrl } from "./url.js";
 import type { WakeArgs } from "./event.js";
 
 /**
@@ -64,9 +65,23 @@ export function argsOf(stored: { sectors?: string[] | null; kinds?: string[] | n
 }
 
 /** The wire id: one per (grant, key, callback, event, arguments), so a refresh finds its row after a restart. */
-export function requestIdOf(grant: GrantRef, url: string, name: string, args: WakeArgs): string {
-  const d = createHash("sha256").update(JSON.stringify([grant.id, grant.keyHash, url, name, canonicalArgs(args)])).digest("base64url");
+/**
+ * A saved request's identity: the grant and its key hash, the kind of authorization it was saved under (this
+ * key, or one sign-in family of the OAuth bridge: `bridge:<client>`), the callback, the event and its
+ * arguments. A subscribe under another authorization is another request, never a refresh of this one.
+ */
+export function requestIdOf(grant: GrantRef, authorization: string, url: string, name: string, args: WakeArgs): string {
+  const d = createHash("sha256").update(JSON.stringify([grant.id, grant.keyHash, authorization, url, name, canonicalArgs(args)])).digest("base64url");
   return `sub_${d.slice(0, 32)}`;
+}
+
+/** The kind of authorization of a caller: "key", or the bridge's sign-in family of one client. */
+async function authorizationOf(ctx: AuthContext): Promise<string> {
+  const token = ctx.grant?.bridgeTokenId;
+  if (token === undefined) return "key";
+  const r = await pool.query<{ client_id: string }>(`select client_id from oauth_bridge_tokens where id = $1::uuid and agent_grant_id = $2::uuid`, [token, ctx.grant!.id]);
+  if (!r.rows[0]) throw new WakeRefusal(WAKE_CODES.forbidden, "this sign-in is no longer valid");
+  return `bridge:${r.rows[0].client_id}`;
 }
 
 export interface DeliveryStatus {
@@ -102,7 +117,7 @@ export interface SubscribeInput {
 const monotonic = (): number => performance.now();
 
 /** Count one verification attempt against the key's budget, or refuse with when the budget allows again. */
-async function spendAttempt(grantId: string): Promise<void> {
+export async function spendAttempt(grantId: string): Promise<void> {
   const q = await pool.connect();
   try {
     await q.query("begin");
@@ -136,16 +151,50 @@ function verificationLimit(retryAfterMs: number): WakeRefusal {
   return new WakeRefusal(WAKE_CODES.resourceExhausted, "Too many webhook endpoint verifications for this key", { limit: "verification", retryAfterMs });
 }
 
-/**
- * The one answer for an address that has not proven it wants the calls: it could not be verified. No
- * category (which would map a network the caller cannot see), and never sooner than one attempt's deadline
- * after the attempt began, whatever happened: a closed port, a refusal by rule and a name that does not
- * resolve all answer alike and at the same time.
- */
-async function notVerified(startedAt: number): Promise<never> {
-  const left = attemptDeadlineMs() - (monotonic() - startedAt);
+/** A failed verification is answered this long after one attempt's deadline: the attempt is surely over by then. */
+export const UNVERIFIED_MARGIN_MS = 250;
+
+const untilMonotonic = async (t: number): Promise<void> => {
+  const left = t - monotonic();
   if (left > 0) await new Promise((r) => setTimeout(r, left));
-  throw new WakeRefusal(WAKE_CODES.callbackEndpointError, "The callback could not be verified");
+};
+
+/** The one answer for an address that has not proven it wants the calls. */
+function notVerified(): WakeRefusal {
+  return new WakeRefusal(WAKE_CODES.callbackEndpointError, "The callback could not be verified");
+}
+
+/**
+ * The endpoint's consent: one signed challenge on the hardened path, which must come back echoed. Before an
+ * address has agreed, every outcome but an echo is ONE answer, with no category, given at one fixed time
+ * after this call began (the attempt's deadline and a margin), whatever happened: a closed port, a silent
+ * one, a refusal by rule and a name that does not resolve answer alike and at the same time. The key's
+ * verification slot (its own 2 at once; nothing shared with other keys or with deliveries) is held until that
+ * answer, so the slots a caller sees taken never tell how long a call lasted. A refusal for the key's own
+ * calls at once is given at that same time, and spends nothing; only an attempt that goes ahead spends one
+ * of the key's budget, whatever its target (an address refused by rule spends one too: what is spent must
+ * not tell either).
+ */
+async function verifyEndpoint(grantId: string, u: CallbackUrl, subscriptionId: string, key: Buffer): Promise<void> {
+  const answerAt = monotonic() + attemptDeadlineMs() + UNVERIFIED_MARGIN_MS;
+  const release = takeSlot("verify", grantId, u.origin);
+  if (typeof release === "string") {
+    await untilMonotonic(answerAt);
+    throw verificationLimit(1);
+  }
+  let echoed = false;
+  try {
+    await spendAttempt(grantId); // over budget: refused at once, no call made (it tells nothing of a target)
+    const challenge = randomBytes(32).toString("base64url");
+    const outcome = await signedPost(u.href, subscriptionId, [key], newWebhookId("verification"), JSON.stringify({ type: "verification", challenge }));
+    echoed = categoryOf(outcome) === null && "body" in outcome && echoes(outcome.body, challenge);
+  } catch (e) {
+    release();
+    throw e;
+  }
+  if (!echoed) await untilMonotonic(answerAt);
+  release();
+  if (!echoed) throw notVerified();
 }
 
 /** Did the answer echo the challenge (a 2xx, JSON `{"challenge": …}`, compared in constant time)? */
@@ -199,30 +248,29 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
   const ends = await authorizationEnds(ctx);
   const lifetime = Math.min(lifetimeOf(input.ttlMs), ends === null ? Infinity : ends - now.getTime());
   if (lifetime <= 0) throw new WakeRefusal(WAKE_CODES.forbidden, "this authorization has no time left to save a request on");
-  const id = requestIdOf(grant, u.href, input.name, input.args);
+  const authorization = await authorizationOf(ctx);
+  const id = requestIdOf(grant, authorization, u.href, input.name, input.args);
   // The read's own rules: every named sector checked now; a cursor of this user, or start from now.
   const c = await countChanges(ctx, { cursor: input.cursor ?? null, sectors: input.args.sectors, kinds: input.args.kinds });
-  const existing = await pool.query<{ ended_at: Date | null }>(`select ended_at from wake_requests where id = $1 and agent_grant_id = $2`, [id, grant.id]);
-  if (existing.rows[0] && existing.rows[0].ended_at === null) {
+  const existing = await pool.query<{ ended_at: Date | null; suspended: boolean; bridge_token_id: string | null }>(
+    `select ended_at, suspended, bridge_token_id::text as bridge_token_id from wake_requests where id = $1 and agent_grant_id = $2`,
+    [id, grant.id],
+  );
+  const live = existing.rows[0] && existing.rows[0].ended_at === null ? existing.rows[0] : undefined;
+  if (live && ctx.grant.bridgeTokenId !== undefined && !(await sameFamily(live.bridge_token_id, ctx.grant.bridgeTokenId))) {
+    // A new sign-in of the same client: the request saved under the old one never moves to it; it ends.
+    await endRequest(id, "bridge", now);
+  } else if (live) {
+    // A suspended request is resumed only after its address agrees again (one attempt of the budget).
+    if (live.suspended) await verifyEndpoint(grant.id, u, id, key);
     const refreshed = await refresh(id, grant.id, input.secret as string, ctx, lifetime, now);
     if (refreshed) return { ...refreshed, origin: u.origin };
   }
   if (existing.rows[0]) await settleEndedLife(id); // ended before this subscribe, or while it refreshed
-  // A new request: the caps (checked here to spare a call, and again where the row is saved), the key's
-  // verification budget, then the endpoint's consent.
+  // A new request: the caps (checked here to spare a call, and again where the row is saved), then the
+  // endpoint's consent.
   await checkCaps(pool, grant.id);
-  await spendAttempt(grant.id);
-  const challenge = randomBytes(32).toString("base64url");
-  // Its turn in the process and at the origin is waited for (at most one deadline, then it goes): the wait is
-  // the load of others, the same whatever the target, and the answer is timed from the attempt's start.
-  let startedAt = monotonic();
-  const outcome = await deliverOnce(grant.id, u.href, id, [key], newWebhookId("verification"), JSON.stringify({ type: "verification", challenge }), {
-    waitMs: attemptDeadlineMs(),
-    onPost: () => (startedAt = monotonic()),
-  });
-  // The key's own calls at once are all in use: its own limit, said as such (it says nothing of the target).
-  if (outcome === "key") throw verificationLimit(1_000);
-  if (outcome === "wait" || categoryOf(outcome) !== null || !("body" in outcome) || !echoes(outcome.body, challenge)) return notVerified(startedAt);
+  await verifyEndpoint(grant.id, u, id, key);
   const position = input.cursor != null && c.status !== "reset" ? c.from : c.cursor;
   const expires = new Date(now.getTime() + lifetime);
   const q = await pool.connect();
@@ -329,6 +377,8 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
               suspended = false, failing_since = case when suspended then null else failing_since end,
               -- Resumed: what it examined and was not told is told again, from its position, with no new change.
               waiting_since = case when suspended then coalesce(waiting_since, $6) else waiting_since end,
+              failed_rounds = case when suspended then 0 else failed_rounds end,
+              next_round_at = case when suspended then null else next_round_at end,
               refreshed_at = $6,
               -- Through the bridge: the newest token of the family it acts on.
               bridge_token_id = coalesce($7::uuid, bridge_token_id)
@@ -361,7 +411,7 @@ export async function unsubscribe(ctx: AuthContext, input: { name: string; args:
   if (!ctx.grant) throw new WakeRefusal(WAKE_CODES.unsupported, "webhook delivery is offered only to a caller with a key");
   const u = parseCallbackUrl(input.url);
   if (typeof u === "string") throw new WakeRefusal(WAKE_CODES.invalidParams, "delivery.url must be an https URL with no user name or password");
-  const id = requestIdOf({ id: ctx.grant.id, keyHash: ctx.grant.keyHash }, u.href, input.name, input.args);
+  const id = requestIdOf({ id: ctx.grant.id, keyHash: ctx.grant.keyHash }, await authorizationOf(ctx), u.href, input.name, input.args);
   const q = await pool.connect();
   try {
     await q.query("begin");

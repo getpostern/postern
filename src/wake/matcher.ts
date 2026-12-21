@@ -16,11 +16,10 @@ import { pool } from "../db.js";
 import { AccessDenied, grantKey, resolveGrants, type AuthContext } from "../auth/index.js";
 import { ALL_SECTORS } from "../auth/index.js";
 import { countChanges, examineChanges, type Examined } from "../core/changes.js";
-import { bridgeTokensAcceptable } from "../mcp/oauth-bridge.js";
 import { occurrence, stillGranted, wakeOf } from "./event.js";
 import { argsOf, endRequest, insertDelivery, sweep, type EndReason } from "./requests.js";
 import { nudgeSender } from "./nudge.js";
-import { bridgeFamilyHead } from "./bridge.js";
+import { bridgeFamilyHead, bridgeJudgement } from "./bridge.js";
 
 export const TICK_MS = 5_000;
 const LOCK = "wake tick";
@@ -47,6 +46,9 @@ interface Row {
   last_match_at: Date | null;
   last_sent_at: Date | null;
   expires_at: Date;
+  next_round_at: Date | null;
+  paused_at: Date | null;
+  suspended: boolean;
   queued: boolean;
 }
 
@@ -64,7 +66,7 @@ export const PASSED_WRITE_MS = 60_000;
 /** The sweep of old secrets and orphaned vault rows runs at most this often in a process. */
 export const SWEEP_MS = 10 * 60_000;
 
-let betweenCountAndQueue: (() => Promise<void>) | null = null;
+let betweenCountAndQueue: ((requestId: string) => Promise<void>) | null = null;
 /** Test seam: run between a due request's count and the transaction that queues its wake-up. */
 export function __betweenCountAndQueueForTests(f: typeof betweenCountAndQueue): void {
   betweenCountAndQueue = f;
@@ -79,7 +81,7 @@ export function __sweepAtNextTickForTests(): void {
 /** One tick, if this process gets the lock. `now` is the tick's clock (tests drive it). */
 export async function tick(now = new Date()): Promise<TickResult> {
   // An idle process: one indexed statement, and nothing else.
-  const live = (await pool.query<{ any: boolean }>(`select exists (select 1 from wake_requests where ended_at is null and paused_at is null and not suspended) as any`)).rows[0].any;
+  const live = (await pool.query<{ any: boolean }>(`select exists (select 1 from wake_requests where ended_at is null) as any`)).rows[0].any;
   if (!live && performance.now() - lastSweep < SWEEP_MS) return { ran: false, requests: 0, queued: 0, ended: 0 };
   const lock = await pool.connect();
   try {
@@ -111,17 +113,20 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
   await pool.query(
     `update wake_requests
         set last_sent_at = least(last_sent_at, $1), waiting_since = least(waiting_since, $1),
-            last_match_at = least(last_match_at, $1), examined_at = least(examined_at, $1)
-      where ended_at is null and (last_sent_at > $1 or waiting_since > $1 or last_match_at > $1 or examined_at > $1)`,
+            last_match_at = least(last_match_at, $1), examined_at = least(examined_at, $1),
+            next_round_at = least(next_round_at, $1::timestamptz + interval '1 hour')
+      where ended_at is null and (last_sent_at > $1 or waiting_since > $1 or last_match_at > $1 or examined_at > $1
+                                  or next_round_at > $1::timestamptz + interval '1 hour')`,
     [now],
   );
   const rows = (
     await pool.query<Row>(
       `select r.id, r.life::text as life, r.user_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.bridge_token_id::text as bridge_token_id, r.arguments, r.position,
               r.examined_to, r.examined_at, r.waiting_since, r.last_match_at, r.last_sent_at, r.expires_at,
+              r.next_round_at, r.paused_at, r.suspended,
               exists (select 1 from wake_deliveries d where d.request_id = r.id) as queued
          from wake_requests r
-        where r.ended_at is null and r.paused_at is null and not r.suspended
+        where r.ended_at is null
         order by r.user_id`,
     )
   ).rows;
@@ -131,6 +136,7 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
     if (await endRequest(row.id, reason, now)) ended++;
   };
   const grants = await resolveGrants(rows.map((r) => ({ id: r.agent_grant_id, keyHash: r.key_hash })));
+  const judged = bridgeJudgement();
   const byUser = new Map<string, { row: Row; ctx: AuthContext; sectors: string[] | undefined }[]>();
   for (const row of rows) {
     try {
@@ -145,8 +151,10 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
       }
       if (row.via_bridge) {
         // The bridge's own authorization: on, and the refresh-token family alive; followed to its newest row,
-        // and the request never outlives the family's refresh window.
-        const head = bridgeTokensAcceptable() ? await bridgeFamilyHead(row.bridge_token_id) : null;
+        // and the request never outlives the family's refresh window. A process that cannot judge the bridge
+        // (it runs no MCP edge) leaves the request alone.
+        if (judged === "unknown") continue;
+        const head = judged === "on" ? await bridgeFamilyHead(row.bridge_token_id) : null;
         if (!head) {
           await end(row, "bridge");
           continue;
@@ -167,6 +175,8 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
         await end(row, "sector");
         continue;
       }
+      // Paused or suspended: its ends are checked like any other's (above); nothing is matched for it.
+      if (row.paused_at !== null || row.suspended) continue;
       const list = byUser.get(row.user_id) ?? [];
       list.push({ row, ctx, sectors });
       byUser.set(row.user_id, list);
@@ -217,7 +227,9 @@ async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined,
   const waitingSince = row.waiting_since ?? (fresh ? now : null);
   const spaced = row.last_sent_at === null || now.getTime() - row.last_sent_at.getTime() >= intervalMs;
   const settled = !fresh || (waitingSince !== null && now.getTime() - waitingSince.getTime() >= intervalMs);
-  if (waitingSince !== null && spaced && settled && !row.queued && !r.more) return enqueue(row, ctx, sectors, args, r.next, now);
+  // After rounds given up in a row, the next round waits its back-off (src/wake/queue.ts).
+  const backedOff = row.next_round_at === null || now.getTime() >= row.next_round_at.getTime();
+  if (waitingSince !== null && spaced && settled && backedOff && !row.queued && !r.more) return enqueue(row, ctx, sectors, args, r.next, now);
   // The examined position: written when the walk found entries of its own sectors past it, or passed it by
   // many entries of others, or passed it at all and it was last written a minute ago or more. An idle tick
   // writes no row; a quiet request behind a busy one is moved on at least once a minute.
@@ -251,7 +263,7 @@ async function enqueue(row: Row, ctx: AuthContext, sectors: string[] | undefined
     return false;
   }
   const body = JSON.stringify({ ...occurrence(args, wakeOf(c)), cursor: c.cursor });
-  await betweenCountAndQueue?.();
+  await betweenCountAndQueue?.(row.id);
   const q = await pool.connect();
   try {
     await q.query("begin");

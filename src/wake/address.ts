@@ -118,7 +118,29 @@ const isIsatap = (b: bigint): boolean => {
   return mid === 0x00005efen || mid === 0x02005efen;
 };
 
+/**
+ * Cloud metadata and host-agent addresses, never called, also for a listed origin: some sit in ranges that
+ * can otherwise be listed (Alibaba's in 100.64/10, AWS's and Google's IPv6 ones in fc00::/7, Azure's host
+ * address in public space).
+ */
+const METADATA = new Set(
+  [
+    "169.254.169.254", // AWS, Azure, Google, OpenStack, DigitalOcean, Oracle, Hetzner, and others
+    "169.254.170.2", // AWS container credentials
+    "169.254.0.23", // Tencent
+    "100.100.100.200", // Alibaba
+    "168.63.129.16", // Azure host (wire server)
+    "192.0.0.192", // Oracle
+    "fd00:ec2::254", // AWS, IPv6
+    "fd20:ce::254", // Google, IPv6
+  ].map((a) => {
+    const v = parseIpv4(a);
+    return v !== undefined ? `4:${v}` : `6:${parseIpv6(a)}`;
+  }),
+);
+
 function classOfV4(n: bigint): AddressClass {
+  if (METADATA.has(`4:${n}`)) return "never";
   if (within(n, V4_NEVER)) return "never";
   if (within(n, V4_PRIVATE)) return "private";
   return "public";
@@ -131,6 +153,7 @@ export function classOfAddress(ip: string): AddressClass {
   const b = parseIpv6(ip);
   if (b === undefined) return "never"; // not an address Postern can judge: never called
   if (within(b, V6_EMBEDS_V4)) return classOfV4(b & 0xffffffffn);
+  if (METADATA.has(`6:${b}`)) return "never";
   if (within(b, V6_NEVER)) return "never";
   if (isIsatap(b) && classOfV4(b & 0xffffffffn) !== "public") return "never";
   if (within(b, V6_PRIVATE)) return "private";
@@ -208,7 +231,20 @@ export function onLink(ip: string): boolean {
  * list of private origins. Loopback, link-local, metadata, unspecified, multicast, the reserved ranges and
  * this machine's own addresses are refused whatever the list says.
  */
+/** The IPv4 address an IPv6 form carries (mapped, compatible, translated, NAT64, ISATAP), as text. */
+function carriedV4(ip: string): string | undefined {
+  if (parseIpv4(ip) !== undefined) return undefined;
+  const b = parseIpv6(ip);
+  if (b === undefined || !(within(b, V6_EMBEDS_V4) || isIsatap(b))) return undefined;
+  const n = Number(b & 0xffffffffn);
+  return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
+}
+
 export function mayConnect(ip: string, listed: boolean): boolean {
+  // An IPv4 address carried in an IPv6 form is judged in full as itself too: its class, this machine's own
+  // addresses and the on-link prefixes.
+  const v4 = carriedV4(ip);
+  if (v4 !== undefined && !mayConnect(v4, listed)) return false;
   const c = canonicalAddress(ip);
   if (c === undefined || ownAddresses().has(c)) return false;
   const k = classOfAddress(ip);

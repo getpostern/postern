@@ -532,10 +532,26 @@ export async function resolveBridgeConfig(): Promise<ResolvedBridge> {
 // Nothing clears the note on edge close, deliberately: a single-process gateway mounts at most one
 // bridge, and "what was mounted after teardown" is not a question the product asks.
 let mounted: BridgeConfig | null = null;
+let mountNoted = false;
 
 /** Record what this process mounted. Called ONLY from the composition root (src/index.ts). */
 export function noteBridgeMount(cfg: BridgeConfig | null): void {
   mounted = cfg;
+  mountNoted = true;
+}
+
+/**
+ * Whether this process noted a mount at all: it runs the MCP HTTP edge, so it knows whether it serves the
+ * bridge. A process without that edge (stdio beside the server) cannot tell "off" from "not mine".
+ */
+export function bridgeMountNoted(): boolean {
+  return mountNoted;
+}
+
+/** Test seam: back to a process that never noted a mount. */
+export function __forgetBridgeMountForTests(): void {
+  mounted = null;
+  mountNoted = false;
 }
 
 /** What THIS process mounted, or null when nothing is being served. */

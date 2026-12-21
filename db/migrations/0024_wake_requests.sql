@@ -35,6 +35,8 @@ create table if not exists wake_requests (
   paused_at         timestamptz,
   verified_at       timestamptz not null,
   failing_since     timestamptz,
+  failed_rounds     integer not null default 0,  -- rounds given up in a row: each waits longer before the next
+  next_round_at     timestamptz,                 -- no new round before this (5 min, doubling to 1 h)
   last_error        text check (last_error is null or last_error in
                       ('connection_refused','timeout','tls_error','http_4xx','http_5xx','challenge_failed')),
   suspended         boolean not null default false,
