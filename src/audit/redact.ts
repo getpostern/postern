@@ -65,3 +65,24 @@ export function redactArgs(args: unknown): unknown {
     return TRUNCATED;
   }
 }
+
+/**
+ * Redact free TEXT for the audit row and the server's log: the same denylist as `args` (a value whose key
+ * names a password, a secret, a token, a key, an authorization or a cookie becomes '[redacted]'), applied
+ * to `key=value` and `key: value` pairs, plus the userinfo of a URL (`postgres://user:pass@host` keeps only
+ * the host) and a bearer token. An error's message is free text, and a database driver's can carry a
+ * connection string. Never throws.
+ */
+export function redactText(text: string): string {
+  try {
+    return text
+      .replace(/\/\/[^/\s@]+@/g, `//${REDACTED}@`)
+      .replace(/\bBearer\s+\S+/gi, `Bearer ${REDACTED}`)
+      .replace(
+        /\b([\w-]*?(?:pass|secret|token|key|authorization|cookie)[\w-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s&;,)]+)/gi,
+        (_m, key: string, sep: string) => `${key}${sep}${REDACTED}`,
+      );
+  } catch {
+    return TRUNCATED;
+  }
+}

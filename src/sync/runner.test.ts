@@ -48,6 +48,29 @@ const { syncConnection, resolveWindowDays, markStreamState, maskError, MAX_SYNC_
   await import("./runner.js");
 const { registerConnector } = await import("./registry.js");
 
+// small-debts item 3 (review B3): a failed sync RECORDS the connector's own sentence about the source, or
+// the one fixed sentence for anything else (src/sync/recorded.ts), with the detail in the server's log. The
+// fake providers below are not in PROVIDER_RETRYABILITY, so what they throw is internal: the cells that
+// pinned the thrown text now pin it in the log, and the fixed sentence in the result.
+const { INTERNAL_ERROR_MESSAGE } = await import("../core/errors.js");
+const internalLog: string[] = [];
+{
+  const realWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: unknown, ...rest: unknown[]) => {
+    const text = String(chunk);
+    if (text.startsWith("[pci-gateway] internal error")) {
+      internalLog.push(text);
+      return true;
+    }
+    return (realWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+  }) as typeof process.stderr.write;
+}
+/** The result carries the fixed sentence, and the log carries `detail`. */
+function expectRecordedInternal(res: { error?: string }, detail: string): void {
+  expect(res.error).toBe(INTERNAL_ERROR_MESSAGE);
+  expect(internalLog.join("")).toContain(detail);
+}
+
 const POLL: SyncPolicy = { mode: "poll", defaultIntervalSec: 3600, freshnessToleranceSec: 3600, supportsIncremental: true };
 // Opt-in variant: a connector whose cursor is committed-through (Microsoft-like) — the runner may
 // persist it mid-stream. The default POLL leaves cursorCommittedThrough absent (today's safe behaviour).
@@ -233,7 +256,7 @@ describe("syncConnection — error paths (no throw escapes)", () => {
       mockConnRow({ provider });
       const res = await syncConnection(CONN);
       expect(res.ok).toBe(false);
-      expect(res.error).toContain("unknown column");
+      expectRecordedInternal(res, "unknown column");
       // the rejected linkage column never reaches a SQL string (no insert/update was built with it)
       const leaked = query.mock.calls.some(
         ([sql]) => typeof sql === "string" && (sql.includes("shadowed_by_id") || sql.includes("dedup_group_id")),
@@ -246,7 +269,7 @@ describe("syncConnection — error paths (no throw escapes)", () => {
     query.mockRejectedValueOnce(new Error("db is down"));
     const res = await syncConnection(CONN);
     expect(res.ok).toBe(false);
-    expect(res.error).toBe("db is down");
+    expectRecordedInternal(res, "db is down");
   });
 });
 
@@ -495,7 +518,7 @@ describe("syncConnection — deletion records (tombstones)", () => {
 
     const res = await syncConnection(CONN);
     expect(res.ok).toBe(false);
-    expect(res.error).toContain("deletion record missing externalId");
+    expectRecordedInternal(res, "deletion record missing externalId");
     const flipped = query.mock.calls.some(
       ([sql]) => typeof sql === "string" && sql.includes("status = 'error'"),
     );
@@ -563,7 +586,7 @@ describe("syncConnection — reserved 'union:' namespace rejection (#37)", () =>
 
     const res = await syncConnection(CONN);
     expect(res.ok).toBe(false);
-    expect(res.error).toContain("reserved 'union:' namespace");
+    expectRecordedInternal(res, "reserved 'union:' namespace");
     const flipped = query.mock.calls.some(
       ([sql]) => typeof sql === "string" && sql.includes("status = 'error'"),
     );
@@ -586,7 +609,7 @@ describe("syncConnection — reserved 'union:' namespace rejection (#37)", () =>
 
     const res = await syncConnection(CONN);
     expect(res.ok).toBe(false);
-    expect(res.error).toContain("reserved 'union:' namespace");
+    expectRecordedInternal(res, "reserved 'union:' namespace");
     const flipped = query.mock.calls.some(
       ([sql]) => typeof sql === "string" && sql.includes("status = 'error'"),
     );
@@ -840,7 +863,7 @@ describe("applyRecords — batched writes (perf-ingest-batching)", () => {
 
     const res = await syncConnection(CONN);
     expect(res.ok).toBe(false);
-    expect(res.error).toContain("reserved 'union:' namespace");
+    expectRecordedInternal(res, "reserved 'union:' namespace");
     // The check is per record and runs BEFORE the buffer, so the forged soid never reaches SQL —
     // and the unflushed batch it would have ridden in never runs either.
     expect(upsertCalls()).toHaveLength(0);
@@ -1534,13 +1557,13 @@ describe("syncConnection — bounded in-run retry (#99)", () => {
     expect(calls()).toBe(MAX_SYNC_ATTEMPTS);
     expect(res.ok).toBe(false);
     expect(res.errorClass).toBe("transient");
-    expect(res.error).toBe("whoop: /v1/cycle returned 503");
+    expectRecordedInternal(res, "whoop: /v1/cycle returned 503"); // a fake provider: its text is not a declared sentence
 
     const syncing = query.mock.calls.find(
       ([sql]) => typeof sql === "string" && sql.includes("status = 'syncing'"),
     );
     expect(syncing).toBeTruthy();
-    expect((syncing as unknown[])[1]).toEqual([CONN, "whoop: /v1/cycle returned 503"]);
+    expect((syncing as unknown[])[1]).toEqual([CONN, INTERNAL_ERROR_MESSAGE]); // a fake provider: recorded as internal
     // NEVER the hard error — that is the false "needs you" this unit removes.
     expect(sqlOf().some((s) => s.includes("status = 'error'"))).toBe(false);
   });
@@ -1705,7 +1728,7 @@ describe("syncConnection — bounded in-run retry (#99)", () => {
     const res = await syncConnection(CONN, { sleep: async () => {} });
     expect(res.ok).toBe(false);
     expect(res.errorClass).toBe("terminal");
-    expect(res.error).toBe("boom");
+    expectRecordedInternal(res, "boom");
     expect(calls()).toBe(1);
   });
 
@@ -1725,7 +1748,7 @@ describe("syncConnection — bounded in-run retry (#99)", () => {
       },
     });
     expect(res.ok).toBe(false);
-    expect(res.error).toBe("timer exploded");
+    expectRecordedInternal(res, "timer exploded");
     expect(res.errorClass).toBe("terminal"); // an unknown failure is terminal, and it IS recorded
     expect(calls()).toBe(1);
     expect(sqlOf().some((s) => s.includes("status = 'error'"))).toBe(true);

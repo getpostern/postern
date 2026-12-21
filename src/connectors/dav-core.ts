@@ -1042,8 +1042,12 @@ function kindOfUrl(url: string): DavKind {
 //
 // LOUD, AND WHICH KIND OF LOUD. A failed call says one of four things, worked out from what the call
 // saw (never from Google's words):
-//   - refused (an answer of 401 or 403): `gmail: calendar sign-in refused — …`, a DavRefusedError.
-//     It is a dead credential or a closed door, and the words say what to do.
+//   - refused (an answer of 401): `gmail: calendar sign-in refused — …`, a DavRefusedError. The server
+//     said this credential is not valid, and the words say what to do. The scheduler stops polling it.
+//   - denied (an answer of 403): `gmail: calendar access denied by Google (403) — …`, a DavRefusedError
+//     too (at connect time both mean "not this way", gmail-account.ts), but NOT a refused credential:
+//     Google answers 403 for a usage limit as well as for a closed door, so the connection keeps polling
+//     (small-debts item 1, review B1; when in doubt it is not a refusal).
 //   - try again (a network failure, a timeout, 408/425/429/5xx): a RetryableError.
 //   - another host: the server sent Postern somewhere that is not on the list.
 //   - could not be read (anything else that is not the multistatus asked for).
@@ -1063,7 +1067,7 @@ export function googleCalendarAccountUrl(address: string): string {
   return `https://www.google.com/calendar/dav/${encodeURIComponent(address)}/`;
 }
 
-/** A call refused by Google (an answer of 401 or 403). The message says what to do. */
+/** A call Google turned down (an answer of 401, or 403). The message says which, and what to do. */
 export class DavRefusedError extends Error {
   override name = "DavRefusedError";
 }
@@ -1157,6 +1161,15 @@ function serviceOf(kind: DavKind): "calendar" | "contacts" {
   return kind === "caldav" ? "calendar" : "contacts";
 }
 
+/** The text for a 403 on one sector: what happened, what it can mean, then what to do if it lasts. */
+export function googleDeniedMessage(kind: DavKind): string {
+  const s = serviceOf(kind);
+  return (
+    `gmail: ${s} access denied by Google (403) — Google answers this for a usage limit, which passes, ` +
+    `and when ${s} is closed to app passwords. If it lasts, connect ${s} with Google sign-in instead.`
+  );
+}
+
 /** The refusal text for one sector: what happened, then what to do. */
 export function googleRefusalMessage(kind: DavKind): string {
   const s = serviceOf(kind);
@@ -1188,11 +1201,14 @@ function googleFailure(kind: DavKind, record: CallRecord, answer?: DAVResponse[]
   } else if (answer != null) {
     const only = answer.length === 1 && answer[0].props === undefined ? answer[0] : undefined;
     const status = typeof only?.status === "number" ? only.status : 0;
-    if (status === 401 || status === 403) e = new DavRefusedError(googleRefusalMessage(kind));
+    if (status === 401) e = new DavRefusedError(googleRefusalMessage(kind));
+    else if (status === 403) e = new DavRefusedError(googleDeniedMessage(kind));
     else if (isTransientStatus(status)) e = new RetryableError(`gmail: ${s} server returned ${status}`);
     else e = new Error(`gmail: ${s} answer could not be read`);
-  } else if (record.statuses.some((st) => st === 401 || st === 403)) {
+  } else if (record.statuses.some((st) => st === 401)) {
     e = new DavRefusedError(googleRefusalMessage(kind));
+  } else if (record.statuses.some((st) => st === 403)) {
+    e = new DavRefusedError(googleDeniedMessage(kind));
   } else if (record.network) {
     e = new RetryableError(`gmail: ${s} server unreachable`);
   } else {

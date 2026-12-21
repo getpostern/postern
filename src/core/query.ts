@@ -2,14 +2,11 @@ import { pool } from "../db.js";
 import { REGISTRY, UNION_SOID_PREFIX, UUID_RE, objectKeysFor, type SectorSchema } from "./schema.js";
 import { assertSector, sectorOf, type AuthContext } from "../auth/index.js";
 import { timed } from "../obs/duration.js";
+import { QueryValidationError } from "./errors.js";
 
-/**
- * Every input-validation failure on the read path. Messages name the field/op and what's allowed so
- * agents can self-correct; the REST edge maps it to a 400 (MCP surfaces the message via the SDK).
- */
-export class QueryValidationError extends Error {
-  override name = "QueryValidationError";
-}
+// Every input-validation failure on the read path (defined in errors.ts, the closed list of the caller's
+// errors; re-exported here so every existing import keeps working).
+export { QueryValidationError };
 
 export interface OrderBy {
   field: string;

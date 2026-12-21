@@ -22,6 +22,7 @@ import {
   MAX_INGEST_BODY_BYTES,
 } from "./router.js";
 import { AccessDenied } from "../auth/index.js";
+import { CursorKeyUnavailable, INTERNAL_ERROR_MESSAGE } from "../core/errors.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 const noop = () => {};
@@ -192,8 +193,15 @@ describe("errorToStatus", () => {
   it("unexpected error -> 500 with NO internal detail leaked", () => {
     const out = errorToStatus(new Error("secret-token-abc123 stack detail"));
     expect(out.status).toBe(500);
-    expect(out.body.error).toBe("internal error");
+    // The one fixed sentence every edge answers (src/core/errors.ts; it was the bare "internal error").
+    expect(out.body.error).toBe(INTERNAL_ERROR_MESSAGE);
     expect(JSON.stringify(out.body)).not.toContain("secret-token-abc123");
+  });
+  // small-debts item 3: the caller's errors pass with their text, the closed list read from one place.
+  it("CursorKeyUnavailable -> 503 with its own fixed sentence (it was a 500)", () => {
+    const out = errorToStatus(new CursorKeyUnavailable());
+    expect(out.status).toBe(503);
+    expect(out.body.error).toBe(new CursorKeyUnavailable().message);
   });
 });
 

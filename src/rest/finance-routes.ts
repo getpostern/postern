@@ -28,6 +28,7 @@ import {
   type DedupRef,
 } from "../core/finance-dedup.js";
 import { QueryValidationError } from "../core/query.js";
+import { financeHealth } from "../core/freshness.js";
 
 /** A single provider's contribution to a bank (one per distinct connector under the institution). */
 export interface FinanceBankProvider {
@@ -83,38 +84,9 @@ type Health = FinanceBankSummary["health"];
 /** Severity order for the worst-wins health rollup. */
 const HEALTH_RANK: Record<Health, number> = { ok: 0, unknown: 1, action_required: 2, error: 3 };
 
-/** Map a Plaid /item/get item_status (ok | action_required | transient | dead) to the view's health. */
-function plaidHealthFromItemStatus(s: string | null): Health {
-  switch (s) {
-    case "ok":
-      return "ok";
-    case "action_required":
-      return "action_required";
-    case "transient":
-    case "dead":
-      return "error";
-    default:
-      return "unknown";
-  }
-}
-
-/**
- * One provider entry's health contribution. For Plaid the per-Item item_status drives it (so an
- * action_required Item surfaces as action_required even if the connector is also flagged 'error');
- * only an unknown item_status falls back to the connector status. For non-Plaid providers there is no
- * per-Item health, so the connector status drives it ('ok' when active).
- */
-function providerHealth(provider: string, itemStatus: string | null, connectorStatus: string): Health {
-  if (provider === "plaid") {
-    const h = plaidHealthFromItemStatus(itemStatus);
-    if (h !== "unknown") return h;
-    if (connectorStatus === "error" || connectorStatus === "revoked") return "error";
-    return "unknown";
-  }
-  if (connectorStatus === "error" || connectorStatus === "revoked") return "error";
-  if (connectorStatus === "paused") return "unknown";
-  return "ok";
-}
+// A connection's health in this view is derived in src/core/freshness.ts (financeHealth), the one
+// derivation: it used to be derived here, and read a bank that is down (a transient Item) as one whose
+// consent lapsed, which asked the person to reconnect a working bank (small-debts item 2).
 
 /** Lower provider-rank first (plaid < simplefin < unknown), then connectionId — a stable order. */
 function rankOf(provider: string): number {
@@ -309,7 +281,7 @@ export function summarizeBanks(
     // health: worst over the provider entries' per-Item contributions.
     let health: Health = "ok";
     for (const r of byConn.values()) {
-      const h = providerHealth(r.provider, r.provider === "plaid" ? r.item_status : null, r.connector_status);
+      const h = financeHealth({ provider: r.provider, status: r.connector_status, itemStatus: r.provider === "plaid" ? r.item_status : null });
       if (HEALTH_RANK[h] > HEALTH_RANK[health]) health = h;
     }
     if (byConn.size === 0) health = "unknown";
@@ -370,7 +342,7 @@ export function summarizeBanks(
       dedupGroupId: null,
       providers: [{ provider: c.provider, connectionId: c.connection_id, itemStatus, lastSyncedAt: c.last_synced_at }],
       accountCount: 0,
-      health: providerHealth(c.provider, itemStatus, c.connector_status),
+      health: financeHealth({ provider: c.provider, status: c.connector_status, itemStatus }),
       unmergedDuplicate: false,
       classConflict: false,
     });

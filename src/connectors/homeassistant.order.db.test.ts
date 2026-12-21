@@ -198,6 +198,19 @@ async function started(conn: string, home: FakeHome, ownerRetryMs = 50): Promise
   return c as unknown as HaPrivate;
 }
 
+/** `p`, or a failure that names what did not answer within `ms` (never an anonymous 30 s test timeout). */
+async function within<T>(what: string, p: Promise<T>, ms = 10_000): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what}: no answer within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([p, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function waitFor(what: string, cond: () => Promise<boolean> | boolean, ms = 5_000): Promise<void> {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -249,8 +262,16 @@ function lockingChild(keys: [number, number], then: string) {
       process.stdout.write(r.rows[0].ok ? "writer\\n" : "reader\\n");
       ${then}
     })();`;
-  const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "inherit"] });
-  const said = new Promise<string>((resolve) => child.stdout!.once("data", (d) => resolve(String(d).trim())));
+  const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr!.on("data", (d) => void (stderr += String(d)));
+  // A child that dies before it answers (its connect refused on a busy cluster, say) fails the test at once
+  // and says why, instead of leaving `said` unsettled until the test's 30 s timeout.
+  const said = new Promise<string>((resolve, reject) => {
+    child.stdout!.once("data", (d) => resolve(String(d).trim()));
+    child.once("exit", (code, signal) => reject(new Error(`the locking child exited before it answered (${code ?? signal}): ${stderr.trim()}`)));
+  });
+  said.catch(() => {}); // the test awaits it; a late rejection after a kill must not go unhandled
   return { child, said };
 }
 
@@ -409,12 +430,15 @@ describe.skipIf(!HAS_DB)("one writer: processes and takeover", () => {
         writerLockKeys(conn),
         `await c.query("update home_entities set state = 'jammed' where connection_id = $1 and source_object_id = 'lock.back'", [${JSON.stringify(conn)}]);`,
       );
-      expect(await said).toBe("writer");
+      expect(await within("the locking child", said)).toBe("writer");
       await waitFor("the child's write waiting on the row", async () => (await lockWaiters()) >= 1);
-      reader = await proc(conn, ha, { timers: true, ownerRetryMs: 20 });
+      // Bounded: a reader that took the lock while the child holds it would write here, wait on the held
+      // row, and hang the test until its timeout (the shape of the one unexplained 30 s failure, run 11).
+      reader = await within("the reader's claim while the child holds the lock", proc(conn, ha, { timers: true, ownerRetryMs: 20 }));
       expect(connOf(reader, conn).term.owner).toBe(false);
+      const exited = new Promise((r) => child.once("exit", r));
       child.kill("SIGKILL");
-      await new Promise((r) => child.once("exit", r));
+      await within("the killed child's exit", exited);
       // Its backend still waits on the row, so it still holds the lock: no takeover yet.
       await new Promise((r) => setTimeout(r, 150));
       expect(connOf(reader, conn).term.owner).not.toBe(true);
@@ -431,7 +455,7 @@ describe.skipIf(!HAS_DB)("one writer: processes and takeover", () => {
     const { writerLockKeys } = await import("./homeassistant.js");
     const conn = await makeConn(true);
     const { child, said } = lockingChild(writerLockKeys(conn), `setInterval(() => {}, 1000);`);
-    expect(await said).toBe("writer");
+    expect(await within("the locking child", said)).toBe("writer");
     const ha: FakeHa = { states: [st("light.porch", "on")], registry: [], coreState: "RUNNING" };
     const reader = await proc(conn, ha, { timers: true, ownerRetryMs: 20 });
     expect(connOf(reader, conn).term.owner).toBe(false);
@@ -854,37 +878,91 @@ describe.skipIf(!HAS_DB)("one writer: Home Assistant's run state", () => {
 // ── The read: what an agent gets ──────────────────────────────────────────────────────────────────────
 
 describe.skipIf(!HAS_DB)("one writer: through get_changes", () => {
-  // Mutation: every process writes (the lock answer ignored).
-  it("after a burst that both processes' streams carry, the read's entries for one entity replay to the row's value", async () => {
-    const { getChanges } = await import("../core/changes.js");
-    const conn = await makeConn(true);
-    const ha: FakeHa = { states: [st("sensor.meter", "0")], registry: [], coreState: "RUNNING" };
-    const writer = await proc(conn, ha);
-    const reader = await proc(conn, ha);
-    const ctx: AuthContext = { userId: USER, agentId: "ha-one-writer", grantedSectors: new Set(["home"]) };
-    let cursor = (await getChanges(ctx, { sectors: ["home"] })).cursor; // from now
-    const burst: Promise<void>[] = [];
-    for (let i = 1; i <= 200; i++) for (const p of [writer, reader]) burst.push(p.onEvent(conn, changed(st("sensor.meter", String(i)))));
-    await Promise.all(burst);
-    await Promise.all([writer.idle(conn), reader.idle(conn)]);
-    const seen: { kind: string; fields?: Record<string, unknown>; current?: Record<string, unknown> | null }[] = [];
-    for (let page = 0; page < 200; page++) {
-      const r = await getChanges(ctx, { cursor, limit: 50, includeCurrent: true });
-      seen.push(...r.changes.filter((c) => c.source_object_id === "sensor.meter"));
-      cursor = r.cursor;
-      if (!r.has_more && !r.held_back && seen.length >= 200) break;
-      if (!r.has_more) await new Promise((res) => setTimeout(res, 50)); // held back behind an open write
-    }
-    let value = "0";
-    for (const c of seen) {
-      expect(c.kind).toBe("changed");
-      const [before, after] = (c.fields as { state: [string, string] }).state;
-      expect(before).toBe(value);
-      value = after;
-    }
-    expect(seen).toHaveLength(200);
-    expect(value).toBe((await rowOf(conn, "sensor.meter"))?.state);
-    expect(value).toBe("200");
-    expect(seen[seen.length - 1].current?.state).toBe("200");
-  }, 30_000);
+  // A start from now begins at the oldest transaction still open, and that gate is CLUSTER-WIDE
+  // (pg_snapshot_xmin; know-what-changed.design.md, "the read gate is cluster-wide"). So a start taken
+  // while any write is open anywhere on the Postgres repeats the changes made just before it (here: the
+  // entity's appearance in the first list), and a read is held back while such a write stays open. Both
+  // are the read's stated contract (GET_CHANGES_DESCRIPTION: "a start can repeat changes from just before
+  // it"; held_back: "ask again later"). The test used to assert neither could happen, which held only on a
+  // Postgres that nobody else was writing to at that instant: on a throwaway cluster shared with another
+  // suite it failed about one run in three (small-debts item 4). It now allows exactly the repeat the
+  // contract allows, waits out a hold against a deadline instead of a count of 50 ms naps, and proves both
+  // with a transaction of its own held open across the start and the first read.
+  //
+  // Mutation: the leading repeat not allowed → the "open" variant goes red. (This test's old note named
+  // "every process writes" as its mutation; it never went red here, because both processes write the same
+  // values in the same order. Attacks 1, 5 and 6 above are the tests that catch it.)
+  for (const variant of ["as it comes", "with a write open across the start"] as const) {
+    it(`after a burst that both processes' streams carry, the read's entries for one entity replay to the row's value (${variant})`, async () => {
+      const { getChanges } = await import("../core/changes.js");
+      // The open write: another session's transaction with a transaction id, opened before the first list.
+      const holder = variant === "as it comes" ? null : new pg.Client({ connectionString: process.env.DATABASE_URL });
+      let holding = false;
+      const release = async (): Promise<void> => {
+        if (holder && holding) {
+          holding = false;
+          await holder.query("commit");
+        }
+      };
+      if (holder) {
+        await holder.connect();
+        await holder.query("begin");
+        await holder.query("select pg_current_xact_id()");
+        holding = true;
+      }
+      try {
+        const conn = await makeConn(true);
+        const ha: FakeHa = { states: [st("sensor.meter", "0")], registry: [], coreState: "RUNNING" };
+        const writer = await proc(conn, ha);
+        const reader = await proc(conn, ha);
+        const ctx: AuthContext = { userId: USER, agentId: "ha-one-writer", grantedSectors: new Set(["home"]) };
+        let cursor = (await getChanges(ctx, { sectors: ["home"] })).cursor; // from now
+        const burst: Promise<void>[] = [];
+        for (let i = 1; i <= 200; i++) for (const p of [writer, reader]) burst.push(p.onEvent(conn, changed(st("sensor.meter", String(i)))));
+        await Promise.all(burst);
+        await Promise.all([writer.idle(conn), reader.idle(conn)]);
+
+        const seen: { kind: string; fields?: Record<string, unknown>; current?: Record<string, unknown> | null }[] = [];
+        const mine = (c: { connection_id: string; source_object_id?: string }) => c.connection_id === conn && c.source_object_id === "sensor.meter";
+        if (holder) {
+          // While the write is open, nothing after it can be read: the read says so and gives nothing.
+          const held = await getChanges(ctx, { cursor, limit: 50, includeCurrent: true });
+          expect(held.held_back).toBe(true);
+          expect(held.changes.filter(mine)).toEqual([]);
+          cursor = held.cursor;
+          await release();
+        }
+        const deadline = Date.now() + 20_000;
+        let done = false;
+        while (!done) {
+          const r = await getChanges(ctx, { cursor, limit: 50, includeCurrent: true });
+          seen.push(...r.changes.filter(mine));
+          cursor = r.cursor;
+          done = !r.has_more && !r.held_back && seen.filter((c) => c.kind === "changed").length >= 200;
+          if (!done && Date.now() > deadline) {
+            throw new Error(`the read had ${seen.length} entries after 20 s (held_back ${r.held_back}, held_since ${r.held_since ?? "none"})`);
+          }
+          if (!done && !r.has_more) await new Promise((res) => setTimeout(res, 50)); // nothing more yet: ask again soon
+        }
+
+        // The one repeat the contract allows: the change made just before the start, i.e. the appearance.
+        if (holder) expect(seen[0]?.kind).toBe("appeared"); // the start began before the open write
+        const after = seen[0]?.kind === "appeared" && seen[0].fields === undefined ? seen.slice(1) : seen;
+        let value = "0";
+        for (const c of after) {
+          expect(c.kind).toBe("changed");
+          const [before, next] = (c.fields as { state: [string, string] }).state;
+          expect(before).toBe(value);
+          value = next;
+        }
+        expect(after).toHaveLength(200);
+        expect(value).toBe((await rowOf(conn, "sensor.meter"))?.state);
+        expect(value).toBe("200");
+        expect(after[after.length - 1].current?.state).toBe("200");
+      } finally {
+        await release();
+        await holder?.end();
+      }
+    }, 30_000);
+  }
 });

@@ -1,6 +1,8 @@
 import { pool } from "../db.js";
 import { REGISTRY, UNION_SOID_PREFIX, UUID_RE, tablesForSector } from "./schema.js";
 import { QueryValidationError, unknownSectorError } from "./query.js";
+import { NotFoundError, FetchLiveUnavailableError } from "./errors.js";
+import { TokenEndpointError } from "../oauth/exchange.js";
 import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
 import { assertSector, ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import { getConnector, syncConnection, maskError, effectiveIntervalSec } from "../sync/index.js";
@@ -390,14 +392,9 @@ export async function getRecord(
   });
 }
 
-/** Resource absent: no active connection in the sector, or no row with that id. (REST: 404.) */
-export class NotFoundError extends Error {
-  override name = "NotFoundError";
-}
-/** The source/connector could not serve a live request (e.g. HA WS not connected). (REST: 502.) */
-export class FetchLiveUnavailableError extends Error {
-  override name = "FetchLiveUnavailableError";
-}
+// NotFoundError (resource absent; REST 404) and FetchLiveUnavailableError (the source could not serve a
+// live read; REST 502) live in errors.ts, the closed list of the caller's errors. Re-exported here.
+export { NotFoundError, FetchLiveUnavailableError };
 
 /** One connection's post-sync transport truth in a fetch_live sync answer (#39, ADR 0023). */
 export interface FetchLiveConnection {
@@ -609,13 +606,18 @@ async function fetchLiveRecord(ctx: AuthContext, sector: string, id: string): Pr
   const secretRef = (conn.secret_ref ?? null) as string | null;
   const refreshRef = (conn.refresh_ref ?? null) as string | null;
   const expiresAt = (conn.expires_at ?? null) as Date | null;
-  let record: unknown;
+  // Resolve the credential via the wave-5 seam (the sync path's pattern): for an OAuth credential
+  // at/within the expiry margin this proactively refreshes + re-seals, handing on the FRESH token
+  // and the rotated vault ref; static / non-OAuth credentials open as-is, lock-free — byte-for-byte
+  // the prior behaviour. Plaintext is never logged.
+  //
+  // Only the SOURCE's answer becomes a FetchLiveUnavailableError, whose text reaches the agent (errors.ts):
+  // a token endpoint that refused the refresh. Everything else here is Postern's own machinery (the vault,
+  // the database, the app setup) and propagates as it is, so the edge answers its fixed sentence and logs
+  // the cause (small-debts item 3: a database driver's message carries a host and a port).
+  let resolved: Awaited<ReturnType<typeof resolveAccessToken>>;
   try {
-    // Resolve the credential via the wave-5 seam (the sync path's pattern): for an OAuth credential
-    // at/within the expiry margin this proactively refreshes + re-seals, handing on the FRESH token
-    // and the rotated vault ref; static / non-OAuth credentials open as-is, lock-free — byte-for-byte
-    // the prior behaviour. Plaintext is never logged; refresh failures stay secret-free by construction.
-    const resolved = await resolveAccessToken({
+    resolved = await resolveAccessToken({
       credentialId,
       userId: ctx.userId,
       provider,
@@ -623,6 +625,12 @@ async function fetchLiveRecord(ctx: AuthContext, sector: string, id: string): Pr
       refreshRef,
       expiresAt,
     });
+  } catch (err) {
+    if (err instanceof TokenEndpointError) throw new FetchLiveUnavailableError(err.message);
+    throw err;
+  }
+  let record: unknown;
+  try {
     record = await connector.fetchRecordLive(
       {
         userId: ctx.userId,
@@ -638,8 +646,9 @@ async function fetchLiveRecord(ctx: AuthContext, sector: string, id: string): Pr
       row.source_object_id as string,
     );
   } catch (err) {
-    // The source could not serve the live request; connector/refresh messages are secret-free by construction.
-    throw new FetchLiveUnavailableError(err instanceof Error ? err.message : String(err));
+    // The source could not serve the live request, in the connector's own words (secret-free by its
+    // contract; masked as every other connector text that crosses to an agent).
+    throw new FetchLiveUnavailableError(maskError(err instanceof Error ? err.message : String(err)));
   }
 
   return { sector, mode: "record", id, record };

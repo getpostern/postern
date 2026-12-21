@@ -14,7 +14,7 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vitest";
 import { googleDavTransportFactory, googleCalendarAccountUrl, DavRefusedError, type DavTransport } from "./dav-core.js";
 import { RetryableError } from "../sync/errors.js";
-import { classifySyncError, PROVIDER_RETRYABILITY } from "../sync/retryability.js";
+import { classifySyncError, explainSyncError, PROVIDER_RETRYABILITY } from "../sync/retryability.js";
 import {
   fakeGoogle,
   googleUnauthorized,
@@ -525,6 +525,9 @@ describe("what the scheduler does with each Google failure (the real messages, c
 
   const cases: Array<[string, () => void, () => Promise<unknown>, "terminal" | "transient"]> = [
     ["a refused password", () => server.answer(() => googleUnauthorized()), () => t.discover("caldav"), "terminal"],
+    // small-debts item 1, review B1: Google answers 403 for a usage limit too, so a 403 is not a refused
+    // sign-in. Mutation: googleFailure maps 403 to the sign-in refusal again → the refused check below is red.
+    ["a 403 (a usage limit, or a closed door)", () => server.answer(() => googleForbidden()), () => t.discover("caldav"), "terminal"],
     ["a redirect off the list", () => server.answer(() => googleRedirect("https://evil.example/x", 301)), () => t.discover("carddav"), "terminal"],
     ["an answer that cannot be read", () => server.answer(() => googleHtml(200)), () => t.fetchCtag(CAL_MAIN, "caldav"), "terminal"],
     ["a list of changes past the bound", () => server.answer((r) => (r.method === "REPORT" ? endlessCut() : undefined)), () => t.syncCollection(CAL_MAIN, null, "caldav"), "terminal"],
@@ -536,8 +539,13 @@ describe("what the scheduler does with each Google failure (the real messages, c
       arrange();
       const err = await failureOf(run());
       expect(classifySyncError("gmail", err)).toBe(verdict);
-      // A terminal verdict is DECLARED, not the unknown default: the gmail list names the message.
-      expect(gmail.terminal?.some((re) => re.test(err.message)) ?? false).toBe(verdict === "terminal");
+      // A terminal verdict is DECLARED, not the unknown default: the gmail list names the message (a refused
+      // password in its `refused` list, which is terminal too: small-debts item 1).
+      const declared = [...(gmail.refused ?? []), ...(gmail.terminal ?? [])];
+      expect(declared.some((re) => re.test(err.message))).toBe(verdict === "terminal");
+      // Only the refused password stops the polling (the scheduler does not send it again).
+      expect(explainSyncError("gmail", err).refused).toBe(name === "a refused password");
+      if (name.startsWith("a 403")) expect(err.message).toMatch(/^gmail: calendar access denied by Google \(403\)/);
     });
   }
 

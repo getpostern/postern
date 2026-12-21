@@ -351,6 +351,19 @@ describe.skipIf(!HAS_DB)("claims: bound to their own transaction", () => {
   });
 });
 
+// A claim refusal is Postern's own (a connector's declaration broken), not a sentence about the source:
+// since small-debts item 3 (review B3) the run records the fixed sentence and the refusal's reason goes to
+// the log, so each cell reads its reason there.
+let internalLog: import("../test-support/internal-log.js").InternalLog | null = null;
+beforeAll(async () => {
+  internalLog = (await import("../test-support/internal-log.js")).captureInternalLog();
+});
+afterAll(() => internalLog?.stop());
+function expectInternal(r: { error?: string }, reason: RegExp): void {
+  expect(r.error).toBe("internal error: something failed inside Postern. Tell the person who runs Postern; its log has the detail.");
+  expect(internalLog!.last()).toMatch(reason);
+}
+
 describe.skipIf(!HAS_DB)("claims: only a declared claim may be made", () => {
   // Mutation: the batcher skips claimRefusal.
   it("an undeclared claim fails the run, and its record is not written", async () => {
@@ -359,7 +372,7 @@ describe.skipIf(!HAS_DB)("claims: only a declared claim may be made", () => {
     src.set([contact("a", "Ada Example", "appeared")]);
     const r = await src.sync();
     expect(r.ok).toBe(false);
-    expect(r.error).toMatch(/not declared/);
+    expectInternal(r, /not declared/);
     expect(await liveNames(c)).toEqual({});
   });
 
@@ -379,7 +392,7 @@ describe.skipIf(!HAS_DB)("claims: only a declared claim may be made", () => {
     src.set([contact("a", "Ada Example", "removed")]);
     const r = await src.sync();
     expect(r.ok).toBe(false);
-    expect(r.error).toMatch(/cannot claim/);
+    expectInternal(r, /cannot claim/);
     expect(await liveNames(c)).toEqual({});
   });
 
@@ -392,7 +405,7 @@ describe.skipIf(!HAS_DB)("claims: only a declared claim may be made", () => {
     src.set([gone("a", "appeared")]);
     const r = await src.sync();
     expect(r.ok).toBe(false);
-    expect(r.error).toMatch(/deletion record of 'contact' cannot claim 'appeared'/);
+    expectInternal(r, /deletion record of 'contact' cannot claim 'appeared'/);
     expect(await liveNames(c)).toEqual({ a: "Ada Example" });
     expect(await kinds(c)).toEqual(["appeared a"]);
   });
@@ -404,7 +417,7 @@ describe.skipIf(!HAS_DB)("claims: only a declared claim may be made", () => {
     src.set([{ object: "transaction", externalId: "t-1", deleted: true, raw: null, claim: "removed" }]);
     const r = await src.sync();
     expect(r.ok).toBe(false);
-    expect(r.error).toMatch(/staged/);
+    expectInternal(r, /staged/);
   });
 });
 

@@ -7,6 +7,7 @@ import { listActions, invokeAction, ACTION_DISPATCH_WAIT_MS } from "../core/acti
 import { getChanges, changesAuditSector, CHANGE_KINDS } from "../core/changes.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { AccessDenied, sectorOf, type AuthContext } from "../auth/index.js";
+import { errorDetail, InternalCallError, isCallerError, logInternalError } from "../core/errors.js";
 import { eventsExtension, type EventsDeps } from "./events.js";
 
 /**
@@ -89,7 +90,9 @@ function requestIdOf(ctx: ServerContext): string | null {
  * The audit-at-the-edge wrapper. Resolve the session's ctx (once-per-session is enforced by the
  * resolver), run the core fn with that ctx, then fire ONE audit line — never awaited, off the
  * response path. On AccessDenied: audit `deny` (denyReason = error message) then rethrow so the SDK
- * returns the error to the agent; the bearer is never part of any audit field.
+ * returns the error to the agent; the bearer is never part of any audit field. Any other throw: audit
+ * `error` with the detail, then rethrow a caller's error as it is and everything else as the fixed
+ * internal sentence (src/core/errors.ts, the closed list).
  *
  * `meta` carries the dims known UP FRONT (before `fn` runs): the call's `sector` and raw `args`. A
  * throw skips `fn`'s return, so these must come from `meta` for the error/deny branches to record
@@ -151,7 +154,8 @@ async function withEdge<T>(
       });
     } else {
       // #10: record the up-front sector (the core fn never returned it) so an errored read is
-      // attributable instead of sector=NULL; #9: carry the raw args here too.
+      // attributable instead of sector=NULL; #9: carry the raw args here too. The error's detail rides
+      // in denyReason (as the REST mirror records it): the audit row is where an operator looks for it.
       deps.audit({
         userId: ctx?.userId ?? null,
         agentId: ctx?.agentId ?? null,
@@ -159,11 +163,17 @@ async function withEdge<T>(
         sector: meta.sector ?? null,
         decision: "allow",
         outcome: "error",
+        denyReason: errorDetail(e),
         args: meta.args,
         requestId,
       });
     }
-    throw e;
+    // The closed list (src/core/errors.ts): a caller's error reaches the agent with its text, as the
+    // package answers a thrown handler error (a tool result marked isError). Anything else reaches it as
+    // one fixed sentence; its detail goes to stderr, tied to the call by the audit row's request id.
+    if (isCallerError(e)) throw e;
+    logInternalError("mcp", tool, requestId, e);
+    throw new InternalCallError(e);
   }
 }
 

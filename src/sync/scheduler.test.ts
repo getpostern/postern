@@ -27,9 +27,15 @@ let rows: Array<{
   provider: string;
   last_synced_at: Date | null;
   sync_interval_sec?: number | null;
+  /** connectors.status (absent = 'active'); the scan's SQL selects active/error/syncing. */
+  status?: string;
+  /** connectors.refused_at (migration 0025): the source refused the credential (absent = null). */
+  refused_at?: Date | null;
 }> = [];
 /** connectionIds passed to the (mocked) syncConnection, in order. */
 let syncs: string[] = [];
+/** What the (mocked) sync does to the rows, as the runner would (e.g. a refusal re-stamps refused_at). */
+let onSync: ((id: string) => void) | null = null;
 /** The SQL the scan() pass last issued — lets us assert the status filter deterministically. */
 let lastScanSql = "";
 /** Calls of the record's clock writer (src/changes/clock.ts), mocked: it is not the scan under test. */
@@ -45,6 +51,7 @@ let effectiveToleranceSec: (
   storedSec: number | null | undefined,
 ) => number | null;
 let intervalFloorSec: (policy: SyncPolicy | null | undefined) => number | null;
+let HELD_RETRY_MS: number;
 
 beforeAll(async () => {
   vi.doMock("../db.js", () => ({
@@ -65,6 +72,7 @@ beforeAll(async () => {
   vi.doMock("./runner.js", () => ({
     syncConnection: async (id: string) => {
       syncs.push(id);
+      onSync?.(id);
       return { ok: true };
     },
   }));
@@ -103,7 +111,7 @@ beforeAll(async () => {
                   },
                 },
   }));
-  ({ startScheduler, effectiveIntervalSec, effectiveToleranceSec, intervalFloorSec } = await import(
+  ({ startScheduler, effectiveIntervalSec, effectiveToleranceSec, intervalFloorSec, HELD_RETRY_MS } = await import(
     "./scheduler.js"
   ));
 });
@@ -118,6 +126,7 @@ afterAll(() => {
 beforeEach(() => {
   rows = [];
   syncs = [];
+  onSync = null;
   lastScanSql = "";
   clockMarks = 0;
   vi.useFakeTimers(); // fakes Date too — deterministic firstDelay math
@@ -281,6 +290,108 @@ describe("startScheduler membership (re-scan + mode + status filter)", () => {
     rows = [];
     const stop = await startScheduler();
     expect(lastScanSql).toContain("sync_interval_sec");
+    stop();
+  });
+});
+
+// A credential the source refused for good (a rejected app password, a revoked consent) must not be sent
+// again on every tick: for a Google app password one poll is three sign-ins, every ten minutes. The runner
+// stamps refused_at with status 'error' (src/sync/runner.ts markError); the scheduler reads both.
+describe("startScheduler stops polling a credential the source refused (small-debts item 1)", () => {
+  const LONG_AGO = new Date(NOW - 10 * INTERVAL_MS);
+
+  // Mutation: drop the refused check from scan() → the boot scan schedules it and every tick polls it.
+  it("a refused connection is not polled at start-up, on any tick or on any re-scan", async () => {
+    rows = [{ id: "c-refused", provider: "p", last_synced_at: LONG_AGO, status: "error", refused_at: new Date(NOW - 1000) }];
+    const stop = await startScheduler();
+    await vi.advanceTimersByTimeAsync(JITTER_MS + 10 * INTERVAL_MS); // many ticks and re-scans
+    expect(count("c-refused")).toBe(0);
+    stop();
+  });
+
+  // Mutation: stop on every 'error' (ignore refused_at) → red. ADR 0034 D3: unknown is terminal, and the
+  // next poll is what corrects a false "needs you"; a provider that cannot tell a refusal from a blip
+  // reaches 'error' only that way, so it must keep its cadence.
+  it("an 'error' that is not a refusal keeps its cadence", async () => {
+    rows = [{ id: "c-error", provider: "p", last_synced_at: LONG_AGO, status: "error", refused_at: null }];
+    const stop = await startScheduler();
+    await vi.advanceTimersByTimeAsync(JITTER_MS);
+    expect(count("c-error")).toBe(1);
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS);
+    expect(count("c-error")).toBe(2);
+    stop();
+  });
+
+  // Mutation: the re-scan keeps an installed timer whatever the row now says → it keeps polling.
+  it("a refusal seen while scheduled stops the polling at the next re-scan", async () => {
+    rows = [{ id: "c-turns", provider: "p", last_synced_at: LONG_AGO, status: "active" }];
+    const stop = await startScheduler();
+    await vi.advanceTimersByTimeAsync(JITTER_MS); // the first tick runs, and the source refuses it
+    const before = count("c-turns");
+    expect(before).toBe(1);
+    rows = [{ id: "c-turns", provider: "p", last_synced_at: LONG_AGO, status: "error", refused_at: new Date(NOW) }];
+    await vi.advanceTimersByTimeAsync(RESCAN_MS); // the re-scan reads the refusal (before the next tick)
+    await vi.advanceTimersByTimeAsync(10 * INTERVAL_MS);
+    expect(count("c-turns")).toBe(before);
+    stop();
+  });
+
+  // Mutation: hold on refused_at alone (ignore status) → a connection the person brought back never polls.
+  // refused_at is left as it was on purpose: a good Sync now, a reconnect or a resume moves only status.
+  it("once the row leaves 'error' (a good Sync now, a reconnect, a resume) it polls again on its cadence", async () => {
+    rows = [{ id: "c-back", provider: "p", last_synced_at: LONG_AGO, status: "error", refused_at: new Date(NOW) }];
+    const stop = await startScheduler();
+    await vi.advanceTimersByTimeAsync(JITTER_MS + 3 * INTERVAL_MS);
+    expect(count("c-back")).toBe(0);
+    // A good Sync now stamps last_synced_at and status 'active': the next poll is one cadence after it.
+    const syncedAt = new Date(Date.now());
+    rows = [{ id: "c-back", provider: "p", last_synced_at: syncedAt, status: "active", refused_at: new Date(NOW) }];
+    await vi.advanceTimersByTimeAsync(RESCAN_MS);
+    expect(count("c-back")).toBe(0); // no burst on the way back: the cadence runs from the good run
+    await vi.advanceTimersByTimeAsync(INTERVAL_MS + JITTER_MS);
+    expect(count("c-back")).toBe(1);
+    stop();
+  });
+
+  // Review B1 rule 2: a hold is never for ever. Mutation: pollable holds whatever refused_at's age → no
+  // attempt ever; HELD_RETRY_MS shortened or the age check dropped → the counts below move.
+  it("a held connection gets one automatic attempt a day, and a refusal at that attempt holds it another day", async () => {
+    const DAY = HELD_RETRY_MS;
+    expect(DAY).toBe(24 * 60 * 60 * 1000);
+    rows = [{ id: "c-daily", provider: "p", last_synced_at: LONG_AGO, status: "error", refused_at: new Date(NOW) }];
+    onSync = () => {
+      rows[0] = { ...rows[0], refused_at: new Date(Date.now()) }; // still refused: the runner stamps it again
+    };
+    const stop = await startScheduler();
+    await vi.advanceTimersByTimeAsync(DAY - RESCAN_MS); // a day less a minute: held all along
+    expect(count("c-daily")).toBe(0);
+    await vi.advanceTimersByTimeAsync(2 * RESCAN_MS + JITTER_MS); // the day is over: the re-scan picks it up
+    expect(count("c-daily")).toBe(1);
+    await vi.advanceTimersByTimeAsync(DAY - 2 * RESCAN_MS - JITTER_MS); // refused again: held another day
+    expect(count("c-daily")).toBe(1);
+    await vi.advanceTimersByTimeAsync(3 * RESCAN_MS + JITTER_MS);
+    expect(count("c-daily")).toBe(2);
+    stop();
+  });
+
+  it("the daily attempt that the source accepts brings the connection back to its cadence", async () => {
+    rows = [{ id: "c-heals", provider: "p", last_synced_at: LONG_AGO, status: "error", refused_at: new Date(NOW - HELD_RETRY_MS) }];
+    onSync = () => {
+      rows[0] = { ...rows[0], status: "active", last_synced_at: new Date(Date.now()) }; // the fix at the source took
+    };
+    const stop = await startScheduler();
+    await vi.advanceTimersByTimeAsync(JITTER_MS);
+    expect(count("c-heals")).toBe(1);
+    await vi.advanceTimersByTimeAsync(3 * INTERVAL_MS);
+    expect(count("c-heals")).toBeGreaterThanOrEqual(3);
+    stop();
+  });
+
+  it("the scan query reads status and refused_at (the refusal is read from the row, not remembered)", async () => {
+    rows = [];
+    const stop = await startScheduler();
+    expect(lastScanSql).toContain("refused_at");
+    expect(lastScanSql).toMatch(/select [^]*\bstatus\b[^]*from connectors/);
     stop();
   });
 });

@@ -1,4 +1,5 @@
 import { timedSync } from "../obs/duration.js";
+import { QueryValidationError } from "./errors.js";
 
 export type FieldType = "text" | "numeric" | "bool" | "timestamptz" | "uuid";
 
@@ -525,7 +526,8 @@ function resolveSchema(sector?: string): Record<string, SectorSchema> {
 
   const prefix = `${sector}.`;
   const matches = Object.entries(PUBLIC_REGISTRY).filter(([key]) => key.startsWith(prefix));
-  if (matches.length === 0) throw new Error(`unknown sector: ${sector}`);
+  // The caller's own input (get_schema's `sector`): a caller's error, so its text reaches the agent.
+  if (matches.length === 0) throw new QueryValidationError(`unknown sector: ${sector}`);
   return Object.fromEntries(matches);
 }
 

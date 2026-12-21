@@ -565,7 +565,9 @@ describe.skipIf(!HAS_DB)("sync error classification against real rows (#99)", ()
   it("a transient upstream failure leaves the row syncing with the masked reason, never error", async () => {
     const { pool } = await import("../db.js");
     const { registerConnector, syncConnection } = await import("./index.js");
-    const provider = "cls-transient";
+    // Under the real provider name, so the message is whoop's own sentence (src/sync/recorded.ts) and is
+    // recorded as it is (an undeclared fake provider's text would be recorded as the fixed sentence).
+    const provider = "whoop";
     registerConnector(
       // The verbatim whoop status shape (whoop.ts:265). No RetryableError anywhere — this is a
       // connector that only ever threw plain Errors, i.e. exactly the case that used to say "needs you".
@@ -604,7 +606,10 @@ describe.skipIf(!HAS_DB)("sync error classification against real rows (#99)", ()
     const row = await rowOf(connectionId);
     expect(row.status).toBe("error"); // Reconnect stays on offer
     expect(row.last_error_at).not.toBeNull();
-    expect(row.last_error).toContain("authentication");
+    // A vault error is Postern's own, not a sentence about the source: recorded as the fixed sentence,
+    // its detail in the log (small-debts item 3, review B3: a vault error can name the key file).
+    const { INTERNAL_ERROR_MESSAGE } = await import("../core/errors.js");
+    expect(row.last_error).toBe(INTERNAL_ERROR_MESSAGE);
   });
 
   it("a 4xx credential death is terminal even though it carries an HTTP status", async () => {
@@ -624,7 +629,7 @@ describe.skipIf(!HAS_DB)("sync error classification against real rows (#99)", ()
 
   it("the masked reason still reaches last_error on the transient path (no secret leaks)", async () => {
     const { registerConnector, syncConnection } = await import("./index.js");
-    const provider = "cls-mask";
+    const provider = "simplefin"; // its own sentence (recorded as it is, then masked)
     registerConnector(
       throwingConnector(
         provider,
@@ -942,9 +947,13 @@ describe.skipIf(!HAS_DB)("ingest batching: statement count + durability boundary
     });
     const connectionId = await seedConn(provider);
 
-    const res = await syncConnection(connectionId, { attempts: 1 });
+    const { captureInternalLog } = await import("../test-support/internal-log.js");
+    const { INTERNAL_ERROR_MESSAGE } = await import("../core/errors.js");
+    const log = captureInternalLog();
+    const res = await syncConnection(connectionId, { attempts: 1 }).finally(() => log.stop());
     expect(res.ok).toBe(false);
-    expect(res.error).toContain("reserved 'union:' namespace");
+    expect(res.error).toBe(INTERNAL_ERROR_MESSAGE); // a refusal of Postern's own: recorded as the fixed sentence…
+    expect(log.text()).toContain("reserved 'union:' namespace"); // …its detail in the log
 
     const { pool } = await import("../db.js");
     const forged = await pool.query(

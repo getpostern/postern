@@ -46,6 +46,7 @@ import { describeContext, getRecord, fetchLive } from "../core/context.js";
 import { query as coreQuery } from "../core/query.js";
 import { getChanges, changesAuditSector } from "../core/changes.js";
 import { getSchema, REGISTRY } from "../core/schema.js";
+import { errorDetail, InternalCallError, isCallerError } from "../core/errors.js";
 import { sendJson, UnauthorizedError, type RouteContext } from "./router.js";
 import type { AuditHook } from "./index.js";
 
@@ -361,11 +362,14 @@ async function runAudited(
         tool,
         sector: baseSector(sector),
         decision: "allow",
-        denyReason: err instanceof Error ? err.message : String(err),
+        denyReason: errorDetail(err), // masked as the audit masks free text (src/audit/redact.ts)
         args,
       });
     }
-    throw err;
+    // The closed list (src/core/errors.ts): a caller's error keeps its text; anything else (a driver's
+    // message, a ConfigError from a live read's credential) is answered with the fixed sentence, and the
+    // REST listener logs its detail.
+    throw isCallerError(err) ? err : new InternalCallError(err);
   }
 }
 
