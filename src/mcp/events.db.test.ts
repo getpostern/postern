@@ -16,7 +16,8 @@ import { pool } from "../db.js";
 import { startHttpEdge } from "./http.js";
 import { startStdioEdge } from "./stdio.js";
 import { endAgentSessions } from "./bearer.js";
-import { __resetRecentWakesForTests, __setStreamTimingForTests, openStreamCount, recentWakeCount, streamsSettled, unsettledStreamCount } from "./events.js";
+import { __resetRecentWakesForTests, __setStreamTimingForTests, endStream, listStreams, openStreamCount, recentWakeCount, streamsSettled, unsettledStreamCount } from "./events.js";
+import { REMOVED_MESSAGE } from "../wake/requests.js";
 import { parseTrustedProxies } from "./oauth-bridge.js";
 import { lockTestResource } from "../test-support/advisory-lock.js";
 import { assertNoOpenSessions } from "../test-support/sessions.js";
@@ -808,7 +809,7 @@ async function expectNothingHeld(label: string, before: number): Promise<void> {
 describe.skipIf(!HAS_DB)("a stream that ends, for any reason, holds no database session", () => {
   // Mutation: the answer ends without waiting for the check that is running (its transaction and its pool
   // client then outlive the stream). Each end comes while a check waits inside its transaction.
-  for (const end of ["client", "revoked", "lifetime", "shutdown"] as const) {
+  for (const end of ["client", "revoked", "lifetime", "shutdown", "removed"] as const) {
     it(`ended by ${end} while a check waits inside its transaction: its place is free at once, and once over it holds no client and no transaction`, async () => {
       const u = await newUser();
       await conn(u, "mail");
@@ -834,6 +835,11 @@ describe.skipIf(!HAS_DB)("a stream that ends, for any reason, holds no database 
           endAgentSessions(u, grant.agentId);
         }
         if (end === "shutdown") closing = own!.close();
+        if (end === "removed") {
+          // The person ends it from the Console: the same end as every other, by the registry's own id.
+          const [held] = listStreams(u);
+          expect(endStream(u, held.id)).toBe(true);
+        }
         if (end !== "revoked") {
           // The place is given up at once; the work is over only when the waiting check has finished.
           for (const stop = Date.now() + 3_000; openStreamCount() > 0 && Date.now() < stop; ) await sleep(20);
@@ -850,9 +856,122 @@ describe.skipIf(!HAS_DB)("a stream that ends, for any reason, holds no database 
       await closing;
       await s.done;
       if (end === "revoked") expect(s.frames.find(isTerminated)?.params?.error).toMatchObject({ code: -32024 });
+      if (end === "removed") expect(s.frames.find(isTerminated)?.params?.error).toEqual({ code: -32024, message: REMOVED_MESSAGE });
       await expectNothingHeld(end, before);
     }, 20_000);
   }
+});
+
+describe.skipIf(!HAS_DB)("the registry as the Console reads it (design note §19)", () => {
+  // Mutations: list another user's streams; take the id from the request or the cursor; send the id to the client;
+  // keep the entry after an end; end another user's stream.
+  it("by the 2.x client in push mode over HTTP: listed with its agent and arguments, by an id no client ever sees", async () => {
+    const u = await newUser();
+    const mc = await conn(u, "mail");
+    const grant = await seedGrant(u, ["mail"]);
+    const ou = await newUser();
+    const other = await seedGrant(ou, ["mail"]);
+    const theirs = await openStream(other.key, {});
+    await theirs.until((f) => f.method === "notifications/events/active");
+    const ce = new EventsClientExtension({});
+    const client = new ModernClient({ name: "woken", version: "0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } }, extensions: [ce] });
+    await client.connect(new ModernHttpTransport(new URL(`${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${grant.key}` } } }));
+    const args = { object: "mail", where: { from_address: { eq: "sender@example.test" } }, intervalSeconds: 10 };
+    const sub = await ce.subscribe({ name: NAME, arguments: args, delivery: "push" });
+    expect(sub.deliveryMode).toBe("push");
+    const it = sub[Symbol.asyncIterator]();
+    for (let i = 0; i < 100 && listStreams(u).length === 0; i++) await sleep(20);
+    const [v] = listStreams(u);
+    expect(v).toMatchObject({ agentId: grant.agentId, via: "key", arguments: { sectors: ["mail"], kinds: null, intervalSeconds: 10, object: "mail", where: { from_address: { eq: "sender@example.test" } } }, lastMatchAt: null, lastWakeAt: null, wakeUps: 0 });
+    expect(v.id).toMatch(/^str_[A-Za-z0-9_-]{22}$/);
+    expect(Date.parse(v.endsAt) - Date.parse(v.openedAt)).toBe(60 * 60_000);
+    expect(listStreams(u, grant.agentId)).toHaveLength(1);
+    expect(listStreams(u, "another-agent")).toEqual([]);
+    expect(listStreams(u).map((x) => x.agentId)).not.toContain(other.agentId); // another user's stream is not this user's
+    await addMail(u, mc, 2);
+    const ev = (await nextWithin(it, 10_000)) as Occurrence;
+    expect(ev.data).toMatchObject({ count: 2 });
+    const [after] = listStreams(u);
+    expect(after.wakeUps).toBe(1);
+    expect(Date.parse(after.lastMatchAt!)).toBeGreaterThan(0);
+    expect(Date.parse(after.lastWakeAt!)).toBeGreaterThanOrEqual(Date.parse(after.lastMatchAt!));
+    // The id is the registry's own: nothing the client was sent carries it (its subscriptionId is its request's id).
+    expect(JSON.stringify(ev)).not.toContain(v.id);
+    expect(endStream(u, "str_" + "x".repeat(22))).toBe(false);
+    const [tv] = listStreams(ou);
+    expect(endStream(u, tv.id)).toBe(false); // one user's id never ends another user's stream
+    expect(listStreams(ou)).toHaveLength(1);
+    expect(endStream(ou, v.id)).toBe(false);
+    expect(listStreams(u)).toHaveLength(1);
+    expect(endStream(u, v.id)).toBe(true);
+    expect(listStreams(u)).toEqual([]); // its place is free at once
+    expect(endStream(u, v.id)).toBe(false); // ended: the same answer as an id that never was
+    await sub.cancel().catch(() => {});
+    await client.close();
+    theirs.close();
+    await theirs.done;
+  }, 30_000);
+
+  it("a raw stream: its frames carry the request's id as subscriptionId, never the registry's id; the end is told with its words", async () => {
+    const u = await newUser();
+    const grant = await seedGrant(u, ["mail"]);
+    const s = await openStream(grant.key, {});
+    await s.until((f) => f.method === "notifications/events/active");
+    const [v] = listStreams(u);
+    expect(endStream(u, v.id)).toBe(true);
+    const end = await s.until(isTerminated, 3_000);
+    expect(end.params?.error).toEqual({ code: -32024, message: REMOVED_MESSAGE });
+    await s.done;
+    for (const f of s.frames) if (f.params?._meta) expect((f.params._meta as Record<string, unknown>)["io.modelcontextprotocol/subscriptionId"]).toBe("s1");
+    expect(JSON.stringify(s.frames)).not.toContain(v.id);
+    // The agent can open it again: a new stream, a new id.
+    const again = await openStream(grant.key, {});
+    await again.until((f) => f.method === "notifications/events/active");
+    expect(listStreams(u).map((x) => x.id)).not.toContain(v.id);
+    expect(listStreams(u)).toHaveLength(1);
+    again.close();
+    await again.done;
+  });
+
+  it("an ended stream gives its key's place up at once: a key at its cap opens another, and replaces none", async () => {
+    const u = await newUser();
+    const grant = await seedGrant(u, ["mail"]);
+    const held = [];
+    for (let i = 0; i < 4; i++) {
+      const s = await openStream(grant.key, {});
+      await s.until((f) => f.method === "notifications/events/active");
+      held.push(s);
+    }
+    expect(endStream(u, listStreams(u)[0].id)).toBe(true);
+    const fifth = await openStream(grant.key, {});
+    await fifth.until((f) => f.method === "notifications/events/active");
+    await sleep(200);
+    const replaced = held.filter((h) => h.frames.some((f) => isTerminated(f) && (f.params?.error as { code: number }).code === -32025));
+    expect(replaced).toEqual([]);
+    expect(listStreams(u)).toHaveLength(4);
+    for (const h of [...held, fifth]) h.close();
+    await Promise.all([...held, fifth].map((h) => h.done));
+  });
+
+  it("over stdio, as the operator: listed as local (there is no key), and ended like any other", async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stdio = await startStdioEdge({ stdin, stdout });
+    const ce = new EventsClientExtension({});
+    const client = new ModernClient({ name: "local", version: "0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } }, extensions: [ce] });
+    await client.connect(stdioTransport(stdin, stdout) as never);
+    const before = listStreams(LOCAL_USER).length;
+    const sub = await ce.subscribe({ name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery: "push" });
+    void sub;
+    for (let i = 0; i < 100 && listStreams(LOCAL_USER).length === before; i++) await sleep(20);
+    const local = listStreams(LOCAL_USER).find((x) => x.via === "local");
+    expect(local).toMatchObject({ agentId: "operator", via: "local" });
+    expect(endStream(LOCAL_USER, local!.id)).toBe(true);
+    expect(listStreams(LOCAL_USER).find((x) => x.id === local!.id)).toBeUndefined();
+    stdin.end();
+    await stdio.closed;
+    await stdio.close();
+  }, 30_000);
 });
 
 describe.skipIf(!HAS_DB)("nothing is left behind, and nothing secret is said", () => {

@@ -22,7 +22,9 @@
 // expired; none of the sectors it named is granted any more (or, following every sector, the key has none);
 // the bridge it came through is turned off; a fifth stream of its key replaces it; its lifetime (an hour)
 // is over; its client stops reading; a check fails for a reason that will not heal, or keeps failing; its
-// edge shuts down. It re-reads its grant BY ITS ROW ID before every look at the record (`resolveGrant`):
+// edge shuts down; the person who runs the gateway ends it from the Console (`endStream`, by the registry's
+// own random id, which no client ever receives: the `subscriptionId` a client sees is its request's id).
+// It re-reads its grant BY ITS ROW ID before every look at the record (`resolveGrant`):
 // after the opening request there is no request, so nothing but that read can know what the key may see
 // now. The operator verbs that sweep sessions (`endAgentSessions`) ask this process's streams of that key
 // to check at once. One of several named sectors taken away narrows it; given back, it is followed again.
@@ -42,6 +44,7 @@
 // resolver and the audit that the tools use, so adding `eventsExtension(deps)` to a legacy instance is all
 // it would take (the plan, "After the design check"). Today only modern instances list it (server.ts).
 
+import { randomBytes } from "node:crypto";
 import { ProtocolError, ProtocolErrorCode, type ServerContext, type ServerExtension } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { AccessDenied, ALL_SECTORS, resolveGrant, resolveLocal, type AuthContext } from "../auth/index.js";
@@ -71,7 +74,7 @@ import {
 
 export { INTERVAL_SECONDS, WAKE_EVENT_NAME, parseArguments, stillGranted, wakeOf, occurrence, type Wake, type WakeArgs };
 import type { CtxResolver, EdgeAudit } from "./server.js";
-import { subscribe, unsubscribe, WakeRefusal } from "../wake/requests.js";
+import { canonicalArgs, REMOVED_MESSAGE, subscribe, unsubscribe, WakeRefusal } from "../wake/requests.js";
 import { originOf } from "../wake/url.js";
 
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
@@ -188,17 +191,34 @@ type EndReason =
   | "stalled"
   | "invalid"
   | "failing"
-  | "shutdown";
+  | "shutdown"
+  // The person who runs the gateway ended it from the Console (`endStream`).
+  | "removed";
 
 /** The ends that are a refusal of the key's access (audited as a denial). */
 const DENIED: ReadonlySet<EndReason> = new Set(["revoked", "rotated", "expired", "sector"]);
 
+/** What a stream has done so far, read on demand by the Console's list; nothing is stored or timed for it. */
+interface StreamActivity {
+  lastMatchAt: number | null;
+  lastWakeAt: number | null;
+  wakeUps: number;
+}
+
 interface StreamEntry {
+  /** The registry's own id, random: only good for ending this stream from the admin API. Never sent to a client. */
+  readonly id: string;
   readonly key: string;
   readonly userId: string;
   readonly agentId: string;
+  /** Through the agent's key, through a sign-in of the OAuth bridge, or over stdio as the operator (no key). */
+  readonly via: "key" | "sign-in" | "local";
+  readonly args: WakeArgs;
   readonly owner: object | undefined;
   readonly openedAt: number;
+  /** When its lifetime ends at the latest. */
+  readonly endsAt: number;
+  view(): StreamActivity;
   /** Settles when the stream's handler is done: ended, and its last check (with its pool client) finished. */
   readonly settled: Promise<void>;
   /** The client is not reading what is written (the transport says so); unknown: false. */
@@ -270,6 +290,60 @@ export function __resetRecentWakesForTests(): void {
 /** Diagnostics and tests: how many (key, arguments) the reconnect bound remembers. */
 export function recentWakeCount(): number {
   return recentWakes.size;
+}
+
+/** One open stream, as the Console's list shows it (src/rest/wake-routes.ts). No cursor, token or transport id. */
+export interface StreamView {
+  id: string;
+  agentId: string;
+  via: "key" | "sign-in" | "local";
+  arguments: ReturnType<typeof canonicalArgs>;
+  openedAt: string;
+  endsAt: string;
+  lastMatchAt: string | null;
+  lastWakeAt: string | null;
+  wakeUps: number;
+}
+
+const isoOrNull = (ms: number | null): string | null => (ms === null ? null : new Date(ms).toISOString());
+
+/**
+ * The streams of `userId` that THIS process holds (a stream lives in the memory of the one process that serves
+ * it), optionally of one agent. Read from the registry as it is: no statement, no timer.
+ */
+export function listStreams(userId: string, agentId?: string): StreamView[] {
+  const out: StreamView[] = [];
+  for (const s of streams) {
+    if (s.userId !== userId || (agentId !== undefined && s.agentId !== agentId)) continue;
+    const v = s.view();
+    out.push({
+      id: s.id,
+      agentId: s.agentId,
+      via: s.via,
+      arguments: canonicalArgs(s.args),
+      openedAt: new Date(s.openedAt).toISOString(),
+      endsAt: new Date(s.endsAt).toISOString(),
+      lastMatchAt: isoOrNull(v.lastMatchAt),
+      lastWakeAt: isoOrNull(v.lastWakeAt),
+      wakeUps: v.wakeUps,
+    });
+  }
+  return out.sort((x, y) => (x.agentId === y.agentId ? x.openedAt.localeCompare(y.openedAt) : x.agentId < y.agentId ? -1 : 1));
+}
+
+/**
+ * End one stream of `userId` that this process holds, as the person who runs the gateway: the same end as every
+ * other (`finish`), with `terminated` (`forbidden`, REMOVED_MESSAGE). Its place is free at once; its answer
+ * ends once its last check is over. False when this process holds no such stream of that user.
+ */
+export function endStream(userId: string, id: string): boolean {
+  for (const s of streams) {
+    if (s.id === id && s.userId === userId) {
+      s.end("removed");
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Diagnostics and tests: the open streams, all or of one owner. */
@@ -513,6 +587,7 @@ function terminatedError(reason: EndReason, text?: string): { code: number; mess
   }
   if (reason === "invalid") return { code: CODES.invalidParams, message: text ?? "This stream's request is no longer valid: open it again" };
   if (reason === "failing") return { code: ProtocolErrorCode.InternalError, message: "Internal error" };
+  if (reason === "removed") return { code: CODES.forbidden, message: REMOVED_MESSAGE };
   return undefined; // client, lifetime, stalled, shutdown
 }
 
@@ -562,24 +637,31 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     // Until the stream is held, a sweep or an end that reaches it is kept, and acted on once it is held. An
     // end gives its place up at once, so that the caps count it no more.
     let early: { recheck: boolean; end?: EndReason } = { recheck: false };
-    const self: { recheck: () => void; end: (r: EndReason) => void; backedUp: () => boolean } = {
+    const self: { recheck: () => void; end: (r: EndReason) => void; backedUp: () => boolean; view: () => StreamActivity } = {
       recheck: () => void (early.recheck = true),
       end: (r) => {
         early.end ??= r;
         if (entry) streams.delete(entry);
       },
       backedUp: () => false,
+      view: () => ({ lastMatchAt: null, lastWakeAt: null, wakeUps: 0 }),
     };
+    const openedAt = Date.now();
     entry = {
+      id: `str_${randomBytes(16).toString("base64url")}`,
       key,
       userId: opened.userId,
       agentId: opened.agentId,
+      via: !opened.grant ? "local" : opened.grant.bridgeTokenId !== undefined ? "sign-in" : "key",
+      args,
       owner: deps.streamOwner,
-      openedAt: Date.now(),
+      openedAt,
+      endsAt: openedAt + timing.lifetimeMs,
       settled,
       backedUp: () => self.backedUp(),
       recheck: () => self.recheck(),
       end: (r) => self.end(r),
+      view: () => self.view(),
     };
     streams.add(entry); // the place is taken before the first read, so two opens at once cannot both pass the cap
     const placed = entry;
@@ -623,6 +705,9 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     let lastSentAt: number | null = null;
     let waitingSince: number | null = null;
     let lastNewAt = 0;
+    // For the Console's list only (`listStreams`): when a check last found a match, and when a wake-up last went.
+    let lastMatchAt: number | null = null;
+    let lastWakeAt: number | null = null;
     const heartbeatMs = Math.min(Math.max(params.heartbeatMs ?? timing.heartbeatMaxMs, timing.heartbeatMinMs), timing.heartbeatMaxMs);
     const wakeKey = `${key}\u0000${JSON.stringify([a.sectors ?? "*", a.kinds ?? "*", a.intervalSeconds, ...(a.object ? [a.object, a.where ?? {}] : [])])}`;
     const recent = recentWakes.get(wakeKey);
@@ -649,6 +734,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
       waitingSince = null;
     };
     addGroups(first.groups);
+    if (first.count > 0) lastMatchAt = Date.now();
 
     const write = (method: string, p: Record<string, unknown>): void => {
       if (done) return;
@@ -709,6 +795,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
       schedule(0);
     };
     self.backedUp = () => flow?.backedUp() === true;
+    self.view = () => ({ lastMatchAt, lastWakeAt, wakeUps: events });
 
     /** What the key may see now: its grant re-read, and the sectors it named that are still granted. */
     const current = async (): Promise<{ ctx: AuthContext; sectors: string[] | undefined }> => {
@@ -731,6 +818,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
       from = probe;
       clearWaiting();
       lastSentAt = Date.now();
+      lastWakeAt = lastSentAt;
       noteWake(wakeKey, lastSentAt);
     };
 
@@ -801,7 +889,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
           more = c.more;
           for (const s of c.too_old ?? []) tooOld.add(s);
           if (c.first_seen_at !== null && (firstSeen === null || c.first_seen_at < firstSeen)) firstSeen = c.first_seen_at;
-          if (c.count > 0) lastNewAt = now;
+          if (c.count > 0) lastNewAt = lastMatchAt = now;
           if (total() === 0) {
             // Nothing waits: the next wake-up starts here, and a loss of history is said now.
             const lost = tooOld.size > 0;

@@ -69,6 +69,7 @@ export type AdminAuditTool =
   | "wake_pause"
   | "wake_resume"
   | "wake_remove"
+  | "wake_end_stream"
   | "set_private_origins";
 
 /** Fire one async audit line for an operator admin op (decision always 'allow' — loopback-trusted).

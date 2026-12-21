@@ -1,7 +1,8 @@
 // Wake-up routes (design note §17; plan, "The person can see and stop it") — the Console's view of what
 // agents asked to be told, its hand on each saved request, and the setting for private callback origins.
 //
-//   GET    /api/wake-ups[?agent=]       -> { requests: WakeUpRequest[] }
+//   GET    /api/wake-ups[?agent=]       -> { requests: WakeUpRequest[], streams: StreamView[] }
+//   DELETE /api/wake-ups/streams/:id    -> { ended: true }  (a stream THIS process holds)
 //   POST   /api/wake-ups/:id/pause      -> WakeUpRequest
 //   POST   /api/wake-ups/:id/resume     -> WakeUpRequest
 //   DELETE /api/wake-ups/:id            -> { removed: true }
@@ -17,14 +18,33 @@
 import { resolveLocal } from "../auth/resolve.js";
 import { auditAdmin } from "../core/lifecycle.js";
 import { listWakeUps, pauseWakeUp, removeWakeUp, resumeWakeUp } from "../wake/console.js";
+import { endStream, listStreams } from "../mcp/events.js";
+import { NotFoundError } from "../core/errors.js";
 import { OriginRefusal, readPrivateOrigins, replacePrivateOrigins } from "../wake/origins.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
 
-/** GET /api/wake-ups — every live saved request of this installation, or of one agent (`?agent=`). */
+/**
+ * GET /api/wake-ups — every live saved request of this installation, or of one agent (`?agent=`), and the open
+ * streams that THIS process holds: a stream lives in the memory of the one process that serves it, so a stream
+ * held by another Postern process (a stdio process an agent started, another server) is not in the list.
+ */
 export async function listWakeUpsRoute(ctx: RouteContext): Promise<void> {
   const auth = await resolveLocal();
-  const agent = ctx.query.get("agent");
-  sendJson(ctx.res, 200, { requests: await listWakeUps(auth.userId, agent ? agent : undefined) });
+  const agent = ctx.query.get("agent") || undefined;
+  sendJson(ctx.res, 200, { requests: await listWakeUps(auth.userId, agent), streams: listStreams(auth.userId, agent) });
+}
+
+/** The one answer for a stream id this process does not hold for this user: unknown, ended, or another's. */
+const NO_STREAM = "no such open stream here: it may have ended";
+
+/** DELETE /api/wake-ups/streams/:id — end one stream this process holds, with `terminated`; the agent can open another. */
+export async function endStreamRoute(ctx: RouteContext): Promise<void> {
+  const auth = await resolveLocal();
+  const id = ctx.params.id;
+  const agent = listStreams(auth.userId).find((s) => s.id === id)?.agentId;
+  if (agent === undefined || !endStream(auth.userId, id)) throw new NotFoundError(NO_STREAM);
+  auditAdmin(auth.userId, "wake_end_stream", { stream: id, agent }, "ok");
+  sendJson(ctx.res, 200, { ended: true });
 }
 
 /** POST /api/wake-ups/:id/pause — no more wake-ups until resumed; the request stays. */

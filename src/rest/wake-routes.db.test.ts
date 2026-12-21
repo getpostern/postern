@@ -23,6 +23,8 @@ import { REMOVED_MESSAGE, type WakeUpRequest } from "../wake/console.js";
 import { sweep } from "../wake/requests.js";
 import { lookupListed } from "../wake/sender.js";
 import { onNudge } from "../wake/nudge.js";
+import { __setStreamTimingForTests, openStreamCount, streamsSettled } from "../mcp/events.js";
+import { ENVELOPE } from "../test-support/wake-db.js";
 import { MAX_PRIVATE_ORIGINS } from "../wake/origins.js";
 import { ACCEPT, NAMES, PUBLIC_A, PUBLIC_B, PUBLIC_C, startReceiver, TestNet, type Receiver, type Seen } from "../test-support/wake-net.js";
 import { testCerts } from "../test-support/tls.js";
@@ -230,7 +232,7 @@ afterAll(async () => {
   expect(all).not.toContain("invented-token-path");
   expect(all).not.toMatch(/"(sec_|ref_)[A-Za-z0-9]/);
   for (const k of ["position", "examined_to", "url_ref", "secret_ref", "prev_secret_ref", "key_hash", "life"]) expect(all).not.toContain(`"${k}"`);
-  await pool.query(`delete from audit_log where user_id = $1 and (agent_id like $2 or (agent_id = 'operator' and tool in ('wake_pause','wake_resume','wake_remove','set_private_origins')))`, [LOCAL_USER_ID, `%-${RUN}-%`]);
+  await pool.query(`delete from audit_log where user_id = $1 and (agent_id like $2 or (agent_id = 'operator' and tool in ('wake_pause','wake_resume','wake_remove','wake_end_stream','set_private_origins')))`, [LOCAL_USER_ID, `%-${RUN}-%`]);
   await pool.query(`delete from wake_attempts where agent_grant_id = any($1::uuid[])`, [localGrants]);
   await pool.query(`delete from connectors where id = any($1::uuid[])`, [localConnections]);
   await pool.query(`delete from provider_credentials where user_id = $1 and provider = 'wake_test'`, [LOCAL_USER_ID]);
@@ -775,6 +777,139 @@ describe.skipIf(!HAS_DB)("the private callback origins: off by default, exact or
 });
 
 // ── 5. The audit ───────────────────────────────────────────────────────────────────────────────────
+
+// ── 4b. Open streams (design note §19) ─────────────────────────────────────────────────────────────
+
+/** A raw `events/stream` to this file's MCP edge, with a request id of our own choosing; every frame it gets. */
+async function rawStream(key: string, args: Record<string, unknown>, requestId = `stream-req-${randomBytes(3).toString("hex")}`) {
+  const ac = new AbortController();
+  const r = await fetch(`${base}/mcp`, {
+    method: "POST",
+    signal: ac.signal,
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": "events/stream", "mcp-name": NAME, authorization: `Bearer ${key}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method: "events/stream", params: { name: NAME, arguments: args, _meta: ENVELOPE } }),
+  });
+  const frames: Record<string, unknown>[] = [];
+  const done = (async () => {
+    const reader = r.body!.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    try {
+      for (;;) {
+        const x = await reader.read();
+        if (x.done) break;
+        buf += dec.decode(x.value, { stream: true });
+        let i: number;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          if (line.startsWith("data: ")) frames.push(JSON.parse(line.slice(6)) as Record<string, unknown>);
+        }
+      }
+    } catch {
+      // aborted by the test
+    }
+  })();
+  const until = async (method: string, ms = 5_000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) {
+      const f = frames.find((x) => x.method === method);
+      if (f) return f;
+    }
+    throw new Error(`no ${method} within ${ms} ms: ${JSON.stringify(frames.map((x) => x.method))}`);
+  };
+  return { frames, until, done, close: () => ac.abort(), requestId };
+}
+
+type StreamRow = { id: string; agentId: string; via: string; arguments: Record<string, unknown>; openedAt: string; endsAt: string; lastMatchAt: string | null; lastWakeAt: string | null; wakeUps: number };
+const streamsOf = async (agent?: string): Promise<StreamRow[]> => {
+  const r = await call("GET", `/api/wake-ups${agent ? `?agent=${encodeURIComponent(agent)}` : ""}`);
+  expect(r.status).toBe(200);
+  return (r.json as { streams: StreamRow[] }).streams;
+};
+
+describe.skipIf(!HAS_DB)("open streams: listed when this process holds them, and ended from the admin API", () => {
+  beforeAll(() => __setStreamTimingForTests({ checkMs: 100, heartbeatMinMs: 300, heartbeatMaxMs: 1_000, secondMs: 50 }));
+  afterAll(async () => {
+    __setStreamTimingForTests(null);
+    await streamsSettled();
+  });
+
+  // Mutations: put the cursor, the request id or the key in the view; list another user's; drop the condition.
+  it("listed beside the requests, with its agent, its condition and its times; never its cursor, its request id, its key or an address", async () => {
+    const g = await localGrant(["mail"]);
+    const s = await rawStream(g.key, { object: "mail", where: { from_address: { eq: "sender@example.test" } }, intervalSeconds: 10 });
+    const active = await s.until("notifications/events/active");
+    const other = await seeds.grant(await seeds.user(), ["mail"]);
+    const theirs = await rawStream(other.key, {});
+    await theirs.until("notifications/events/active");
+    const r = await call("GET", `/api/wake-ups?agent=${g.agentId}`);
+    expect(r.json.requests).toEqual([]);
+    const [v] = r.json.streams as StreamRow[];
+    expect(r.json.streams).toHaveLength(1);
+    expect(v).toMatchObject({ agentId: g.agentId, via: "key", arguments: { sectors: ["mail"], kinds: null, intervalSeconds: 10, object: "mail", where: { from_address: { eq: "sender@example.test" } } }, lastMatchAt: null, lastWakeAt: null, wakeUps: 0 });
+    expect(Object.keys(v).sort()).toEqual(["agentId", "arguments", "endsAt", "id", "lastMatchAt", "lastWakeAt", "openedAt", "via", "wakeUps"]);
+    for (const secret of [String((active.params as { cursor: string }).cursor), s.requestId, g.key, "127.0.0.1", "Bearer"]) expect(r.body).not.toContain(secret);
+    expect((await streamsOf()).map((x) => x.agentId)).not.toContain(other.agentId);
+    for (const x of [s, theirs]) x.close();
+    await Promise.all([s.done, theirs.done]);
+  });
+
+  // Mutations: end without `terminated`, keep the entry, end another user's, answer ended and unknown differently.
+  it("End: the stream gets terminated with the removal's words and is gone at once; ending it again, an unknown id, or another user's: one 404", async () => {
+    const g = await localGrant(["mail"]);
+    const s = await rawStream(g.key, {});
+    await s.until("notifications/events/active");
+    const other = await seeds.grant(await seeds.user(), ["mail"]);
+    const theirs = await rawStream(other.key, {});
+    await theirs.until("notifications/events/active");
+    const [v] = await streamsOf(g.agentId);
+    const held = openStreamCount();
+    const ended = await call("DELETE", `/api/wake-ups/streams/${v.id}`);
+    expect([ended.status, ended.json]).toEqual([200, { ended: true }]);
+    expect(openStreamCount()).toBe(held - 1); // its place is free when the answer comes
+    expect(await streamsOf(g.agentId)).toEqual([]);
+    const end = await s.until("notifications/events/terminated");
+    expect((end.params as { error: unknown }).error).toEqual({ code: -32024, message: REMOVED_MESSAGE });
+    await s.done;
+    const answers = [
+      await call("DELETE", `/api/wake-ups/streams/${v.id}`),
+      await call("DELETE", `/api/wake-ups/streams/str_${"x".repeat(22)}`),
+    ];
+    for (const a of answers) expect([a.status, a.body]).toEqual([404, JSON.stringify({ error: "no such open stream here: it may have ended" })]);
+    expect(theirs.frames.some((f) => f.method === "notifications/events/terminated")).toBe(false);
+    // The agent can open it again: a new stream with a new id.
+    const again = await rawStream(g.key, {});
+    await again.until("notifications/events/active");
+    const [w] = await streamsOf(g.agentId);
+    expect(w.id).not.toBe(v.id);
+    // The audit line: as the operator, the stream's id and agent only.
+    for (let i = 0; i < 100; i++) {
+      const rows = (await pool.query(`select agent_id, args from audit_log where tool = 'wake_end_stream' and args->>'stream' = $1`, [v.id])).rows;
+      if (rows.length > 0) {
+        expect(rows).toEqual([{ agent_id: "operator", args: { stream: v.id, agent: g.agentId } }]);
+        break;
+      }
+      if (i === 99) throw new Error("no audit line for the end");
+      await sleep(30);
+    }
+    for (const x of [again, theirs]) x.close();
+    await Promise.all([again.done, theirs.done]);
+  });
+
+  it("the stream route refuses a Host that is not loopback, and is guarded like the others", async () => {
+    const g = await localGrant(["mail"]);
+    const s = await rawStream(g.key, {});
+    await s.until("notifications/events/active");
+    const [v] = await streamsOf(g.agentId);
+    const r = await call("DELETE", `/api/wake-ups/streams/${v.id}`, undefined, { host: "gate.example" });
+    expect([r.status, r.json]).toEqual([403, { error: "forbidden host" }]);
+    const x = await call("DELETE", `/api/wake-ups/streams/${v.id}`, undefined, { origin: "https://evil.example", "sec-fetch-site": "cross-site" });
+    expect(x.status).toBe(403);
+    expect(await streamsOf(g.agentId)).toHaveLength(1);
+    s.close();
+    await s.done;
+  });
+});
 
 describe.skipIf(!HAS_DB)("every action of the person is in the audit log, with the origin only", () => {
   it("pause, resume, remove and a change of the list, as the operator; the end message as a delivery of the agent", async () => {
