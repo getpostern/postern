@@ -408,9 +408,9 @@
     <h2 class="sec">Under the hood</h2>
     <h3 class="head">Inside the engine — the layers a call passes through.</h3>
 
-    <p><strong>Layer 0 · Transport &amp; session.</strong> Locally, MCP runs over <strong>stdio</strong> — a persistent pipe, no auth, operating as the seeded local user. Remotely, it&rsquo;s MCP over <strong>Streamable HTTP</strong>: a stateful session (the <code>Mcp-Session-Id</code> handshake) and a per-agent <strong>scoped bearer key</strong> (only its SHA-256 is stored). A &ldquo;Missing or invalid Mcp-Session-Id&rdquo; is a transport-layer error one level <em>below</em> any gateway logic — the fix is re-running the handshake, not retrying the call.</p>
+    <p><strong>Layer 0 · Transport &amp; session.</strong> Locally, MCP runs over <strong>stdio</strong> — a persistent pipe, no auth, operating as the seeded local user. Remotely, it&rsquo;s MCP over <strong>Streamable HTTP</strong> with a per-agent <strong>scoped bearer key</strong> (only its SHA-256 is stored), on one endpoint that serves two protocol eras. A client of an older revision opens a stateful session (the <code>Mcp-Session-Id</code> handshake); for it, a &ldquo;Missing or invalid Mcp-Session-Id&rdquo; is a transport-layer error one level <em>below</em> any gateway logic — the fix is re-running the handshake, not retrying the call. A client of revision <code>2026-07-28</code> has no session: every request stands alone and carries its key.</p>
 
-    <p><strong>Layer 1 · The grant check is free.</strong> An <code>AuthContext</code> &mdash; <code>{ userId, agentId, grantedSectors }</code> &mdash; is resolved <strong>once per session</strong> into an in-memory <code>Set</code>. Every call does <code>assertSector</code> → <code>grantedSectors.has(sector)</code>: an O(1) membership check that throws <code>AccessDenied</code> <strong>before a single byte of SQL runs</strong>. No DB round-trip, ever. Default-deny: an empty grant set means the agent connects but every call denies.</p>
+    <p><strong>Layer 1 · The grant check is free.</strong> An <code>AuthContext</code> &mdash; <code>{ userId, agentId, grantedSectors }</code> &mdash; is resolved into an in-memory <code>Set</code>: <strong>once per session</strong> for a client of an older revision, and <strong>once per request</strong> (one indexed lookup, no cache) for a <code>2026-07-28</code> client, which has no session. Every call then does <code>assertSector</code> → <code>grantedSectors.has(sector)</code>: an O(1) membership check that throws <code>AccessDenied</code> <strong>before a single byte of SQL runs</strong>. Default-deny: an empty grant set means the agent connects but every call denies.</p>
 
     <p><strong>Layer 2 · <code>query</code> compiles to parameterized SQL.</strong> Per call: resolve sector → table → validate every <code>where</code>/<code>select</code>/<code>orderBy</code> field against the published <code>REGISTRY</code> → map operators through a <strong>hardcoded whitelist</strong> (the agent&rsquo;s operator string is never interpolated) → bind every value as a parameter. Two clauses are appended to <em>every</em> statement, non-negotiable: <code>user_id = $n</code> (you can never reach another user&rsquo;s rows) and <code>deleted_at is null</code> (tombstoned rows never serve). It sorts by the object&rsquo;s declared <code>primaryTime desc, id asc</code> — which maps exactly onto the generic <code>(user_id, connection_id, primaryTime)</code> index, so a default query is an index scan, projected, capped. It never accidentally sorts a full table.</p>
 
@@ -465,7 +465,7 @@
       <tbody>
         <tr><td>The cache <em>is</em> the gateway (local Postgres)</td><td>Reads never touch upstream; the discovery tax is pre-paid during sync.</td></tr>
         <tr><td><code>(user_id, connection_id, primaryTime)</code> index + default sort</td><td>A default read is an index scan, not a full-table sort.</td></tr>
-        <tr><td>Grant = in-memory <code>Set.has</code>, once per session</td><td>Zero-latency authorization, before any SQL.</td></tr>
+        <tr><td>Grant = in-memory <code>Set.has</code>, resolved once per session (or once per request, for a client with no session)</td><td>Zero-latency authorization, before any SQL.</td></tr>
         <tr><td>Schema &amp; <code>describe_context</code> cached in memory</td><td>Discovery answers in milliseconds.</td></tr>
         <tr><td>Push (WebSocket) keeps the cache continuously current</td><td>Reads don&rsquo;t wait for the source to be polled.</td></tr>
         <tr><td>Server-side aggregation</td><td>&ldquo;May food spend&rdquo; is one <code>sum</code> in Postgres, not N rows shipped to the agent.</td></tr>
@@ -538,7 +538,7 @@
     }
   }
 }</pre>
-    <p>The grant the agent gets is <strong>domain-level</strong>: a granted sector covers read <em>and</em> act across every provider in that domain. One scope, resolved once, checked in nanoseconds per call. Swap the harness and the context, capabilities, permission, and audit all come along — that&rsquo;s the third mantra in practice.</p>
+    <p>The grant the agent gets is <strong>domain-level</strong>: a granted sector covers read <em>and</em> act across every provider in that domain. One scope, resolved once per session (or per request, for a client with no session), checked in nanoseconds per call. Swap the harness and the context, capabilities, permission, and audit all come along — that&rsquo;s the third mantra in practice.</p>
   </section>
 
   </main>

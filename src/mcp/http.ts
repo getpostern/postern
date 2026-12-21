@@ -1,14 +1,21 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 // The session transport: the package's web-standard transport behind the Node adapter, which converts
 // Node's request and response with `@hono/node-server` — the same conversion the 1.x transport used, so
 // the session edge's bytes (SSE framing, headers, no compression) come from the same code as before.
-import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
-import { isInitializeRequest } from "@modelcontextprotocol/server";
-import { AccessDenied } from "../auth/index.js";
+import { NodeStreamableHTTPServerTransport, toNodeHandler } from "@modelcontextprotocol/node";
+import {
+  createMcpHandler,
+  isInitializeRequest,
+  isLegacyRequest,
+  PROTOCOL_VERSION_META_KEY,
+  type AuthInfo,
+} from "@modelcontextprotocol/server";
+import { AccessDenied, type AuthContext } from "../auth/index.js";
 import { noteReachedAt } from "../gateway/reached-at.js";
-import { buildServer, type EdgeAudit } from "./server.js";
+import { buildServer, type CtxResolver, type EdgeAudit } from "./server.js";
 import { extractBearer, sessionAuth, registerSessionStore } from "./bearer.js";
+import { createRevisionCounter, negotiatedLegacyRevision } from "./revisions.js";
 import {
   activeBridgeConfig,
   bridgeRoutes,
@@ -74,6 +81,8 @@ export const SESSION_IDLE_RECLAIM_MS = 60 * 60_000;
 interface SessionEntry {
   transport: NodeStreamableHTTPServerTransport;
   lastSeen: number;
+  /** The revision negotiated at this session's initialize: every request it serves is counted under it. */
+  revision: string;
 }
 
 /**
@@ -99,6 +108,114 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 /** A JSON-RPC error envelope, so a 401/400 reaches the client as a protocol error, not a bare status. */
 function rpcError(res: ServerResponse, status: number, code: number, message: string): void {
   json(res, status, { jsonrpc: "2.0", error: { code, message }, id: null });
+}
+
+/** The first modern protocol revision. Revision ids are ISO dates, so they order as strings. */
+const FIRST_MODERN_REVISION = "2026-07-28";
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** The `_meta` of one JSON-RPC message, when it has one. */
+function metaOf(message: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(message) || !isPlainObject(message.params)) return undefined;
+  return isPlainObject(message.params._meta) ? message.params._meta : undefined;
+}
+
+function headerOf(req: IncomingMessage, name: string): string | undefined {
+  const v = req.headers[name];
+  return Array.isArray(v) ? v[0] : v;
+}
+
+/**
+ * The most messages a batch may hold before anything on the stateless path walks it: the bound the
+ * package's own session transport applies to every batch (it refuses more than 100).
+ */
+const MAX_BATCH = 100;
+
+/** The package's own header normalization (its `stripHttpOws`): spaces and tabs at either end, nothing else. */
+function stripHttpOws(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value.charCodeAt(start) === 9 || value.charCodeAt(start) === 32)) start++;
+  while (end > start && (value.charCodeAt(end - 1) === 9 || value.charCodeAt(end - 1) === 32)) end--;
+  return value.slice(start, end);
+}
+
+/** Whether a message carries the envelope claim: the reserved protocol-version key in `params._meta`. */
+function hasClaim(message: unknown): boolean {
+  const meta = metaOf(message);
+  return meta !== undefined && PROTOCOL_VERSION_META_KEY in meta;
+}
+
+/**
+ * THE CHEAP LOOK: could this POST be a 2026-07-28 request? It runs on every POST before any bearer
+ * check, so it costs next to nothing: a header compare and one property lookup, or for a batch at most
+ * MAX_BATCH of them; no schema ever runs here (ADR 0035: what an anonymous byte costs is the only bound
+ * on denying service, so it must cost no more than before).
+ *
+ * It must never say "no" to a request the package would route to its modern path, or that request would
+ * skip the stateless edge's bearer check — so it is a superset of the package's own signals, read the way
+ * the package reads them: an `MCP-Protocol-Version` header naming `2026-07-28` or later (normalized
+ * exactly as the package normalizes it), or the envelope claim on the message, or on any element of a
+ * batch the package would look at. A batch over MAX_BATCH is not walked: on the session edge it is never
+ * served (no session → 400; a session's transport refuses it), and with the modern header it is refused
+ * below, after the bearer check, without being walked.
+ *
+ * A "no" goes to the session edge exactly as before. A "yes" pays for the bearer check FIRST; only an
+ * authorized request then reaches the package's classifier (`isLegacyRequest`) and validators.
+ */
+function couldBeModern(req: IncomingMessage, body: unknown): boolean {
+  if (req.method !== "POST" || body === undefined) return false;
+  const header = headerOf(req, "mcp-protocol-version");
+  if (header !== undefined && stripHttpOws(header) >= FIRST_MODERN_REVISION) return true;
+  if (Array.isArray(body)) return body.length <= MAX_BATCH && body.some(hasClaim);
+  return hasClaim(body);
+}
+
+/**
+ * The package's own era decision (`isLegacyRequest`, the same code its entry routes with), for a request
+ * Postern has ALREADY authorized. A request it calls legacy after all (an `initialize` whose envelope names
+ * a legacy revision, an all-legacy batch sent with the modern header) goes to the session edge.
+ */
+async function packageSaysModern(req: IncomingMessage, body: unknown): Promise<boolean> {
+  const headers = new Headers();
+  for (const name of ["mcp-protocol-version", "mcp-method", "mcp-name"]) {
+    const v = headerOf(req, name);
+    if (v !== undefined) headers.set(name, v);
+  }
+  return !(await isLegacyRequest(new Request("http://localhost/mcp", { method: "POST", headers }), body));
+}
+
+/** The revision a stateless request names, for the counts only (any text; unknown text counts as "other"). */
+function claimedRevision(req: IncomingMessage, body: unknown): unknown {
+  const claim = metaOf(body)?.[PROTOCOL_VERSION_META_KEY];
+  return claim !== undefined ? claim : headerOf(req, "mcp-protocol-version");
+}
+
+/**
+ * Who is asking, for a stateless request: ONLY what Postern put there after its own bearer check.
+ *
+ * The identity is held in a WeakMap keyed by the AuthInfo object Postern built for that one request and
+ * handed to the package; the package passes AuthInfo through untouched and never derives it from the
+ * request. Nothing a client sends — a header, `_meta`, a session id — is read here. DEFAULT DENY: a call
+ * with no auth info, or with one Postern did not build, is refused. This resolver is given nothing but
+ * that map, so it cannot reach the session edge's resolver (keyed by session id) even by mistake.
+ */
+export function createStatelessResolver(identity: WeakMap<AuthInfo, AuthContext>): CtxResolver {
+  return async (hctx) => {
+    const info = hctx.http?.authInfo;
+    const ctx = info ? identity.get(info) : undefined;
+    if (!ctx) throw new AccessDenied();
+    // The credential's deadline, checked again per call, as on the session edge.
+    if (ctx.expiresAt != null && ctx.expiresAt.getTime() <= Date.now()) throw new AccessDenied(undefined, "expired");
+    return ctx;
+  };
+}
+
+/** A bearer already checked by the stateless edge's cheap look, and the instant just before the check. */
+interface CheckedBearer {
+  ctx: AuthContext;
+  resolvedAt: number;
 }
 
 /** Read and JSON-parse the request body, capped. Returns undefined for an empty body (GET/DELETE). */
@@ -154,7 +271,11 @@ export function startHttpEdge(opts: {
    *  smaller cap, so it can reach the cap without opening 512 real sessions. Production passes
    *  neither — the defaults are `Date.now` and `MAX_SESSIONS`. */
   sessionDeps?: { now?: () => number; maxSessions?: number };
-}): { port: number; close(): Promise<void> } {
+  /** Test seam for the revision counts (defaults: one line an hour, on stderr). */
+  revisionLog?: { intervalMs?: number; log?: (line: string) => void };
+  /** Test seam for the stateless edge's keep-alive comment interval (default: the package's 15 s). */
+  statelessKeepAliveMs?: number;
+}): { port: number; close(): Promise<void>; diagnostics(): { sessions: number; boundContexts: number } } {
   const transports = new Map<string, SessionEntry>();
   const now = opts.sessionDeps?.now ?? ((): number => Date.now());
   const maxSessions = opts.sessionDeps?.maxSessions ?? MAX_SESSIONS;
@@ -188,44 +309,70 @@ export function startHttpEdge(opts: {
   // audited (the forensic signal), and with the bridge ON everything is (throttled).
   const denyCap = opts.initDenyAudit?.cap ?? INIT_DENY_AUDIT_CAP;
   const denyWindowMs = opts.initDenyAudit?.windowMs ?? INIT_DENY_AUDIT_WINDOW_MS;
-  let denyWindowStart = 0;
-  let denyCount = 0;
-  let denyOverflow = 0;
 
-  function auditInitDeny(e: AccessDenied, hadToken: boolean): void {
-    if (!hadToken && !bridge) return;
-    // Deliberately NOT the edge's injected `now`: this throttle is a wall-clock audit window, not
-    // session recency, and the name is kept distinct so a test clock can never silently steer it.
-    const at = Date.now();
-    if (at - denyWindowStart >= denyWindowMs) {
-      if (denyOverflow > 0) {
-        // Coalesced overflow: ONE line summarizing the denials the previous window's cap swallowed.
+  /**
+   * One throttled denial auditor. Each era's edge gets ITS OWN counter with the same cap and window:
+   * a shared one would let a flood on one edge buy silence for the other's denials. No limiter is keyed
+   * on the caller and nothing counts failures per key (ADR 0035): the throttle bounds the audit rows,
+   * never who is served.
+   */
+  function denialAuditor(tool: "initialize" | "mcp_request", label: string): (e: AccessDenied, hadToken: boolean) => void {
+    let denyWindowStart = 0;
+    let denyCount = 0;
+    let denyOverflow = 0;
+    return (e, hadToken) => {
+      if (!hadToken && !bridge) return;
+      // Deliberately NOT the edge's injected `now`: this throttle is a wall-clock audit window, not
+      // session recency, and the name is kept distinct so a test clock can never silently steer it.
+      const at = Date.now();
+      if (at - denyWindowStart >= denyWindowMs) {
+        if (denyOverflow > 0) {
+          // Coalesced overflow: ONE line summarizing the denials the previous window's cap swallowed.
+          opts.audit({
+            userId: null,
+            agentId: null,
+            tool,
+            decision: "deny",
+            denyReason: `throttled: ${denyOverflow} ${label} denials coalesced`,
+          });
+        }
+        denyWindowStart = at;
+        denyCount = 0;
+        denyOverflow = 0;
+      }
+      if (denyCount < denyCap) {
+        denyCount++;
         opts.audit({
           userId: null,
           agentId: null,
-          tool: "initialize",
+          tool,
           decision: "deny",
-          denyReason: `throttled: ${denyOverflow} initialize denials coalesced`,
+          // reason vocabulary (unknown agent/revoked/expired) — never the bearer itself.
+          denyReason: e.reason ?? e.message,
         });
+      } else {
+        denyOverflow++;
       }
-      denyWindowStart = at;
-      denyCount = 0;
-      denyOverflow = 0;
-    }
-    if (denyCount < denyCap) {
-      denyCount++;
-      opts.audit({
-        userId: null,
-        agentId: null,
-        tool: "initialize",
-        decision: "deny",
-        // reason vocabulary (unknown agent/revoked/expired) — never the bearer itself.
-        denyReason: e.reason ?? e.message,
-      });
-    } else {
-      denyOverflow++;
-    }
+    };
   }
+  const auditInitDeny = denialAuditor("initialize", "initialize");
+  const auditStatelessDeny = denialAuditor("mcp_request", "stateless request");
+
+  /** The 401 both edges answer a missing or refused bearer with; RFC 9728 challenge when the bridge is on. */
+  function refuseUnauthorized(res: ServerResponse, token: string | null): void {
+    if (bridge) {
+      // RFC 9728: the challenge points clients at the protected-resource metadata — on the 401
+      // status specifically (the header on a 200 is ignored).
+      res.setHeader(
+        "WWW-Authenticate",
+        `Bearer resource_metadata="${bridge.publicUrl}/.well-known/oauth-protected-resource/mcp"` +
+          (token != null ? `, error="invalid_token"` : ""),
+      );
+    }
+    rpcError(res, 401, -32001, "Unauthorized");
+  }
+
+  const revisions = createRevisionCounter(opts.revisionLog);
 
   // ── Session capacity (#147). Two events an operator must be able to see in `docker compose logs`:
   // a slot reclaimed from an abandoned session, and a genuine-saturation refusal. Before this, the
@@ -292,32 +439,28 @@ export function startHttpEdge(opts: {
     req: IncomingMessage,
     res: ServerResponse,
     body: unknown,
+    checked?: CheckedBearer,
   ): Promise<void> {
     // 401 BEFORE any tool/session: a missing/unknown/revoked bearer never reaches buildServer.
     const token = extractBearer(req.headers);
     // Captured IMMEDIATELY before the resolve: any revoke stamped at or after this instant swept
-    // without seeing this session, so bind() must refuse it (the initialize/revoke race fence).
-    const resolvedAt = Date.now();
+    // without seeing this session, so bind() must refuse it (the initialize/revoke race fence). A bearer
+    // the cheap look already had checked (`checked`) keeps the instant of THAT check, so one request is
+    // never looked up twice.
+    const resolvedAt = checked?.resolvedAt ?? Date.now();
     let ctx;
     try {
-      ctx = await auth.authorize(token);
+      ctx = checked?.ctx ?? (await auth.authorize(token));
     } catch (e) {
       if (e instanceof AccessDenied) {
         auditInitDeny(e, token != null);
-        if (bridge) {
-          // RFC 9728: the challenge points clients at the protected-resource metadata — on the 401
-          // status specifically (the header on a 200 is ignored).
-          res.setHeader(
-            "WWW-Authenticate",
-            `Bearer resource_metadata="${bridge.publicUrl}/.well-known/oauth-protected-resource/mcp"` +
-              (token != null ? `, error="invalid_token"` : ""),
-          );
-        }
-        rpcError(res, 401, -32001, "Unauthorized");
+        refuseUnauthorized(res, token);
         return;
       }
       throw e;
     }
+    // The revision this session will be served under: what the server answers to the one asked for.
+    const sessionRevision = negotiatedLegacyRevision(isPlainObject(body) && isPlainObject(body.params) ? body.params.protocolVersion : undefined);
 
     // Bounded session map (#99) that does not starve live callers (#147). Checked AFTER authorize
     // (so only an authenticated caller can reach it) and BEFORE the transport exists (so nothing is
@@ -350,7 +493,11 @@ export function startHttpEdge(opts: {
           bindRefused = true;
           return;
         }
-        transports.set(sessionId, { transport, lastSeen: now() });
+        transports.set(sessionId, { transport, lastSeen: now(), revision: sessionRevision });
+        // Counted only once the session is real: an initialize refused at the cap, by the fence or by the
+        // transport opened nothing and served nothing.
+        revisions.noteSessionOpened();
+        revisions.note("legacy", sessionRevision);
       },
       onsessionclosed: (sessionId: string) => {
         auth.drop(sessionId);
@@ -373,6 +520,70 @@ export function startHttpEdge(opts: {
     // The fence refused this session (a revoke landed mid-initialize): tear the transport down now
     // that the response is out. Nothing was cached and nothing was routed to it.
     if (bindRefused) void transport.close().catch(() => {});
+  }
+
+  // ── The stateless edge (MCP 2026-07-28; ADR 0045). No session: every request is authorized on its own,
+  // with the same check the session edge runs at initialize (static keys, and bridge tokens while this
+  // process serves the bridge), reading the database each time — so a revoked, expired or narrowed key
+  // takes effect on the next request, with no sweep and no cache. Nothing is kept between requests.
+
+  const statelessIdentity = new WeakMap<AuthInfo, AuthContext>();
+  const statelessResolver = createStatelessResolver(statelessIdentity);
+  // ONE handler for the edge; it builds one server per request from the same eight tools, and refuses
+  // every legacy request (they never reach it: the routing below sends them to the session edge).
+  //
+  // `responseMode: "sse"`: every answer is a stream from the moment the call is dispatched, so a long call
+  // (invoke_action may wait 45 s, ADR 0038) sends its headers at once and a keep-alive comment every 15 s,
+  // as the session edge does — tunnels and proxies cut a silent connection. A protocol error found while
+  // dispatching (an unknown method, say) keeps its plain JSON answer and HTTP status.
+  const modern = createMcpHandler(() => buildServer({ resolveCtx: statelessResolver, audit: opts.audit, era: "modern" }), {
+    legacy: "reject",
+    responseMode: "sse",
+    ...(opts.statelessKeepAliveMs !== undefined ? { keepAliveMs: opts.statelessKeepAliveMs } : {}),
+  });
+  const serveModern = toNodeHandler(modern);
+
+  /**
+   * The bearer check of a request that could be modern: 401 (audited, throttled) or the context, with the
+   * instant just before the lookup (the session edge's revoke fence needs it if the request turns out to
+   * be a legacy `initialize`). Nothing of the package has run yet.
+   */
+  async function checkBearer(req: IncomingMessage, res: ServerResponse): Promise<CheckedBearer | undefined> {
+    const token = extractBearer(req.headers);
+    const resolvedAt = Date.now();
+    try {
+      return { ctx: await auth.authorize(token), resolvedAt };
+    } catch (e) {
+      if (e instanceof AccessDenied) {
+        auditStatelessDeny(e, token != null);
+        refuseUnauthorized(res, token);
+        return undefined;
+      }
+      throw e;
+    }
+  }
+
+  async function serveStateless(req: IncomingMessage, res: ServerResponse, body: unknown, ctx: AuthContext): Promise<void> {
+    revisions.note("modern", claimedRevision(req, body));
+    // The bearer itself never goes into AuthInfo: the package has no use for it, and nothing can log it.
+    const authInfo: AuthInfo = { token: "", clientId: ctx.agentId, scopes: [] };
+    // M7 of the review asked whether a module-level "last context" could stand in for this WeakMap: it
+    // could not survive concurrent requests (each one awaits between this set and its resolver's read),
+    // and the interleaving test (two keys with different grants, concurrent) is what holds that.
+    statelessIdentity.set(authInfo, ctx);
+    (req as IncomingMessage & { auth?: AuthInfo }).auth = authInfo;
+    // The package's streams name `Connection: keep-alive` themselves, over a client's `close`; leave the
+    // connection header to Node, which honours what the client asked for once the answer is complete.
+    const writeHead = res.writeHead.bind(res) as (status: number, headers?: OutgoingHttpHeaders) => ServerResponse;
+    res.writeHead = ((status: number, headers?: OutgoingHttpHeaders) => {
+      if (headers && typeof headers === "object") delete headers.connection;
+      const written = writeHead(status, headers);
+      // The adapter writes the head but leaves it buffered until the first byte of the body, which on a
+      // long call is the first keep-alive, 15 s later. Send a stream's head at once, as the session edge does.
+      if (String(headers?.["content-type"] ?? "").includes("text/event-stream")) res.flushHeaders();
+      return written;
+    }) as typeof res.writeHead;
+    await serveModern(req, res, body);
   }
 
   const httpServer: Server = createServer((req, res) => {
@@ -407,9 +618,37 @@ export function startHttpEdge(opts: {
         const sessionHeader = req.headers[SESSION_HEADER];
         const sessionId = Array.isArray(sessionHeader) ? sessionHeader[0] : sessionHeader;
 
+        // A POST's body is read once, here, under the cap — before the era can be decided. A POST that
+        // names a live session is stamped first, on receipt, as it always was (#147): a slow body still
+        // counts as the session serving. (A stateless request naming a session id can only refresh a
+        // session its sender already holds the id of; it is served without it.)
+        let body: unknown;
+        let checked: CheckedBearer | undefined;
+        if (req.method === "POST") {
+          const named = sessionId ? transports.get(sessionId) : undefined;
+          if (named) named.lastSeen = now();
+          body = await readJsonBody(req);
+          if (couldBeModern(req, body)) {
+            // Bearer FIRST: nothing of the package runs for a caller Postern has not authorized.
+            checked = await checkBearer(req, res);
+            if (!checked) return;
+            if (Array.isArray(body) && body.length > MAX_BATCH) {
+              // Never walked: the package's own session transport refuses such a batch with this answer.
+              rpcError(res, 400, -32600, `Invalid Request: Batch must not exceed ${MAX_BATCH} messages`);
+              return;
+            }
+            if (await packageSaysModern(req, body)) {
+              await serveStateless(req, res, body, checked.ctx);
+              return;
+            }
+            // The package calls it legacy after all: the session edge serves it, with the check made.
+          }
+        }
+
         if (req.method === "DELETE") {
           if (sessionId && transports.has(sessionId)) {
-            const { transport } = transports.get(sessionId)!;
+            const { transport, revision } = transports.get(sessionId)!;
+            revisions.note("legacy", revision);
             await transport.handleRequest(req, res);
             // An accepted DELETE closes the transport (→ onclose/onsessionclosed drops it). A DELETE the
             // transport REFUSES (a bad MCP-Protocol-Version header, say) closes nothing, yet the session is
@@ -429,18 +668,17 @@ export function startHttpEdge(opts: {
         if (sessionId && transports.has(sessionId)) {
           const entry = transports.get(sessionId)!;
           // The ONE recency stamp (#147): this session is serving a request right now, so it is not
-          // abandoned. Stamped on receipt, before the body is read, so a slow request still counts.
-          entry.lastSeen = now();
-          const body = req.method === "POST" ? await readJsonBody(req) : undefined;
+          // abandoned. Stamped on receipt (a POST was stamped above, before its body was read).
+          if (req.method !== "POST") entry.lastSeen = now();
+          revisions.note("legacy", entry.revision);
           await entry.transport.handleRequest(req, res, body);
           return;
         }
 
         // No (valid) session id. A POST initialize starts a new authenticated session; anything else is bad.
         if (req.method === "POST") {
-          const body = await readJsonBody(req);
           if (isInitializeRequest(body)) {
-            await handleInitialize(req, res, body);
+            await handleInitialize(req, res, body, checked);
           } else {
             rpcError(res, 400, -32000, "Missing or invalid Mcp-Session-Id");
           }
@@ -465,10 +703,15 @@ export function startHttpEdge(opts: {
       const addr = httpServer.address();
       return addr && typeof addr === "object" ? addr.port : opts.port;
     },
+    diagnostics() {
+      return { sessions: transports.size, boundContexts: auth.boundCount() };
+    },
     async close(): Promise<void> {
       // Unmount FIRST: a torn-down edge must never be swept by a later endAgentSessions.
       unregisterStore();
       if (gcTimer) clearInterval(gcTimer);
+      revisions.stop();
+      await modern.close().catch(() => {});
       for (const { transport } of transports.values()) {
         try {
           await transport.close();

@@ -34,7 +34,8 @@ export type EdgeAudit = (e: {
     | "fetch_live"
     | "list_actions"
     | "invoke_action"
-    | "initialize"; // session-init denials at the HTTP edge (mcp-auth-bridge; throttled there)
+    | "initialize" // session-init denials at the HTTP edge (mcp-auth-bridge; throttled there)
+    | "mcp_request"; // stateless-edge (2026-07-28) bearer denials: no initialize exists there (throttled)
   sector?: string | null;
   decision: "allow" | "deny";
   denyReason?: string | null;
@@ -227,6 +228,54 @@ const closed = <S extends z.ZodRawShape>(shape: S) => z.object(shape).meta({ add
 const freeform = () => z.looseObject({});
 
 /**
+ * The eight tools' input schemas, built ONCE for the process and shared by every server instance — the
+ * stateless edge builds one instance per request, and rebuilding these zod objects was most of its
+ * per-request cost. Sharing is safe because nothing per caller ever rides on them: a zod schema is an
+ * immutable value that the package only reads (to validate a call's arguments, which it returns as a new
+ * value, and to convert to the published JSON Schema); a caller's arguments, identity or results are never
+ * written to it. The keys are also the tool names, in their published order.
+ */
+const INPUT_SCHEMAS = {
+  describe_context: closed({}),
+  get_schema: closed({ sector: z.string().optional() }),
+  query: closed({
+    sector: z.string(),
+    where: freeform().optional(),
+    select: z.array(z.string()).optional(),
+    limit: z.number().int().positive().optional(),
+    offset: z.number().int().min(0).optional(),
+    orderBy: z
+      .array(closed({ field: z.string(), dir: z.enum(["asc", "desc"]).optional() }))
+      .optional(),
+    aggregate: closed({
+      fn: z.enum(["count", "sum", "avg", "min", "max"]),
+      field: z.string().optional(),
+      groupBy: z.array(z.string()).optional(),
+    }).optional(),
+    includeShadowed: z.boolean().optional(),
+  }),
+  get_record: closed({ sector: z.string(), id: z.string() }),
+  get_changes: closed({
+    cursor: z.string().nullable().optional(),
+    since: z.string().optional(),
+    sectors: z.array(z.string()).optional(),
+    kinds: z.array(z.enum(CHANGE_KINDS)).optional(),
+    limit: z.number().int().positive().optional(),
+    includeCurrent: z.boolean().optional(),
+  }),
+  fetch_live: closed({ sector: z.string(), id: z.string().optional() }),
+  list_actions: closed({
+    sector: z.string().optional(),
+    area: z.string().optional(),
+    domain: z.string().optional(),
+    entity_id: z.string().optional(),
+    limit: z.number().int().positive().optional(),
+  }),
+  invoke_action: closed({ action_id: z.string(), params: freeform().optional() }),
+};
+const TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(INPUT_SCHEMAS));
+
+/**
  * The requests this server answers on the legacy session edge. A request among them that asks for
  * task-augmented execution (the 2025-11-25 `params.task`) is refused, and nothing runs.
  *
@@ -246,14 +295,36 @@ const TASK_REFUSED_METHODS = ["initialize", "ping", "tools/list", "tools/call"] 
  * bearer→grants over HTTP) instead of a hardcoded resolveLocal(), and (2) the audit-at-the-edge
  * wrapper, so every tool call is logged (allow/deny/outcome).
  */
-export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit }): McpServer {
+export function buildServer(deps: {
+  resolveCtx: CtxResolver;
+  audit: EdgeAudit;
+  /**
+   * Which protocol era this instance serves. `modern` (2026-07-28) instances advertise
+   * `tools.listChanged: false`: Postern's tool list never changes, so they offer no standing
+   * notification stream, and a `subscriptions/listen` is acknowledged and closed at once (ADR 0045,
+   * decision 7) — an open stream would be state per client, and would outlive a revoke. Legacy
+   * instances keep exactly what they advertised before (`listChanged: true`). Default: legacy.
+   */
+  era?: "legacy" | "modern";
+}): McpServer {
   // `name` is the wire identity an MCP client displays (serverInfo in the initialize result). It is
   // display-only — clients key their config by a user-chosen alias — so this is the ONE place the
   // pre-Postern codename had to go; package.json, the export manifest and the log prefixes stay.
   const server = new McpServer(
     { name: "postern", version: "0.0.1" },
-    { instructions: POSTERN_INSTRUCTIONS },
+    deps.era === "modern"
+      ? { instructions: POSTERN_INSTRUCTIONS, capabilities: { tools: { listChanged: false } } }
+      : { instructions: POSTERN_INSTRUCTIONS },
   );
+  // A tool name that is not one of the eight — `__proto__` and `constructor` included, which the package
+  // looks up on a plain object and would answer "disabled" — gets the package's own unknown-tool answer.
+  server.server.use("tools/call", (request, ctx, next) => {
+    const name = request.params?.name;
+    if (typeof name === "string" && !TOOL_NAMES.has(name)) {
+      throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Tool ${name} not found`);
+    }
+    return next(request, ctx);
+  });
   for (const method of TASK_REFUSED_METHODS) {
     server.server.use(method, (request, ctx, next) => {
       if (request.params !== undefined && "task" in request.params) {
@@ -268,7 +339,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
     {
       description:
         "What you can reach. `sectors` is the list of sectors you are GRANTED — a granted sector may have NO connection at all, so always check `connections` before concluding a source exists. Each connection carries `connection_id` (use it to name the source to the user), a best-effort `label` naming what it reaches (the institution, or the account email; null when unknown — a finance connection whose accounts span several institutions lists EVERY one, count first, e.g. '3 institutions: Alpha Bank; Beta Brokerage; Gamma Card', so read the whole label before concluding an institution is not connected), its sync mode (push|poll|on_demand) and a server-derived freshness tuple {state, last_heard_at, next_expected_at, stream_state, error, unreadable}. state is ok|syncing|stale|unreachable|error|paused|disconnected|never_synced — trust it over raw timestamps: 'unreachable' means a push stream is down/retrying (the cache is aging even though the connection looks active); 'stale' means past the mode's expectation. unreadable is null, or {count, message}: that many entries in the source could not be read (each keeps what was read before, or is missing if it was never read); everything else in the connection is read as its state says, so tell the user that count when an answer may depend on a missing entry. Non-active connections (error/syncing/paused) ARE listed so a broken source is visible instead of vanishing; only revoked ones are omitted. Use mode + freshness to decide cache-vs-fetch_live: a push connection with state 'ok' is already live (skip fetch_live); poll/on_demand connections go stale between syncs. Plaid connections also carry health {status: ok|action_required|transient|dead, consentExpiresAt}: status='action_required' means the bank link is broken and the cache is stale even though last_synced_at advanced — prompt the operator to reconnect; non-Plaid connections carry health: null. history_loading: true while the record of changes (get_changes) treats what the connection brings in as history, not news: its first load is not over, or the source said more of its history is coming.",
-      inputSchema: closed({}),
+      inputSchema: INPUT_SCHEMAS.describe_context,
     },
     async (_args, extra) =>
       // describe_context takes no params → no args to record (#9).
@@ -285,7 +356,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
         "The queryable objects and fields per sector — the contract query() validates against. " +
         "Each object carries `notes` and each field may carry a `fieldDocs` entry: authored semantics you MUST read before filtering or aggregating, because they state the sign conventions, enums and unit traps the types cannot. " +
         "Rules that hold everywhere, so they are stated once here instead of per field: `id` is the Postern row uuid (use it with get_record / fetch_live) while `source_object_id` is the provider's own id; timestamps are ISO-8601 UTC; sum/avg/min/max return precision-safe decimal STRINGS and count returns a number; rows the source deleted are excluded from query but still readable via get_record; `raw` is the untouched provider payload and may use different names, units and SIGNS than the normalized columns.",
-      inputSchema: closed({ sector: z.string().optional() }),
+      inputSchema: INPUT_SCHEMAS.get_schema,
     },
     async ({ sector }, extra) =>
       withEdge(deps, "get_schema", extra, { sector: sector ?? null, args: { sector } }, async (ctx) => {
@@ -311,22 +382,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
         "Money is SIGNED and negative means money OUT: to total spending filter amount < 0 and negate the sum — a plain sum(amount) nets income against spending and is the most common wrong answer here; get_schema's fieldDocs carry the per-field rule. " +
         "has_more: true means the cap trimmed this result — narrow with where or page with offset; count is what THIS response holds, never a total, so prefer aggregate: {fn: 'count'} over counting a returned page. " +
         "includeShadowed (finance sectors only) is the dedup drill-through: cross-provider duplicates are normally served as ONE merged winner row with the underlying provider rows hidden; includeShadowed: true reveals those pristine provider rows too, with read-only linkage columns appended per row (shadowed_by_id — null on served winners, set on hidden duplicates — plus dedup_group_id on accounts/holdings) so winner and members can be tied together. Aggregates with includeShadowed include the shadowed duplicates (totals may double-count — by design, it is a drill). On a non-finance sector the param is a 400.",
-      inputSchema: closed({
-        sector: z.string(),
-        where: freeform().optional(),
-        select: z.array(z.string()).optional(),
-        limit: z.number().int().positive().optional(),
-        offset: z.number().int().min(0).optional(),
-        orderBy: z
-          .array(closed({ field: z.string(), dir: z.enum(["asc", "desc"]).optional() }))
-          .optional(),
-        aggregate: closed({
-          fn: z.enum(["count", "sum", "avg", "min", "max"]),
-          field: z.string().optional(),
-          groupBy: z.array(z.string()).optional(),
-        }).optional(),
-        includeShadowed: z.boolean().optional(),
-      }),
+      inputSchema: INPUT_SCHEMAS.query,
     },
     async (args, extra) =>
       // #10: sector is known up front (a required param) → recorded even if query() throws. #9: the
@@ -343,7 +399,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
       description:
         "Fetch one raw source record by id (drill past the normalized view). A non-null `deleted_at` means the source has removed this object; the row is retained for drill-down but excluded from query(). " +
         "Multi-object sectors require the full dotted key — finance.transaction, not finance. `id` is the Postern row uuid: an id that is not one returns null rather than an error.",
-      inputSchema: closed({ sector: z.string(), id: z.string() }),
+      inputSchema: INPUT_SCHEMAS.get_record,
     },
     async ({ sector, id }, extra) =>
       withEdge(deps, "get_record", extra, { sector, args: { sector, id } }, async (ctx) => {
@@ -356,14 +412,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
     "get_changes",
     {
       description: GET_CHANGES_DESCRIPTION,
-      inputSchema: closed({
-        cursor: z.string().nullable().optional(),
-        since: z.string().optional(),
-        sectors: z.array(z.string()).optional(),
-        kinds: z.array(z.enum(CHANGE_KINDS)).optional(),
-        limit: z.number().int().positive().optional(),
-        includeCurrent: z.boolean().optional(),
-      }),
+      inputSchema: INPUT_SCHEMAS.get_changes,
     },
     async (args, extra) =>
       withEdge(deps, "get_changes", extra, { sector: changesAuditSector(args), args }, async (ctx) => {
@@ -379,7 +428,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
         "The one read-time upstream path — opt-in and bounded; query/get_record stay cache-only. " +
         "Without id: trigger a sync-now of every active poll/on_demand connection in the sector and wait up to 30s for it to land; the response's connections[] carries each connection's POST-sync freshness tuple. Push connections have no pull to run, but their stream truth is reported honestly: a push stream that is down/retrying appends an attributed entry to errors[] and forces synced:false — reconnect the source instead of retrying fetch_live. timed_out:true means we stopped WAITING, not that the sync was cancelled — it continues in the background; re-check describe_context. Concurrent calls are not deduplicated (syncs are idempotent). " +
         "With id: fetch THAT cached record live from its own source connection and return the raw provider payload — record:null means the source says the object is gone (the cache is tombstoned to match). Multi-object sectors require the dotted key with id (e.g. finance.transaction, not finance). Live fetches for footprint-limited sectors (mail bodies) are returned, never stored.",
-      inputSchema: closed({ sector: z.string(), id: z.string().optional() }),
+      inputSchema: INPUT_SCHEMAS.fetch_live,
     },
     async ({ sector, id }, extra) =>
       withEdge(deps, "fetch_live", extra, { sector, args: { sector, id } }, async (ctx) => {
@@ -395,13 +444,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
         "The actions a connector can perform on a source (the write analog of get_schema). Empty for read-only sectors. " +
         "Narrow before you read: `domain` is the cheapest filter (it matches home.domain — light, lock, climate, …), then `area`, then `entity_id` for one device. " +
         "The response is {actions, count, truncated}: count is what THIS response holds and truncated: true means the cap cut the catalog — narrow the filter rather than raising `limit` (default 100, max 500), because the cut is taken off an id-sorted list and can drop a whole trailing domain.",
-      inputSchema: closed({
-        sector: z.string().optional(),
-        area: z.string().optional(),
-        domain: z.string().optional(),
-        entity_id: z.string().optional(),
-        limit: z.number().int().positive().optional(),
-      }),
+      inputSchema: INPUT_SCHEMAS.list_actions,
     },
     async ({ sector, area, domain, entity_id, limit }, extra) =>
       withEdge(
@@ -432,7 +475,7 @@ export function buildServer(deps: { resolveCtx: CtxResolver; audit: EdgeAudit })
         `The call always answers within ${Math.round(ACTION_DISPATCH_WAIT_MS / 1000)}s and the response carries \`status\`, which you MUST read: ` +
         "`completed` = the source confirmed it and `detail` is the source's own result; `failed` = it did not go through, and `detail` says why (it also carries the wire-break case, 'unknown — not retried', where we cannot tell whether the source ever received it); `unconfirmed` = the action was sent and was STILL RUNNING when the wait ended. " +
         "Unconfirmed is neither a failure nor a success: the action was not cancelled and not retried, no result or response data was captured, and it may still finish. Never re-invoke an unconfirmed action (you could act twice) — read the sector with query, or fetch_live, to see what actually happened.",
-      inputSchema: closed({ action_id: z.string(), params: freeform().optional() }),
+      inputSchema: INPUT_SCHEMAS.invoke_action,
     },
     async ({ action_id, params }, extra) =>
       // #9: the action target + params are the args (a token in service_data is redacted in audit()).

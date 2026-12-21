@@ -240,41 +240,67 @@ describe("a client of an older revision does not notice the new package", () => 
   });
 });
 
-describe("a request that claims the 2026-07-28 revision is refused cleanly until the stateless edge exists", () => {
+describe("a request that claims the 2026-07-28 revision goes to the stateless edge, and an initialize never does", () => {
+  // Pull request 1 pinned these requests as refused (the stateless edge did not exist yet). They are
+  // now served by it, behind its own bearer check; its full behaviour is pinned in http.stateless-edge.test.ts.
   const modernList = JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list", params: { _meta: ENVELOPE } });
   const MODERN = { ...H, "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" };
 
-  it("without a session it gets the unknown-session answer, with or without a bearer, and the bearer is never looked up", async () => {
-    for (const headers of [{ ...MODERN, authorization: `Bearer ${GOOD}` }, MODERN]) {
-      const r = await post(headers, modernList);
-      expect(r.status).toBe(400);
-      expect(await r.json()).toEqual(MISSING_SESSION);
-    }
+  it("without a session and with a valid bearer it is served, with no session; without a bearer it is 401 with no lookup", async () => {
+    const r = await post({ ...MODERN, authorization: `Bearer ${GOOD}` }, modernList);
+    expect(r.status).toBe(200);
+    expect(r.headers.get("mcp-session-id")).toBeNull();
+    expect((firstEvent(await r.text()).result?.tools as unknown[]).length).toBe(8);
+
+    resolveBearerMock.mockClear();
+    const anonymous = await post(MODERN, modernList);
+    expect(anonymous.status).toBe(401);
     expect(resolveBearerMock).not.toHaveBeenCalled();
     expect(countSessionsThenEndThem()).toBe(0); // no session came into being (last session step)
   });
 
-  it("on an open session the modern revision header is refused by the session transport", async () => {
+  it("naming an open session changes nothing: it is served by its own bearer, and refused without one", async () => {
     const sid = await openRawSession();
-    const r = await post({ ...MODERN, "mcp-session-id": sid }, modernList);
-    expect(r.status).toBe(400);
-    const body = (await r.json()) as { error: { code: number; message: string } };
-    expect(body.error.code).toBe(-32000);
-    expect(body.error.message.startsWith("Bad Request: Unsupported protocol version: 2026-07-28")).toBe(true);
+    const withKey = await post({ ...MODERN, "mcp-session-id": sid, authorization: `Bearer ${GOOD}` }, modernList);
+    expect(withKey.status).toBe(200);
+    expect(withKey.headers.get("mcp-session-id")).toBeNull();
+    await withKey.text();
+    const withoutKey = await post({ ...MODERN, "mcp-session-id": sid }, modernList);
+    expect(withoutKey.status).toBe(401);
+    await withoutKey.text();
   });
 
-  it("a 2.x client pinned to 2026-07-28 fails to connect, and one that negotiates falls back to a session", async () => {
-    const pinned = new ModernClient({ name: "modern", version: "0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
-    const pinnedTransport = new ModernHttpTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${GOOD}` } } });
-    await expect(pinned.connect(pinnedTransport)).rejects.toThrow();
-    await pinned.close().catch(() => {});
+  it("a 2.x client pinned to 2026-07-28 connects without a session, and so does one that negotiates", async () => {
+    for (const mode of [{ pin: "2026-07-28" }, "auto"] as const) {
+      const client = new ModernClient({ name: "modern", version: "0" }, { versionNegotiation: { mode } });
+      const transport = new ModernHttpTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${GOOD}` } } });
+      await client.connect(transport);
+      expect(transport.sessionId, JSON.stringify(mode)).toBeUndefined();
+      expect((await client.listTools()).tools, JSON.stringify(mode)).toHaveLength(8);
+      await client.close();
+    }
+  });
 
-    const auto = new ModernClient({ name: "modern", version: "0" }, { versionNegotiation: { mode: "auto" } });
-    const autoTransport = new ModernHttpTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${GOOD}` } } });
-    await auto.connect(autoTransport);
-    expect(autoTransport.sessionId).toBeTruthy(); // the legacy handshake: it holds a session
-    expect((await auto.listTools()).tools).toHaveLength(8);
-    await auto.close();
+  it("an initialize that names 2026-07-28 without the envelope is a legacy handshake: a session at the newest legacy revision", async () => {
+    // A 2026-07-28 client never sends initialize: the revision has none. So an initialize is a legacy
+    // client's opening, and the legacy rule answers it — the server proposes the newest revision it
+    // speaks in that era, and the client goes on or closes. The package's own routing says the same.
+    const r = await post({ ...H, authorization: `Bearer ${GOOD}` }, initBody("2026-07-28"));
+    expect(r.status).toBe(200);
+    expect(r.headers.get("mcp-session-id")).toBeTruthy();
+    expect(firstEvent(await r.text()).result?.protocolVersion).toBe("2025-11-25");
+  });
+
+  it("an initialize sent with the 2026-07-28 header is the stateless edge's to refuse: 401 without a bearer, 400 with one, no session", async () => {
+    const MH = { ...H, "mcp-protocol-version": "2026-07-28" };
+    const anonymous = await post(MH, initBody("2026-07-28"));
+    expect(anonymous.status).toBe(401);
+    await anonymous.text();
+    const withKey = await post({ ...MH, authorization: `Bearer ${GOOD}` }, initBody("2026-07-28"));
+    expect(withKey.status).toBe(400);
+    expect(withKey.headers.get("mcp-session-id")).toBeNull();
+    await withKey.text();
+    expect(countSessionsThenEndThem()).toBe(0);
   });
 });
 

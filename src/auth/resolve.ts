@@ -4,8 +4,10 @@ import { ALL_SECTORS, LOCAL_USER_ID, sectorOf } from "./sectors.js";
 import { AccessDenied } from "./errors.js";
 
 /**
- * Who is asking, resolved once per session. The grant check is an in-memory Set membership test —
- * never a DB round-trip on the hot path. A '*' grant is PRE-EXPANDED to ALL_SECTORS at resolve time.
+ * Who is asking. Resolved once per session on the MCP session edge (clients of revisions before
+ * 2026-07-28), once per request on the stateless edge (no session, no cache: ADR 0045) and on the REST
+ * mirror. Once resolved, the grant check is an in-memory Set membership test — never a DB round-trip per
+ * call. A '*' grant is PRE-EXPANDED to ALL_SECTORS at resolve time.
  */
 export interface AuthContext {
   readonly userId: string;
