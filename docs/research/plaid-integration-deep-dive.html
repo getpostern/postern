@@ -292,7 +292,7 @@
 <p><strong>Our cache architecture is the billing worst case on paid Production.</strong> We deliberately retain a valid <code>access_token</code> per Item indefinitely and poll every 6h. The Transactions subscription bills on token <em>existence</em>, not call volume — so every connected bank is a perpetual monthly charge regardless of how often the agent reads. <strong>Disconnect/erase MUST call <code>/item/remove</code> to stop billing</strong>; deleting local rows alone leaves a billable zombie Item alive. <span class="src">(plaid.com/docs/account/billing + plaid.com/docs/api/items · first-hand)</span></p>
 </div>
 
-<div class="note"><p>The dollar amounts themselves are <strong>unobtainable first-hand</strong> — gated behind the Production request form. An operator cannot cost-compare Plaid vs free SimpleFIN without starting a Production application. The honest framing for our docs: "free up to 10 Items on a new US/CA Trial; beyond that, paid Production with per-Item monthly Transactions subscriptions + per-call Balance fees, priced only inside Plaid's request form." Development environment was decommissioned 2024-06-20, so there is no free real-data middle tier. <span class="src">(plaid.com/docs/quickstart/glossary · first-hand)</span></p></div>
+<div class="note"><p>The dollar amounts themselves are <strong>unobtainable first-hand</strong> — gated behind the Production request form. An operator cannot cost-compare Plaid vs SimpleFIN's small Bridge subscription without starting a Production application. The honest framing for our docs: "free up to 10 Items on a new US/CA Trial; beyond that, paid Production with per-Item monthly Transactions subscriptions + per-call Balance fees, priced only inside Plaid's request form." Development environment was decommissioned 2024-06-20, so there is no free real-data middle tier. <span class="src">(plaid.com/docs/quickstart/glossary · first-hand)</span></p></div>
 </section>
 
 <section id="compliance-oauth">
@@ -393,7 +393,7 @@
 
 <section id="recommendation">
 <h2 id="recommendation">Recommendation &amp; phasing</h2>
-<p><strong>Bottom line:</strong> keep SimpleFIN as the default, free, zero-friction finance connector; ship Plaid honestly as the coverage-upgrade / hosted-tier provider that carries real recurring cost <em>and</em> recurring human toil. Plaid is more convoluted than it first looks — but the convolution is bounded and concentrated in two named units (a health poll + an update-mode re-link). With those, it's a sound second provider.</p>
+<p><strong>Bottom line:</strong> keep SimpleFIN as the default, low-cost (a small Bridge subscription), zero-friction finance connector; ship Plaid honestly as the coverage-upgrade provider that carries real recurring cost <em>and</em> recurring human toil. Plaid is more convoluted than it first looks — but the convolution is bounded and concentrated in two named units (a health poll + an update-mode re-link). With those, it's a sound second provider.</p>
 
 <div class="key">
 <p><strong>The honest SimpleFIN vs Plaid trade:</strong></p>
