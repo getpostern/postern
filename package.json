@@ -36,7 +36,8 @@
     "test:db:reap": "bash scripts/test-db.sh --reap"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/node": "2.1.3",
+    "@modelcontextprotocol/server": "2.6.0",
     "ical.js": "^2.2.1",
     "imapflow": "^1.4.0",
     "pg": "^8.13.0",
@@ -46,6 +47,8 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
     "@types/ws": "^8.5.0",

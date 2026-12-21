@@ -1,7 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+// The session transport: the package's web-standard transport behind the Node adapter, which converts
+// Node's request and response with `@hono/node-server` — the same conversion the 1.x transport used, so
+// the session edge's bytes (SSE framing, headers, no compression) come from the same code as before.
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { isInitializeRequest } from "@modelcontextprotocol/server";
 import { AccessDenied } from "../auth/index.js";
 import { noteReachedAt } from "../gateway/reached-at.js";
 import { buildServer, type EdgeAudit } from "./server.js";
@@ -69,7 +72,7 @@ export const SESSION_IDLE_RECLAIM_MS = 60 * 60_000;
  * is no third bookkeeping structure that could drift from the two stores that already exist.
  */
 interface SessionEntry {
-  transport: StreamableHTTPServerTransport;
+  transport: NodeStreamableHTTPServerTransport;
   lastSeen: number;
 }
 
@@ -115,7 +118,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 }
 
 /**
- * The remote MCP edge: MCP-over-Streamable-HTTP via the SDK's `StreamableHTTPServerTransport`, mounted
+ * The remote MCP edge: MCP-over-Streamable-HTTP via the package's `NodeStreamableHTTPServerTransport`, mounted
  * on a Node `http` server at `POST/GET/DELETE /mcp`. Harness-agnostic: paste the URL + a bearer into
  * any client.
  *
@@ -339,7 +342,7 @@ export function startHttpEdge(opts: {
     // results here at all. Both are deferred (BACKLOG), and the follow-on is witness-gated: log one
     // real hosted-client session's `accept-encoding` first — if the client never advertises gzip,
     // there is nothing to build.
-    const transport = new StreamableHTTPServerTransport({
+    const transport = new NodeStreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sessionId: string) => {
         // Cache THIS session's ctx (resolved once); track the transport for later routing.

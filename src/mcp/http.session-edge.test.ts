@@ -1,0 +1,343 @@
+// The session edge on the 2.x package, as a client of an older revision sees it — DB-free. The bearer
+// resolve and every core primitive are mocked; a real 1.x client (the package line every client of today
+// is built on) and raw HTTP drive a real startHttpEdge over loopback.
+//
+// What this file pins that http.test.ts did not: the whole old-client journey over HTTP (every accepted
+// revision, all eight tools, the standing GET stream, DELETE and refusal after it); what a request that
+// claims the 2026-07-28 revision gets before the stateless edge exists; the guards that used to have no
+// test (the body cap, a body that is not JSON, the Content-Type check that lived inside the 1.x transport,
+// an internal error never reaching the wire); and that a tool result is streamed, not buffered.
+
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { request as httpRequest } from "node:http";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client as ModernClient, StreamableHTTPClientTransport as ModernHttpTransport } from "@modelcontextprotocol/client";
+import { AccessDenied, type AuthContext } from "../auth/index.js";
+
+const resolveBearerMock = vi.fn<(token: string) => Promise<AuthContext>>();
+const queryMock = vi.fn();
+const describeContextMock = vi.fn();
+const getRecordMock = vi.fn();
+const fetchLiveMock = vi.fn();
+const listActionsMock = vi.fn();
+const invokeActionMock = vi.fn();
+const getChangesMock = vi.fn();
+vi.mock("../auth/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../auth/index.js")>();
+  return { ...actual, resolveBearer: (t: string) => resolveBearerMock(t) };
+});
+vi.mock("../core/query.js", () => ({ query: (...a: unknown[]) => queryMock(...a) }));
+vi.mock("../core/context.js", () => ({
+  describeContext: (...a: unknown[]) => describeContextMock(...a),
+  getRecord: (...a: unknown[]) => getRecordMock(...a),
+  fetchLive: (...a: unknown[]) => fetchLiveMock(...a),
+}));
+vi.mock("../core/actions.js", async (importActual) => {
+  const actual = await importActual<typeof import("../core/actions.js")>();
+  return {
+    listActions: (...a: unknown[]) => listActionsMock(...a),
+    invokeAction: (...a: unknown[]) => invokeActionMock(...a),
+    ACTION_DISPATCH_WAIT_MS: actual.ACTION_DISPATCH_WAIT_MS,
+  };
+});
+vi.mock("../core/changes.js", async (importActual) => {
+  const actual = await importActual<typeof import("../core/changes.js")>();
+  return { ...actual, getChanges: (...a: unknown[]) => getChangesMock(...a) };
+});
+
+const { startHttpEdge } = await import("./http.js");
+const { endAgentSessions, __resetSessionRegistryForTests } = await import("./bearer.js");
+
+const GOOD = "good-bearer";
+const CTX: AuthContext = { userId: "u-old", agentId: "agent-old", grantedSectors: new Set(["finance", "home"]) };
+const H = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+/** Every revision a client of an older era can open with, as the package lists them. */
+const LEGACY_REVISIONS = ["2024-10-07", "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const MISSING_SESSION = { jsonrpc: "2.0", error: { code: -32000, message: "Missing or invalid Mcp-Session-Id" }, id: null };
+const INTERNAL = { jsonrpc: "2.0", error: { code: -32603, message: "Internal error" }, id: null };
+const UNSUPPORTED_MEDIA = {
+  jsonrpc: "2.0",
+  error: { code: -32000, message: "Unsupported Media Type: Content-Type must be application/json" },
+  id: null,
+};
+/** The per-request envelope a 2026-07-28 client puts in every request's `_meta`. */
+const ENVELOPE = {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": { name: "modern", version: "0" },
+  "io.modelcontextprotocol/clientCapabilities": {},
+};
+
+let edge: { port: number; close(): Promise<void> };
+let url: string;
+
+const initBody = (protocolVersion: string) =>
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion, capabilities: {}, clientInfo: { name: "old", version: "0" } },
+  });
+
+const post = (headers: Record<string, string>, body: string) => fetch(url, { method: "POST", headers, body });
+
+/** The data line of the first SSE event, parsed. */
+function firstEvent(sse: string): { result?: Record<string, unknown>; error?: unknown; id?: unknown } {
+  const line = sse.split("\n").find((l) => l.startsWith("data: "));
+  if (!line) throw new Error(`no SSE data line in: ${sse.slice(0, 200)}`);
+  return JSON.parse(line.slice("data: ".length));
+}
+
+/** A raw session: initialize at `revision`, then the initialized notification. Returns the session id. */
+async function openRawSession(revision = "2025-03-26"): Promise<string> {
+  const r = await post({ ...H, authorization: `Bearer ${GOOD}` }, initBody(revision));
+  expect(r.status).toBe(200);
+  const sid = r.headers.get("mcp-session-id");
+  await r.text();
+  expect(sid).toBeTruthy();
+  const n = await post({ ...H, "mcp-session-id": sid!, "mcp-protocol-version": revision }, JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+  expect(n.status).toBe(202);
+  await n.text();
+  return sid!;
+}
+
+/**
+ * POST on a fresh connection, for a request the edge refuses before reading all of it: an oversized body
+ * makes the server answer and stop reading, and a reused keep-alive socket would carry the leftovers
+ * into the next request. `status` 0 means the socket ended before an answer arrived.
+ */
+function postOnFreshSocket(headers: Record<string, string>, body: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve) => {
+    const req = httpRequest(url, { method: "POST", headers, agent: false }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+      res.on("error", () => resolve({ status: res.statusCode ?? 0, body: "" }));
+    });
+    req.on("error", () => resolve({ status: 0, body: "" }));
+    req.end(body);
+  });
+}
+
+beforeEach(async () => {
+  for (const m of [resolveBearerMock, queryMock, describeContextMock, getRecordMock, fetchLiveMock, listActionsMock, invokeActionMock, getChangesMock]) m.mockReset();
+  resolveBearerMock.mockImplementation(async (t: string) => {
+    if (t === GOOD) return CTX;
+    throw new AccessDenied(undefined, "unknown agent");
+  });
+  queryMock.mockResolvedValue({ sector: "finance.transaction", object: "transaction", count: 1, rows: [{ id: "t1" }] });
+  describeContextMock.mockResolvedValue({ sectors: ["finance", "home"], connections: [] });
+  getRecordMock.mockResolvedValue({ id: "r1" });
+  fetchLiveMock.mockResolvedValue({ synced: true, connections: [], errors: [] });
+  listActionsMock.mockResolvedValue({ actions: [], count: 0, truncated: false });
+  invokeActionMock.mockResolvedValue({ ok: true, status: "completed", detail: null });
+  getChangesMock.mockResolvedValue({ changes: [], count: 0, cursor: "c1", has_more: false });
+  __resetSessionRegistryForTests();
+  delete process.env.MCP_PUBLIC_URL;
+  edge = startHttpEdge({ port: 0, audit: () => {} });
+  for (let i = 0; i < 200 && edge.port === 0; i++) await new Promise((r) => setTimeout(r, 5));
+  url = `http://127.0.0.1:${edge.port}/mcp`;
+});
+
+afterEach(async () => {
+  await edge.close();
+});
+
+describe("a client of an older revision does not notice the new package", () => {
+  it("a 1.x client lists the eight tools, calls each one as the bearer's agent, and is refused after DELETE", async () => {
+    const transport = new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${GOOD}` } } });
+    const client = new Client({ name: "old", version: "0" });
+    await client.connect(transport);
+    expect(transport.sessionId).toBeTruthy();
+
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toEqual([
+      "describe_context",
+      "get_schema",
+      "query",
+      "get_record",
+      "get_changes",
+      "fetch_live",
+      "list_actions",
+      "invoke_action",
+    ]);
+
+    const calls: [string, Record<string, unknown>][] = [
+      ["describe_context", {}],
+      ["get_schema", { sector: "finance" }],
+      ["query", { sector: "finance.transaction" }],
+      ["get_record", { sector: "finance.transaction", id: "r1" }],
+      ["get_changes", {}],
+      ["fetch_live", { sector: "finance" }],
+      ["list_actions", { sector: "home" }],
+      ["invoke_action", { action_id: "home.light.turn_on", params: { entity_id: "light.x" } }],
+    ];
+    for (const [name, args] of calls) {
+      const r = (await client.callTool({ name, arguments: args })) as { isError?: boolean; content: { text: string }[] };
+      expect(r.isError, name).toBeFalsy();
+      expect(() => JSON.parse(r.content[0].text), name).not.toThrow();
+    }
+    // Each core primitive ran once, with the bearer's identity and never the operator's.
+    for (const m of [describeContextMock, queryMock, getRecordMock, getChangesMock, fetchLiveMock, listActionsMock, invokeActionMock]) {
+      expect(m).toHaveBeenCalledTimes(1);
+      expect(m.mock.calls[0][0]).toMatchObject({ userId: "u-old", agentId: "agent-old" });
+    }
+    expect(resolveBearerMock).toHaveBeenCalledTimes(1); // once, at initialize
+
+    const sid = transport.sessionId!;
+    await transport.terminateSession(); // DELETE
+    await expect(client.callTool({ name: "query", arguments: { sector: "finance.transaction" } })).rejects.toThrow();
+    // The client forgets its id after DELETE, so the line above alone would pass against a server that
+    // kept the session. The ended id itself must be refused by the edge.
+    const reused = await post({ ...H, "mcp-session-id": sid, "mcp-protocol-version": "2025-11-25" }, JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "query", arguments: { sector: "finance.transaction" } } }));
+    expect(reused.status).toBe(400);
+    expect(await reused.json()).toEqual(MISSING_SESSION);
+    expect(queryMock).toHaveBeenCalledTimes(1); // the refused calls never reached core
+    await client.close();
+  });
+
+  it("every accepted revision opens a session, lists the tools, holds the standing GET stream, and ends on DELETE", async () => {
+    for (const revision of LEGACY_REVISIONS) {
+      const init = await post({ ...H, authorization: `Bearer ${GOOD}`, "accept-encoding": "gzip, br" }, initBody(revision));
+      expect(init.status, revision).toBe(200);
+      expect(init.headers.get("content-type"), revision).toContain("text/event-stream");
+      expect(init.headers.get("content-encoding"), revision).toBeNull();
+      const sid = init.headers.get("mcp-session-id")!;
+      expect(sid, revision).toBeTruthy();
+      expect(firstEvent(await init.text()).result?.protocolVersion, revision).toBe(revision);
+      const on = { ...H, "mcp-session-id": sid, "mcp-protocol-version": revision };
+
+      const ready = await post(on, JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+      expect(ready.status, revision).toBe(202);
+      await ready.text();
+
+      const list = await post(on, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }));
+      expect(list.status, revision).toBe(200);
+      expect((firstEvent(await list.text()).result?.tools as unknown[]).length, revision).toBe(8);
+
+      const stream = await fetch(url, { method: "GET", headers: { accept: "text/event-stream", "mcp-session-id": sid, "mcp-protocol-version": revision } });
+      expect(stream.status, revision).toBe(200);
+      expect(stream.headers.get("content-type"), revision).toContain("text/event-stream");
+      await stream.body?.cancel().catch(() => {});
+
+      const del = await fetch(url, { method: "DELETE", headers: { "mcp-session-id": sid, "mcp-protocol-version": revision } });
+      expect(del.status, revision).toBe(200);
+      await del.text();
+
+      const after = await post(on, JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }));
+      expect(after.status, revision).toBe(400);
+      expect(await after.json(), revision).toEqual(MISSING_SESSION);
+    }
+  });
+});
+
+describe("a request that claims the 2026-07-28 revision is refused cleanly until the stateless edge exists", () => {
+  const modernList = JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list", params: { _meta: ENVELOPE } });
+  const MODERN = { ...H, "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" };
+
+  it("without a session it gets the unknown-session answer, with or without a bearer, and the bearer is never looked up", async () => {
+    for (const headers of [{ ...MODERN, authorization: `Bearer ${GOOD}` }, MODERN]) {
+      const r = await post(headers, modernList);
+      expect(r.status).toBe(400);
+      expect(await r.json()).toEqual(MISSING_SESSION);
+    }
+    expect(resolveBearerMock).not.toHaveBeenCalled();
+    expect(endAgentSessions(CTX.userId, CTX.agentId)).toBe(0); // no session came into being
+  });
+
+  it("on an open session the modern revision header is refused by the session transport", async () => {
+    const sid = await openRawSession();
+    const r = await post({ ...MODERN, "mcp-session-id": sid }, modernList);
+    expect(r.status).toBe(400);
+    const body = (await r.json()) as { error: { code: number; message: string } };
+    expect(body.error.code).toBe(-32000);
+    expect(body.error.message.startsWith("Bad Request: Unsupported protocol version: 2026-07-28")).toBe(true);
+  });
+
+  it("a 2.x client pinned to 2026-07-28 fails to connect, and one that negotiates falls back to a session", async () => {
+    const pinned = new ModernClient({ name: "modern", version: "0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+    const pinnedTransport = new ModernHttpTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${GOOD}` } } });
+    await expect(pinned.connect(pinnedTransport)).rejects.toThrow();
+    await pinned.close().catch(() => {});
+
+    const auto = new ModernClient({ name: "modern", version: "0" }, { versionNegotiation: { mode: "auto" } });
+    const autoTransport = new ModernHttpTransport(new URL(url), { requestInit: { headers: { authorization: `Bearer ${GOOD}` } } });
+    await auto.connect(autoTransport);
+    expect(autoTransport.sessionId).toBeTruthy(); // the legacy handshake: it holds a session
+    expect((await auto.listTools()).tools).toHaveLength(8);
+    await auto.close();
+  });
+});
+
+describe("guards that had no test until the transport changed", () => {
+  it("a body over 4 MiB is never parsed or served, and the edge goes on serving", async () => {
+    // A VALID initialize, padded: with the cap gone it would authorize and open a session.
+    const big = JSON.stringify({ ...JSON.parse(initBody("2025-03-26")), padding: "x".repeat(4 * 1024 * 1024 + 1024) });
+    const r = await postOnFreshSocket({ ...H, authorization: `Bearer ${GOOD}` }, big);
+    // The edge answers 500 and stops reading; a client still sending may see its socket end first.
+    expect([0, 500]).toContain(r.status);
+    if (r.status === 500) expect(JSON.parse(r.body)).toEqual(INTERNAL);
+    expect(resolveBearerMock).not.toHaveBeenCalled();
+    expect(endAgentSessions(CTX.userId, CTX.agentId)).toBe(0);
+    await openRawSession(); // still serving
+  });
+
+  it("a body that is not JSON gets the internal-error envelope, before any bearer lookup", async () => {
+    const r = await post({ ...H, authorization: `Bearer ${GOOD}` }, "{not json");
+    expect(r.status).toBe(500);
+    expect(await r.json()).toEqual(INTERNAL);
+    expect(resolveBearerMock).not.toHaveBeenCalled();
+  });
+
+  it("a POST that is not application/json is refused 415, at initialize and on an open session", async () => {
+    const init = await post({ ...H, "content-type": "text/plain", authorization: `Bearer ${GOOD}` }, initBody("2025-03-26"));
+    expect(init.status).toBe(415);
+    expect(init.headers.get("mcp-session-id")).toBeNull();
+    expect(await init.json()).toEqual(UNSUPPORTED_MEDIA);
+    expect(endAgentSessions(CTX.userId, CTX.agentId)).toBe(0); // no session was bound
+
+    __resetSessionRegistryForTests();
+    const sid = await openRawSession();
+    const onSession = await post({ ...H, "content-type": "text/plain", "mcp-session-id": sid }, JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" }));
+    expect(onSession.status).toBe(415);
+    expect(await onSession.json()).toEqual(UNSUPPORTED_MEDIA);
+  });
+
+  it("an internal error reaches the wire as the bare envelope, never its message", async () => {
+    resolveBearerMock.mockRejectedValueOnce(new Error("connect ECONNREFUSED db.internal.example:5432"));
+    const r = await post({ ...H, authorization: `Bearer ${GOOD}` }, initBody("2025-03-26"));
+    expect(r.status).toBe(500);
+    const text = await r.text();
+    expect(JSON.parse(text)).toEqual(INTERNAL);
+    expect(text).not.toContain("db.internal");
+  });
+});
+
+describe("a tool result is streamed as it is written", () => {
+  it("the response headers arrive while the tool is still running, and the result follows in the same frame shape", async () => {
+    const sid = await openRawSession();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    queryMock.mockImplementation(async () => {
+      await gate;
+      return { sector: "finance.transaction", object: "transaction", count: 1, rows: [{ id: "t1" }] };
+    });
+    const pending = post(
+      { ...H, "mcp-session-id": sid, "mcp-protocol-version": "2025-03-26", "accept-encoding": "gzip, br" },
+      JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "query", arguments: { sector: "finance.transaction" } } }),
+    );
+    // A buffered (or JSON-mode) answer cannot arrive before the tool finishes, and the tool cannot
+    // finish before `release()`: so the timer wins exactly when the stream is held back.
+    const first = await Promise.race([pending.then(() => "headers"), new Promise((r) => setTimeout(() => r("held back"), 5_000))]);
+    expect(first).toBe("headers");
+    const res = await pending;
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(res.headers.get("content-encoding")).toBeNull();
+    release();
+    const framed = await res.text();
+    expect(framed.startsWith("event: message\ndata: {")).toBe(true);
+    expect(firstEvent(framed).result).toBeTruthy();
+  });
+});

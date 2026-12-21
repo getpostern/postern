@@ -1,4 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { getSchema } from "../core/schema.js";
 import { query } from "../core/query.js";
@@ -9,12 +9,17 @@ import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { AccessDenied, sectorOf, type AuthContext } from "../auth/index.js";
 
 /**
- * Resolve *who is asking* for a given tool call. The SDK hands the handler an `extra` object
- * (carries `sessionId`, `requestId`); the resolver maps it to the session's cached AuthContext.
- * stdio injects `() => resolveLocal()` (the operator); HTTP injects the bearer-session resolver.
- * extra is `unknown` because the resolver only reads fields the edge controls.
+ * Resolve *who is asking* for a given tool call. The package hands the handler its context
+ * (`ServerContext`: `sessionId` on an HTTP session, `mcpReq.id` = the JSON-RPC id); the resolver maps
+ * it to the session's cached AuthContext. stdio injects `() => resolveLocal()` (the operator); HTTP
+ * injects the bearer-session resolver.
+ *
+ * TYPED, on purpose. The 1.x package handed over an `extra` object that this file read through a cast
+ * from `unknown`, so when the 2.x package moved its fields (`requestId` became `mcpReq.id`) the compiler
+ * said nothing and the failure would have surfaced at run time as "access denied" or a missing audit
+ * id. Against the package's own type, a field that moves again fails `npm run typecheck`.
  */
-export type CtxResolver = (extra: unknown) => Promise<AuthContext>;
+export type CtxResolver = (ctx: ServerContext) => Promise<AuthContext>;
 
 /** One audit line, fired at the edge for every tool call (allow + outcome, or deny). Fire-and-forget. */
 export type EdgeAudit = (e: {
@@ -53,12 +58,6 @@ interface ServerDeps {
   audit: EdgeAudit;
 }
 
-/** The SDK tool-handler context we read: sessionId is set on HTTP sessions, requestId is always present. */
-interface ToolExtra {
-  sessionId?: string;
-  requestId?: string | number;
-}
-
 /**
  * Wrap a tool result as the MCP text block every tool returns.
  *
@@ -76,8 +75,9 @@ function text(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
 }
 
-function requestIdOf(extra: unknown): string | null {
-  const id = (extra as ToolExtra | undefined)?.requestId;
+/** The JSON-RPC id of the call: chosen by the client, so it is a correlation token, never unique. */
+function requestIdOf(ctx: ServerContext): string | null {
+  const id = ctx.mcpReq.id;
   return id == null ? null : String(id);
 }
 
@@ -102,7 +102,7 @@ function requestIdOf(extra: unknown): string | null {
 async function withEdge<T>(
   deps: ServerDeps,
   tool: EdgeTool,
-  extra: unknown,
+  extra: ServerContext,
   meta: { sector?: string | null; args?: unknown },
   fn: (
     ctx: AuthContext,

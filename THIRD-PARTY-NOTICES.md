@@ -14,7 +14,7 @@ Three artefacts leave this repository, and they carry different third-party payl
 | artefact | third-party content |
 |---|---|
 | the git repository | the six `.woff2` font binaries (committed); no vendored npm code — only `package-lock.json` references |
-| the Docker image | the fonts, the **134**-package production npm tree, and the built Console bundle |
+| the Docker image | the fonts, the **53**-package production npm tree (with seven packages compiled into one of them, see below), the built Console bundle, and this file |
 | `apps/web/dist` (the Console bundle) | the fonts, plus **6** MIT packages compiled into the JS |
 
 Build-time tooling (TypeScript, Vite, ESLint, Vitest and their trees) is **not** redistributed: the
@@ -51,25 +51,208 @@ licence field — which is precisely why the standalone texts are required.
 
 ## npm packages
 
-Every dependency was surveyed from the installed trees on 2026-12-15. Reproduce with:
+Every dependency was surveyed from the installed trees on 2026-12-20. Reproduce with:
 
 ```
-npm ls --omit=dev --all --parseable      # the 134 packages that ship in the image
+npm ls --omit=dev --all --parseable      # the 53 packages that ship in the image
 ```
 
 then read the `license` field of each resolved `package.json`.
 
-### Production tree — ships in the Docker image (134 packages)
+### Production tree — ships in the Docker image (53 packages)
 
 | licence | count |
 |---|---|
-| MIT | 118 |
-| ISC | 10 |
-| BSD-3-Clause | 2 (`fast-uri`, `qs`) |
-| BSD-2-Clause | 1 (`json-schema-typed`) |
+| MIT | 43 |
+| Apache-2.0 | 4 (`@modelcontextprotocol/server`, `@modelcontextprotocol/core`, `@modelcontextprotocol/node`, `@opentelemetry/api`) |
+| ISC | 3 |
 | MPL-2.0 | 1 (`ical.js`) |
 | BlueOak-1.0.0 | 1 (`sax`) |
 | MIT OR EUPL-1.1+ | 1 (`@zone-eu/mailsplit`, taken under MIT) |
+
+The tree was 134 packages until the MCP adapter moved from `@modelcontextprotocol/sdk` 1.x to `@modelcontextprotocol/server` 2.x and `@modelcontextprotocol/node` 2.x (2026-12-20). The 1.x package and its own tree (85 packages, among them `express`, `cors`, `jose` and `ajv`) are now development dependencies only: the 1.x client is kept to prove that clients of older protocol revisions still work.
+
+### Code compiled into `@modelcontextprotocol/server` — ships in the image, inside that package's files
+
+The MCP server package (2.6.0) compiles seven other packages into its own `dist` files instead of depending on them. They are not entries in the tree above, their licence files are not in the image's `node_modules`, and the server package's own `LICENSE` does not carry their notices. So their notices are here, verbatim from each package's published tarball, and the `Dockerfile` copies this file into the image beside that code. The list was read from the `//#region` source paths in the package's `dist/*.mjs` files; read it again whenever the server package's version changes.
+
+| package | version | licence | copyright, as its licence file states it |
+|---|---|---|---|
+| `ajv` | 8.18.0 | MIT | Copyright (c) 2015-2021 Evgeny Poberezkin |
+| `ajv-formats` | 3.0.1 | MIT | Copyright (c) 2020 Evgeny Poberezkin |
+| `fast-deep-equal` | 3.1.3 | MIT | Copyright (c) 2017 Evgeny Poberezkin |
+| `json-schema-traverse` | 1.0.0 | MIT | Copyright (c) 2017 Evgeny Poberezkin |
+| `content-type` | 1.0.5 | MIT | Copyright (c) 2015 Douglas Christopher Wilson |
+| `fast-uri` | 3.1.9 | BSD-3-Clause | Copyright (c) 2011-2021, Gary Court; Copyright (c) 2021-present The Fastify team |
+| `@cfworker/json-schema` | 4.1.1 | MIT | The published package ships no licence file. Its `package.json` declares MIT and names Jeremy Danyow as the author; the project is https://github.com/cfworker/cfworker. The MIT terms are the ones in the texts below. |
+
+The licence texts follow, each exactly as its package publishes it.
+
+#### `ajv` 8.18.0
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015-2021 Evgeny Poberezkin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+#### `ajv-formats` 3.0.1
+
+```text
+MIT License
+
+Copyright (c) 2020 Evgeny Poberezkin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+#### `fast-deep-equal` 3.1.3
+
+```text
+MIT License
+
+Copyright (c) 2017 Evgeny Poberezkin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+#### `json-schema-traverse` 1.0.0
+
+```text
+MIT License
+
+Copyright (c) 2017 Evgeny Poberezkin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+#### `content-type` 1.0.5
+
+```text
+(The MIT License)
+
+Copyright (c) 2015 Douglas Christopher Wilson
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+'Software'), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+#### `fast-uri` 3.1.9
+
+```text
+Copyright (c) 2011-2021, Gary Court until https://github.com/garycourt/uri-js/commit/a1acf730b4bba3f1097c9f52e7d9d3aba8cdcaae
+Copyright (c) 2021-present The Fastify team <https://github.com/fastify/fastify#team>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * The names of any contributors may not be used to endorse or promote
+      products derived from this software without specific prior written
+      permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS AND CONTRIBUTORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+                                  *   *   *
+
+The complete list of contributors can be found at:
+- https://github.com/garycourt/uri-js/graphs/contributors
+```
 
 ### Console bundle — compiled into `apps/web/dist` (6 packages, all MIT)
 
@@ -80,8 +263,8 @@ Console installs leave no code in the bundle: `react-router-dom` only re-exports
 
 ### Development tree — resolved from the lockfile, not redistributed
 
-The two lockfiles hold 501 distinct packages, counted as name and version, including the builds of the
-tooling for other operating systems. Besides MIT and ISC, the licences seen are Apache-2.0 (19),
+The two lockfiles hold 505 distinct packages, counted as name and version, including the builds of the
+tooling for other operating systems. Besides MIT and ISC, the licences seen are Apache-2.0 (24),
 MPL-2.0 (13), BSD-2-Clause (9), BSD-3-Clause (5), BlueOak-1.0.0 (4), MIT-0 (2), Python-2.0 (1,
 `argparse`), CC0-1.0 (1, `mdn-data`), CC-BY-4.0 (1, `caniuse-lite`) and MIT OR EUPL-1.1+ (1). None is
 copyleft over Postern's own source. Twelve of the MPL-2.0 entries are `lightningcss` and its builds,

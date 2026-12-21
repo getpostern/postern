@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { Readable, Writable } from "node:stream";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { buildServer } from "./mcp/server.js";
 import { startHttpEdge } from "./mcp/http.js";
 import { bridgeConfigFromEnv, noteBridgeMount, resolveBridgeConfig } from "./mcp/oauth-bridge.js";
@@ -92,6 +93,31 @@ export function buildShutdown(subsystems: Subsystems, deps: ShutdownDeps = {}): 
   };
 }
 
+// ── The local stdio edge ──────────────────────────────────────────────────────────────
+
+/**
+ * The local stdio edge: the operator's AuthContext (the box owner, all sectors) over this process's own
+ * stdin and stdout. `stdin`/`stdout` are a test seam; production passes neither.
+ *
+ * The 2.x transport closes itself when stdin reaches end-of-file (the 1.x one never did). In the
+ * container stdin is not open, so it closes within milliseconds of boot. That is expected, not a fault:
+ * nothing is logged, the process is held up by the HTTP and REST edges and the pool, and shutdown's
+ * `close()` is safe on a server whose transport already closed. `closed` settles when the transport
+ * ends, for whoever needs to know (a test); nothing in the boot path waits on it.
+ */
+export async function startStdioEdge(
+  io: { stdin?: Readable; stdout?: Writable } = {},
+): Promise<{ close(): Promise<void>; closed: Promise<void> }> {
+  const server = buildServer({ resolveCtx: () => resolveLocal(), audit });
+  const transport = new StdioServerTransport(io.stdin, io.stdout);
+  const closed = new Promise<void>((resolve) => {
+    // Set BEFORE connect: connect chains the hook it finds, so the server's own teardown still runs.
+    transport.onclose = resolve;
+  });
+  await server.connect(transport);
+  return { close: () => server.close(), closed };
+}
+
 // ── Boot ──────────────────────────────────────────────────────────────────────────
 
 /** Assemble + start the gateway, wire signal handlers, and return when the edges are up. */
@@ -151,10 +177,8 @@ export async function main(): Promise<void> {
   }
 
   // Local stdio edge (always on): the operator AuthContext, resolved once and cached by resolveLocal().
-  // resolveCtx ignores `extra` here — stdio has a single, trusted session (the box owner).
-  const server = buildServer({ resolveCtx: () => resolveLocal(), audit });
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  // resolveCtx ignores the handler context here — stdio has a single, trusted session (the box owner).
+  const server = await startStdioEdge();
 
   // stdout is the MCP protocol channel — all logs must go to stderr.
   console.error("[pci-gateway] MCP server running on stdio");
