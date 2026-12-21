@@ -4,8 +4,20 @@
 // The 32-byte AES-256 key is cached in-process after first resolution and is NEVER logged.
 // `key_id` labels which key sealed a row so opening honours it (rotation-ready seam; V0 has one key).
 
-import { mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  existsSync,
+  chmodSync,
+  openSync,
+  writeSync,
+  fsyncSync,
+  closeSync,
+  linkSync,
+  unlinkSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { hkdfSync, randomBytes } from "node:crypto";
 import { config } from "../config.js";
 import { MasterKeyError } from "./index.js";
@@ -43,15 +55,80 @@ export function activeKey(): MasterKey {
     return mk;
   }
 
-  // 3) First run — generate, persist 0600, notify once.
-  const cached = cache.get("auto");
-  if (cached) return cached;
-  const key = randomBytes(KEY_BYTES);
-  writeKeyFile(config.secretsKeyPath, key);
-  notifyGenerated(config.secretsKeyPath);
-  const mk: MasterKey = { keyId: "auto", key };
-  cache.set("auto", mk);
+  // 3) First run — generate, persist 0600, notify once. Several processes of one installation (the
+  // server, and each stdio process beside it) can get here at the same moment: exactly one key is
+  // written, and every process keeps the key that is on disk (loadOrCreateKeyFile). A key this process
+  // already held (the file was removed under it) is written back, so what it sealed stays openable.
+  const held = cache.get("auto") ?? cache.get("file");
+  const { key, created } = loadOrCreateKeyFile(config.secretsKeyPath, held?.key);
+  if (created) notifyGenerated(config.secretsKeyPath);
+  const mk: MasterKey = { keyId: created ? "auto" : "file", key };
+  cache.set(mk.keyId, mk);
   return mk;
+}
+
+/**
+ * Make sure the vault has its key, before anything serves (the boot gate calls this, so no request path
+ * of a running gateway is the first to create it). A no-op for a key given in PCI_MASTER_KEY.
+ */
+export function ensureVaultKey(): void {
+  activeKey();
+}
+
+/**
+ * The key in the file at `path`, creating the file when there is none, such that EXACTLY ONE writer wins
+ * among any number of processes that try at once, and no reader ever sees a part-written file. The key is
+ * written in full (and flushed) to a temporary file in the same directory, which is then hard-linked to
+ * `path`: a link never replaces an existing file, so a process that loses the race gets EEXIST and reads
+ * the winner's complete file. The file is 0600 under a 0700 directory, as writeKeyFile makes them.
+ * `content` is the key to write (default: 32 new random bytes). `created`: this call wrote the file.
+ * Exported for the race test (key.race.test.ts); activeKey is the only caller in the product.
+ */
+export function loadOrCreateKeyFile(path: string, content?: Buffer): { key: Buffer; created: boolean } {
+  if (existsSync(path)) return { key: readKeyFile(path), created: false };
+  const dir = dirname(path);
+  if (dir && dir !== ".") {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700); // mkdir(recursive) won't re-tighten an already-existing dir
+  }
+  const key = content ?? randomBytes(KEY_BYTES);
+  const tmp = join(dir, `.${basename(path)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    writeSync(fd, key);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    chmodSync(tmp, 0o600); // the create mode is masked by the umask
+    try {
+      linkSync(tmp, path);
+      return { key, created: true };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return { key: readKeyFile(path), created: false };
+      // A filesystem without hard links: an exclusive create still lets one writer win. The key is one
+      // 32-byte write, so the window in which a reader could see a shorter file is that one write.
+      if (code === "EPERM" || code === "ENOTSUP" || code === "ENOSYS" || code === "EOPNOTSUPP") {
+        try {
+          writeFileSync(path, key, { flag: "wx", mode: 0o600 });
+          chmodSync(path, 0o600);
+          return { key, created: true };
+        } catch (again) {
+          if ((again as NodeJS.ErrnoException).code === "EEXIST") return { key: readKeyFile(path), created: false };
+          throw again;
+        }
+      }
+      throw err;
+    }
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // already gone; nothing to tidy
+    }
+  }
 }
 
 /**

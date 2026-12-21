@@ -22,7 +22,7 @@ import { AppleConnector } from "./connectors/apple.js";
 import type { Connector, SyncContext } from "./connectors/types.js";
 import { createRestApp } from "./rest/index.js";
 import { audit } from "./audit/index.js";
-import { open, assertVaultKey, vaultBackupNotice } from "./secrets/index.js";
+import { open, assertVaultKey, ensureVaultKey, vaultBackupNotice } from "./secrets/index.js";
 import { pool } from "./db.js";
 
 // ── Vault boot gate ────────────────────────────────────────────────────────────
@@ -47,6 +47,10 @@ export async function assertVaultOpens(): Promise<void> {
   // re-print. The first caller awaits it immediately, so a memoized rejection is always observed.
   vaultGate ??= (async () => {
     await assertVaultKey(); // throws VaultKeyError — fail closed
+    // The key exists before any edge serves, so no request path ever creates it (get_changes seals its
+    // cursors with a key derived from it). Only after the gate passed: a vault whose key is missing must
+    // refuse to start, not get a fresh key that opens nothing.
+    ensureVaultKey();
     const notice = vaultBackupNotice();
     if (notice) process.stderr.write(notice + "\n");
   })();
