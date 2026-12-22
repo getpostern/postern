@@ -824,3 +824,23 @@ create table if not exists wake_settings (
   private_origins text[] not null default '{}'
 );
 insert into wake_settings (id) values (true) on conflict (id) do nothing;
+
+-- ── The present word of each connection's health (ADR 0047, migration 0028_connection_health.sql). One row per
+-- connection, written only by the check (src/wake/health-check.ts); a removed connection keeps its row as
+-- `removed` for the record's age bound, so there is no foreign key to connectors. Control plane, no content.
+-- Keep in sync with migration 0028. Idempotent. ──
+create table if not exists connection_health (
+  connection_id uuid primary key,                                   -- connectors.id; no foreign key: a removed connection's row stays
+  user_id       uuid not null references users(id) on delete cascade,
+  sector        text not null,
+  word          text not null check (word in ('delivering', 'quiet', 'stopped', 'needs_person', 'paused', 'removed')),
+  since         timestamptz not null,                               -- when the check recorded this word, on the database's clock
+  place         bigint                                              -- its place in the order; null: never told (first seen delivering or removed)
+);
+create sequence if not exists connection_health_place;
+create index if not exists connection_health_order on connection_health (user_id, place) where place is not null;
+create table if not exists connection_health_horizon (
+  id    boolean primary key default true check (id),
+  place bigint not null default 0
+);
+insert into connection_health_horizon (id) values (true) on conflict (id) do nothing;

@@ -1,0 +1,241 @@
+// THE CHECK: it records the present word of every connection's health (ADR 0047 decision 5; design note
+// docs/specs/when-a-source-goes-quiet.design.md, section 3), so that a state that begins by the clock alone is told
+// without anyone reading, and a removal is told to an agent that was away.
+//
+// WHERE. A loop in every process, always on, whether or not any agent asked: a poll leaves nothing on the server,
+// so a check that ran only for saved requests would never record a state for an agent that only polls.
+//
+// ONE AT A TIME. Each check is one transaction that first takes a try-lock living in that transaction
+// (`pg_try_advisory_xact_lock`): taken, it goes on; not taken, another process is checking and this one skips. The
+// lock ends with the transaction, so a process that dies mid-check holds nothing, and the next check in any process
+// runs. Because one writer gives out places and commits before the next writer can start, a reader that sees a
+// place has seen every place before it, and each change of word is written once, with one place.
+//
+// WHAT IT DOES. One statement reads every connector with its credential's Item standing, joined (full) with the
+// stored rows, so a deleted connector's row is seen, and the database's own clock. Each connection's word is decided
+// by `derive` (the one function, src/core/health-word.ts, over the facts of its row), on that clock. Only the words
+// that changed are written, in one statement: a changed word gets a new place in the order and the database's time
+// as its `since`. A connection first seen `delivering` or `removed` gets no place: it is never told. A deleted
+// connector is `removed`; its row stays, and is deleted once it is older than the record's age bound, and the
+// horizon moves past its place.
+//
+// THE START HOLD. In the first minutes after its process starts, a check does not record a word that time alone can
+// begin (`clockMayBegin`: stopped, quiet) unless that word is already recorded. After a long downtime every
+// short-cadence connection is overdue at once, and that is Postern's own downtime, not a source's fault. Words that
+// a write began (needs_person, paused, removed) and a return to `delivering` are recorded at once.
+//
+// COST. Idle: four statements (begin, the lock, the read, commit), about a millisecond for a hundred connections
+// (the design note's probe). Nothing here calls out, and no transaction is held across anything slow.
+
+import { pool } from "../db.js";
+import { CHANGE_BOUNDS } from "../changes/bounds.js";
+import { clockMayBegin, type HealthWord } from "../core/health-word.js";
+
+/** How often a process checks. */
+export const HEALTH_CHECK_MS = 30_000;
+/** How long after its process starts a check holds back the words that time alone can begin. */
+export const START_HOLD_MS = 2 * 60_000;
+/** How often a process deletes the rows of removed connections past their bound. */
+export const PRUNE_EVERY_MS = 10 * 60_000;
+/** How long a removed connection's row stays: the record's age bound (ADR 0042). */
+export const REMOVED_KEPT_DAYS = CHANGE_BOUNDS.maxAgeDays;
+
+const LOCK = "health check";
+
+/** A connector as the check reads it: the row, its credential's Item standing, and the database's clock. */
+export interface HealthRow {
+  id: string;
+  user_id: string;
+  sector: string;
+  provider: string;
+  status: string;
+  last_synced_at: Date | null;
+  last_error: string | null;
+  last_error_at: Date | null;
+  sync_interval_sec: number | null;
+  stream_state: string | null;
+  stream_error: string | null;
+  stream_changed_at: Date | null;
+  unreadable_count: number | null;
+  refused_at: Date | null;
+  activated_at: Date | null;
+  item_status: string | null;
+}
+
+/** Decide one connection's word from its row, on the database's clock. Throws: that row is left as it is. */
+export type DeriveWord = (row: HealthRow, now: Date) => HealthWord;
+
+export interface CheckResult {
+  /** This process held the lock and checked. */
+  ran: boolean;
+  /** Rows written: words that changed, and connections first seen. */
+  written: number;
+  /** Rows of removed connections deleted past their bound. */
+  pruned: number;
+}
+
+let beforeWrite: (() => Promise<void>) | null = null;
+/** Test seam: run inside the check's transaction, after its read and before its write. */
+export function __beforeHealthWriteForTests(f: typeof beforeWrite): void {
+  beforeWrite = f;
+}
+let beforeCommit: (() => Promise<void>) | null = null;
+/** Test seam: run inside the check's transaction, after its write and before its commit. */
+export function __beforeHealthCommitForTests(f: typeof beforeCommit): void {
+  beforeCommit = f;
+}
+
+interface Read extends HealthRow {
+  db_now: Date;
+  h_id: string | null;
+  h_user: string | null;
+  h_sector: string | null;
+  h_word: HealthWord | null;
+}
+
+/**
+ * One check, if this process gets the lock. `hold`: the process is in its start hold. `prune`: delete the rows
+ * of removed connections past their bound in this check.
+ */
+export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; prune?: boolean }): Promise<CheckResult> {
+  const c = await pool.connect();
+  try {
+    await c.query("begin");
+    const got = (await c.query<{ ok: boolean }>(`select pg_try_advisory_xact_lock(hashtext('postern'), hashtext($1)) as ok`, [LOCK])).rows[0].ok;
+    if (!got) {
+      await c.query("rollback");
+      return { ran: false, written: 0, pruned: 0 };
+    }
+    const rows = (
+      await c.query<Read>(
+        `select now() as db_now,
+                k.id, k.user_id, k.sector, k.provider, k.status, k.last_synced_at, k.last_error, k.last_error_at,
+                k.sync_interval_sec, k.stream_state, k.stream_error, k.stream_changed_at, k.unreadable_count,
+                k.refused_at, k.activated_at, k.item_status,
+                h.connection_id as h_id, h.user_id as h_user, h.sector as h_sector, h.word as h_word
+           from (select c.*, pc.item_status
+                   from connectors c join provider_credentials pc on pc.id = c.credential_id) k
+           full join connection_health h on h.connection_id = k.id`,
+      )
+    ).rows;
+    const now = rows[0]?.db_now ?? (await c.query<{ now: Date }>(`select now()`)).rows[0].now;
+    const ids: string[] = [];
+    const users: string[] = [];
+    const sectors: string[] = [];
+    const words: string[] = [];
+    const told: boolean[] = [];
+    let faults = 0;
+    for (const r of rows) {
+      let word: HealthWord;
+      let user: string;
+      let sector: string;
+      if (r.id === null) {
+        // The connector row is gone: its connection was removed. Its row stays, as `removed`.
+        if (r.h_word === "removed") continue;
+        word = "removed";
+        user = r.h_user as string;
+        sector = r.h_sector as string;
+      } else {
+        try {
+          word = opts.derive(r, now);
+        } catch {
+          faults++;
+          continue; // this row is left as it is; the next check looks again
+        }
+        user = r.user_id;
+        sector = r.sector;
+      }
+      const id = (r.id ?? r.h_id) as string;
+      if (word === r.h_word) continue;
+      if (opts.hold && clockMayBegin(word)) continue; // the start hold: Postern's own downtime is not a source's fault
+      ids.push(id);
+      users.push(user);
+      sectors.push(sector);
+      words.push(word);
+      // A connection first seen calm, or first seen removed, is never told: it gets no place in the order.
+      told.push(r.h_word !== null || (word !== "delivering" && word !== "removed"));
+    }
+    if (faults > 0) process.stderr.write(`[pci-gateway] health check: ${faults} connection(s) could not be judged this time; they are looked at again at the next check\n`);
+    await beforeWrite?.();
+    if (ids.length > 0) {
+      await c.query(
+        `insert into connection_health (connection_id, user_id, sector, word, since, place)
+         select v.id, v.user_id, v.sector, v.word, $6::timestamptz, case when v.told then nextval('connection_health_place') end
+           from unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::boolean[]) with ordinality as v(id, user_id, sector, word, told, n)
+          order by v.n
+         on conflict (connection_id) do update set word = excluded.word, since = excluded.since, place = excluded.place`,
+        [ids, users, sectors, words, told, now],
+      );
+    }
+    let pruned = 0;
+    if (opts.prune) {
+      const p = await c.query<{ n: number }>(
+        `with gone as (
+           delete from connection_health h
+            where h.word = 'removed' and h.since < $1::timestamptz - make_interval(days => $2::int)
+              and not exists (select 1 from connectors c where c.id = h.connection_id)
+           returning h.place)
+         , moved as (
+           update connection_health_horizon set place = greatest(place, (select coalesce(max(place), 0) from gone)) where id
+           returning 1)
+         select (select count(*) from gone)::int as n, (select count(*) from moved) as m`,
+        [now, REMOVED_KEPT_DAYS],
+      );
+      pruned = p.rows[0].n;
+    }
+    await beforeCommit?.();
+    await c.query("commit");
+    return { ran: true, written: ids.length, pruned };
+  } catch (e) {
+    await c.query("rollback").catch(() => {});
+    throw e;
+  } finally {
+    c.release();
+  }
+}
+
+/**
+ * What one round of the loop does, at `nowMs` on a clock that never steps back: hold back the words that time
+ * alone can begin while the process is in its start hold, and prune when the last prune is PRUNE_EVERY_MS old.
+ */
+export function roundOf(nowMs: number, startedMs: number, lastPruneMs: number, holdMs = START_HOLD_MS): { hold: boolean; prune: boolean } {
+  return { hold: nowMs - startedMs < holdMs, prune: nowMs - lastPruneMs >= PRUNE_EVERY_MS };
+}
+
+/**
+ * Start the loop: a check every HEALTH_CHECK_MS, the first one at once, held back for START_HOLD_MS after this
+ * start as above, and the prune at most every PRUNE_EVERY_MS. Best-effort like the scheduler: a fault is logged in
+ * a category and the loop goes on. The returned stop waits for the check in hand to finish.
+ */
+export function startHealthCheck(opts: { derive: DeriveWord; everyMs?: number; holdMs?: number }): () => Promise<void> {
+  const everyMs = opts.everyMs ?? HEALTH_CHECK_MS;
+  const holdMs = opts.holdMs ?? START_HOLD_MS;
+  const started = performance.now();
+  let lastPrune = -Infinity;
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  let running: Promise<unknown> = Promise.resolve();
+  const once = () => {
+    timer = undefined;
+    if (stopped) return;
+    const t = performance.now();
+    const { hold, prune } = roundOf(t, started, lastPrune, holdMs);
+    running = checkHealth({ derive: opts.derive, hold, prune })
+      .then((r) => {
+        if (r.ran && prune) lastPrune = t;
+      })
+      .catch(() => process.stderr.write("[pci-gateway] health check: the check failed this time; it runs again\n"))
+      .finally(() => {
+        if (stopped) return;
+        timer = setTimeout(once, everyMs);
+        timer.unref?.();
+      });
+  };
+  timer = setTimeout(once, 0);
+  timer.unref?.();
+  return async () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    await running;
+  };
+}
