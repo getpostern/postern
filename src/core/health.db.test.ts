@@ -507,6 +507,74 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
   });
 });
 
+describe.skipIf(!HAS_DB)("the same truth: the word recorded is the word describe_context serves", () => {
+  // Mutation: the check's production derive decides the word another way than describe_context (here: from the
+  // tuple's state word alone) → the two disagree for an overdue, a resumed or a bank connection.
+  it("after a check with the production derive, every connection's stored word is the one describe_context serves", async () => {
+    const { registerConnector } = await import("../sync/index.js");
+    const { describeContext } = await import("./context.js");
+    const { pauseConnection, resumeConnection } = await import("./lifecycle.js");
+    registerConnector({
+      provider: "hl-poll",
+      sector: "mail",
+      objectType: "message",
+      policy: { mode: "poll", defaultIntervalSec: 600, freshnessToleranceSec: 600, supportsIncremental: true },
+      actions: [],
+      // eslint-disable-next-line require-yield
+      async *sync() {
+        return;
+      },
+      normalize: (raw: { externalId: string }) => ({ source_object_id: raw.externalId }),
+      strongKeys: () => ({}),
+      execute: async () => ({ ok: true }),
+    } as never);
+    const row = async (set: string, provider = "hl-poll", itemStatus: string | null = null) => {
+      const cred = await pool.query(
+        `insert into provider_credentials (user_id, provider, custody, status, external_item_id, item_status) values ($1, $2, 'static_token', 'active', $3, $4) returning id`,
+        [U1, provider, randomUUID(), itemStatus],
+      );
+      const r = await pool.query(`insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, 'mail', $3, 'active') returning id`, [U1, cred.rows[0].id, provider]);
+      await pool.query(`update connectors set ${set} where id = $1`, [r.rows[0].id]); // a fixed literal of this file
+      return r.rows[0].id as string;
+    };
+    const ids = {
+      healthy: await row(`last_synced_at = now() - interval '1 minute'`),
+      overdue: await row(`last_synced_at = now() - interval '30 hours'`),
+      refused: await row(`status = 'error', last_error = 'invented refusal', last_error_at = now(), failing_since = now(), refused_at = now()`),
+      failing: await row(`status = 'syncing', last_synced_at = now() - interval '4 hours', last_error = 'invented 503', last_error_at = now(), failing_since = now() - interval '3 hours'`),
+      // A first load whose every run has failed for three hours: only the start of its run of failures says so.
+      firstLoad: await row(`status = 'syncing', last_error = 'invented 503', last_error_at = now(), failing_since = now() - interval '3 hours'`),
+      bank: await row(`last_synced_at = now() - interval '1 minute'`, "plaid", "action_required"),
+      paused: await row(`last_synced_at = now() - interval '1 minute'`),
+      resumed: await row(`last_synced_at = now() - interval '30 hours'`),
+    };
+    await pauseConnection(all(U1), ids.paused);
+    await pauseConnection(all(U1), ids.resumed);
+    await resumeConnection(all(U1), ids.resumed);
+    const production = (r: HealthRow, now: Date) => {
+      if (!MINE.has(r.user_id)) throw new Error("not this file's connection");
+      return check.deriveHealthWord(r, now);
+    };
+    await check.checkHealth({ derive: production });
+    const served = Object.fromEntries((await describeContext(all(U1))).connections.map((c) => [c.connection_id, c.health_word]));
+    const recorded: Record<string, string> = {};
+    for (const [k, id] of Object.entries(ids)) {
+      recorded[k] = (await stored(id)).word;
+      expect({ k, served: served[id] }).toEqual({ k, served: recorded[k] });
+    }
+    expect(recorded).toEqual({
+      healthy: "delivering",
+      overdue: "stopped",
+      refused: "needs_person",
+      failing: "stopped",
+      firstLoad: "stopped",
+      bank: "needs_person",
+      paused: "paused",
+      resumed: "delivering",
+    });
+  });
+});
+
 describe.skipIf(!HAS_DB)("a wake-up lists exactly what the read returns", () => {
   // The pin: every way of telling builds its wake-up with healthOccurrence over one read.
   it("its data is the read's entries and baseline, in the published shape; a read with nothing gives no wake-up", async () => {

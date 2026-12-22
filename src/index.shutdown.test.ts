@@ -50,6 +50,16 @@ describe("buildShutdown", () => {
     expect(exit).toHaveBeenCalledWith(0);
   });
 
+  // Mutation: shutdown never stops the health check, or stops it after the pool closed.
+  it("stops the wake-ups and the health check before the edges and the pool", async () => {
+    const { handles, calls } = recordingHandles();
+    handles.stopWakeUps = async () => void calls.push("stopWakeUps");
+    handles.stopHealthCheck = async () => void calls.push("stopHealthCheck");
+    await buildShutdown(handles, { exit: vi.fn(), log: () => {}, beginShutdown: vi.fn() })();
+    expect(calls.slice(0, 5)).toEqual(["stopScheduler", "stopPush", "stopWakeUps", "stopHealthCheck", "httpEdge.close"]);
+    expect(calls.at(-1)).toBe("closePool");
+  });
+
   it("is idempotent — a second call is a no-op (handles run once, exit fires once)", async () => {
     const { handles, calls } = recordingHandles();
     const exit = vi.fn();

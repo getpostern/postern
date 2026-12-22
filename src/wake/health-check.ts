@@ -24,12 +24,15 @@
 // short-cadence connection is overdue at once, and that is Postern's own downtime, not a source's fault. Words that
 // a write began (needs_person, paused, removed) and a return to `delivering` are recorded at once.
 //
+// Started at boot in every process (src/index.ts), stopped at shutdown before the pool closes.
+//
 // COST. Idle: four statements (begin, the lock, the read, commit), about a millisecond for a hundred connections
 // (the design note's probe). Nothing here calls out, and no transaction is held across anything slow.
 
 import { pool } from "../db.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { clockMayBegin, type HealthWord } from "../core/health-word.js";
+import { connectionWordOf } from "../core/connection-word.js";
 
 /** How often a process checks. */
 export const HEALTH_CHECK_MS = 30_000;
@@ -52,6 +55,7 @@ export interface HealthRow {
   last_synced_at: Date | null;
   last_error: string | null;
   last_error_at: Date | null;
+  failing_since: Date | null;
   sync_interval_sec: number | null;
   stream_state: string | null;
   stream_error: string | null;
@@ -64,6 +68,9 @@ export interface HealthRow {
 
 /** Decide one connection's word from its row, on the database's clock. Throws: that row is left as it is. */
 export type DeriveWord = (row: HealthRow, now: Date) => HealthWord;
+
+/** The production derive: the one word, by the same module that describe_context serves it with. */
+export const deriveHealthWord: DeriveWord = (row, now) => connectionWordOf(row, now);
 
 export interface CheckResult {
   /** This process held the lock and checked. */
@@ -109,7 +116,7 @@ export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; pr
     const rows = (
       await c.query<Read>(
         `select now() as db_now,
-                k.id, k.user_id, k.sector, k.provider, k.status, k.last_synced_at, k.last_error, k.last_error_at,
+                k.id, k.user_id, k.sector, k.provider, k.status, k.last_synced_at, k.last_error, k.last_error_at, k.failing_since,
                 k.sync_interval_sec, k.stream_state, k.stream_error, k.stream_changed_at, k.unreadable_count,
                 k.refused_at, k.activated_at, k.item_status,
                 h.connection_id as h_id, h.user_id as h_user, h.sector as h_sector, h.word as h_word
@@ -207,7 +214,8 @@ export function roundOf(nowMs: number, startedMs: number, lastPruneMs: number, h
  * start as above, and the prune at most every PRUNE_EVERY_MS. Best-effort like the scheduler: a fault is logged in
  * a category and the loop goes on. The returned stop waits for the check in hand to finish.
  */
-export function startHealthCheck(opts: { derive: DeriveWord; everyMs?: number; holdMs?: number }): () => Promise<void> {
+export function startHealthCheck(opts: { derive?: DeriveWord; everyMs?: number; holdMs?: number } = {}): () => Promise<void> {
+  const derive = opts.derive ?? deriveHealthWord;
   const everyMs = opts.everyMs ?? HEALTH_CHECK_MS;
   const holdMs = opts.holdMs ?? START_HOLD_MS;
   const started = performance.now();
@@ -220,7 +228,7 @@ export function startHealthCheck(opts: { derive: DeriveWord; everyMs?: number; h
     if (stopped) return;
     const t = performance.now();
     const { hold, prune } = roundOf(t, started, lastPrune, holdMs);
-    running = checkHealth({ derive: opts.derive, hold, prune })
+    running = checkHealth({ derive, hold, prune })
       .then((r) => {
         if (r.ran && prune) lastPrune = t;
       })
