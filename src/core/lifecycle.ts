@@ -497,8 +497,10 @@ export async function resumeConnection(
         }
       }
     }
+    // `activated_at`: the person's act (migration 0027). The connection's health stays calm from it until
+    // its first run after it ends (src/core/health-word.ts), so a resume is never told as a fault.
     const res = await client.query(
-      `update connectors set status = 'active'
+      `update connectors set status = 'active', activated_at = now()
          where id = $1 and user_id = $2 and status = 'paused'
          returning id`,
       [connectionId, ctx.userId],

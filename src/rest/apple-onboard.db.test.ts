@@ -158,6 +158,10 @@ describe.skipIf(!HAS_DB)("Apple/iCloud onboarding fan-out (DB)", () => {
     const first = ctxFor();
     await postAppleOnboard(first.ctx, { appleId: "op@icloud.com", appSpecificPassword: "first-aaaa-bbbb-cccc" });
     const firstId = JSON.parse(first.r.body).credentialId as string;
+    const acted = async () =>
+      (await pool.query(`select activated_at from connectors where credential_id = $1 order by sector`, [firstId])).rows.map((r) => r.activated_at);
+    // A first connect is not an act that ends a fault: nothing is stamped (migration 0027).
+    expect(await acted()).toEqual([null, null, null]);
 
     const second = ctxFor();
     await postAppleOnboard(second.ctx, { appleId: "op@icloud.com", appSpecificPassword: "second-dddd-eeee-ffff" });
@@ -187,6 +191,9 @@ describe.skipIf(!HAS_DB)("Apple/iCloud onboarding fan-out (DB)", () => {
       [firstId, LOCAL_USER],
     );
     expect(conns.rows.map((r) => r.sector)).toEqual(["calendar", "contacts", "mail"]);
+    // Mutation: the re-onboard's upsert does not stamp activated_at → a re-onboarded connection that was
+    // broken for hours is told as overdue until its first run (when-a-source-goes-quiet.design.md, 1.4).
+    for (const at of await acted()) expect(at).toBeInstanceOf(Date);
   });
 
   it("a blank/whitespace ASP is rejected (ValidationError → 400) and writes NO rows", async () => {

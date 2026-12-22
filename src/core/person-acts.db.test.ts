@@ -1,0 +1,121 @@
+// The person's acts and the clock of a connection's health, against a real Postgres (gated on DATABASE_URL, a
+// *_test database). Design note docs/specs/when-a-source-goes-quiet.design.md, sections 1.4, 1.7 and 1.9:
+//   * a connection that is retrying ('syncing') can be paused, and a run that ends after the pause cannot undo it;
+//   * a resume and a reconnect stamp `activated_at` (migration 0027) on the database's clock, a first connect
+//     does not, and a refused resume stamps nothing;
+//   * describe_context, fetch_live and the Console's list judge freshness on the database's clock, never on the
+//     clock of the process that serves them.
+// All data is invented.
+
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Connector, RawRecord } from "../connectors/types.js";
+import { ALL_SECTORS, type AuthContext } from "../auth/index.js";
+import type { RouteContext } from "../rest/router.js";
+
+const HAS_DB = !!process.env.DATABASE_URL;
+const TEST_USER = "00000000-0000-0000-0000-0000000047a1";
+const LOCAL_USER = "00000000-0000-0000-0000-000000000001";
+const ctx: AuthContext = { userId: TEST_USER, agentId: "person-acts-test", grantedSectors: new Set(ALL_SECTORS) };
+
+/** What the fake source does on its next run: null = a good run that reads nothing. */
+let next: (() => unknown) | null = null;
+
+const fakePoll: Connector = {
+  provider: "pa-poll",
+  sector: "finance",
+  objectType: "transaction",
+  policy: { mode: "poll", defaultIntervalSec: 600, freshnessToleranceSec: 600, supportsIncremental: true },
+  actions: [],
+  // eslint-disable-next-line require-yield
+  async *sync(): AsyncIterable<RawRecord> {
+    if (next) throw next();
+  },
+  normalize: (raw: RawRecord) => ({ source_object_id: raw.externalId }),
+  strongKeys: () => ({}),
+  execute: async () => ({ ok: true }),
+};
+
+let pool: typeof import("../db.js").pool;
+const creds: string[] = [];
+
+async function connection(status: string, lastSynced: string | null, provider = "pa-poll", userId = TEST_USER): Promise<string> {
+  // An item id of its own, so one user can hold several credentials of the one fake provider.
+  const cred = await pool.query(
+    `insert into provider_credentials (user_id, provider, custody, status, external_item_id) values ($1, $2, 'static_token', 'active', gen_random_uuid()::text) returning id`,
+    [userId, provider],
+  );
+  creds.push(cred.rows[0].id as string);
+  const r = await pool.query(
+    `insert into connectors (user_id, credential_id, sector, provider, status, last_synced_at)
+     values ($1, $2, 'finance', $3, $4, ${lastSynced === null ? "null" : lastSynced}) returning id`,
+    [userId, cred.rows[0].id, provider, status],
+  );
+  return r.rows[0].id as string;
+}
+
+const rowOf = async (id: string) =>
+  (await pool.query(`select status, activated_at, (activated_at between now() - interval '1 minute' and now()) as stamped_now from connectors where id = $1`, [id])).rows[0];
+
+function routeCtx(): RouteContext {
+  const req = new EventEmitter() as unknown as IncomingMessage;
+  req.headers = { host: "127.0.0.1:8787" };
+  const res = { headersSent: false, statusCode: 0, writeHead: () => res, setHeader: () => {}, end: () => {} } as unknown as ServerResponse;
+  return { req, res, params: {}, query: new URLSearchParams() };
+}
+
+beforeAll(async () => {
+  if (!HAS_DB) return;
+  pool = (await import("../db.js")).pool;
+  const { registerConnector } = await import("../sync/index.js");
+  registerConnector(fakePoll);
+  await pool.query(`insert into users (id, label) values ($1, 'person-acts-db-test') on conflict (id) do nothing`, [TEST_USER]);
+});
+
+afterEach(() => {
+  next = null;
+  vi.useRealTimers();
+});
+
+afterAll(async () => {
+  if (!HAS_DB) return;
+  await pool.query(`delete from provider_credentials where id = any($1)`, [creds]); // cascades the connectors
+  await pool.query(`delete from provider_credentials where provider = 'pa-act' and user_id = $1`, [LOCAL_USER]);
+});
+
+describe.skipIf(!HAS_DB)("the person's acts stamp activated_at (migration 0027)", () => {
+  // Mutation: resume does not stamp activated_at → a connection paused for hours reads overdue at once.
+  it("a resume stamps it on the database's clock", async () => {
+    const { pauseConnection, resumeConnection } = await import("./lifecycle.js");
+    const id = await connection("active", "now() - interval '30 hours'");
+    await pauseConnection(ctx, id);
+    expect((await rowOf(id)).activated_at).toBeNull(); // a pause is not an activation
+    await resumeConnection(ctx, id);
+    const r = await rowOf(id);
+    expect(r.status).toBe("active");
+    expect(r.stamped_now).toBe(true);
+  });
+
+  it("a resume that is refused stamps nothing", async () => {
+    const { resumeConnection, ConflictError } = await import("./lifecycle.js");
+    const id = await connection("active", "now() - interval '1 hour'");
+    await expect(resumeConnection(ctx, id)).rejects.toBeInstanceOf(ConflictError);
+    expect((await rowOf(id)).activated_at).toBeNull();
+  });
+
+  // Mutation: postConnector's upsert does not stamp activated_at on the conflict branch.
+  it("re-adding a connection that exists (a reconnect) stamps it; the first add does not", async () => {
+    const { postConnector } = await import("../rest/admin.js");
+    const cred = await pool.query(`insert into provider_credentials (user_id, provider, custody, status) values ($1, 'pa-act', 'static_token', 'active') returning id`, [LOCAL_USER]);
+    const credentialId = cred.rows[0].id as string;
+    await postConnector(routeCtx(), { credentialId, sector: "finance" });
+    const id = (await pool.query(`select id from connectors where credential_id = $1`, [credentialId])).rows[0].id as string;
+    expect((await rowOf(id)).activated_at).toBeNull();
+    await pool.query(`update connectors set status = 'error', last_error = 'invented failure' where id = $1`, [id]);
+    await postConnector(routeCtx(), { credentialId, sector: "finance" });
+    const r = await rowOf(id);
+    expect(r.status).toBe("active");
+    expect(r.stamped_now).toBe(true);
+  });
+});

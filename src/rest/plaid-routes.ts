@@ -239,7 +239,7 @@ export async function postPlaidRelinkPoll(ctx: RouteContext): Promise<void> {
   }
   const { complete } = await linkTokenGet(parsed.data.linkToken);
   if (complete) {
-    await pool.query(`update connectors set refused_at = null where id = $1 and provider = 'plaid' and status = 'error'`, [
+    await pool.query(`update connectors set refused_at = null, activated_at = now() where id = $1 and provider = 'plaid' and status = 'error'`, [
       minted.connectionId,
     ]);
     relinks.delete(parsed.data.linkToken);

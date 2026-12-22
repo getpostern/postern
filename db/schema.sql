@@ -572,6 +572,12 @@ alter table connectors add column if not exists unreadable_count int;
 -- Keep in sync with migration 0025. Idempotent. ──
 alter table connectors add column if not exists refused_at timestamptz;
 
+-- ── When the person last made a connection deliver again (migration 0027_connector_activated_at.sql):
+-- stamped by a resume, every reconnect path and the end of a hold; the one word of a connection's health
+-- (src/core/health-word.ts) stays calm from it until the first run after it ends, within a bound. NULL until
+-- the person acts. Not served. Keep in sync with migration 0027. Idempotent. ──
+alter table connectors add column if not exists activated_at timestamptz;
+
 -- ── MCP OAuth bridge + bearer-key expiry (mcp-auth-bridge, migration 0014, ADR 0029) ─────────────
 -- The opt-in same-origin OAuth 2.1 bridge on the MCP HTTP edge (MCP_PUBLIC_URL is the switch).
 -- HASHES ONLY (sha256 of the full prefixed pcgac_/pcgat_/pcgrt_ value); every table FK-cascades
