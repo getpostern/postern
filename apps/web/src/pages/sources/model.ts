@@ -201,7 +201,8 @@ export interface Cell {
 
 /**
  * The CADENCE column. Poll shows its effective interval; a live stream / device push name their
- * transport; a held (paused/errored) poll says so instead of quoting a schedule it isn't keeping.
+ * transport; a held (paused/errored) poll says so instead of quoting a schedule it isn't keeping. A poll
+ * that Postern is retrying (served `retrying`) keeps its schedule, so it keeps its cadence.
  *
  * A Plaid bank row inherits this cell from its own connector too (`plaidBankRows`) — it is only
  * displaced when that bank's consent has LAPSED, which is the one thing about a bank the schedule
@@ -216,7 +217,7 @@ export function cadenceCell(c: ConnectorStatus, d = freshnessDisplay(c)): Cell {
     // our word for the moment a device posts. Both now answer the question the column asks.
     return { text: c.push_kind === "webhook" ? "push · when sent" : "push · live", alarm: false };
   }
-  if (isUnhealthy(d)) return { text: "held", alarm: false };
+  if (isUnhealthy(d) && !d.retrying) return { text: "held", alarm: false };
   const iv = formatInterval(effectiveIntervalSec(c));
   return { text: iv ? `every ${iv} · poll` : "poll", alarm: false };
 }
@@ -503,8 +504,15 @@ export function sourcesSummary(groups: ProviderGroup[]): SourcesSummary {
   const clauses = affected.map(({ g, health }) => {
     const name = providerDisplay(g.provider);
     if (g.kind === "plaid") {
-      const k = groupUnhealthyCount(g.connectors);
-      return `${spelled(k, "Plaid bank is", "Plaid banks are")} due for re-approval`;
+      // Re-approval is the person's act: named only for the banks whose served health says it is theirs
+      // (when-a-source-goes-quiet.md). The others are counted as not syncing.
+      const unhealthy = g.connectors.map((c) => freshnessDisplay(c)).filter(isUnhealthy);
+      const theirs = unhealthy.filter((d) => d.needsPerson).length;
+      const failing = unhealthy.length - theirs;
+      const parts: string[] = [];
+      if (theirs > 0) parts.push(`${spelled(theirs, "Plaid bank is", "Plaid banks are")} due for re-approval`);
+      if (failing > 0) parts.push(`${spelled(failing, "Plaid bank is", "Plaid banks are")} not syncing`);
+      return parts.join(" and ");
     }
     if (health === "down" && g.connectors.length > 1) {
       return `${name} needs you — ${spelled(g.connectors.length, "sector")} held at once`;

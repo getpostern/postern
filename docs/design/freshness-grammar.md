@@ -21,9 +21,13 @@ freshness: {
   last_heard_at:    ISO timestamp | null     // the one "last synced" clock, every mode
   next_expected_at: ISO timestamp | null     // poll only; null MEANS something per mode (see below)
   stream_state:     connected | retrying | down | null   // push-stream connections only; feeds captions, never the badge
-  error:            { message, since } | null
+  error:            { message, since, retrying, needs_person } | null
+  alarm:            boolean                  // loud (true) or calm (false), as the server derives it
+  unreadable:       { count, message } | null
 }
 ```
+
+`error.since` is when the problem began; for a failed run, the first failure in a row (a later failure, or a held refusal's daily attempt, never moves it). `error.retrying`: an attempt failed and Postern tries again by itself. `error.needs_person`: nothing changes until the person acts (the source refused the sign-in, or nothing in Postern runs the connection again); it is the **only** state in which any surface asks the person to reconnect. `alarm` is true for `error`, `unreachable`, and `stale` with a complaint; everything else is calm, including `syncing` with a complaint.
 
 Served identically by `GET /api/connectors`, `describe_context` (agents see the same words), `sync-now` responses, and `fetch_live` per-connection results. Severity order for rollups — **error > unreachable > stale > syncing > never_synced > paused > ok** — worst wins the tile.
 
@@ -31,7 +35,7 @@ Served identically by `GET /api/connectors`, `describe_context` (agents see the 
 
 | model            | examples                                        | "last synced"     | "when next"                                                                   | failure looks like                                             |
 | ---------------- | ----------------------------------------------- | ----------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| **poll**         | Plaid, SimpleFIN, Whoop, Microsoft, iCloud, Gmail, Google | end of each pull  | a real timestamp (`next_expected_at`)                                         | pull fails → `error`; overdue → `stale`                        |
+| **poll**         | Plaid, SimpleFIN, Whoop, Microsoft, iCloud, Gmail, Google | end of each pull  | a real timestamp (`next_expected_at`)                                         | pull fails in passing → calm `syncing` with the failure, loud `stale` past the far threshold from the first failure; any other failure → `error`; overdue → `stale` |
 | **push-stream**  | Home Assistant                                  | every event       | **"Instant"** — no next; while connected, updates arrive as the world changes | socket down, retrying → `unreachable` (since _t_)              |
 | **push-webhook** | Apple Health (your phone POSTs)                 | every device push | **"Device controlled"** — the phone decides; never predict it                 | silence → advisory `stale`, never an alarm; we can't reach out |
 | **on_demand**    | (none shipped)                                  | on use            | on use                                                                        | —                                                              |
@@ -43,15 +47,15 @@ No synonyms anywhere in the app. `{t}` via the one shared relative-time helper.
 | state | badge (9-kind pill lexicon) | label | caption pattern |
 |---|---|---|---|
 | `ok` | **none** — timestamp only | — | "Last synced {t}" + the mode's next-line (below) |
-| `syncing` | `syncing` | **Syncing…** / **Syncing… ({n})** | "first sync in progress" |
-| `stale` | `stale` | **Stale** | webhook: "last heard from your device {t}" (advisory tone — device controlled) · poll, server states a complaint: "{served message} · {t}" · poll, no complaint: "last synced {t} — next check is late" |
+| `syncing` | `syncing` | **Syncing…** / **Syncing… ({n})** · with a complaint that is `retrying`: **Retrying** | "first sync in progress" / "syncing now" · with a complaint: "{served message} · {t}", plus " — trying again" when `retrying` (calm either way) |
+| `stale` | `stale` | **Stale** | webhook: "last heard from your device {t}" (advisory tone — device controlled) · poll, server states a complaint: "{served message} · {t}", plus " — trying again" when `retrying` · poll, no complaint: "last synced {t} — next check is late" |
 | `unreachable` | `error` | **Unreachable** | "can't reach source — since {t}, retrying" |
-| `error` | `error` | **Reconnect** | "{last_error} · {t}" |
+| `error` | `error` | **Error** (the pill never carries the verb, #73) | "{last_error} · {t}", plus " — trying again" when `retrying`. Reconnect is offered only when `needs_person` |
 | `paused` | `paused` | **Paused** | "syncing stopped — cached data still serves" |
 | `disconnected` | `deleted` | **Disconnected** | — |
 | `never_synced` | `awaiting` | **Awaiting first sync** / **Awaiting first push** | — |
 
-Tone rule: `unreachable`/`error` are alarms (the user can act: fix the source, re-auth). Webhook `stale` is **advisory** (nothing to fix on our side — the phone just hasn't sent); render it calm, not red.
+Tone rule: `unreachable`/`error` are alarms. Webhook `stale` is **advisory** (nothing to fix on our side — the phone just hasn't sent); render it calm, not red. An alarm is not an ask: only `error.needs_person` asks the person to reconnect or re-approve; a failure Postern tries again stays loud and says that Postern keeps trying.
 
 ⚠️ **The `stale` row and this tone rule were both corrected on 2026-07-26** — they had gone two ways stale and a future agent reading them as the contract would have reverted two shipped fixes.
 
@@ -71,7 +75,7 @@ The one derivation remains `src/core/freshness.ts`. Never re-derive it in an ada
 - **State** = worst state across the sector's connections (severity order above; healthy = no badge).
 - **Last synced** = **newest** `last_heard_at` across connections (the badge already carries any bad news; showing the oldest would double-count the alarm).
 - **Next update** = **earliest** non-null `next_expected_at`; if all null, the mode caption ("Instant — connected" / "Device controlled"). Mixed sectors compose: health = Whoop (poll) + Apple Health (webhook) → "Next check ~7:00 AM · + device pushes".
-- Nuances so the tile never lies: `syncing` → "running now" instead of a next-time · `error`/`unreachable` → "retrying" (true: both the scheduler and the push retry loop keep attempting) · `paused` → no next line.
+- Nuances so the tile never lies: `syncing` → "running now" instead of a next-time · `error`/`unreachable` → "retrying" only where `error.retrying` says so (a refused sign-in is held, and a push stream's terminal stop is never retried) · `paused` → no next line.
 
 ## Verbs (buttons), so actions match the grammar
 
