@@ -1099,7 +1099,7 @@ export class HomeAssistantConnector implements Connector<HomeEntityRow> {
   private async markSynced(db: pg.Client, connectionId: string): Promise<void> {
     await db.query(
       `update connectors set last_synced_at = now(), status = 'active', last_error = null,
-              last_error_at = null where id = $1 and status in ('active', 'error')`,
+              last_error_at = null, failing_since = null where id = $1 and status in ('active', 'error')`,
       [connectionId],
     );
   }
