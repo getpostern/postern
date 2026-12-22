@@ -432,9 +432,14 @@ export async function getConnectionDetail(
 // ── Lifecycle verbs ─────────────────────────────────────────────────────────────
 
 /**
- * Pause a connection (active|error → paused), so the scheduler/push re-scan (both select
- * status in ('active','error')) drops it within ~60s. Push connectors also get a best-effort
- * stop() to close the live socket. Already-paused → 200 no-op; revoked → 409; unknown → 404.
+ * Pause a connection (active|error|syncing → paused), so the scheduler/push re-scan drops it within
+ * ~60s. Push connectors also get a best-effort stop() to close the live socket. Already-paused → 200
+ * no-op; revoked → 409; unknown → 404.
+ *
+ * 'syncing' is a connection whose last run failed and that Postern tries again (ADR 0016, ADR 0034): the
+ * failing source the person most wants to silence (when-a-source-goes-quiet.design.md, section 1.9). A run
+ * in progress never writes 'syncing', and every runner write refuses to overwrite 'paused'
+ * (src/sync/runner.ts), so a run that ends after the pause cannot undo it.
  */
 export async function pauseConnection(
   ctx: AuthContext,
@@ -443,7 +448,7 @@ export async function pauseConnection(
   if (!UUID_RE.test(connectionId)) throw new NotFoundError(`no connection with id '${connectionId}'`);
   const res = await pool.query(
     `update connectors set status = 'paused'
-       where id = $1 and user_id = $2 and status in ('active', 'error')
+       where id = $1 and user_id = $2 and status in ('active', 'error', 'syncing')
        returning provider`,
     [connectionId, ctx.userId],
   );

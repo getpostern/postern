@@ -13,6 +13,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Connector, RawRecord } from "../connectors/types.js";
 import { ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import type { RouteContext } from "../rest/router.js";
+import { RetryableError } from "../sync/errors.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 const TEST_USER = "00000000-0000-0000-0000-0000000047a1";
@@ -82,6 +83,20 @@ afterAll(async () => {
   if (!HAS_DB) return;
   await pool.query(`delete from provider_credentials where id = any($1)`, [creds]); // cascades the connectors
   await pool.query(`delete from provider_credentials where provider = 'pa-act' and user_id = $1`, [LOCAL_USER]);
+});
+
+describe.skipIf(!HAS_DB)("a retrying connection can be paused (design note 1.9)", () => {
+  // Mutation: pause flips only 'active' and 'error' → 409 "cannot pause a syncing connection".
+  it("syncing → paused, and a failed run that ends after the pause leaves it paused", async () => {
+    const { pauseConnection } = await import("./lifecycle.js");
+    const { syncConnection } = await import("../sync/index.js");
+    const id = await connection("syncing", "now() - interval '3 hours'");
+    expect(await pauseConnection(ctx, id)).toEqual({ connectionId: id, status: "paused" });
+    expect((await rowOf(id)).status).toBe("paused");
+    next = () => new RetryableError("pa-poll: bridge returned 503");
+    await syncConnection(id, { sleep: async () => {} });
+    expect((await rowOf(id)).status).toBe("paused");
+  });
 });
 
 describe.skipIf(!HAS_DB)("the person's acts stamp activated_at (migration 0027)", () => {
