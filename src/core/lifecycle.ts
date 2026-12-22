@@ -231,6 +231,9 @@ interface StatusRow {
   last_synced_at: unknown;
   last_error: string | null;
   last_error_at: unknown;
+  /** connectors.failing_since / refused_at — read by the freshness derivation only, not served raw. */
+  failing_since: unknown;
+  refused_at: unknown;
   scopes: unknown;
   webhook_secret_set_at: unknown;
   sync_window_days: number | null;
@@ -250,7 +253,8 @@ interface StatusRow {
 /** SELECT list shared by the list + detail reads (connectors joined to their credential). */
 const STATUS_SELECT = `
   select c.id, c.credential_id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
-         c.last_error_at, c.scopes, c.webhook_secret_set_at, c.sync_window_days, c.sync_interval_sec,
+         c.last_error_at, c.failing_since, c.refused_at, c.scopes, c.webhook_secret_set_at, c.sync_window_days,
+         c.sync_interval_sec,
          c.stream_state, c.stream_error, c.stream_changed_at, c.unreadable_count,
          pc.status as cred_status, pc.expires_at as cred_expires_at,
          pc.custody as cred_custody, pc.external_item_id as cred_external_item_id
@@ -355,6 +359,8 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
       streamChangedAt: (r.stream_changed_at ?? null) as Date | string | null,
       lastError: r.last_error ?? null,
       lastErrorAt: (r.last_error_at ?? null) as Date | string | null,
+      failingSince: (r.failing_since ?? null) as Date | string | null,
+      refusedAt: (r.refused_at ?? null) as Date | string | null,
       unreadableCount: r.unreadable_count ?? null,
     }),
     // #89 item 1 — the stored custody + the DECLARED transport, never a provider→custody map.

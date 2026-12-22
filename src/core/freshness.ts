@@ -30,7 +30,16 @@ export interface Freshness {
   next_expected_at: string | null;
   /** Push-stream transport fact (feeds captions, never the badge). null for non-stream connections. */
   stream_state: "connected" | "retrying" | "down" | null;
-  error: { message: string; since: string | null } | null;
+  /** What is wrong, or null. See FreshnessError. */
+  error: FreshnessError | null;
+  /**
+   * Loud (true) or calm (false), as data, so no reader parses a sentence or re-derives a rule: true for
+   * `error` and `unreachable`, and for `stale` when it carries a complaint (the far threshold, a silent
+   * stream, a connection retrying past its bound). Everything else is calm, including a `syncing` row that
+   * carries a complaint (a run that failed in passing, inside its bound; a run that could not finish).
+   * Whether the person must act is `error.needs_person`.
+   */
+  alarm: boolean;
   /**
    * Entries the source holds that this connection could not read (a body refused or left out every
    * time, or not calendar or contact data; src/connectors/dav-unread.ts), or null when there are none.
@@ -38,6 +47,30 @@ export interface Freshness {
    * says, with this many entries missing or showing what was read before. Any state carries it.
    */
   unreadable: { count: number; message: string } | null;
+}
+
+/**
+ * What is wrong with a connection, on every tuple that carries a complaint (when-a-source-goes-quiet.md).
+ * The two booleans are facts, and they are never both true:
+ *  - `retrying`: an attempt failed and Postern tries again by itself, at the connection's next interval or
+ *    in its stream's own retry loop. False where no attempt failed (a schedule overdue, a silent stream, a
+ *    run that stored what it read but could not finish).
+ *  - `needs_person`: nothing changes until the person acts, so this is the one complaint that asks them to
+ *    reconnect or to fix the sign-in at the source. True when the source refused the credential
+ *    (connectors.refused_at, src/sync/retryability.ts: the scheduler holds the row, and its daily attempt
+ *    is the same refusal), or when the connection failed and nothing in Postern runs it again until the
+ *    person acts (a push stream's terminal stop — a dead token, no address, no credential, src/bootstrap.ts
+ *    — and a provider with no registered poll). A failure Postern cannot classify is NOT this: ADR 0034 D3
+ *    keeps it loud (`error`), and the scheduler polls it again at its cadence, which is what clears a false
+ *    alarm.
+ */
+export interface FreshnessError {
+  /** The recorded sentence (connectors.last_error), or the stream's, or Postern's own complaint. */
+  message: string;
+  /** When it began: for a failed run, the start of the present run of failures (connectors.failing_since). */
+  since: string | null;
+  retrying: boolean;
+  needs_person: boolean;
 }
 
 /** The sentence an `unreadable` count carries. Secret-free and provider-agnostic. */
@@ -86,6 +119,36 @@ export const POLL_STALE_MIN_GRACE_MS = 10 * 60 * 1000;
 export const POLL_ALARM_FACTOR = 4;
 /** Absolute floor under the far grace, for the same scale-free reason as the near one. */
 export const POLL_ALARM_MIN_GRACE_MS = 2 * 60 * 60 * 1000;
+
+// ── Retrying is not calm for ever (when-a-source-goes-quiet.md, Part 1) ──
+//
+// A run that ends on a passing failure leaves the row 'syncing', and the scheduler tries again at the
+// cadence. That is calm: a provider's bad afternoon heals by itself. But a row whose every run fails used
+// to read 'syncing' for as long as the fault lasted, so a provider down for a week looked like the first
+// minute of a first load — the silent-outage class the far threshold exists to close, never reached for
+// this status. So a retrying row is held to the SAME far threshold, counted from the start of its present
+// run of failures (connectors.failing_since, which no later failure moves). Past it, the row reads `stale`
+// with its failure as the complaint: as loud as an overdue connection, for the reason written above — the
+// causes of a passing fault (an outage, a rate-limit window) last roughly constant absolute time, hence the
+// floor, and four missed cadences is where a slow source has been absent past its own rhythm, hence the
+// factor. From the first failure: Microsoft (5 min) goes loud after 2 h 5 min, a 10-minute mail connector
+// after 2 h 10 min, Plaid (6 h) after 24 h. The start does not move and the clock only grows, so once
+// crossed it stays crossed until a write changes the row (a good run clears the start).
+//
+// A run that stored what it read and said it could not finish (SyncContext.unfinished) is NOT a failed
+// run: it leaves no start (the runner clears failing_since), stays calm, and says what was not read
+// without saying that an attempt failed. A first load of a large source that arrives in parts is the
+// common case.
+
+/**
+ * The instant (epoch ms) at which a connection that keeps retrying stops being calm: the start of its
+ * present run of failures plus the far threshold of its cadence. A connection with no declared cadence
+ * gets the floor alone. Exported so a reader that must act on the moment a state begins by the clock alone
+ * (an agent being told, Part 2) computes it from the row exactly as deriveFreshness does.
+ */
+export function retryAlarmAtMs(failingSince: Date | string, intervalSec: number | null): number {
+  return new Date(failingSince).getTime() + pollAlarmGraceMs(intervalSec ?? 0);
+}
 
 /** The message the far threshold states on the tuple. Secret-free and provider-agnostic. */
 export const POLL_ALARM_MESSAGE = "scheduled sync overdue by several cadences";
@@ -207,6 +270,10 @@ export function deriveFreshness(
     streamChangedAt: Date | string | null;
     lastError: string | null;
     lastErrorAt: Date | string | null;
+    /** connectors.failing_since (migration 0026): when the present run of failures began. */
+    failingSince: Date | string | null;
+    /** connectors.refused_at (migration 0025): the source refused the credential (src/sync/retryability.ts). */
+    refusedAt: Date | string | null;
     /** connectors.unreadable_count (migration 0019): entries the last successful run could not read. */
     unreadableCount?: number | null;
   },
@@ -226,21 +293,59 @@ export function deriveFreshness(
   const tuple = (
     state: FreshnessState,
     over?: Partial<Pick<Freshness, "next_expected_at" | "stream_state" | "error">>,
-  ): Freshness => ({
-    state,
-    last_heard_at: lastHeardAt,
-    next_expected_at: over?.next_expected_at ?? null,
-    stream_state: over && "stream_state" in over ? (over.stream_state ?? null) : streamState,
-    error: over?.error ?? null,
-    unreadable,
-  });
+  ): Freshness => {
+    const error = over?.error ?? null;
+    return {
+      state,
+      last_heard_at: lastHeardAt,
+      next_expected_at: over?.next_expected_at ?? null,
+      stream_state: over && "stream_state" in over ? (over.stream_state ?? null) : streamState,
+      error,
+      // The one rule for loud (see Freshness.alarm): every branch below states its complaint, and this
+      // reads only the word and whether there is one.
+      alarm: state === "error" || state === "unreachable" || (state === "stale" && error != null),
+      unreadable,
+    };
+  };
 
   // ── Non-active statuses win outright (the row's own word about itself). ──
   const word = statusWord(input.status);
+  // A failed run's "since" is the start of the present run of failures (failing_since).
+  const failingSince = toIso(input.failingSince);
+  const nextExpected = input.mode === "poll" ? input.nextSyncAt : null;
   if (word === "error") {
+    // Who brings it back: the scheduler polls an 'error' row again at its cadence, unless the source
+    // refused the credential (src/sync/scheduler.ts pollable); a connection that is not polled has nothing
+    // in Postern that tries it again (a push stream's terminal stop is undone only by a new credential or
+    // address, src/bootstrap.ts). Either of those is the person's to fix, and only those ask for them.
+    const retries = input.mode === "poll" && input.refusedAt == null;
     return tuple("error", {
-      error: { message: input.lastError ?? "sync failed", since: toIso(input.lastErrorAt) },
+      // An 'error' row with no start (none is known for a row older than migration 0026, whose backfill
+      // fills the rows it can) falls back to its latest failure.
+      error: {
+        message: input.lastError ?? "sync failed",
+        since: failingSince ?? toIso(input.lastErrorAt),
+        retrying: retries,
+        needs_person: !retries,
+      },
     });
+  }
+  if (word === "syncing" && input.lastError != null) {
+    if (failingSince == null) {
+      // No run of failures: the last run stored what it read and said what it could not finish (the
+      // runner's unfinished write). Calm for as long as it lasts, and no attempt is said to have failed:
+      // the next poll reads the rest. Its time is the run that said so.
+      return tuple("syncing", {
+        error: { message: input.lastError, since: toIso(input.lastErrorAt), retrying: false, needs_person: false },
+      });
+    }
+    // The last run failed in passing and the scheduler tries again: calm inside the bound, loud past it
+    // (see "Retrying is not calm for ever" above).
+    const failure = { message: input.lastError, since: failingSince, retrying: true, needs_person: false };
+    if (nowMs > retryAlarmAtMs(failingSince, input.intervalSec)) {
+      return tuple("stale", { next_expected_at: nextExpected, error: failure });
+    }
+    return tuple("syncing", { error: failure });
   }
   if (word != null) return tuple(word);
 
@@ -264,6 +369,8 @@ export function deriveFreshness(
         error: {
           message: input.streamError ?? `push stream ${streamState}`,
           since: toIso(input.streamChangedAt),
+          retrying: streamState === "retrying",
+          needs_person: false,
         },
       });
     }
@@ -274,7 +381,7 @@ export function deriveFreshness(
       // stream_state IS evidence of a problem — this is the #40 state, and it keeps its alarm by
       // stating that evidence rather than by the renderer guessing from the transport kind.
       return tuple("stale", {
-        error: { message: PUSH_STREAM_SILENT_MESSAGE, since: lastHeardAt },
+        error: { message: PUSH_STREAM_SILENT_MESSAGE, since: lastHeardAt, retrying: false, needs_person: false },
       });
     }
     return tuple("ok");
@@ -282,7 +389,6 @@ export function deriveFreshness(
 
   // ── poll / on_demand / unregistered: cadence expectation where one is declared. ──
   if (lastHeardAt == null) return neverHeard();
-  const nextExpected = input.mode === "poll" ? input.nextSyncAt : null;
   if (input.mode === "poll" && input.intervalSec != null) {
     const age = nowMs - new Date(lastHeardAt).getTime();
     // FAR first: past this, the schedule has been missed repeatedly and the gateway itself is the
@@ -292,7 +398,7 @@ export function deriveFreshness(
     if (age > pollAlarmGraceMs(input.intervalSec)) {
       return tuple("stale", {
         next_expected_at: nextExpected,
-        error: { message: POLL_ALARM_MESSAGE, since: lastHeardAt },
+        error: { message: POLL_ALARM_MESSAGE, since: lastHeardAt, retrying: false, needs_person: false },
       });
     }
     // NEAR: no longer current, but nothing is broken on our side — the sync that ran last SUCCEEDED

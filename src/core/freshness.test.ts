@@ -40,6 +40,8 @@ const input = (over: Partial<Input> = {}): Input => ({
   streamChangedAt: null,
   lastError: null,
   lastErrorAt: null,
+  failingSince: null,
+  refusedAt: null,
   ...over,
 });
 
@@ -85,7 +87,9 @@ describe("deriveFreshness — status rows (the row's own word wins outright)", (
       NOW,
     );
     expect(f.state).toBe("error");
-    expect(f.error).toEqual({ message: "bridge returned 500", since: minsAgo(10) });
+    // No failing_since (a row written before migration 0026): since falls back to the latest failure. A poll
+    // row the source did not refuse is polled again, so it is retrying and does not need the person.
+    expect(f.error).toEqual({ message: "bridge returned 500", since: minsAgo(10), retrying: true, needs_person: false });
   });
 
   it("error with NO recorded last_error still carries a non-empty error.message", () => {
@@ -124,7 +128,7 @@ describe("deriveFreshness — active push-stream", () => {
     );
     expect(f.state).toBe("unreachable");
     expect(f.stream_state).toBe("retrying");
-    expect(f.error).toEqual({ message: "socket closed — reconnecting", since: minsAgo(30) });
+    expect(f.error).toEqual({ message: "socket closed — reconnecting", since: minsAgo(30), retrying: true, needs_person: false });
     expect(f.next_expected_at).toBeNull();
   });
 
@@ -381,7 +385,7 @@ describe("deriveFreshness — the two poll thresholds (#116)", () => {
       NOW,
     );
     expect(f.state).toBe("error");
-    expect(f.error).toEqual({ message: "microsoft graph returned 401", since: minsAgo(1) });
+    expect(f.error).toEqual({ message: "microsoft graph returned 401", since: minsAgo(1), retrying: true, needs_person: false });
   });
 });
 

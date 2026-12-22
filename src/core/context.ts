@@ -18,8 +18,8 @@ function toIso(v: unknown): string | null {
 
 /** The connectors columns every freshness derivation reads (describe_context + fetch_live). */
 const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
-       c.last_error_at, c.sync_interval_sec, c.stream_state, c.stream_error, c.stream_changed_at,
-       c.unreadable_count`;
+       c.last_error_at, c.failing_since, c.refused_at, c.sync_interval_sec, c.stream_state, c.stream_error,
+       c.stream_changed_at, c.unreadable_count`;
 
 interface FreshnessRow {
   id: string;
@@ -29,6 +29,8 @@ interface FreshnessRow {
   last_synced_at: unknown;
   last_error: string | null;
   last_error_at: unknown;
+  failing_since: unknown;
+  refused_at: unknown;
   sync_interval_sec: number | null;
   stream_state: string | null;
   stream_error: string | null;
@@ -74,6 +76,8 @@ async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Fresh
     streamChangedAt: (row.stream_changed_at ?? null) as Date | string | null,
     lastError: row.last_error ?? null,
     lastErrorAt: (row.last_error_at ?? null) as Date | string | null,
+    failingSince: (row.failing_since ?? null) as Date | string | null,
+    refusedAt: (row.refused_at ?? null) as Date | string | null,
     unreadableCount: row.unreadable_count ?? null,
   });
 }
@@ -339,7 +343,8 @@ async function describeContextInner(
           last_heard_at: toIso(row.last_synced_at),
           next_expected_at: null,
           stream_state: null,
-          error: { message: "freshness derivation failed", since: null },
+          error: { message: "freshness derivation failed", since: null, retrying: false, needs_person: false },
+          alarm: true,
           unreadable: null,
         };
         // connection_id and label are carried on the DEGRADED row too: this is exactly when an
