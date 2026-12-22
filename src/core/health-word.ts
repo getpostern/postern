@@ -15,7 +15,7 @@
 //
 // Pure and DB-free: `now` is the caller's (the database's clock, in every reader).
 
-import { financeHealth, type FinanceHealth } from "./freshness.js";
+import { financeHealth, pollAlarmGraceMs, WEBHOOK_STALE_MS, type FinanceHealth, type Freshness } from "./freshness.js";
 
 /**
  * A finance connection's standing for the word: `financeHealth` over its Item alone. The row's own status is
@@ -115,4 +115,82 @@ export function healthWordOf(f: HealthFacts, now: Date): HealthWord {
  */
 export function clockMayBegin(word: HealthWord): boolean {
   return word === "stopped" || word === "quiet";
+}
+
+// ── The adapter: a connector row and its freshness tuple → the facts ─────────────────────────────────────
+//
+// Every fact is read from the tuple (src/core/freshness.ts, the one derivation) or from the row, never guessed:
+//   * `tone`: the tuple asks the person (`error.needs_person`) → "person"; it is loud (`alarm`) → "loud"; else calm.
+//   * why it is loud: a stream's socket (`unreachable`), a failed run that Postern tries again (`error.retrying`,
+//     since the start of the present run of failures), or else the clock (an overdue schedule, a silent stream).
+//   * ONE MORE RULE, from the row: a poll connection past the far threshold of its cadence since Postern last heard
+//     from it is loud by the clock, whatever the tuple says of a run that failed after. A connection that was
+//     already overdue and then fails a run starts a new run of failures, whose own bound is still far away; told
+//     by that bound it would read "stopped", then "delivering", then "stopped". Once overdue, it stays so until a
+//     run delivers.
+//   * `silent`: a source that sends when it wants (push webhook), past WEBHOOK_STALE_MS: the tuple says `stale`.
+//   * the bound a failure must last: the far threshold of the cadence, the same bound after which the tuple itself
+//     stops being calm for a retrying connection (`retryAlarmAtMs`).
+//   * the calm after the person's act lasts at most, by the kind of connection: a poll's far threshold, a stream's
+//     dwell, a webhook source's silence threshold.
+
+/** The row facts the adapter reads beside the tuple. */
+export interface WordRow {
+  provider: string;
+  status: string;
+  mode: "poll" | "push" | "on_demand" | null;
+  pushKind: "stream" | "webhook" | null;
+  intervalSec: number | null;
+  lastSyncedAt: Date | string | null;
+  lastErrorAt: Date | string | null;
+  activatedAt: Date | string | null;
+  itemStatus: string | null;
+}
+
+const dateOf = (v: Date | string | null | undefined): Date | null => {
+  if (v == null) return null;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isFinite(d.getTime()) ? d : null;
+};
+
+/** The facts of one connection, from its row and its tuple, on `now` (the database's clock). */
+export function healthFactsOf(row: WordRow, tuple: Freshness, now: Date): HealthFacts {
+  const lastHeard = dateOf(tuple.last_heard_at);
+  const farMs = pollAlarmGraceMs(row.intervalSec ?? 0);
+  const overdue = row.mode === "poll" && row.intervalSec != null && lastHeard !== null && now.getTime() - lastHeard.getTime() > farMs;
+  let tone: HealthFacts["tone"] = "calm";
+  let loud: HealthFacts["loud"] = null;
+  if (tuple.error?.needs_person) {
+    tone = "person";
+  } else if (overdue) {
+    tone = "loud";
+    loud = { by: "clock", since: lastHeard };
+  } else if (tuple.alarm) {
+    tone = "loud";
+    const since = dateOf(tuple.error?.since);
+    if (tuple.state === "unreachable") loud = { by: "stream", since };
+    else if (tuple.error?.retrying) loud = { by: "failure", since };
+    else loud = { by: "clock", since };
+  }
+  const synced = dateOf(row.lastSyncedAt);
+  const failed = dateOf(row.lastErrorAt);
+  const lastRunEndedAt = synced && failed ? (synced > failed ? synced : failed) : (synced ?? failed);
+  const calmAfterActMs = row.mode === "push" ? (row.pushKind === "webhook" ? WEBHOOK_STALE_MS : STREAM_DWELL_MS) : farMs;
+  return {
+    removed: row.status === "revoked",
+    paused: row.status === "paused",
+    tone,
+    loud,
+    failureBoundMs: farMs,
+    silent: row.pushKind === "webhook" && tuple.state === "stale",
+    finance: itemStanding(row.provider, row.itemStatus),
+    personActedAt: dateOf(row.activatedAt),
+    lastRunEndedAt,
+    calmAfterActMs,
+  };
+}
+
+/** The one word of a connection, from its row and its tuple: what describe_context serves and the check records. */
+export function healthWordOfRow(row: WordRow, tuple: Freshness, now: Date): HealthWord {
+  return healthWordOf(healthFactsOf(row, tuple, now), now);
 }
