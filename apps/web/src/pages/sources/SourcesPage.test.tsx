@@ -41,6 +41,7 @@ vi.mock("../../api/hooks", () => ({
 // connector — no detail fetch, no resolution race. Two connectors sharing a credentialId are one
 // removable credential; two consents for one provider carry DIFFERENT credentialIds and stay apart.
 import { SourcesPage } from "./SourcesPage";
+import styles from "./SourcesPage.module.css";
 import { sourceGroupAnchorId, sourceGroupHref } from "./model";
 
 function fresh(state: FreshnessState, over: Partial<Freshness> = {}): Freshness {
@@ -954,5 +955,37 @@ describe("Remove reveals the typed confirm in view (#134)", () => {
         (screen.getByRole("button", { name: "Revoke Microsoft" }) as HTMLButtonElement).disabled,
       ).toBe(true);
     });
+  });
+});
+
+// when-a-source-goes-quiet.md: a fan-out group presses "Reconnect" on the person only when one of its
+// connections needs them. MUTATION: the emphasis keys off group health again → red.
+describe("a group's Reconnect is pressed on the person only when the served health says so", () => {
+  const strong = (styles as Record<string, string>).credActionStrong;
+  const group = (needsPerson: boolean) =>
+    ["mail", "calendar"].map((sector) =>
+      conn({
+        provider: "microsoft",
+        sector: sector as ConnectorStatus["sector"],
+        credentialId: "ms-1",
+        status: "error",
+        freshness: fresh("error", {
+          error: { message: "microsoft: failed", since: null, retrying: !needsPerson, needs_person: needsPerson },
+          alarm: true,
+        }),
+      }),
+    );
+
+  it("a group that fails in passing keeps Reconnect plain", () => {
+    expect(strong).toBeTruthy();
+    h.connectors = group(false);
+    renderPage();
+    expect(screen.getByRole("button", { name: "Reconnect" }).className).not.toContain(strong);
+  });
+
+  it("a group whose sign-in was refused presses it", () => {
+    h.connectors = group(true);
+    renderPage();
+    expect(screen.getByRole("button", { name: "Reconnect" }).className).toContain(strong);
   });
 });

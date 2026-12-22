@@ -422,6 +422,24 @@ describe("cadenceCell / lastHeardCell — read the served freshness, never a clo
     });
     expect(cadenceCell(errored).text).toBe("held");
   });
+  // when-a-source-goes-quiet.md: "held" is true only of a connection Postern does not poll on its cadence.
+  // MUTATION: cadenceCell ignores the served `retrying` → red.
+  it("a poll Postern is retrying keeps its cadence; one that needs the person is held", () => {
+    const failing = conn({
+      policy_mode: "poll",
+      sync_interval_sec: 900,
+      status: "error",
+      freshness: fresh("error", { error: { message: "gmail: sync failed", since: null, retrying: true, needs_person: false }, alarm: true }),
+    });
+    expect(cadenceCell(failing).text).toBe("every 15m · poll");
+    const refused = conn({
+      policy_mode: "poll",
+      sync_interval_sec: 900,
+      status: "error",
+      freshness: fresh("error", { error: { message: "gmail: sign-in refused", since: null, retrying: false, needs_person: true }, alarm: true }),
+    });
+    expect(cadenceCell(refused).text).toBe("held");
+  });
   // #106: the cadence lane answers "how often?", so it stopped answering with two transport names —
   // "websocket" is a protocol a person managing their home has never met, and "on write" was ours for
   // the moment a device posts. MUTATION: put either old string back → RED here.
@@ -560,6 +578,25 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
       ]),
     );
     expect(two.sentence).toContain("two Plaid banks are due for re-approval");
+  });
+
+  // when-a-source-goes-quiet.md: re-approval is named only for a bank the served health says is the
+  // person's. MUTATION: count every unhealthy bank as due for re-approval → red.
+  it("a Plaid bank whose sync fails in passing is not due for re-approval", () => {
+    const passing = { message: "plaid transactions_sync failed: 400 INSTITUTION_DOWN", since: null, retrying: true, needs_person: false };
+    const refused = { message: "plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED", since: null, retrying: false, needs_person: true };
+    const only = sourcesSummary(
+      groupConnectors([conn({ provider: "plaid", sector: "finance", credentialId: "p-a", freshness: fresh("error", { error: passing, alarm: true }) })]),
+    );
+    expect(only.sentence).toContain("one Plaid bank is not syncing");
+    expect(only.sentence).not.toContain("re-approval");
+    const both = sourcesSummary(
+      groupConnectors([
+        conn({ provider: "plaid", sector: "finance", credentialId: "p-a", freshness: fresh("error", { error: passing, alarm: true }) }),
+        conn({ provider: "plaid", sector: "finance", credentialId: "p-b", freshness: fresh("error", { error: refused, alarm: true }) }),
+      ]),
+    );
+    expect(both.sentence).toContain("one Plaid bank is due for re-approval and one Plaid bank is not syncing");
   });
 
   it("spells the held-sector count of a credential that is wholly down", () => {

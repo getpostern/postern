@@ -451,10 +451,17 @@ describe.skipIf(!HAS_DB)("a run the connector could not finish (SyncContext.unfi
     const rowOf = async () =>
       (
         await pool.query(
-          `select status, last_error, last_error_at, last_synced_at, cursor from connectors where id = $1`,
+          `select status, last_error, last_error_at, failing_since, last_synced_at, cursor from connectors where id = $1`,
           [connectionId],
         )
-      ).rows[0] as { status: string; last_error: string | null; last_error_at: Date | null; last_synced_at: Date | null; cursor: string | null };
+      ).rows[0] as {
+        status: string;
+        last_error: string | null;
+        last_error_at: Date | null;
+        failing_since: Date | null;
+        last_synced_at: Date | null;
+        cursor: string | null;
+      };
 
     const res = await syncConnection(connectionId);
     expect(res.ok).toBe(true);
@@ -480,8 +487,18 @@ describe.skipIf(!HAS_DB)("a run the connector could not finish (SyncContext.unfi
       streamChangedAt: null,
       lastError: row.last_error,
       lastErrorAt: row.last_error_at,
+      failingSince: row.failing_since,
+      refusedAt: null,
     });
     expect(fresh.state).not.toBe("ok");
+    // It says why, calmly, and never that an attempt failed: an unfinished run is not a failed run, and it
+    // leaves no start of a run of failures (when-a-source-goes-quiet.md, Part 1).
+    expect(fresh.state).toBe("syncing");
+    expect(fresh.alarm).toBe(false);
+    expect(fresh.error?.message).toMatch(/2 changed items could not be read/);
+    expect(fresh.error?.retrying).toBe(false);
+    expect(fresh.error?.needs_person).toBe(false);
+    expect(row.failing_since).toBeNull();
     // Not a finished full read: what it could not read is still history when it comes, so the first
     // load is not over (ADR 0042, src/changes/first-load.ts).
     const loaded = async () =>

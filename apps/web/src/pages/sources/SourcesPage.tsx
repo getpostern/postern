@@ -138,6 +138,8 @@ function FanoutGroup({
 }): JSX.Element {
   const navigate = useNavigate();
   const health = groupHealth(group.connectors);
+  // "Reconnect" is pressed on the person only when the served health says one of these is theirs to fix.
+  const needsPerson = group.connectors.some((c) => freshnessDisplay(c).needsPerson);
   const tileId = providerTileId(group.provider);
   const sorted = [...group.connectors].sort(
     (a, b) => (SECTOR_RANK[a.sector as Sector] ?? 9) - (SECTOR_RANK[b.sector as Sector] ?? 9),
@@ -179,7 +181,7 @@ function FanoutGroup({
         <GroupDot health={health} />
         <button
           type="button"
-          className={`${styles.credAction} ${health !== "ok" ? styles.credActionStrong : ""}`}
+          className={`${styles.credAction} ${needsPerson ? styles.credActionStrong : ""}`}
           onClick={() => navigate(`/sources/${encodeURIComponent(sorted[0].connectionId)}`)}
         >
           Reconnect
