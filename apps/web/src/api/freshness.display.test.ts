@@ -719,6 +719,8 @@ describe("renderFreshness — the kit's entry point takes served facts only", ()
       tone: "ok",
       lastHeardAt: expect.any(String),
       unreadable: null,
+      needsPerson: false,
+      retrying: false,
     });
   });
 
@@ -739,5 +741,61 @@ describe("renderFreshness — the kit's entry point takes served facts only", ()
     for (const cs of [[withIt], [withIt, without], [without, withIt]]) {
       expect(freshnessRollup(cs).unreadable).toBeNull();
     }
+  });
+});
+
+// when-a-source-goes-quiet.md, Part 1: the served words, rendered. Every tuple here is one the gateway
+// serves (src/core/freshness.ts), flags included.
+describe("renderFreshness — retrying, unfinished, and who must act", () => {
+  const err = (over: Partial<NonNullable<Freshness["error"]>>) => ({
+    message: "google: request failed",
+    since: iso(30 * MIN),
+    retrying: true,
+    needs_person: false,
+    ...over,
+  });
+  const render = (f: Freshness) => renderFreshness({ freshness: f, mode: "poll", pushKind: null });
+
+  // MUTATION: labelFor ignores the served complaint on `syncing` ("Syncing…" again) → red.
+  it("a run that failed in passing says Retrying, calmly, with its sentence, since when, and that Postern tries again", () => {
+    const d = render(fresh("syncing", { last_heard_at: iso(40 * MIN), error: err({}), alarm: false }));
+    expect(d.label).toBe("Retrying");
+    expect(d.caption).toBe("google: request failed · 30m ago — trying again");
+    expect(d.tone).toBe("idle");
+    expect(d).toMatchObject({ retrying: true, needsPerson: false });
+  });
+
+  it("a run that could not finish is still Syncing…, and never says that an attempt failed", () => {
+    const d = render(fresh("syncing", { error: err({ message: "2 changed events could not be read", since: iso(MIN), retrying: false }), alarm: false }));
+    expect(d.label).toBe("Syncing…");
+    expect(d.caption).toBe("2 changed events could not be read · 1m ago");
+    expect(d.caption).not.toMatch(/trying again|failed/);
+    expect(d.tone).toBe("idle");
+  });
+
+  it("an error Postern tries again says so; a refusal does not, and is the person's", () => {
+    const retried = render(fresh("error", { error: err({ message: "gmail: sync failed" }), alarm: true }));
+    expect(retried).toMatchObject({ label: "Error", tone: "error", needsPerson: false, retrying: true });
+    expect(retried.caption).toBe("gmail: sync failed · 30m ago — trying again");
+    const refused = render(fresh("error", { error: err({ message: "gmail: sign-in refused", retrying: false, needs_person: true }), alarm: true }));
+    expect(refused).toMatchObject({ label: "Error", tone: "error", needsPerson: true, retrying: false });
+    expect(refused.caption).toBe("gmail: sign-in refused · 30m ago");
+  });
+
+  // A gateway that predates the flags: an `error` keeps the meaning it always had.
+  it("an error with no flags (an older gateway) still asks for the person", () => {
+    expect(render(fresh("error", { error: { message: "x", since: null } })).needsPerson).toBe(true);
+    expect(render(fresh("stale", { error: { message: "x", since: null } })).needsPerson).toBe(false);
+  });
+
+  // MUTATION: toneFor reads only the complaint's presence and ignores the served `alarm` → red.
+  it("a retrying row past its bound is as loud as an overdue one, and the tone reads the served alarm", () => {
+    const loud = render(fresh("stale", { error: err({}), alarm: true }));
+    expect(loud.tone).toBe("attention");
+    expect(loud.caption).toBe("google: request failed · 30m ago — trying again");
+    const overdue = render(fresh("stale", { error: { message: "scheduled sync overdue by several cadences", since: iso(3 * DAY), retrying: false, needs_person: false }, alarm: true }));
+    expect(overdue.tone).toBe("attention");
+    expect(overdue.caption).not.toMatch(/trying again/);
+    expect(render(fresh("stale", { error: err({}), alarm: false })).tone).toBe("idle");
   });
 });

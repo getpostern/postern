@@ -48,6 +48,14 @@ export interface FreshnessDisplay {
   lastHeardAt: string | null;
   /** The served sentence for entries this connection could not read, or null (it changes no tone). */
   unreadable: string | null;
+  /**
+   * Only the person can bring this connection back (the served `error.needs_person`): the ONE display in
+   * which a page may ask them to reconnect or to fix the sign-in. A failure Postern tries again never does
+   * (when-a-source-goes-quiet.md). On a gateway that predates the flag, an `error` keeps its old meaning.
+   */
+  needsPerson: boolean;
+  /** An attempt failed and Postern tries again by itself (the served `error.retrying`). */
+  retrying: boolean;
 }
 
 /**
@@ -118,6 +126,18 @@ function nextLineFor(input: FreshnessInput): string {
   return "";
 }
 
+/**
+ * A served complaint as one line: the served sentence, when it began, and — when the server says an
+ * attempt failed and Postern tries again — that it does. Nothing here is decided: every part is served.
+ */
+function complaintLine(f: Freshness): string {
+  const msg = f.error?.message;
+  if (!msg) return "";
+  const since = f.error?.since ?? f.last_heard_at;
+  const line = since ? `${msg} · ${ago(since)}` : msg;
+  return f.error?.retrying === true ? `${line} — trying again` : line;
+}
+
 function captionFor(input: FreshnessInput): string {
   const { freshness: f, mode, pushKind } = input;
   const heard = f.last_heard_at;
@@ -126,6 +146,10 @@ function captionFor(input: FreshnessInput): string {
       // Grammar Rule 1: the timestamp IS the fact for a healthy connection.
       return heard ? `Last synced ${ago(heard)}` : "";
     case "syncing":
+      // With a served complaint the last run failed in passing and Postern tries again, or it stored what
+      // it read and could not finish: say which, calmly (the tone stays idle; `retrying` adds "trying
+      // again"). Without one it is a first load or a run under way.
+      if (f.error?.message) return complaintLine(f);
       return heard ? "syncing now" : "first sync in progress";
     case "stale": {
       // Webhook silence is ADVISORY — the phone owes us nothing and we can never reach out.
@@ -141,11 +165,7 @@ function captionFor(input: FreshnessInput): string {
       // (PUSH_STREAM_SILENT_MESSAGE) — so the served words are rendered in the same shape as the
       // `error` caption below rather than paraphrased into a sentence about the provider. Before
       // this, the served complaint was DISCARDED here and replaced by the "nothing since" line.
-      const msg = f.error?.message;
-      if (msg) {
-        const since = f.error?.since ?? heard;
-        return since ? `${msg} · ${ago(since)}` : msg;
-      }
+      if (f.error?.message) return complaintLine(f);
       // No complaint — #116's near band: the sync that ran last SUCCEEDED and we are merely late
       // looking again. Still a pure read of served fields; the clock keeps the `ok` caption's verb
       // (one word per concept, #75) and the lateness is stated about our own check, not the source.
@@ -170,12 +190,8 @@ function captionFor(input: FreshnessInput): string {
         ? `can't reach source — since ${ago(since)}, retrying`
         : "can't reach source — retrying";
     }
-    case "error": {
-      const msg = f.error?.message;
-      if (!msg) return "";
-      const since = f.error?.since ?? heard;
-      return since ? `${msg} · ${ago(since)}` : msg;
-    }
+    case "error":
+      return complaintLine(f);
     case "paused":
       return "syncing stopped — cached data still serves";
     case "disconnected":
@@ -191,6 +207,10 @@ function labelFor(input: FreshnessInput): string | null {
     case "ok":
       return null; // there is NO healthy badge — see the file header
     case "syncing":
+      // A served failure that Postern tries again: "Syncing…" would make a provider that has been down
+      // for an hour look like the first minute of a first load. A run that could not finish (a complaint
+      // with no failed attempt) is still syncing, and keeps the plain word.
+      if (f.error?.message && f.error.retrying === true) return "Retrying";
       // The one documented use of cached_count: honest first-sync progress. A RE-sync (the clock is
       // already stamped) has no meaningful "of N" to report, so it stays the plain word.
       return !f.last_heard_at && cachedCount > 0
@@ -236,8 +256,9 @@ function toneFor(input: FreshnessInput): Tone {
       //
       // This is still a pure read of a SERVED field. No timestamp is compared here, and a webhook
       // never carries an error, so its advisory calm is preserved by the general rule rather than
-      // by a transport special case.
-      return input.freshness.error ? "attention" : "idle";
+      // by a transport special case. The server now states loud-or-calm itself (`alarm`); a gateway
+      // that predates it is read by its complaint, as before.
+      return (input.freshness.alarm ?? input.freshness.error != null) ? "attention" : "idle";
     case "syncing":
     case "paused":
     case "disconnected":
@@ -250,14 +271,19 @@ function toneFor(input: FreshnessInput): Tone {
 /** Render a served freshness tuple. This is the ONE derivation; `freshnessDisplay` and the kit's
  *  every page that renders a state word are all thin callers of it. */
 export function renderFreshness(input: FreshnessInput): FreshnessDisplay {
+  const f = input.freshness;
   return {
-    state: input.freshness.state,
+    state: f.state,
     label: labelFor(input),
     caption: captionFor(input),
     nextLine: nextLineFor(input),
     tone: toneFor(input),
-    lastHeardAt: input.freshness.last_heard_at,
-    unreadable: input.freshness.unreadable?.message ?? null,
+    lastHeardAt: f.last_heard_at,
+    unreadable: f.unreadable?.message ?? null,
+    // Served, read as served. The one fallback is for a gateway that predates the flag, where `error` meant
+    // what it always had: a failure that asks for the person.
+    needsPerson: f.error?.needs_person ?? f.state === "error",
+    retrying: f.error?.retrying === true,
   };
 }
 
@@ -329,6 +355,8 @@ const EMPTY_ROLLUP: FreshnessDisplay = {
   tone: "idle",
   lastHeardAt: null,
   unreadable: null,
+  needsPerson: false,
+  retrying: false,
 };
 
 /** Newest of a set of ISO timestamps, ignoring nulls and unparseable values. */
@@ -415,6 +443,7 @@ export function freshnessRollup(cs: ConnectorStatus[]): FreshnessDisplay {
     // describes the thing the badge is about.
     stream_state: rep.f.stream_state,
     error: rep.f.error,
+    alarm: rep.f.alarm,
   };
 
   // Label / caption / tone follow the REPRESENTATIVE connection's transport, so a webhook `stale`

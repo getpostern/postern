@@ -696,3 +696,79 @@ describe("a paused Google connection that the other Google path also reads asks 
     expect(screen.queryByText(/Also read by/)).toBeNull();
   });
 });
+
+// when-a-source-goes-quiet.md, Part 1: only a failure that needs the person asks them to reconnect. Every
+// tuple below is what the gateway serves (src/core/freshness.ts), flags included.
+describe("only a failure that needs the person asks them to reconnect", () => {
+  const failing = (over: Partial<NonNullable<Freshness["error"]>> = {}) => ({
+    message: "gmail: sync failed",
+    since: "2026-07-23T11:00:00Z",
+    retrying: true,
+    needs_person: false,
+    ...over,
+  });
+
+  // MUTATION: the banner's Re-add note ignores needsPerson → red.
+  it("a failure Postern tries again is loud, offers no reconnect, and says Postern keeps trying", () => {
+    h.detail = detail({ provider: "gmail", status: "error", freshness: fresh("error", { error: failing(), alarm: true }) });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.getByText("Gmail · Mail needs your attention.")).toBeTruthy(); // still loud
+    expect(screen.queryByText(/Re-add Gmail from Add a source/)).toBeNull();
+    expect(screen.getByText("Nothing to reconnect: Postern keeps trying on its own.")).toBeTruthy();
+    expect(screen.getByText("Postern tries again at the next sync, on its own. Sync now tries once, right away.")).toBeTruthy();
+    expect(screen.queryByText(/If the source refused the sign-in/)).toBeNull();
+    expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText("on hold")).toBeNull();
+    expect(screen.getByText("retrying")).toBeTruthy(); // the next-poll cell
+  });
+
+  it("a refused sign-in still asks, as before", () => {
+    h.detail = detail({
+      provider: "gmail",
+      status: "error",
+      freshness: fresh("error", { error: failing({ message: "gmail: sign-in refused", retrying: false, needs_person: true }), alarm: true }),
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.getByText(/Re-add Gmail from Add a source/)).toBeTruthy();
+    expect(screen.getByText(/If the source refused the sign-in/)).toBeTruthy();
+    expect(screen.queryByText(/Postern keeps trying/)).toBeNull();
+    expect(screen.getByText("on hold")).toBeTruthy();
+  });
+
+  // MUTATION: the Plaid banner action or its "re-approving" cause ignores needsPerson → red.
+  it("a Plaid bank whose sync failed in passing is not told to re-approve", () => {
+    h.detail = detail({
+      connectionId: "plaid-chase", provider: "plaid", sector: "finance", status: "error",
+      freshness: fresh("error", { error: failing({ message: "plaid transactions_sync failed: 400 INSTITUTION_DOWN" }), alarm: true }),
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.queryByText("This bank needs re-approving.")).toBeNull();
+    expect(screen.getByText("Plaid · Finance needs your attention.")).toBeTruthy();
+    // The standing consent control stays where it always is; the banner offers nothing.
+    expect(screen.getAllByRole("button", { name: "Reconnect at Plaid" })).toHaveLength(1);
+    expect(screen.getByText("Nothing to reconnect: Postern keeps trying on its own.")).toBeTruthy();
+  });
+
+  // MUTATION: StateControls keeps Sync now disabled for a loud retrying row → red.
+  it("a connection retrying past its bound is loud, keeps Sync now, and is not held", () => {
+    h.detail = detail({ provider: "gmail", freshness: fresh("stale", { error: failing({ message: "gmail: calendar server returned 503" }), alarm: true }) });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.getByText("Gmail · Mail needs your attention.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText(/Syncing is held until/)).toBeNull();
+    expect(screen.queryByText(/Re-add Gmail/)).toBeNull();
+  });
+
+  it("a connection retrying inside its bound is calm: no banner, its pill says Retrying", () => {
+    h.detail = detail({ provider: "gmail", freshness: fresh("syncing", { error: failing({ message: "gmail: calendar server returned 503" }), alarm: false }) });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.queryByText(/needs your attention/)).toBeNull();
+    expect(screen.getByText("Retrying")).toBeTruthy();
+    expect(screen.getByText(/gmail: calendar server returned 503 · .* — trying again/)).toBeTruthy();
+  });
+});
