@@ -134,3 +134,49 @@ describe.skipIf(!HAS_DB)("the person's acts stamp activated_at (migration 0027)"
     expect(r.stamped_now).toBe(true);
   });
 });
+
+describe.skipIf(!HAS_DB)("freshness is judged on the database's clock (design note 1.7)", () => {
+  // The process clock runs three days ahead of the database's. A poll connection that synced a minute ago by the
+  // database's clock is fresh. Judged on the process clock it would read "scheduled sync overdue by several cadences".
+  // Mutation: `now() as db_now` left out of a select (or not passed on) → that surface reads stale with the alarm.
+  const ahead = () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 3 * 86_400_000));
+  };
+
+  it("describe_context", async () => {
+    const { describeContext } = await import("./context.js");
+    const id = await connection("active", "now() - interval '1 minute'");
+    ahead();
+    const c = (await describeContext(ctx)).connections.find((x) => x.connection_id === id)!;
+    expect(c.freshness.state).toBe("ok");
+    expect(c.freshness.error).toBeNull();
+  });
+
+  it("the Console's list (GET /api/connectors) and its detail", async () => {
+    const { listConnectorsEnriched, getConnectionDetail } = await import("./lifecycle.js");
+    const id = await connection("active", "now() - interval '1 minute'");
+    ahead();
+    expect((await listConnectorsEnriched(ctx)).find((x) => x.connectionId === id)!.freshness.state).toBe("ok");
+    expect((await getConnectionDetail(ctx, id)).freshness.state).toBe("ok");
+  });
+
+  it("fetch_live's connections after the sync", async () => {
+    const { fetchLive } = await import("./context.js");
+    // fetch_live syncs every active finance connection of the user: here, only this one.
+    await pool.query(`update connectors set status = 'paused' where user_id = $1 and provider = 'pa-poll'`, [TEST_USER]);
+    const id = await connection("active", "now() - interval '1 minute'");
+    ahead();
+    const out = await fetchLive(ctx, "finance");
+    if (out.mode !== "sync") throw new Error("expected a sync answer");
+    expect(out.connections.find((x) => x.connection_id === id)!.freshness.state).toBe("ok");
+  });
+
+  it("the same reads on the database's clock still see a real overdue connection", async () => {
+    const { describeContext } = await import("./context.js");
+    const id = await connection("active", "now() - interval '30 hours'");
+    const c = (await describeContext(ctx)).connections.find((x) => x.connection_id === id)!;
+    expect(c.freshness.state).toBe("stale");
+    expect(c.freshness.error).not.toBeNull();
+  });
+});

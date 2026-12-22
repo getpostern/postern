@@ -3,7 +3,7 @@ import { REGISTRY, UNION_SOID_PREFIX, UUID_RE, tablesForSector } from "./schema.
 import { QueryValidationError, unknownSectorError } from "./query.js";
 import { NotFoundError, FetchLiveUnavailableError } from "./errors.js";
 import { TokenEndpointError } from "../oauth/exchange.js";
-import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
+import { dbNow, deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
 import { assertSector, ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import { getConnector, syncConnection, maskError, effectiveIntervalSec } from "../sync/index.js";
 import { resolveAccessToken } from "../oauth/refresh.js";
@@ -16,10 +16,17 @@ function toIso(v: unknown): string | null {
   return String(v);
 }
 
-/** The connectors columns every freshness derivation reads (describe_context + fetch_live). */
+/**
+ * The connectors columns every freshness derivation reads (describe_context + fetch_live), and the
+ * database's own clock (`db_now`). The times judged here are stamped by the database (`now()` in the runner),
+ * so they are judged on its clock too, never the clock of the process that serves the read: two processes
+ * need not share a clock (a server in a container inside a virtual machine and a stdio process on the host),
+ * and the check that records each connection's health judges on the database's clock as well
+ * (when-a-source-goes-quiet.design.md, section 1.7).
+ */
 const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
        c.last_error_at, c.sync_interval_sec, c.stream_state, c.stream_error, c.stream_changed_at,
-       c.unreadable_count`;
+       c.unreadable_count, now() as db_now`;
 
 interface FreshnessRow {
   id: string;
@@ -34,6 +41,8 @@ interface FreshnessRow {
   stream_error: string | null;
   stream_changed_at: unknown;
   unreadable_count?: number | null;
+  /** The database's clock when the row was read (FRESHNESS_COLS). */
+  db_now?: Date | string | null;
 }
 
 /**
@@ -75,7 +84,7 @@ async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Fresh
     lastError: row.last_error ?? null,
     lastErrorAt: (row.last_error_at ?? null) as Date | string | null,
     unreadableCount: row.unreadable_count ?? null,
-  });
+  }, dbNow(row.db_now));
 }
 
 /**

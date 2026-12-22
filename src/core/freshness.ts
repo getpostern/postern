@@ -126,6 +126,18 @@ export function worstFreshness(states: FreshnessState[]): FreshnessState | null 
   return worst;
 }
 
+/**
+ * The database's clock as read with a row (`now() as db_now`), for `deriveFreshness`'s `now`. The times it
+ * judges are stamped by the database, so every reader judges them on the database's clock: two processes need
+ * not share a clock (when-a-source-goes-quiet.design.md, section 1.7). `undefined` (the process clock) only
+ * for a row read without it.
+ */
+export function dbNow(v: Date | string | null | undefined): Date | undefined {
+  if (v == null) return undefined;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isFinite(d.getTime()) ? d : undefined;
+}
+
 /** Normalize a pg timestamp (Date | string | null) to an ISO string or null. */
 function toIso(v: Date | string | null | undefined): string | null {
   if (v == null) return null;

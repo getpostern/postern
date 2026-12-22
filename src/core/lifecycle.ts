@@ -16,7 +16,7 @@ import { pool } from "../db.js";
 import { NotFoundError } from "./context.js";
 import { QueryValidationError } from "./query.js";
 import { tablesForSector, allDomainTables, type DomainTableRef } from "./schema.js";
-import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
+import { dbNow, deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
 import { reconcileFinance } from "./finance-dedup.js";
 import { forgetChanges } from "../changes/forget.js";
 import { withQuietTransaction } from "../changes/quiet.js";
@@ -245,6 +245,8 @@ interface StatusRow {
   cred_custody: string | null;
   /** provider_credentials.external_item_id — the per-Item Plaid fact reconnect_kind keys on. */
   cred_external_item_id: string | null;
+  /** The database's clock when the row was read: freshness is judged on it, as describe_context judges. */
+  db_now?: Date | string | null;
 }
 
 /** SELECT list shared by the list + detail reads (connectors joined to their credential). */
@@ -253,7 +255,8 @@ const STATUS_SELECT = `
          c.last_error_at, c.scopes, c.webhook_secret_set_at, c.sync_window_days, c.sync_interval_sec,
          c.stream_state, c.stream_error, c.stream_changed_at, c.unreadable_count,
          pc.status as cred_status, pc.expires_at as cred_expires_at,
-         pc.custody as cred_custody, pc.external_item_id as cred_external_item_id
+         pc.custody as cred_custody, pc.external_item_id as cred_external_item_id,
+         now() as db_now
     from connectors c
     join provider_credentials pc on pc.id = c.credential_id`;
 
@@ -356,7 +359,7 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
       lastError: r.last_error ?? null,
       lastErrorAt: (r.last_error_at ?? null) as Date | string | null,
       unreadableCount: r.unreadable_count ?? null,
-    }),
+    }, dbNow(r.db_now)),
     // #89 item 1 — the stored custody + the DECLARED transport, never a provider→custody map.
     reconnect_kind: reconnectKindOf({
       custody: r.cred_custody ?? null,
