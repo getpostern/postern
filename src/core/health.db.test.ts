@@ -291,10 +291,14 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     const stopped = await connector(U1, "mail");
     const paused = await connector(U1, "calendar", "paused");
     const gone = await connector(U1, "home");
+    const healed = await connector(U1, "finance");
+    script.set(healed, "stopped");
     await run();
     script.set(stopped, "stopped");
+    script.set(healed, "delivering"); // delivering again, with a place in the order
     await pool.query(`delete from connectors where id = $1`, [gone]);
     await run();
+    expect((await stored(healed)).place).not.toBeNull();
     const ctx = all(U1);
     const start = await health.readHealth(ctx, { cursor: null });
     expect(start.entries).toEqual([]);
@@ -303,7 +307,7 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     const base = await health.readHealth(ctx, { cursor: start.cursor });
     expect(base.baseline).toEqual(["calendar", "finance", "home", "mail"]);
     expect(base.entries.map((e) => e.connection_id).sort()).toEqual([stopped, paused].sort());
-    expect(base.entries.some((e) => e.connection_id === ok || e.connection_id === gone)).toBe(false);
+    expect(base.entries.some((e) => [ok, gone, healed].includes(e.connection_id))).toBe(false);
     const after = await health.readHealth(ctx, { cursor: base.cursor });
     expect(after).toMatchObject({ entries: [], baseline: [], reset: false });
   });
@@ -410,7 +414,7 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     const bad = [
       ["another user's", await settled(all(U2))],
       ["tampered", good.slice(0, -2) + (good.endsWith("AA") ? "BA" : "AA")],
-      ["another generation", health.encodeHealthCursor({ generation: randomUUID(), mark: "0", answered: ["mail"] }, U1)],
+      ["another generation", health.encodeHealthCursor({ ...health.decodeHealthCursor(good, U1)!, generation: randomUUID() }, U1)],
       ["ahead of every place", health.encodeHealthCursor({ generation: gen, mark: (BigInt(handed) + 1000n).toString(), answered: ["mail"] }, U1)],
     ] as const;
     for (const [what, cursor] of bad) {
@@ -423,10 +427,12 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     // Below the horizon: a removal it may have missed was pruned.
     const before = (await pool.query(`select place::text as p from connection_health_horizon where id`)).rows[0].p as string;
     try {
-      await pool.query(`update connection_health_horizon set place = $1 where id`, [handed]);
-      const old = health.encodeHealthCursor({ generation: gen, mark: (BigInt(handed) - 1n).toString(), answered: ["mail"] }, U1);
-      expect((await health.readHealth(ctx, { cursor: old })).reset).toBe(true);
-      expect(await health.healthChangedAfter(ctx, { cursor: old })).toBe(true);
+      // A mark that has seen every place, below a horizon moved past it: only the horizon says "too old".
+      await pool.query(`update connection_health_horizon set place = $1 where id`, [(BigInt(handed) + 5n).toString()]);
+      const old = health.encodeHealthCursor({ generation: gen, mark: handed, answered: ["mail"] }, U1);
+      const mailOnly = all(U1, ["mail"]); // it owes no baseline: only the horizon can say there is something to tell
+      expect((await health.readHealth(mailOnly, { cursor: old })).reset).toBe(true);
+      expect(await health.healthChangedAfter(mailOnly, { cursor: old })).toBe(true);
     } finally {
       await pool.query(`update connection_health_horizon set place = $1 where id`, [before]);
     }
