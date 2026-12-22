@@ -1,0 +1,549 @@
+// The record of each connection's health word, the check that writes it, and the one read that every way of
+// telling maps onto (ADR 0047; design note docs/specs/when-a-source-goes-quiet.design.md, sections 3 to 6),
+// against a real Postgres (gated on DATABASE_URL, a *_test database). All data is invented.
+//
+// The check reads every connector of the database, so its `derive` here judges only this file's users and throws
+// for every other row (a row it cannot judge is left as it is), and this file is the only one that runs the check.
+// The words are scripted per connection: the one function that decides them in production
+// (src/core/health-word.ts) has its own table, and the adapter from a row to its facts comes with part 1.
+
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import type { AuthContext } from "../auth/index.js";
+import type { HealthWord } from "./health-word.js";
+import type { HealthRow } from "../wake/health-check.js";
+
+const HAS_DB = !!process.env.DATABASE_URL;
+const U1 = "00000000-0000-0000-0000-0000000048b1";
+const U2 = "00000000-0000-0000-0000-0000000048b2";
+const MINE = new Set([U1, U2]);
+const all = (userId: string, sectors = ["finance", "mail", "calendar", "home"]): AuthContext => ({
+  userId,
+  agentId: "health-db-test",
+  grantedSectors: new Set(sectors),
+});
+
+/** The word each of this file's connections has now; a connection not scripted reads from its status. */
+const script = new Map<string, HealthWord>();
+/** Every `now` a derive was given. */
+const seen: Date[] = [];
+let throwFor: string | null = null;
+function derive(row: HealthRow, now: Date): HealthWord {
+  if (!MINE.has(row.user_id)) throw new Error("not this file's connection");
+  if (row.id === throwFor) throw new Error("this row cannot be judged");
+  seen.push(now);
+  if (row.status === "revoked") return "removed";
+  if (row.status === "paused") return "paused";
+  return script.get(row.id) ?? "delivering";
+}
+
+let pool: typeof import("../db.js").pool;
+let health: typeof import("./health.js");
+let check: typeof import("../wake/health-check.js");
+const run = (opts: { hold?: boolean; prune?: boolean } = {}) => check.checkHealth({ derive, ...opts });
+
+async function connector(userId: string, sector: string, status = "active"): Promise<string> {
+  const cred = await pool.query(
+    `insert into provider_credentials (user_id, provider, custody, status, external_item_id) values ($1, 'hl-test', 'static_token', 'active', $2) returning id`,
+    [userId, randomUUID()],
+  );
+  const r = await pool.query(`insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, $3, 'hl-test', $4) returning id`, [
+    userId,
+    cred.rows[0].id,
+    sector,
+    status,
+  ]);
+  return r.rows[0].id as string;
+}
+
+const stored = async (id: string) =>
+  (await pool.query<{ word: string; place: string | null; since: Date }>(`select word, place::text as place, since from connection_health where connection_id = $1`, [id])).rows[0];
+
+/** Read from a fresh start through the baseline, and return the position after it. */
+async function settled(ctx: AuthContext, sectors?: string[]): Promise<string> {
+  const start = await health.readHealth(ctx, { cursor: null, sectors });
+  return (await health.readHealth(ctx, { cursor: start.cursor, sectors })).cursor;
+}
+
+beforeAll(async () => {
+  if (!HAS_DB) return;
+  pool = (await import("../db.js")).pool;
+  health = await import("./health.js");
+  check = await import("../wake/health-check.js");
+  for (const u of MINE) await pool.query(`insert into users (id, label) values ($1, 'health-db-test') on conflict (id) do nothing`, [u]);
+});
+
+beforeEach(async () => {
+  if (!HAS_DB) return;
+  script.clear();
+  seen.length = 0;
+  throwFor = null;
+  check.__beforeHealthWriteForTests(null);
+  check.__beforeHealthCommitForTests(null);
+  // Every test starts from no connection of this file, and the record of earlier tests' rows already written.
+  await pool.query(`delete from provider_credentials where user_id = any($1)`, [[...MINE]]);
+  await run();
+  await pool.query(`delete from connection_health where user_id = any($1)`, [[...MINE]]);
+});
+
+afterEach(() => vi.useRealTimers());
+
+afterAll(async () => {
+  if (!HAS_DB) return;
+  await pool.query(`delete from provider_credentials where user_id = any($1)`, [[...MINE]]);
+  await pool.query(`delete from connection_health where user_id = any($1)`, [[...MINE]]);
+});
+
+describe.skipIf(!HAS_DB)("the check writes each connection's present word", () => {
+  // Mutation: a connection first seen calm gets a place → a new healthy connection is told.
+  it("first seen: delivering and removed get no place; any other word gets one; an idle check writes nothing", async () => {
+    const fine = await connector(U1, "mail");
+    const paused = await connector(U1, "calendar", "paused");
+    const gone = await connector(U1, "finance", "revoked");
+    const first = await run();
+    expect(first.ran).toBe(true);
+    expect((await stored(fine)).word).toBe("delivering");
+    expect((await stored(fine)).place).toBeNull();
+    expect((await stored(paused)).word).toBe("paused");
+    expect((await stored(paused)).place).not.toBeNull();
+    expect((await stored(gone)).word).toBe("removed");
+    expect((await stored(gone)).place).toBeNull();
+    // Mutation: write every row at every check → an idle check writes, and every word moves in the order.
+    const idle = await run();
+    expect(idle).toEqual({ ran: true, written: 0, pruned: 0 });
+  });
+
+  it("a changed word gets a new place, later than every place before it, and the database's time", async () => {
+    const a = await connector(U1, "mail");
+    const b = await connector(U1, "home");
+    await run();
+    script.set(a, "stopped");
+    await run();
+    const p1 = BigInt((await stored(a)).place!);
+    script.set(b, "needs_person");
+    script.set(a, "delivering");
+    await run();
+    const pa = BigInt((await stored(a)).place!);
+    const pb = BigInt((await stored(b)).place!);
+    expect(pa > p1 && pb > p1).toBe(true);
+    const at = (await stored(a)).since.getTime();
+    const db = (await pool.query<{ now: Date }>(`select now()`)).rows[0].now.getTime();
+    expect(Math.abs(db - at)).toBeLessThan(60_000);
+  });
+
+  // Mutation: compare by since as well as by word → a held credential's daily attempt is announced every day.
+  it("the same word again is not a change, whatever else moved on the row", async () => {
+    const a = await connector(U1, "mail");
+    script.set(a, "needs_person");
+    await run();
+    const before = await stored(a);
+    await pool.query(`update connectors set last_error_at = now(), refused_at = now() where id = $1`, [a]); // the daily attempt re-stamps
+    expect((await run()).written).toBe(0);
+    expect(await stored(a)).toEqual(before);
+  });
+
+  // Mutation: a deleted connector's row is dropped, or left as it was → an agent that was away never hears of the removal.
+  it("a deleted connector is removed, with a place; its row stays", async () => {
+    const a = await connector(U1, "mail");
+    await run();
+    await pool.query(`delete from connectors where id = $1`, [a]);
+    await run();
+    const s = await stored(a);
+    expect(s.word).toBe("removed");
+    expect(s.place).not.toBeNull();
+    expect((await run()).written).toBe(0);
+  });
+
+  it("a revoked connection that is connected again with the same id is told both ways", async () => {
+    const a = await connector(U1, "mail");
+    await run();
+    await pool.query(`update connectors set status = 'revoked' where id = $1`, [a]);
+    await run();
+    const removed = await stored(a);
+    expect(removed.word).toBe("removed");
+    await pool.query(`update connectors set status = 'active' where id = $1`, [a]);
+    await run();
+    const back = await stored(a);
+    expect(back.word).toBe("delivering");
+    expect(BigInt(back.place!) > BigInt(removed.place!)).toBe(true);
+  });
+
+  // Mutation: the start hold is ignored, or holds every word, or holds a return to delivering.
+  it("the start hold: a word that time alone can begin waits; a word a write began, and a return, do not", async () => {
+    const late = await connector(U1, "mail");
+    const refused = await connector(U1, "calendar");
+    const healed = await connector(U1, "home");
+    const fresh = await connector(U1, "finance");
+    script.set(healed, "stopped");
+    await run();
+    script.set(late, "stopped");
+    script.set(refused, "needs_person");
+    script.set(healed, "delivering");
+    await run({ hold: true });
+    expect((await stored(late)).word).toBe("delivering");
+    expect((await stored(refused)).word).toBe("needs_person");
+    expect((await stored(healed)).word).toBe("delivering");
+    script.set(fresh, "quiet");
+    await pool.query(`delete from connection_health where connection_id = $1`, [fresh]); // seen for the first time now
+    await run({ hold: true });
+    expect(await stored(fresh)).toBeUndefined();
+    await run({ hold: false });
+    expect((await stored(late)).word).toBe("stopped");
+    expect((await stored(fresh)).word).toBe("quiet");
+  });
+
+  // Mutation: the lock is a session lock left on the pool, or none → two checks write at once.
+  it("one process checks at a time; the other skips", async () => {
+    const a = await connector(U1, "mail");
+    await run();
+    script.set(a, "stopped");
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let inside!: () => void;
+    const entered = new Promise<void>((r) => (inside = r));
+    check.__beforeHealthWriteForTests(async () => {
+      inside();
+      await held;
+    });
+    const first = run();
+    await entered;
+    check.__beforeHealthWriteForTests(null);
+    expect((await run()).ran).toBe(false);
+    release();
+    expect((await first).written).toBe(1);
+    expect((await run()).ran).toBe(true);
+  });
+
+  it("a check that fails part way holds nothing: the next one runs, and nothing of the failed one was written", async () => {
+    const a = await connector(U1, "mail");
+    await run();
+    script.set(a, "stopped");
+    check.__beforeHealthWriteForTests(async () => {
+      throw new Error("the process stopped here");
+    });
+    await expect(run()).rejects.toThrow("the process stopped here");
+    check.__beforeHealthWriteForTests(null);
+    expect((await stored(a)).word).toBe("delivering");
+    const next = await run();
+    expect(next.ran).toBe(true);
+    expect((await stored(a)).word).toBe("stopped");
+  });
+
+  it("a connection that cannot be judged is left as it is; the others are written", async () => {
+    const a = await connector(U1, "mail");
+    const b = await connector(U1, "home");
+    await run();
+    script.set(a, "stopped");
+    script.set(b, "stopped");
+    throwFor = a;
+    await run();
+    expect((await stored(a)).word).toBe("delivering");
+    expect((await stored(b)).word).toBe("stopped");
+  });
+
+  // Mutation: the prune takes rows whose connector still exists, or leaves the horizon where it was.
+  it("the prune: a removed connection's row goes after its bound, and the horizon moves past it", async () => {
+    const old = await connector(U1, "mail");
+    const young = await connector(U1, "home");
+    const revoked = await connector(U1, "calendar");
+    await run();
+    await pool.query(`delete from connectors where id = any($1)`, [[old, young]]);
+    await pool.query(`update connectors set status = 'revoked' where id = $1`, [revoked]);
+    await run();
+    const placeOld = BigInt((await stored(old)).place!);
+    await pool.query(`update connection_health set since = now() - interval '31 days' where connection_id = any($1)`, [[old, revoked]]);
+    await pool.query(`update connection_health set since = now() - interval '29 days' where connection_id = $1`, [young]);
+    expect((await run({ prune: false })).pruned).toBe(0);
+    const p = await run({ prune: true });
+    expect(p.pruned).toBe(1);
+    expect(await stored(old)).toBeUndefined();
+    expect((await stored(young)).word).toBe("removed");
+    expect((await stored(revoked)).word).toBe("removed"); // its connector row is still there
+    const horizon = BigInt((await pool.query(`select place::text as p from connection_health_horizon where id`)).rows[0].p);
+    expect(horizon >= placeOld).toBe(true);
+  });
+
+  // Mutation: the loop's first check waits a full period, or its stop does not wait for the check in hand.
+  it("the loop checks at once when it starts, and its stop waits for the check in hand", async () => {
+    const a = await connector(U1, "mail");
+    script.set(a, "stopped");
+    const stop = check.startHealthCheck({ derive, everyMs: 3_600_000, holdMs: 0 });
+    await vi.waitFor(async () => expect((await stored(a))?.word).toBe("stopped"), { timeout: 10_000, interval: 20 });
+    await stop();
+  });
+
+  // Mutation: the check judges on the process clock.
+  it("judges on the database's clock", async () => {
+    await connector(U1, "mail");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 3 * 86_400_000));
+    await run();
+    vi.useRealTimers();
+    const db = (await pool.query<{ now: Date }>(`select now()`)).rows[0].now.getTime();
+    expect(seen.length).toBeGreaterThan(0);
+    for (const d of seen) expect(Math.abs(db - d.getTime())).toBeLessThan(60_000);
+  });
+});
+
+describe.skipIf(!HAS_DB)("the read from a position", () => {
+  it("a start says nothing and owes the baseline: then every connection that is not delivering, and no removal", async () => {
+    const ok = await connector(U1, "mail");
+    const stopped = await connector(U1, "mail");
+    const paused = await connector(U1, "calendar", "paused");
+    const gone = await connector(U1, "home");
+    await run();
+    script.set(stopped, "stopped");
+    await pool.query(`delete from connectors where id = $1`, [gone]);
+    await run();
+    const ctx = all(U1);
+    const start = await health.readHealth(ctx, { cursor: null });
+    expect(start.entries).toEqual([]);
+    expect(start.reset).toBe(false);
+    expect(start.cursor).toHaveLength(health.HEALTH_CURSOR_CHARS);
+    const base = await health.readHealth(ctx, { cursor: start.cursor });
+    expect(base.baseline).toEqual(["calendar", "finance", "home", "mail"]);
+    expect(base.entries.map((e) => e.connection_id).sort()).toEqual([stopped, paused].sort());
+    expect(base.entries.some((e) => e.connection_id === ok || e.connection_id === gone)).toBe(false);
+    const after = await health.readHealth(ctx, { cursor: base.cursor });
+    expect(after).toMatchObject({ entries: [], baseline: [], reset: false });
+  });
+
+  it("after the baseline: every connection whose word changed after the mark, whatever the word, once", async () => {
+    const a = await connector(U1, "mail");
+    const b = await connector(U1, "home");
+    await run();
+    script.set(a, "stopped");
+    await run();
+    const ctx = all(U1);
+    let cursor = await settled(ctx);
+    script.set(a, "needs_person");
+    await run();
+    script.set(a, "delivering");
+    await pool.query(`delete from connectors where id = $1`, [b]);
+    await run();
+    const r = await health.readHealth(ctx, { cursor });
+    expect(r.baseline).toEqual([]);
+    expect(r.entries.map((e) => [e.connection_id, e.word]).sort()).toEqual(
+      [
+        [a, "delivering"],
+        [b, "removed"],
+      ].sort(),
+    );
+    cursor = r.cursor;
+    expect((await health.readHealth(ctx, { cursor })).entries).toEqual([]);
+  });
+
+  // Mutation: an entry carries the place → an id or a body tells the order of every user's changes.
+  it("an entry carries exactly its id, sector, word and the time the word was recorded", async () => {
+    const a = await connector(U1, "mail");
+    script.set(a, "stopped");
+    await run();
+    const ctx = all(U1);
+    const base = await health.readHealth(ctx, { cursor: (await health.readHealth(ctx, { cursor: null })).cursor });
+    expect(base.entries).toHaveLength(1);
+    const e = base.entries[0];
+    expect(Object.keys(e).sort()).toEqual(["at", "connection_id", "sector", "word"]);
+    expect(e).toMatchObject({ connection_id: a, sector: "mail", word: "stopped" });
+    expect(new Date(e.at).getTime()).toBe((await stored(a)).since.getTime());
+  });
+
+  // Mutation: the read is not scoped to the user, or not to the sectors followed.
+  it("never another user's connections, never a sector the key does not hold; another sector moves nothing", async () => {
+    const mine = await connector(U1, "mail");
+    const cal = await connector(U1, "calendar");
+    const theirs = await connector(U2, "mail");
+    await run();
+    const mailOnly = all(U1, ["mail"]);
+    const cursor = await settled(mailOnly);
+    script.set(theirs, "stopped");
+    script.set(cal, "stopped");
+    await run();
+    const r = await health.readHealth(mailOnly, { cursor });
+    expect(r.entries).toEqual([]);
+    script.set(mine, "stopped");
+    await run();
+    const r2 = await health.readHealth(mailOnly, { cursor });
+    expect(r2.entries.map((e) => e.connection_id)).toEqual([mine]);
+    const theirsRead = await health.readHealth(all(U2), { cursor: (await health.readHealth(all(U2), { cursor: null })).cursor });
+    expect(theirsRead.entries.map((e) => e.connection_id)).toEqual([theirs]);
+  });
+
+  // Mutation: a sector given back is read from the mark → the key learns what happened while it could not see.
+  it("a sector given back gets the baseline only, never the steps of the time it was away", async () => {
+    const mail = await connector(U1, "mail");
+    const calGone = await connector(U1, "calendar");
+    const calStopped = await connector(U1, "calendar");
+    await run();
+    const mailOnly = all(U1, ["mail"]);
+    const cursor = await settled(mailOnly);
+    await pool.query(`delete from connectors where id = $1`, [calGone]);
+    script.set(calStopped, "stopped");
+    await run();
+    const back = await health.readHealth(all(U1, ["mail", "calendar"]), { cursor });
+    expect(back.baseline).toEqual(["calendar"]);
+    expect(back.entries.map((e) => [e.connection_id, e.word])).toEqual([[calStopped, "stopped"]]);
+    expect(back.entries.some((e) => e.connection_id === mail)).toBe(false);
+  });
+
+  it("a sector taken away is not read, and is a baseline again when it comes back", async () => {
+    const cal = await connector(U1, "calendar");
+    script.set(cal, "stopped");
+    await run();
+    const both = all(U1, ["mail", "calendar"]);
+    const cursor = await settled(both);
+    const away = await health.readHealth(all(U1, ["mail"]), { cursor });
+    expect(away.entries).toEqual([]);
+    const again = await health.readHealth(both, { cursor: away.cursor });
+    expect(again.baseline).toEqual(["calendar"]);
+    expect(again.entries.map((e) => e.connection_id)).toEqual([cal]);
+  });
+
+  // Mutation: each reset check dropped in turn (another user, the seal, the generation, the sequence, the horizon).
+  it("a position that cannot be continued is a reset: nothing listed, and the baseline next", async () => {
+    const a = await connector(U1, "mail");
+    script.set(a, "stopped");
+    await run();
+    const ctx = all(U1);
+    const good = await settled(ctx);
+    const gen = (await pool.query(`select generation::text as g from change_log_meta where id = 1`)).rows[0].g as string;
+    const handed = (await pool.query(`select last_value::text as v from connection_health_place`)).rows[0].v as string;
+    const bad = [
+      ["another user's", await settled(all(U2))],
+      ["tampered", good.slice(0, -2) + (good.endsWith("AA") ? "BA" : "AA")],
+      ["another generation", health.encodeHealthCursor({ generation: randomUUID(), mark: "0", answered: ["mail"] }, U1)],
+      ["ahead of every place", health.encodeHealthCursor({ generation: gen, mark: (BigInt(handed) + 1000n).toString(), answered: ["mail"] }, U1)],
+    ] as const;
+    for (const [what, cursor] of bad) {
+      const r = await health.readHealth(ctx, { cursor });
+      expect({ what, reset: r.reset, entries: r.entries }).toEqual({ what, reset: true, entries: [] });
+      const next = await health.readHealth(ctx, { cursor: r.cursor });
+      expect({ what, baseline: next.baseline.includes("mail") }).toEqual({ what, baseline: true });
+      expect(await health.healthChangedAfter(ctx, { cursor })).toBe(true);
+    }
+    // Below the horizon: a removal it may have missed was pruned.
+    const before = (await pool.query(`select place::text as p from connection_health_horizon where id`)).rows[0].p as string;
+    try {
+      await pool.query(`update connection_health_horizon set place = $1 where id`, [handed]);
+      const old = health.encodeHealthCursor({ generation: gen, mark: (BigInt(handed) - 1n).toString(), answered: ["mail"] }, U1);
+      expect((await health.readHealth(ctx, { cursor: old })).reset).toBe(true);
+      expect(await health.healthChangedAfter(ctx, { cursor: old })).toBe(true);
+    } finally {
+      await pool.query(`update connection_health_horizon set place = $1 where id`, [before]);
+    }
+  });
+
+  // Mutation: the mark taken from the sequence's last value → a word written by a check that has not committed
+  // yet is behind the mark when it commits, and is never told.
+  it("a read while a check is writing takes a mark before that check's places: nothing it writes is lost", async () => {
+    const a = await connector(U1, "mail");
+    await run();
+    const ctx = all(U1);
+    const cursor = await settled(ctx);
+    script.set(a, "stopped");
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let inside!: () => void;
+    const written = new Promise<void>((r) => (inside = r));
+    check.__beforeHealthCommitForTests(async () => {
+      inside();
+      await held;
+    });
+    const writing = run();
+    await written;
+    check.__beforeHealthCommitForTests(null);
+    const during = await health.readHealth(ctx, { cursor });
+    expect(during.entries).toEqual([]);
+    release();
+    await writing;
+    const after = await health.readHealth(ctx, { cursor: during.cursor });
+    expect(after.entries.map((e) => [e.connection_id, e.word])).toEqual([[a, "stopped"]]);
+  });
+
+  it("two positions for one mark share nothing, and every position has one length", async () => {
+    const ctx = all(U1);
+    const x = (await health.readHealth(ctx, { cursor: null })).cursor;
+    const y = (await health.readHealth(ctx, { cursor: null })).cursor;
+    expect(x).not.toBe(y);
+    expect(x).toHaveLength(health.HEALTH_CURSOR_CHARS);
+    expect(health.decodeHealthCursor(x, U1)).toEqual(health.decodeHealthCursor(y, U1));
+    expect(health.decodeHealthCursor(x, U2)).toBeNull();
+  });
+
+  // The read's refusals are get_changes's, word for word.
+  it("refuses a sector as get_changes refuses it, before any SQL", async () => {
+    const { getChanges } = await import("./changes.js");
+    const ctx = all(U1, ["mail"]);
+    for (const sectors of [[], ["banana"], ["home"], ["mail.message"], [1], "mail"] as unknown[]) {
+      const theirs = await getChanges(ctx, { sectors: sectors as string[] }).then(() => null, (e: Error) => [e.name, e.message]);
+      const ours = await health.readHealth(ctx, { sectors }).then(() => null, (e: Error) => [e.name, e.message]);
+      expect({ sectors, ours }).toEqual({ sectors, ours: theirs });
+    }
+  });
+
+  // Mutation: the cheap question ignores the sectors, or the user, or the baseline owed.
+  it("the cheap question: something to tell only for a change in a followed sector, a baseline owed, or a reset", async () => {
+    const mail = await connector(U1, "mail");
+    const home = await connector(U1, "home");
+    const theirs = await connector(U2, "mail");
+    await run();
+    const mailOnly = all(U1, ["mail"]);
+    const start = (await health.readHealth(mailOnly, { cursor: null })).cursor;
+    expect(await health.healthChangedAfter(mailOnly, { cursor: start })).toBe(true); // the baseline is owed
+    const cursor = (await health.readHealth(mailOnly, { cursor: start })).cursor;
+    expect(await health.healthChangedAfter(mailOnly, { cursor })).toBe(false);
+    script.set(home, "stopped");
+    script.set(theirs, "stopped");
+    await run();
+    expect(await health.healthChangedAfter(mailOnly, { cursor })).toBe(false);
+    script.set(mail, "stopped");
+    await run();
+    expect(await health.healthChangedAfter(mailOnly, { cursor })).toBe(true);
+  });
+});
+
+describe.skipIf(!HAS_DB)("a wake-up lists exactly what the read returns", () => {
+  // The pin: every way of telling builds its wake-up with healthOccurrence over one read.
+  it("its data is the read's entries and baseline, in the published shape; a read with nothing gives no wake-up", async () => {
+    const { healthOccurrence, HEALTH_PAYLOAD_SCHEMA, parseHealthArguments } = await import("../wake/health-event.js");
+    const { schemaErrors } = await import("../test-support/schema-check.js");
+    const a = await connector(U1, "mail");
+    const b = await connector(U1, "calendar", "paused");
+    script.set(a, "stopped");
+    await run();
+    const ctx = all(U1);
+    const args = parseHealthArguments(undefined);
+    const start = await health.readHealth(ctx, { cursor: null });
+    expect(healthOccurrence(args, start)).toBeNull();
+    const read = await health.readHealth(ctx, { cursor: start.cursor });
+    const o = healthOccurrence(args, read)!;
+    expect(o.data).toEqual({ connections: read.entries, baseline: read.baseline });
+    expect(schemaErrors(HEALTH_PAYLOAD_SCHEMA, o.data)).toEqual([]);
+    expect(o.name).toBe("connections.health");
+    expect(o.timestamp).toBe(read.entries.map((e) => e.at).sort()[0]);
+    expect((o.data.connections as unknown[]).length).toBe(2);
+    void b;
+  });
+
+  it("a replay of the same position gives the same entries and the same id, whatever others wrote between; a change gives another", async () => {
+    const { healthOccurrence, parseHealthArguments } = await import("../wake/health-event.js");
+    const a = await connector(U1, "mail");
+    const other = await connector(U2, "mail");
+    const otherSector = await connector(U1, "home");
+    await run();
+    const ctx = all(U1, ["mail"]);
+    const cursor = await settled(ctx);
+    script.set(a, "stopped");
+    await run();
+    const args = parseHealthArguments({ sectors: ["mail"] });
+    const first = healthOccurrence(args, await health.readHealth(ctx, { cursor }))!;
+    script.set(other, "stopped");
+    script.set(otherSector, "needs_person");
+    await run();
+    const replay = healthOccurrence(args, await health.readHealth(ctx, { cursor }))!;
+    expect(replay).toEqual(first);
+    script.set(a, "needs_person");
+    await run();
+    const changed = healthOccurrence(args, await health.readHealth(ctx, { cursor }))!;
+    expect(changed.eventId).not.toBe(first.eventId);
+  });
+});
