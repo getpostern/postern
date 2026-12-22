@@ -477,8 +477,8 @@ describe("pushKindOf — duck-typed transport kind", () => {
 // src/rest/finance-routes.ts that read a bank that is down as a lapsed consent, "Reconnect →"). The Item
 // errors come through Plaid's own classifier, so the codes are the real ones.
 describe("financeHealth — a bank that is down never asks the person to reconnect", () => {
-  const plaid = (errorCode: string | null, status = "active") =>
-    financeHealth({ provider: "plaid", status, itemStatus: classifyItemError(errorCode, null) });
+  const plaid = (errorCode: string | null, status = "active", refused = status === "error") =>
+    financeHealth({ provider: "plaid", status, itemStatus: classifyItemError(errorCode, null), refused });
 
   // Mutation: a transient Item reads 'error' again (the old providerHealth) → red.
   it("the Item errors that heal read as the connection reads: ok while it is fine", () => {
@@ -486,7 +486,8 @@ describe("financeHealth — a bank that is down never asks the person to reconne
       expect(classifyItemError(code, null), code).toBe("transient");
       expect(plaid(code), code).toBe("ok");
       expect(plaid(code, "syncing"), code).toBe("ok"); // its sync failed in passing: still not the person's
-      expect(plaid(code, "error"), code).toBe("error"); // the connection itself errored: that still shows
+      expect(plaid(code, "error"), code).toBe("error"); // the source refused the connection itself: that still shows
+      expect(plaid(code, "error", false), code).toBe("ok"); // errored, not refused: Postern tries it again
     }
   });
 
@@ -494,13 +495,13 @@ describe("financeHealth — a bank that is down never asks the person to reconne
     expect(plaid("ITEM_LOGIN_REQUIRED")).toBe("action_required");
     expect(plaid("ITEM_NOT_FOUND")).toBe("error");
     expect(plaid(null)).toBe("ok"); // a healthy Item
-    expect(financeHealth({ provider: "plaid", status: "active", itemStatus: null })).toBe("unknown"); // just linked
+    expect(financeHealth({ provider: "plaid", status: "active", itemStatus: null, refused: false })).toBe("unknown"); // just linked
   });
 
   it("every other provider: the connection decides (the status word deriveFreshness reads)", () => {
-    expect(financeHealth({ provider: "simplefin", status: "active", itemStatus: null })).toBe("ok");
-    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null })).toBe("error");
-    expect(financeHealth({ provider: "simplefin", status: "revoked", itemStatus: null })).toBe("error");
-    expect(financeHealth({ provider: "simplefin", status: "paused", itemStatus: null })).toBe("unknown");
+    expect(financeHealth({ provider: "simplefin", status: "active", itemStatus: null, refused: false })).toBe("ok");
+    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, refused: true })).toBe("error");
+    expect(financeHealth({ provider: "simplefin", status: "revoked", itemStatus: null, refused: false })).toBe("error");
+    expect(financeHealth({ provider: "simplefin", status: "paused", itemStatus: null, refused: false })).toBe("unknown");
   });
 });

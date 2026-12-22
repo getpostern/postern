@@ -110,6 +110,8 @@ export interface AccountRow {
   source_object_id: string | null;
   provider: string;
   connector_status: string;
+  /** connectors.refused_at is set: the source refused the credential (financeHealth's `refused`). */
+  connector_refused: boolean;
   last_synced_at: string | null;
   item_status: string | null;
 }
@@ -124,6 +126,8 @@ export interface FinanceConnectorRow {
   connection_id: string;
   provider: string;
   connector_status: string;
+  /** connectors.refused_at is set: the source refused the credential (financeHealth's `refused`). */
+  connector_refused: boolean;
   last_synced_at: string | null;
   item_status: string | null;
   external_item_id: string | null;
@@ -281,7 +285,12 @@ export function summarizeBanks(
     // health: worst over the provider entries' per-Item contributions.
     let health: Health = "ok";
     for (const r of byConn.values()) {
-      const h = financeHealth({ provider: r.provider, status: r.connector_status, itemStatus: r.provider === "plaid" ? r.item_status : null });
+      const h = financeHealth({
+        provider: r.provider,
+        status: r.connector_status,
+        itemStatus: r.provider === "plaid" ? r.item_status : null,
+        refused: r.connector_refused,
+      });
       if (HEALTH_RANK[h] > HEALTH_RANK[health]) health = h;
     }
     if (byConn.size === 0) health = "unknown";
@@ -342,7 +351,7 @@ export function summarizeBanks(
       dedupGroupId: null,
       providers: [{ provider: c.provider, connectionId: c.connection_id, itemStatus, lastSyncedAt: c.last_synced_at }],
       accountCount: 0,
-      health: financeHealth({ provider: c.provider, status: c.connector_status, itemStatus }),
+      health: financeHealth({ provider: c.provider, status: c.connector_status, itemStatus, refused: c.connector_refused }),
       unmergedDuplicate: false,
       classConflict: false,
     });
@@ -390,8 +399,8 @@ async function loadAccountRows(userId: string): Promise<AccountRow[]> {
     `select a.id, a.connection_id, a.mask, a.institution_name, a.org_domain, a.currency,
             a.account_type, a.name, a.raw,
             a.dedup_status, a.dedup_group_id, a.shadowed_by_id, a.source_object_id,
-            c.provider, c.status as connector_status, c.last_synced_at,
-            pc.item_status
+            c.provider, c.status as connector_status, c.refused_at is not null as connector_refused,
+            c.last_synced_at, pc.item_status
        from finance_accounts a
        join connectors c on c.id = a.connection_id
        left join provider_credentials pc on pc.id = c.credential_id
@@ -416,6 +425,7 @@ async function loadAccountRows(userId: string): Promise<AccountRow[]> {
     source_object_id: (r.source_object_id as string | null) ?? null,
     provider: r.provider as string,
     connector_status: r.connector_status as string,
+    connector_refused: r.connector_refused === true,
     last_synced_at: r.last_synced_at ? new Date(r.last_synced_at as string).toISOString() : null,
     item_status: (r.item_status as string | null) ?? null,
   }));
@@ -424,7 +434,8 @@ async function loadAccountRows(userId: string): Promise<AccountRow[]> {
 /** Load EVERY finance connector (read-only) so a zero-account connector still surfaces + is manageable. */
 async function loadFinanceConnectors(userId: string): Promise<FinanceConnectorRow[]> {
   const res = await pool.query(
-    `select c.id as connection_id, c.provider, c.status as connector_status, c.last_synced_at,
+    `select c.id as connection_id, c.provider, c.status as connector_status,
+            c.refused_at is not null as connector_refused, c.last_synced_at,
             pc.item_status, pc.external_item_id
        from connectors c
        left join provider_credentials pc on pc.id = c.credential_id
@@ -436,6 +447,7 @@ async function loadFinanceConnectors(userId: string): Promise<FinanceConnectorRo
     connection_id: r.connection_id as string,
     provider: r.provider as string,
     connector_status: r.connector_status as string,
+    connector_refused: r.connector_refused === true,
     last_synced_at: r.last_synced_at ? new Date(r.last_synced_at as string).toISOString() : null,
     item_status: (r.item_status as string | null) ?? null,
     external_item_id: (r.external_item_id as string | null) ?? null,

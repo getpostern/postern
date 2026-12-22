@@ -236,9 +236,19 @@ export type FinanceHealth = "ok" | "action_required" | "error" | "unknown";
  *  - no Item health yet → the connection decides, and a connection that is fine reads unknown (just linked).
  * Every other provider has no Item health: the connection decides (error/removed → error; paused → unknown;
  * else ok).
+ * "Errored" here means what deriveFreshness means by needing the person (when-a-source-goes-quiet.md): a
+ * connection in 'error' that the source did NOT refuse (`refused`, connectors.refused_at) is one the
+ * scheduler tries again, so it reads as a connection whose sync failed in passing, never "Reconnect". Its
+ * failure stays visible where the connection's own health is shown.
  */
-export function financeHealth(input: { provider: string; status: string; itemStatus: string | null }): FinanceHealth {
-  const word = statusWord(input.status);
+export function financeHealth(input: {
+  provider: string;
+  status: string;
+  itemStatus: string | null;
+  refused: boolean;
+}): FinanceHealth {
+  const own = statusWord(input.status);
+  const word = own === "error" && !input.refused ? "syncing" : own;
   const fromConnection = (fine: FinanceHealth): FinanceHealth =>
     word === "error" || word === "disconnected" ? "error" : word === "paused" ? "unknown" : fine;
   if (input.provider !== "plaid") return fromConnection("ok");

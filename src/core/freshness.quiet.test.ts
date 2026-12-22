@@ -5,6 +5,7 @@
 import { describe, it, expect } from "vitest";
 import {
   deriveFreshness,
+  financeHealth,
   pollAlarmGraceMs,
   retryAlarmAtMs,
   POLL_ALARM_MESSAGE,
@@ -257,5 +258,24 @@ describe("a refused sign-in is told apart from a failure Postern tries again", (
     }
     // The grid reaches every state word but never_synced (it always has cached rows), so it is not vacuous.
     expect(seen).toEqual(new Set(["ok", "syncing", "stale", "unreachable", "error", "paused", "disconnected"]));
+  });
+});
+
+// The banks view's consent cell (src/rest/finance-routes.ts) is derived here too: it must not ask for the
+// person over a failure that is not a refusal.
+describe("financeHealth — only a refusal asks the person to reconnect", () => {
+  // MUTATION: financeHealth ignores `refused` (every 'error' reads error) → red.
+  it("an errored connection that the source did not refuse reads as one Postern tries again", () => {
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "transient", refused: false })).toBe("ok");
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: null, refused: false })).toBe("unknown");
+    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, refused: false })).toBe("ok");
+  });
+
+  it("a refused one still says so, and the Item's own word still wins", () => {
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "transient", refused: true })).toBe("error");
+    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, refused: true })).toBe("error");
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "action_required", refused: false })).toBe("action_required");
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "dead", refused: false })).toBe("error");
+    expect(financeHealth({ provider: "plaid", status: "revoked", itemStatus: null, refused: false })).toBe("error");
   });
 });
