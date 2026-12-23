@@ -123,7 +123,7 @@ The design note may challenge each, with a reason.
   - every Home Assistant `markError`: a token refused at start or revoked mid-run, no address, no credential. Nothing restarts the stream until the credential or the address changes;
   - a connection whose provider has no registered connector.
 
-  The scheduler still polls the ones that are not refusals, so they are also `retrying: true`.
+  The scheduler still polls the poll connections among them that are not refusals, so those are also `retrying: true`. A refusal and a stopped push stream are not retried.
 - **Postern does not know** (`needs_person: false`): the unknown default (for example `gmail: sync failed`, the iCloud DAV strings, `simplefin: account fetch failed`, a Plaid `failed: 400 <code>` other than the two refusal codes), an unchecked `invalid_grant`, a token-endpoint status with no code, and iCloud's "list of changes too long" (Apple declares no pattern). These read: the last sync failed, Postern does not know why, and it tries again. Once loud, they also say since when and that a changed password or a withdrawn consent at the source is a possible cause. Connecting again is offered as an option, never as a demand.
 
 ### The rule for asking the person
