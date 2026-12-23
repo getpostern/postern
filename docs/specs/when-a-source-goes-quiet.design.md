@@ -261,7 +261,7 @@ What the build holds that the sections above did not, and why. Where a line here
 13. **The start hold holds back only `stopped` and `quiet`**, for a word not already recorded.
 14. **The position:** 57 bytes, 76 characters, its own purpose key; the event id is `hl_` and a digest that never carries a place. A start with no cursor answers nothing and owes the baseline. Every look narrows the position it gives back, the cheap question (`healthChangedAfter`, which now answers `{changed, cursor}`) included.
 
-**Migrations.** 0027 (`activated_at`), 0028 (the rows, the sequence, a horizon of one row), 0029 (the horizons per user and sector, in place of 0028's one row) and 0030 (the index on `place`: 0029 asked for the sequence's name, so its index was never created). 0029 and 0030 are to be folded into 0028 before the pull request; an applied migration is never edited.
+**Migrations.** 0027 (`activated_at`) and 0028 (the rows, the sequence, the index on `place`, and the horizons per user and sector). During the build the horizons and that index were two later files; they were folded into 0028 before the pull request. A trap paid for there: an index asked for under the sequence's name was never created, and `create index if not exists` said nothing.
 
 **Known limits.**
 
