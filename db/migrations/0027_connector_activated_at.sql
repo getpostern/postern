@@ -5,8 +5,8 @@
 -- pasted again, a new consent, a new bank link). A connection that was paused or broken for hours then reads
 -- overdue at once, until its first run ends: the person's own act would be told as a fault. This column is
 -- stamped by the person's acts that make a connection deliver again (a resume, every reconnect path, and the
--- end of a hold: a bank re-approval, an OAuth app set again), and the one word of a connection's health
--- (src/core/health-word.ts) stays calm from it until the connection's first run after it ends, within a bound.
+-- end of a hold: a bank re-approval, an OAuth app set again), and the one derivation of a connection's health
+-- (src/core/freshness.ts) stays calm from it until the connection's first run after it ends, within a bound.
 --
 -- NULL for every connection that exists before this migration, and for a new connection until the person acts
 -- on it again: a default would stamp every row at the migration's own moment and make a broken connection read
@@ -14,7 +14,7 @@
 -- itself.
 --
 -- A NEW COLUMN, like 0011, 0019 and 0025: separate from status (the scan, ingest and describe filters keep
--- their meaning). Nothing serves it.
+-- their meaning). Only the derivation reads it; no surface serves it.
 --
 -- Additive + idempotent (re-applies safely on an existing volume; `add column if not exists` no-ops).
 alter table connectors add column if not exists activated_at timestamptz;
