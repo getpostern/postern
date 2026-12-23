@@ -152,9 +152,13 @@ describe("explainSyncError — which terminal verdicts are a refusal of the cred
 
   // Mutations: drop `refused` from gmail's table entry; check `terminal` before `refused` → red.
   it("Gmail by app password: the mail and the calendar/contacts sign-in refusals", () => {
-    expect(explainSyncError("gmail", new Error(AUTH_REFUSED_MESSAGE))).toEqual({ class: "terminal", refused: true });
+    expect(explainSyncError("gmail", new Error(AUTH_REFUSED_MESSAGE))).toEqual({ class: "terminal", refused: true, needsPerson: true });
     for (const kind of ["caldav", "carddav"] as const) {
-      expect(explainSyncError("gmail", new DavRefusedError(googleRefusalMessage(kind)))).toEqual({ class: "terminal", refused: true });
+      expect(explainSyncError("gmail", new DavRefusedError(googleRefusalMessage(kind)))).toEqual({
+        class: "terminal",
+        refused: true,
+        needsPerson: true,
+      });
     }
   });
 
@@ -163,14 +167,24 @@ describe("explainSyncError — which terminal verdicts are a refusal of the cred
   it("an OAuth refusal holds only when it is the person's grant (checked against the stored token) or the operator's app", () => {
     for (const status of [400, 401, 503]) {
       const unchecked = new TokenEndpointError(status, "invalid_grant", null);
-      expect(explainSyncError("google", unchecked), "unchecked").toEqual({ class: "terminal", refused: false });
+      // Unchecked, another process may have rotated the token first: Postern does not know it is the person's.
+      expect(explainSyncError("google", unchecked), "unchecked").toEqual({ class: "terminal", refused: false, needsPerson: false });
       const checked = Object.assign(new TokenEndpointError(status, "invalid_grant", null), { storedCredentialChecked: true });
-      expect(explainSyncError("google", checked), "checked").toEqual({ class: "terminal", refused: true });
+      expect(explainSyncError("google", checked), "checked").toEqual({ class: "terminal", refused: true, needsPerson: true });
       for (const code of ["invalid_client", "unauthorized_client"]) {
-        expect(explainSyncError("google", new TokenEndpointError(status, code, null)), code).toEqual({ class: "terminal", refused: true });
+        expect(explainSyncError("google", new TokenEndpointError(status, code, null)), code).toEqual({
+          class: "terminal",
+          refused: true,
+          needsPerson: true,
+        });
       }
+      // Not a refusal (the scheduler keeps polling), but only a new consent changes the grant.
       for (const code of ["invalid_scope", "access_denied", "no_access_token"]) {
-        expect(explainSyncError("google", new TokenEndpointError(status, code, null)), code).toEqual({ class: "terminal", refused: false });
+        expect(explainSyncError("google", new TokenEndpointError(status, code, null)), code).toEqual({
+          class: "terminal",
+          refused: false,
+          needsPerson: true,
+        });
       }
     }
   });
@@ -185,13 +199,23 @@ describe("explainSyncError — which terminal verdicts are a refusal of the cred
       "whoop: /v2/recovery returned 401 unauthorized",
       "credential not found: 00000000-0000-0000-0000-000000000009",
     ]) {
-      expect(explainSyncError("google", new Error(message)), message).toEqual({ class: "terminal", refused: false });
+      // These words mean "a human must act" (UNIVERSAL_TERMINAL's own note).
+      expect(explainSyncError("google", new Error(message)), message).toEqual({ class: "terminal", refused: false, needsPerson: true });
     }
   });
 
   it("a DAV 403 is declared terminal but is not a refused sign-in; a 401 is", () => {
-    expect(explainSyncError("gmail", new DavRefusedError(googleDeniedMessage("caldav")))).toEqual({ class: "terminal", refused: false });
-    expect(explainSyncError("gmail", new DavRefusedError(googleRefusalMessage("carddav")))).toEqual({ class: "terminal", refused: true });
+    // Both are the person's: the 403's note says a human must act.
+    expect(explainSyncError("gmail", new DavRefusedError(googleDeniedMessage("caldav")))).toEqual({
+      class: "terminal",
+      refused: false,
+      needsPerson: true,
+    });
+    expect(explainSyncError("gmail", new DavRefusedError(googleRefusalMessage("carddav")))).toEqual({
+      class: "terminal",
+      refused: true,
+      needsPerson: true,
+    });
     const gmail = PROVIDER_RETRYABILITY.find((p) => p.provider === "gmail")!;
     expect(gmail.terminal?.some((re) => re.test(googleDeniedMessage("carddav")))).toBe(true);
   });
@@ -210,7 +234,8 @@ describe("explainSyncError — which terminal verdicts are a refusal of the cred
       ["google", "google: calendar fetch returned 401"],
       ["microsoft", "microsoft: delta fetch returned 401"],
     ] as const) {
-      expect(explainSyncError(provider, new Error(message)), message).toEqual({ class: "terminal", refused: false });
+      // Unknown is terminal, and Postern does not know whose it is: not the person's by any rule.
+      expect(explainSyncError(provider, new Error(message)), message).toEqual({ class: "terminal", refused: false, needsPerson: false });
     }
   });
 
@@ -222,6 +247,32 @@ describe("explainSyncError — which terminal verdicts are a refusal of the cred
     expect(refused("fakeprov", new Error("boom"))).toBe(false);
   });
 
+  // when-a-source-goes-quiet.md, review B1: "the person must act" is declared by the rule that fired, in the
+  // same walk. MUTATION: any of steps 2, 3, 4 (the three codes), 5 (declared terminal) or 6 returns the plain
+  // TERMINAL again → red; the unknown default (step 10) or a code-less token status says so → red.
+  it("the rules whose notes say a human must act declare it; the unknown default does not", () => {
+    const needs = (provider: string, err: unknown) => explainSyncError(provider, err).needsPerson;
+    expect(needs("google", new SecretAuthError("vault: cannot open"))).toBe(true);
+    expect(needs("google", Object.assign(new Error("google: app not configured"), { name: "ConfigError" }))).toBe(true);
+    expect(needs("google", new Error(API_DISABLED_MESSAGE.calendar))).toBe(true);
+    expect(needs("google", new Error(API_DISABLED_MESSAGE.people))).toBe(true);
+    for (const m of ["gmail: calendar stopped — invented", "gmail: contacts answer could not be read", "gmail: calendar list of changes too long — invented"]) {
+      expect(needs("gmail", new Error(m)), m).toBe(true);
+    }
+    expect(needs("whoop", new Error("whoop: /v2/recovery returned 401 unauthorized"))).toBe(true);
+    // Not by any rule: Postern does not know.
+    expect(needs("google", new TokenEndpointError(400, null, null))).toBe(false);
+    expect(needs("google", new TokenEndpointError(400, "invalid_grant", null))).toBe(false);
+    expect(needs("fakeprov", new Error("boom"))).toBe(false);
+    expect(needs("apple", new Error("apple: calendar list of changes too long — invented"))).toBe(false); // apple declares no pattern
+    // Every refusal needs the person; a transient failure never does.
+    for (const err of [new Error(AUTH_REFUSED_MESSAGE), new Error("plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED")]) {
+      const v = explainSyncError(err.message.startsWith("plaid") ? "plaid" : "gmail", err);
+      expect(v.refused && v.needsPerson).toBe(true);
+    }
+    expect(needs("gmail", new RetryableError("gmail: calendar server returned 503"))).toBe(false);
+  });
+
   it("a transient failure is never a refusal, and a refusal is always terminal", () => {
     for (const err of [
       new RetryableError("gmail: calendar server returned 503"),
@@ -229,7 +280,7 @@ describe("explainSyncError — which terminal verdicts are a refusal of the cred
       new TokenEndpointError(503, null, null),
       Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
     ]) {
-      expect(explainSyncError("plaid", err)).toEqual({ class: "transient", refused: false });
+      expect(explainSyncError("plaid", err)).toEqual({ class: "transient", refused: false, needsPerson: false });
     }
   });
 });

@@ -223,6 +223,6 @@ describe.skipIf(!HAS_DB)("resolveAccessToken: invalid_grant against the stored t
     const err = await resolveAccessToken({ credentialId: c.credentialId, userId: SEED_USER, provider: PROVIDER, secretRef: c.accessRef, refreshRef: c.refreshRef, expiresAt: c.expiresAt }).catch((e: unknown) => e);
     expect((err as { name?: string }).name).toBe("TokenEndpointError");
     expect((err as { storedCredentialChecked?: boolean }).storedCredentialChecked).toBe(true);
-    expect(explainSyncError(PROVIDER, err)).toEqual({ class: "terminal", refused: true });
+    expect(explainSyncError(PROVIDER, err)).toEqual({ class: "terminal", refused: true, needsPerson: true });
   });
 });
