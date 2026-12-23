@@ -69,6 +69,7 @@ export function tupleOfRow(row: ConnectorWordRow, now: Date, cachedCount: number
       refusedAt: at(row.refused_at),
       needsPerson: row.needs_person ?? null,
       unreadableCount: row.unreadable_count ?? null,
+      activatedAt: at(row.activated_at),
     },
     now,
   );
@@ -81,9 +82,6 @@ export function connectionWordOf(row: ConnectorWordRow, now: Date, tuple: Freshn
       provider: row.provider,
       status: row.status,
       ...policyOf(row),
-      lastSyncedAt: at(row.last_synced_at),
-      lastErrorAt: at(row.last_error_at),
-      activatedAt: at(row.activated_at),
       itemStatus: row.item_status ?? null,
     },
     tuple,

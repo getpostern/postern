@@ -251,6 +251,8 @@ interface StatusRow {
   cred_external_item_id: string | null;
   /** The database's clock when the row was read: freshness is judged on it, as describe_context judges. */
   db_now?: Date | string | null;
+  /** connectors.activated_at (migration 0027): the calm after the person's act, read by the derivation only. */
+  activated_at?: unknown;
 }
 
 /** SELECT list shared by the list + detail reads (connectors joined to their credential). */
@@ -262,7 +264,7 @@ const STATUS_SELECT = `
          c.stream_state, c.stream_error, c.stream_changed_at, c.unreadable_count,
          pc.status as cred_status, pc.expires_at as cred_expires_at,
          pc.custody as cred_custody, pc.external_item_id as cred_external_item_id,
-         now() as db_now
+         c.activated_at, now() as db_now
     from connectors c
     join provider_credentials pc on pc.id = c.credential_id`;
 
@@ -367,6 +369,7 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
       failingSince: (r.failing_since ?? null) as Date | string | null,
       refusedAt: (r.refused_at ?? null) as Date | string | null,
       needsPerson: r.needs_person ?? null,
+      activatedAt: (r.activated_at ?? null) as Date | string | null,
       unreadableCount: r.unreadable_count ?? null,
     }, dbNow(r.db_now)),
     // #89 item 1 — the stored custody + the DECLARED transport, never a provider→custody map.
@@ -514,8 +517,9 @@ export async function resumeConnection(
         }
       }
     }
-    // `activated_at`: the person's act (migration 0027). The connection's health stays calm from it until
-    // its first run after it ends (src/core/health-word.ts), so a resume is never told as a fault.
+    // `activated_at`: the person's act (migration 0027), at the moment of this write. The freshness derivation
+    // stays calm from it until its first run after it ends (src/core/freshness.ts), so a resume is never told
+    // as a fault.
     const res = await client.query(
       `update connectors set status = 'active', activated_at = now()
          where id = $1 and user_id = $2 and status = 'paused'

@@ -583,9 +583,9 @@ alter table connectors add column if not exists failing_since timestamptz;
 alter table connectors add column if not exists needs_person boolean not null default false;
 
 -- ── When the person last made a connection deliver again (migration 0027_connector_activated_at.sql):
--- stamped by a resume, every reconnect path and the end of a hold; the one word of a connection's health
--- (src/core/health-word.ts) stays calm from it until the first run after it ends, within a bound. NULL until
--- the person acts. Not served. Keep in sync with migration 0027. Idempotent. ──
+-- stamped by a resume, every reconnect path and the end of a hold, at the moment of the write; the freshness
+-- derivation (src/core/freshness.ts) stays calm from it until the first run after it ends, within a bound, when a
+-- run will follow. NULL until the person acts. Not served. Keep in sync with migration 0027. Idempotent. ──
 alter table connectors add column if not exists activated_at timestamptz;
 
 -- ── MCP OAuth bridge + bearer-key expiry (mcp-auth-bridge, migration 0014, ADR 0029) ─────────────

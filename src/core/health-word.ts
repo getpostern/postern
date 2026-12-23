@@ -15,7 +15,9 @@
 //
 // Pure and DB-free: `now` is the caller's (the database's clock, in every reader).
 
-import { financeHealth, pollAlarmGraceMs, WEBHOOK_STALE_MS, type FinanceHealth, type Freshness } from "./freshness.js";
+import { financeHealth, pollAlarmGraceMs, STREAM_DWELL_MS, type FinanceHealth, type Freshness } from "./freshness.js";
+
+export { STREAM_DWELL_MS };
 
 /**
  * A finance connection's standing for the word: `financeHealth` over its Item alone. The row's own status is
@@ -34,13 +36,6 @@ export type HealthWord = (typeof HEALTH_WORDS)[number];
 
 /** The only calm word: every other word is news when a connection enters it. */
 export const CALM_WORD: HealthWord = "delivering";
-
-/**
- * How long a stream whose socket is down or retrying, for a reason that is not its credential, must stay so
- * before it is `stopped`: five reconnect attempts at the stream client's 60 s cap (src/bootstrap.ts
- * PUSH_RETRY_MAX_MS), which covers the restart of a home hub. A shorter drop is never told.
- */
-export const STREAM_DWELL_MS = 5 * 60_000;
 
 /** Why a connection is loud: a run that failed, the clock alone (an overdue poll, a silent stream), or its socket. */
 export type LoudBy = "failure" | "clock" | "stream";
@@ -61,20 +56,6 @@ export interface HealthFacts {
   silent: boolean;
   /** A finance connection's standing, from `financeHealth` over its Item alone (the row's own status left out). */
   finance: FinanceHealth | null;
-  /** The person's last act that made the connection deliver again: a connect, a reconnect, a resume, a hold ended. */
-  personActedAt: Date | null;
-  /** When the connection's last run ended, success or failure (null: no run has ended). */
-  lastRunEndedAt: Date | null;
-  /** How long the calm after the person's act lasts at most, when no run ends. */
-  calmAfterActMs: number;
-}
-
-/** The person acted, and no run has ended since: the connection is waiting for its first run after that act. */
-function waitingAfterAct(f: HealthFacts, now: Date): boolean {
-  if (f.personActedAt === null) return false;
-  const acted = f.personActedAt.getTime();
-  if (f.lastRunEndedAt !== null && f.lastRunEndedAt.getTime() >= acted) return false;
-  return now.getTime() - acted < f.calmAfterActMs;
 }
 
 /** A loud condition has lasted its dwell. A since that is not known is told: a fault is never hidden for it. */
@@ -86,16 +67,16 @@ function lasted(since: Date | null, dwellMs: number | null, now: Date): boolean 
 /**
  * The one word. The first rule that applies wins:
  *  1. gone → `removed`; 2. paused → `paused` (the person's acts, at once);
- *  3. waiting for the first run after the person's act → `delivering` (never a fault for the person's own act);
- *  4. the person must act, or the bank link needs re-consent or a fresh link → `needs_person` (at once);
- *  5. a device that sends when it wants, silent past its threshold → `quiet` (it promised nothing);
- *  6. loud past its dwell → `stopped`: a failure after its bound, a stream after STREAM_DWELL_MS, the clock at once;
- *  7. anything else → `delivering`.
+ *  3. the person must act, or the bank link needs re-consent or a fresh link → `needs_person` (at once);
+ *  4. a device that sends when it wants, silent past its threshold → `quiet` (it promised nothing);
+ *  5. loud past its dwell → `stopped`: a failure after its bound, a stream after STREAM_DWELL_MS, the clock at once;
+ *  6. anything else → `delivering`.
+ * The calm after the person's own act (a resume, a reconnect) is not a rule here: it lives in the one freshness
+ * derivation (src/core/freshness.ts), whose tuple is calm then, so the word follows from the tuple.
  */
 export function healthWordOf(f: HealthFacts, now: Date): HealthWord {
   if (f.removed) return "removed";
   if (f.paused) return "paused";
-  if (waitingAfterAct(f, now)) return "delivering";
   if (f.tone === "person" || f.finance === "action_required" || f.finance === "error") return "needs_person";
   if (f.silent) return "quiet";
   if (f.tone === "loud") {
@@ -123,16 +104,16 @@ export function clockMayBegin(word: HealthWord): boolean {
 //   * `tone`: the tuple asks the person (`error.needs_person`) → "person"; it is loud (`alarm`) → "loud"; else calm.
 //   * why it is loud: a stream's socket (`unreachable`), a failed run that Postern tries again (`error.retrying`,
 //     since the start of the present run of failures), or else the clock (an overdue schedule, a silent stream).
-//   * ONE MORE RULE, from the row: a poll connection past the far threshold of its cadence since Postern last heard
-//     from it is loud by the clock, whatever the tuple says of a run that failed after. A connection that was
-//     already overdue and then fails a run starts a new run of failures, whose own bound is still far away; told
-//     by that bound it would read "stopped", then "delivering", then "stopped". Once overdue, it stays so until a
-//     run delivers.
+//   * why a loud tuple is loud, one rule more: a poll connection past the far threshold of its cadence since Postern
+//     last heard from it is loud by the clock (no dwell), whatever run of failures began after. A connection that
+//     was already overdue and then fails a run starts a new run of failures, whose own bound is still far away; read
+//     as a failure it would wait that bound again. It applies only when the tuple is loud: the tuple decides loud
+//     or calm (the calm after the person's act included), and this only picks the dwell.
 //   * `silent`: a source that sends when it wants (push webhook), past WEBHOOK_STALE_MS: the tuple says `stale`.
 //   * the bound a failure must last: the far threshold of the cadence, the same bound after which the tuple itself
 //     stops being calm for a retrying connection (`retryAlarmAtMs`).
-//   * the calm after the person's act lasts at most, by the kind of connection: a poll's far threshold, a stream's
-//     dwell, a webhook source's silence threshold.
+// So the word is a function of the tuple, the row's status, its kind and cadence and the bank's standing, all of which
+// describe_context serves: it tells nothing that the tuple beside it does not.
 
 /** The row facts the adapter reads beside the tuple. */
 export interface WordRow {
@@ -141,9 +122,6 @@ export interface WordRow {
   mode: "poll" | "push" | "on_demand" | null;
   pushKind: "stream" | "webhook" | null;
   intervalSec: number | null;
-  lastSyncedAt: Date | string | null;
-  lastErrorAt: Date | string | null;
-  activatedAt: Date | string | null;
   itemStatus: string | null;
 }
 
@@ -162,7 +140,7 @@ export function healthFactsOf(row: WordRow, tuple: Freshness, now: Date): Health
   let loud: HealthFacts["loud"] = null;
   if (tuple.error?.needs_person) {
     tone = "person";
-  } else if (overdue) {
+  } else if (tuple.alarm && overdue) {
     tone = "loud";
     loud = { by: "clock", since: lastHeard };
   } else if (tuple.alarm) {
@@ -172,10 +150,6 @@ export function healthFactsOf(row: WordRow, tuple: Freshness, now: Date): Health
     else if (tuple.error?.retrying) loud = { by: "failure", since };
     else loud = { by: "clock", since };
   }
-  const synced = dateOf(row.lastSyncedAt);
-  const failed = dateOf(row.lastErrorAt);
-  const lastRunEndedAt = synced && failed ? (synced > failed ? synced : failed) : (synced ?? failed);
-  const calmAfterActMs = row.mode === "push" ? (row.pushKind === "webhook" ? WEBHOOK_STALE_MS : STREAM_DWELL_MS) : farMs;
   return {
     removed: row.status === "revoked",
     paused: row.status === "paused",
@@ -184,9 +158,6 @@ export function healthFactsOf(row: WordRow, tuple: Freshness, now: Date): Health
     failureBoundMs: farMs,
     silent: row.pushKind === "webhook" && tuple.state === "stale",
     finance: itemStanding(row.provider, row.itemStatus),
-    personActedAt: dateOf(row.activatedAt),
-    lastRunEndedAt,
-    calmAfterActMs,
   };
 }
 
