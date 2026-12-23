@@ -159,6 +159,49 @@ export function retryAlarmAtMs(failingSince: Date | string, intervalSec: number 
   return new Date(failingSince).getTime() + pollAlarmGraceMs(intervalSec ?? 0);
 }
 
+// ── The person's act: calm until the first run after it ends (ADR 0047 decision 3) ──
+//
+// A resume sets status 'active' and leaves last_synced_at as it was, and so does a reconnect, so a connection that
+// was paused or broken for hours read overdue the moment the person acted, until its first run ended: the
+// person's own act told as a fault (when-a-source-goes-quiet.design.md, 1.4). `connectors.activated_at` is stamped
+// by the person's acts that make a connection deliver again (a resume, every reconnect path, the end of a hold);
+// this derivation turns a loud tuple calm from it until a run ends after it, within a bound, and the word of its
+// health follows from this tuple. A tuple that is calm anyway stays as it is: a first load still reads as one.
+//
+// ONLY FOR AN ACT AFTER WHICH A RUN WILL FOLLOW. The window would otherwise hide a fault that the act did not
+// clear: a reconnect that is held (the other Google path reads the sector) leaves the row refused and unpolled, so
+// no run would end the window, and a calm word would be told, then the refusal again. So the window covers a row
+// only when Postern runs it by itself: a poll connection that is active or retrying, or in 'error' with no refusal
+// holding it (the scheduler polls it at its cadence); a push connection that is active (the push scan starts it).
+// Never a row in 'error' that a refusal holds, a push connection in 'error' (nothing restarts it until its
+// credential or address changes), or a connection that nothing polls.
+
+/**
+ * How long a stream whose socket is down or retrying, for a reason that is not its credential, must stay so before
+ * its health word is `stopped` (src/core/health-word.ts), and how long the calm after the person's act lasts for a
+ * stream: five reconnect attempts at the stream client's 60 s cap (src/bootstrap.ts PUSH_RETRY_MAX_MS), which
+ * covers the restart of a home hub.
+ */
+export const STREAM_DWELL_MS = 5 * 60_000;
+
+/**
+ * How long the calm after the person's act lasts at most when no run ends, by the kind of connection: a poll's far
+ * threshold (where its lateness is itself the complaint), a stream's dwell, a webhook source's silence threshold.
+ */
+export function calmAfterActMs(mode: "poll" | "push" | "on_demand" | null, pushKind: "stream" | "webhook" | null, intervalSec: number | null): number {
+  if (mode === "push") return pushKind === "webhook" ? WEBHOOK_STALE_MS : STREAM_DWELL_MS;
+  return pollAlarmGraceMs(intervalSec ?? 0);
+}
+
+/** Does Postern run this row by itself, so that a run will follow the person's act? See the block above. */
+export function runsAfterAct(input: { status: string; mode: "poll" | "push" | "on_demand" | null; refusedAt: Date | string | null }): boolean {
+  if (input.mode === "poll") {
+    return input.status === "active" || input.status === "syncing" || (input.status === "error" && input.refusedAt == null);
+  }
+  if (input.mode === "push") return input.status === "active";
+  return false;
+}
+
 /** The message the far threshold states on the tuple. Secret-free and provider-agnostic. */
 export const POLL_ALARM_MESSAGE = "scheduled sync overdue by several cadences";
 /** The message a silent, unstamped push stream states on the tuple (the #40 state). */
@@ -196,6 +239,18 @@ export function worstFreshness(states: FreshnessState[]): FreshnessState | null 
     if (worst === null || FRESHNESS_SEVERITY.indexOf(s) < FRESHNESS_SEVERITY.indexOf(worst)) worst = s;
   }
   return worst;
+}
+
+/**
+ * The database's clock as read with a row (`now() as db_now`), for `deriveFreshness`'s `now`. The times it
+ * judges are stamped by the database, so every reader judges them on the database's clock: two processes need
+ * not share a clock (when-a-source-goes-quiet.design.md, section 1.7). `undefined` (the process clock) only
+ * for a row read without it.
+ */
+export function dbNow(v: Date | string | null | undefined): Date | undefined {
+  if (v == null) return undefined;
+  const d = v instanceof Date ? v : new Date(v);
+  return Number.isFinite(d.getTime()) ? d : undefined;
 }
 
 /** Normalize a pg timestamp (Date | string | null) to an ISO string or null. */
@@ -270,8 +325,23 @@ export function financeHealth(input: {
   return input.itemStatus === "ok" || input.itemStatus === "transient" ? "ok" : "unknown";
 }
 
-export function deriveFreshness(
-  input: {
+export function deriveFreshness(input: FreshnessInput, now?: Date): Freshness {
+  const derived = deriveFromRow(input, now);
+  // The person's act turns a loud tuple calm, until a run ends after it, within its bound, when a run will follow
+  // (see "The person's act" above). A calm tuple stays as it is (a first load, a late tick, a webhook source's
+  // quiet): the window exists so that the person's own act is never told as a fault, and it changes nothing else.
+  // A pause and a removal are never loud, so they win outright.
+  if (!derived.alarm || input.activatedAt == null) return derived;
+  const nowMs = (now ?? new Date()).getTime();
+  const acted = new Date(input.activatedAt).getTime();
+  const ends = [input.lastSyncedAt, input.lastErrorAt].filter((v): v is Date | string => v != null).map((v) => new Date(v).getTime());
+  const ranSince = ends.some((t) => t >= acted);
+  if (ranSince || nowMs - acted >= calmAfterActMs(input.mode, input.pushKind, input.intervalSec) || !runsAfterAct(input)) return derived;
+  return { ...derived, state: "syncing", error: null, alarm: false };
+}
+
+/** What deriveFreshness reads: the connector row, its registered connector's policy, and the person's last act. */
+export type FreshnessInput = {
     status: string;
     mode: "poll" | "push" | "on_demand" | null;
     pushKind: "stream" | "webhook" | null;
@@ -295,9 +365,15 @@ export function deriveFreshness(
     needsPerson?: boolean | null;
     /** connectors.unreadable_count (migration 0019): entries the last successful run could not read. */
     unreadableCount?: number | null;
-  },
-  now?: Date,
-): Freshness {
+    /**
+     * connectors.activated_at (migration 0027): the person's last act that made the connection deliver again. Every
+     * reader of a connector row passes it; optional so that a caller with no such column reads no act.
+     */
+    activatedAt?: Date | string | null;
+};
+
+/** The tuple from the row alone, before the person's act is weighed (deriveFreshness). */
+function deriveFromRow(input: FreshnessInput, now?: Date): Freshness {
   const nowMs = (now ?? new Date()).getTime();
   const lastHeardAt = toIso(input.lastSyncedAt);
   const streamState =

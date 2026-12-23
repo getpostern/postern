@@ -3,9 +3,11 @@ import { REGISTRY, UNION_SOID_PREFIX, UUID_RE, tablesForSector } from "./schema.
 import { QueryValidationError, unknownSectorError } from "./query.js";
 import { NotFoundError, FetchLiveUnavailableError } from "./errors.js";
 import { TokenEndpointError } from "../oauth/exchange.js";
-import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
+import { dbNow, type Freshness } from "./freshness.js";
+import { connectionWordOf, tupleOfRow } from "./connection-word.js";
+import type { HealthWord } from "./health-word.js";
 import { assertSector, ALL_SECTORS, type AuthContext } from "../auth/index.js";
-import { getConnector, syncConnection, maskError, effectiveIntervalSec } from "../sync/index.js";
+import { getConnector, syncConnection, maskError } from "../sync/index.js";
 import { resolveAccessToken } from "../oauth/refresh.js";
 import { timed } from "../obs/duration.js";
 
@@ -17,12 +19,17 @@ function toIso(v: unknown): string | null {
 }
 
 /**
- * The connectors columns every freshness derivation reads (describe_context, fetch_live, and the banks view
- * in src/rest/finance-routes.ts). Aliased `c`.
+/**
+ * The connectors columns every freshness derivation reads (describe_context, fetch_live, and the banks view in
+ * src/rest/finance-routes.ts), aliased `c`, and the database's own clock (`db_now`). The times judged here are
+ * stamped by the database (`now()` in the runner), so they are judged on its clock too, never the clock of the
+ * process that serves the read: two processes need not share a clock (a server in a container inside a virtual
+ * machine and a stdio process on the host), and the check that records each connection's health judges on the
+ * database's clock as well (when-a-source-goes-quiet.design.md, section 1.7).
  */
 export const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
        c.last_error_at, c.failing_since, c.refused_at, c.needs_person, c.sync_interval_sec, c.stream_state,
-       c.stream_error, c.stream_changed_at, c.unreadable_count`;
+       c.stream_error, c.stream_changed_at, c.unreadable_count, c.activated_at, now() as db_now`;
 
 export interface FreshnessRow {
   id: string;
@@ -40,6 +47,10 @@ export interface FreshnessRow {
   stream_error: string | null;
   stream_changed_at: unknown;
   unreadable_count?: number | null;
+  /** connectors.activated_at (migration 0027): read by the health word only, never served raw. */
+  activated_at?: unknown;
+  /** The database's clock when the row was read (FRESHNESS_COLS). */
+  db_now?: Date | string | null;
 }
 
 /**
@@ -64,35 +75,26 @@ async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Fresh
 
 /**
  * The pure half of freshnessForRow: the tuple from the row and a cached-row count (which decides only
- * syncing against never_synced for a connection never heard from; null reads as none). No query.
+ * syncing against never_synced for a connection never heard from; null reads as none). No query. On the
+ * database's clock read with the row unless `now` is given. The one derivation (src/core/connection-word.ts),
+ * the same that the health check runs over the row.
  */
 export function rowFreshness(row: FreshnessRow, cachedCount: number | null, now?: Date): Freshness {
-  const connector = getConnector(row.provider);
-  const mode = connector?.policy.mode ?? null;
-  const intervalSec = effectiveIntervalSec(connector?.policy, row.sync_interval_sec);
-  const lastSyncedAt = toIso(row.last_synced_at);
-  const nextSyncAt =
-    mode === "poll" && intervalSec != null && lastSyncedAt != null
-      ? new Date(new Date(lastSyncedAt).getTime() + intervalSec * 1000).toISOString()
-      : null;
-  return deriveFreshness({
-    status: row.status,
-    mode,
-    pushKind: pushKindOf(connector),
-    lastSyncedAt,
-    nextSyncAt,
-    intervalSec,
-    cachedCount,
-    streamState: row.stream_state ?? null,
-    streamError: row.stream_error ?? null,
-    streamChangedAt: (row.stream_changed_at ?? null) as Date | string | null,
-    lastError: row.last_error ?? null,
-    lastErrorAt: (row.last_error_at ?? null) as Date | string | null,
-    failingSince: (row.failing_since ?? null) as Date | string | null,
-    refusedAt: (row.refused_at ?? null) as Date | string | null,
-    needsPerson: row.needs_person ?? null,
-    unreadableCount: row.unreadable_count ?? null,
-  }, now);
+  return tupleOfRow(row, now ?? nowOf(row), cachedCount);
+}
+
+/** The database's clock read with the row, or the process clock for a row read without it. */
+function nowOf(row: FreshnessRow): Date {
+  return dbNow(row.db_now) ?? new Date();
+}
+
+/** describe_context's tuple and its one health word, from one derivation on one clock. */
+async function freshnessAndWord(
+  userId: string,
+  row: FreshnessRow & { item_status: string | null },
+): Promise<{ freshness: Freshness; health_word: HealthWord }> {
+  const freshness = await freshnessForRow(userId, row);
+  return { freshness, health_word: connectionWordOf(row, nowOf(row), freshness) };
 }
 
 /**
@@ -118,6 +120,13 @@ export type DescribeContextConnection = {
   mode: "poll" | "push" | "on_demand" | null;
   health: { status: string; consentExpiresAt: string | null } | null;
   freshness: Freshness;
+  /**
+   * The one word of this connection's health that a `connections.health` wake-up tells (ADR 0047):
+   * delivering, quiet, stopped, needs_person or paused (a removed connection is not listed). Decided by the same
+   * function as the wake-up, from this freshness tuple, so an agent can read the word it was told. null only when
+   * the freshness could not be derived.
+   */
+  health_word: HealthWord | null;
   /**
    * The record of changes still treats what this connection brings in as its history, not as news: its
    * first load is not over, or its source said more of its history is still arriving (Plaid, for at most
@@ -344,7 +353,7 @@ async function describeContextInner(
           last_synced_at: row.last_synced_at,
           mode: getConnector(provider)?.policy.mode ?? null,
           health,
-          freshness: await freshnessForRow(ctx.userId, row),
+          ...(await freshnessAndWord(ctx.userId, row)),
           history_loading: loading.has(row.id),
         });
       } catch {
@@ -372,6 +381,7 @@ async function describeContextInner(
           mode: null,
           health: null,
           freshness: degraded,
+          health_word: null,
           history_loading: loading.has(row.id),
         });
       }

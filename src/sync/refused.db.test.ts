@@ -142,10 +142,13 @@ describe.skipIf(!HAS_DB)("a refused credential is held from polling; Sync now is
       Object.assign(req, { headers: { "content-type": "application/json", "content-length": String(body.length) } });
       const res = { headersSent: false, writeHead() { this.headersSent = true; return this; }, setHeader() {}, end() {} };
       await oauthAppSet({ req, res, params: { provider: "microsoft" }, query: new URLSearchParams() } as never);
-      const held = (await pool.query(`select status, refused_at from connectors where id = $1`, [ms.rows[0].id])).rows[0];
+      const held = (await pool.query(`select status, refused_at, activated_at from connectors where id = $1`, [ms.rows[0].id])).rows[0];
       expect(held.status).toBe("error"); // its message stands until the next run…
       expect(pollable(held)).toBe(true); // …which the scheduler's next scan starts
       expect(pollable(await row())).toBe(false); // another provider's hold is untouched
+      // The person's act (migration 0027): calm until that run ends. Mutation: oauthAppSet does not stamp it.
+      expect(held.activated_at).toBeInstanceOf(Date);
+      expect((await pool.query(`select activated_at from connectors where id = $1`, [connectionId])).rows[0].activated_at).toBeNull();
     } finally {
       await pool.query(`delete from provider_credentials where id = $1`, [cred.rows[0].id]);
       await pool.query(`delete from oauth_provider_apps where provider = 'microsoft'`);

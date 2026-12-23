@@ -340,7 +340,7 @@ describe.skipIf(!HAS_DB)("Plaid routes (DB; fetch mocked)", () => {
       [LOCAL_USER, cred.rows[0].id],
     );
     const id = conn.rows[0].id as string;
-    const row = async () => (await pool.query(`select status, refused_at from connectors where id = $1`, [id])).rows[0];
+    const row = async () => (await pool.query(`select status, refused_at, activated_at from connectors where id = $1`, [id])).rows[0];
 
     const minted = ctxFor({ connectionId: id });
     await postPlaidRelink(minted.ctx);
@@ -351,6 +351,7 @@ describe.skipIf(!HAS_DB)("Plaid routes (DB; fetch mocked)", () => {
     await postPlaidRelinkPoll(waiting.ctx);
     expect(JSON.parse(waiting.r.body)).toEqual({ complete: false });
     expect(pollable(await row())).toBe(false);
+    expect((await row()).activated_at).toBeNull(); // nothing the person finished yet
 
     pollFinished = true;
     const done = ctxFor({ linkToken });
@@ -359,6 +360,8 @@ describe.skipIf(!HAS_DB)("Plaid routes (DB; fetch mocked)", () => {
     const after = await row();
     expect(after.status).toBe("error"); // its message stands until the sync proves otherwise…
     expect(pollable(after)).toBe(true); // …and the scheduler's next scan runs one sync
+    // The re-approval is the person's act (migration 0027): calm until that sync ends. Mutation: no stamp.
+    expect(after.activated_at).toBeInstanceOf(Date);
   });
 
   it("relink/poll refuses a link token this process did not mint (no hold of any row can be ended with it)", async () => {

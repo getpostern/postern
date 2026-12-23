@@ -16,7 +16,7 @@ import { pool } from "../db.js";
 import { NotFoundError } from "./context.js";
 import { QueryValidationError } from "./query.js";
 import { tablesForSector, allDomainTables, type DomainTableRef } from "./schema.js";
-import { deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
+import { dbNow, deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
 import { reconcileFinance } from "./finance-dedup.js";
 import { forgetChanges } from "../changes/forget.js";
 import { withQuietTransaction } from "../changes/quiet.js";
@@ -249,6 +249,10 @@ interface StatusRow {
   cred_custody: string | null;
   /** provider_credentials.external_item_id — the per-Item Plaid fact reconnect_kind keys on. */
   cred_external_item_id: string | null;
+  /** The database's clock when the row was read: freshness is judged on it, as describe_context judges. */
+  db_now?: Date | string | null;
+  /** connectors.activated_at (migration 0027): the calm after the person's act, read by the derivation only. */
+  activated_at?: unknown;
 }
 
 /** SELECT list shared by the list + detail reads (connectors joined to their credential). */
@@ -259,7 +263,8 @@ const STATUS_SELECT = `
          c.sync_interval_sec,
          c.stream_state, c.stream_error, c.stream_changed_at, c.unreadable_count,
          pc.status as cred_status, pc.expires_at as cred_expires_at,
-         pc.custody as cred_custody, pc.external_item_id as cred_external_item_id
+         pc.custody as cred_custody, pc.external_item_id as cred_external_item_id,
+         c.activated_at, now() as db_now
     from connectors c
     join provider_credentials pc on pc.id = c.credential_id`;
 
@@ -364,8 +369,9 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
       failingSince: (r.failing_since ?? null) as Date | string | null,
       refusedAt: (r.refused_at ?? null) as Date | string | null,
       needsPerson: r.needs_person ?? null,
+      activatedAt: (r.activated_at ?? null) as Date | string | null,
       unreadableCount: r.unreadable_count ?? null,
-    }),
+    }, dbNow(r.db_now)),
     // #89 item 1 — the stored custody + the DECLARED transport, never a provider→custody map.
     reconnect_kind: reconnectKindOf({
       custody: r.cred_custody ?? null,
@@ -441,9 +447,14 @@ export async function getConnectionDetail(
 // ── Lifecycle verbs ─────────────────────────────────────────────────────────────
 
 /**
- * Pause a connection (active|error → paused), so the scheduler/push re-scan (both select
- * status in ('active','error')) drops it within ~60s. Push connectors also get a best-effort
- * stop() to close the live socket. Already-paused → 200 no-op; revoked → 409; unknown → 404.
+ * Pause a connection (active|error|syncing → paused), so the scheduler/push re-scan drops it within
+ * ~60s. Push connectors also get a best-effort stop() to close the live socket. Already-paused → 200
+ * no-op; revoked → 409; unknown → 404.
+ *
+ * 'syncing' is a connection whose last run failed and that Postern tries again (ADR 0016, ADR 0034): the
+ * failing source the person most wants to silence (when-a-source-goes-quiet.design.md, section 1.9). A run
+ * in progress never writes 'syncing', and every runner write refuses to overwrite 'paused'
+ * (src/sync/runner.ts), so a run that ends after the pause cannot undo it.
  */
 export async function pauseConnection(
   ctx: AuthContext,
@@ -452,7 +463,7 @@ export async function pauseConnection(
   if (!UUID_RE.test(connectionId)) throw new NotFoundError(`no connection with id '${connectionId}'`);
   const res = await pool.query(
     `update connectors set status = 'paused'
-       where id = $1 and user_id = $2 and status in ('active', 'error')
+       where id = $1 and user_id = $2 and status in ('active', 'error', 'syncing')
        returning provider`,
     [connectionId, ctx.userId],
   );
@@ -506,8 +517,11 @@ export async function resumeConnection(
         }
       }
     }
+    // `activated_at`: the person's act (migration 0027), at the moment of this write. The freshness derivation
+    // stays calm from it until its first run after it ends (src/core/freshness.ts), so a resume is never told
+    // as a fault.
     const res = await client.query(
-      `update connectors set status = 'active'
+      `update connectors set status = 'active', activated_at = clock_timestamp()
          where id = $1 and user_id = $2 and status = 'paused'
          returning id`,
       [connectionId, ctx.userId],

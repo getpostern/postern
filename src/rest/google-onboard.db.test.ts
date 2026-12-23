@@ -464,6 +464,10 @@ describe.skipIf(!HAS_DB)("POST /api/onboard/google (DB)", () => {
     expect(served).toEqual({ mail: "active", calendar: "paused", contacts: "active" });
     const after = Object.fromEntries((await connectorsOf("gmail")).map((c) => [c.sector, c.status]));
     expect(after).toEqual({ calendar: "paused", contacts: "active", mail: "active" });
+    // The new password is the person's act (migration 0027): the healed connection reads calm until its first
+    // run. Mutation: the upsert does not stamp activated_at → it reads overdue until then.
+    const acted = await pool.query(`select activated_at from connectors where id = $1`, [byS("mail")]);
+    expect(acted.rows[0].activated_at).toBeInstanceOf(Date);
   });
 
   it("useStoredPassword with no stored password: 409, nothing sent", async () => {

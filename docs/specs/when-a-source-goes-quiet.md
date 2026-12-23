@@ -41,7 +41,7 @@ This is its own pull request, and it comes first.
 ### Part 2: an agent is told
 
 - An agent can ask to be told when the health of a connection that it may read changes in a way that matters: the connection stopped delivering; it needs the person; it delivers again; the person paused, resumed or removed it. By all three ways that wake-ups have (ask again, hold a stream, name an address).
-- What "matters" is decided once, from the words of Part 1, in or beside `src/core/freshness.ts`. Calm states are not news: a run in progress, a first load, a tick that is a little late (the near threshold), a blip that heals inside a run. A new connection that goes from never read to loading to healthy is not news.
+- What "matters" is decided once, by one function beside `src/core/freshness.ts`, from the words of Part 1 and from a finance connection's standing (`financeHealth`). ADR 0047 names the six words that an agent is told. Calm states are not news: a run in progress, a first load, a tick that is a little late (the near threshold), a blip that heals inside a run. A new connection that goes from never read to loading to healthy is not news.
 - A state that begins by the clock alone (evidence 2) is told without anyone reading. State the bound between the moment `describe_context` would first show the state and the telling.
 - **The same truth.** At the moment of a telling, `describe_context` shows that state or a later one. An agent that is told "stopped" and reads at once never finds a connection that Postern calls healthy, unless it has healed since, and then "delivers again" follows.
 - **A wake-up is a hint (ADR 0046).** It carries which connection (its id), its sector, the health word and a time. It carries no label, no account name, no error text and nothing of the person's data. The detail is read through `describe_context`, under the grant.
@@ -49,7 +49,7 @@ This is its own pull request, and it comes first.
 - **Nothing is lost quietly.** An agent that was away (a closed stream, a missed poll, a receiver that was down, a restart of Postern) learns on its return of every connection whose health now differs from what it was last told. It need not get each step in between.
 - **Nothing floods.** A source that flaps gives a bounded number of tellings; state the rule. A provider that is down stops ten connections at once: that is one wake-up per request per interval, as for changes. A connection that is held and tried once a day (`HELD_RETRY_MS`) is not announced every day.
 - **The person's own act is told as what it is,** never as a fault.
-- **Requests that exist are unchanged.** An agent that asked for `changes.matched` gets exactly what it gets today. Health is asked for by name. The texts that an agent reads (event and tool descriptions, `docs/`) say that silence from a source is only trustworthy when the agent also asked about health.
+- **Requests that exist are unchanged.** An agent that asked for `changes.matched` gets exactly what it gets today. Health is asked for by name. The texts that an agent reads (event and tool descriptions, `docs/`) say that silence means "nothing changed" only up to a bound, name the bound, and say that Postern cannot tell its own stop.
 - **The person sees it.** A request about health is listed in the Console's Wake-ups section, and can be paused, removed or ended there like any other. The text says what is true.
 - **An idle install stays cheap.** Measure what one check costs for 50 connections and 100 requests when nothing has changed, and put the number in the pull request.
 
@@ -58,7 +58,7 @@ This is its own pull request, and it comes first.
 The design note may challenge each, with a reason.
 
 - Health is told about, and never stored as the person's data. It enters no domain table and is not a sector.
-- `get_changes` stays about records. The truth about health is `describe_context`. Whether a telling needs stored state (what a request was last told, for example) is for the design note. Whatever it is, it is bounded, it survives a restart, and it holds no content. A decision record, ADR 0047, states the choice before the build starts.
+- `get_changes` stays about records. The truth about health is `describe_context`, which serves the same word that a wake-up tells. A telling needs stored state: one row per connection with its present word (ADR 0047). It is bounded, it survives a restart, and it holds no content.
 - Postern cannot report its own death. An agent that must know watches its poll or its stream fail. The texts say so. No watchdog is built.
 - A webhook source makes no promise about when it sends. Its silence is told as quiet, never as broken.
 
@@ -89,11 +89,27 @@ The design note may challenge each, with a reason.
 - **The Console's text** (`apps/web/src/api/freshness.ts`) already reads `error.since`. A changed meaning of "since" changes sentences there.
 - **The shared test database is slow under load.** Drive the clock; do not sleep. Keep a probe under 400,000 rows.
 
+## Changed after the design note
+
+The design note (`when-a-source-goes-quiet.design.md`, section 1) checked this plan against the code and found it wrong in these places. The lines above are corrected; this is the record of why. ADR 0047 holds the decisions.
+
+- **"Learns on its return" needs stored state.** A poll keeps nothing on the server and its cursor has no room for a list of connections, and a removed connection leaves no row. So Postern keeps one row per connection with its present word, and a removed connection's row stays for the record's age bound. It is not a history.
+- **The health word cannot be a word of the freshness tuple.** One tuple word means both calm and loud. An agent is told one of six words of their own, decided in one place, and `describe_context` serves the same word.
+- **Evidence 4 was half true.** `refused_at` means "stop sending this credential". Other states need the person and leave it empty (a stream's token that died, a source with no address). Part 1 says "the person must act" for every state that nothing changes until the person acts.
+- **Evidence 2 was narrower than it read, and missed a case.** A stream's health comes from writes, except before its first start. And a connection that never synced has no clock at all: it reads "never synced" for ever.
+- **A bank link can need the person while it still syncs.** The word is decided from the tuple and from the finance connection's standing, and a consent that ends within days is `needs_person`.
+- **"The same truth" and "the person's act is not a fault" were in conflict after a resume or a reconnect.** A connection that was paused for hours reads overdue the moment it is resumed, until its first run. The one derivation now stays calm from the person's act until that run ends, within a bound.
+- **The check cannot ride the wake tick,** which runs only when a saved request exists. It has its own timer in every process, and it judges on the database's clock, because two processes need not share a clock.
+- **A restart is not a source's fault.** After a long downtime every short-cadence connection is overdue at once. A clock-born state is not recorded in the first minutes after a process starts.
+- **A retrying connection could not be paused.** Pause now accepts it.
+- **An agent that starts is told the present:** every connection that is not delivering, as its first wake-up. Without it, an agent that starts while a source is down hears nothing.
+- **Recorded, not fixed here:** every process writes a stream's state from its own socket, so with two processes the row says what the last of them said.
+
 ## Order of work
 
 1. Part 1, one pull request. Confirm the evidence with tests first.
-2. A design note for Part 2 (`when-a-source-goes-quiet.design.md`), with no code. It checks this plan against the code and says where the plan is wrong. Then ADR 0047. Then the build, in the pull requests that the note proposes.
-3. One review for Part 1. Two for Part 2, one for security and one for correctness, because it tells an outside address something.
+2. A design note for Part 2 (`when-a-source-goes-quiet.design.md`), with no code. It checks this plan against the code and says where the plan is wrong. Then ADR 0047. Then the build, in the four pull requests of the note's section 8: what is news; the record of states and the check; poll and push; the webhook way and the Console.
+3. One review for Part 1. For Part 2: a correctness review for each pull request, and a security review for each that adds an authorized read, a held stream or a call to an outside address.
 
 ## Part 1 as built
 
