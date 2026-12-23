@@ -820,7 +820,7 @@ async function rawStream(key: string, args: Record<string, unknown>, requestId =
   return { frames, until, done, close: () => ac.abort(), requestId };
 }
 
-type StreamRow = { id: string; agentId: string; via: string; arguments: Record<string, unknown>; openedAt: string; endsAt: string; lastMatchAt: string | null; lastWakeAt: string | null; wakeUps: number };
+type StreamRow = { id: string; agentId: string; via: string; name: string; arguments: Record<string, unknown>; openedAt: string; endsAt: string; lastMatchAt: string | null; lastWakeAt: string | null; wakeUps: number };
 const streamsOf = async (agent?: string): Promise<StreamRow[]> => {
   const r = await call("GET", `/api/wake-ups${agent ? `?agent=${encodeURIComponent(agent)}` : ""}`);
   expect(r.status).toBe(200);
@@ -846,8 +846,8 @@ describe.skipIf(!HAS_DB)("open streams: listed when this process holds them, and
     expect(r.json.requests).toEqual([]);
     const [v] = r.json.streams as StreamRow[];
     expect(r.json.streams).toHaveLength(1);
-    expect(v).toMatchObject({ agentId: g.agentId, via: "key", arguments: { sectors: ["mail"], kinds: null, intervalSeconds: 10, object: "mail", where: { from_address: { eq: "sender@example.test" } } }, lastMatchAt: null, lastWakeAt: null, wakeUps: 0 });
-    expect(Object.keys(v).sort()).toEqual(["agentId", "arguments", "endsAt", "id", "lastMatchAt", "lastWakeAt", "openedAt", "via", "wakeUps"]);
+    expect(v).toMatchObject({ agentId: g.agentId, via: "key", name: "changes.matched", arguments: { sectors: ["mail"], kinds: null, intervalSeconds: 10, object: "mail", where: { from_address: { eq: "sender@example.test" } } }, lastMatchAt: null, lastWakeAt: null, wakeUps: 0 });
+    expect(Object.keys(v).sort()).toEqual(["agentId", "arguments", "endsAt", "id", "lastMatchAt", "lastWakeAt", "name", "openedAt", "via", "wakeUps"]);
     for (const secret of [String((active.params as { cursor: string }).cursor), s.requestId, g.key, "127.0.0.1", "Bearer"]) expect(r.body).not.toContain(secret);
     expect((await streamsOf()).map((x) => x.agentId)).not.toContain(other.agentId);
     for (const x of [s, theirs]) x.close();

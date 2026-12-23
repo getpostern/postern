@@ -338,7 +338,10 @@ describe.skipIf(!HAS_DB)("the package's 2.x client is woken by Postern, and read
       await client.connect(new ModernHttpTransport(new URL(`${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${grant.key}` } } }));
       expect(ce.supported).toBe(true);
       const listed = await ce.list();
-      expect(listed.events.map((e) => [e.name, e.delivery])).toEqual([[NAME, ["poll", "push", "webhook"]]]); // webhook: a caller with a key
+      expect(listed.events.map((e) => [e.name, e.delivery])).toEqual([
+        [NAME, ["poll", "push", "webhook"]], // webhook: a caller with a key
+        ["connections.health", ["poll", "push"]],
+      ]);
       const sub = await ce.subscribe({ name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery });
       expect(sub.deliveryMode).toBe(delivery);
       const it = sub[Symbol.asyncIterator]();
