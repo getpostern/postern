@@ -16,12 +16,15 @@ function toIso(v: unknown): string | null {
   return String(v);
 }
 
-/** The connectors columns every freshness derivation reads (describe_context + fetch_live). */
-const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
-       c.last_error_at, c.sync_interval_sec, c.stream_state, c.stream_error, c.stream_changed_at,
-       c.unreadable_count`;
+/**
+ * The connectors columns every freshness derivation reads (describe_context, fetch_live, and the banks view
+ * in src/rest/finance-routes.ts). Aliased `c`.
+ */
+export const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
+       c.last_error_at, c.failing_since, c.refused_at, c.needs_person, c.sync_interval_sec, c.stream_state,
+       c.stream_error, c.stream_changed_at, c.unreadable_count`;
 
-interface FreshnessRow {
+export interface FreshnessRow {
   id: string;
   provider: string;
   sector: string;
@@ -29,6 +32,9 @@ interface FreshnessRow {
   last_synced_at: unknown;
   last_error: string | null;
   last_error_at: unknown;
+  failing_since: unknown;
+  refused_at: unknown;
+  needs_person?: boolean | null;
   sync_interval_sec: number | null;
   stream_state: string | null;
   stream_error: string | null;
@@ -42,16 +48,8 @@ interface FreshnessRow {
  * syncing-vs-never_synced), so the common path adds zero count queries.
  */
 async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Freshness> {
-  const connector = getConnector(row.provider);
-  const mode = connector?.policy.mode ?? null;
-  const intervalSec = effectiveIntervalSec(connector?.policy, row.sync_interval_sec);
-  const lastSyncedAt = toIso(row.last_synced_at);
-  const nextSyncAt =
-    mode === "poll" && intervalSec != null && lastSyncedAt != null
-      ? new Date(new Date(lastSyncedAt).getTime() + intervalSec * 1000).toISOString()
-      : null;
   let cachedCount: number | null = null;
-  if (lastSyncedAt == null) {
+  if (row.last_synced_at == null) {
     cachedCount = 0;
     for (const t of tablesForSector(row.sector)) {
       const cr = await pool.query(
@@ -61,6 +59,22 @@ async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Fresh
       cachedCount += cr.rows[0].n as number;
     }
   }
+  return rowFreshness(row, cachedCount);
+}
+
+/**
+ * The pure half of freshnessForRow: the tuple from the row and a cached-row count (which decides only
+ * syncing against never_synced for a connection never heard from; null reads as none). No query.
+ */
+export function rowFreshness(row: FreshnessRow, cachedCount: number | null, now?: Date): Freshness {
+  const connector = getConnector(row.provider);
+  const mode = connector?.policy.mode ?? null;
+  const intervalSec = effectiveIntervalSec(connector?.policy, row.sync_interval_sec);
+  const lastSyncedAt = toIso(row.last_synced_at);
+  const nextSyncAt =
+    mode === "poll" && intervalSec != null && lastSyncedAt != null
+      ? new Date(new Date(lastSyncedAt).getTime() + intervalSec * 1000).toISOString()
+      : null;
   return deriveFreshness({
     status: row.status,
     mode,
@@ -74,8 +88,11 @@ async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Fresh
     streamChangedAt: (row.stream_changed_at ?? null) as Date | string | null,
     lastError: row.last_error ?? null,
     lastErrorAt: (row.last_error_at ?? null) as Date | string | null,
+    failingSince: (row.failing_since ?? null) as Date | string | null,
+    refusedAt: (row.refused_at ?? null) as Date | string | null,
+    needsPerson: row.needs_person ?? null,
     unreadableCount: row.unreadable_count ?? null,
-  });
+  }, now);
 }
 
 /**
@@ -339,7 +356,8 @@ async function describeContextInner(
           last_heard_at: toIso(row.last_synced_at),
           next_expected_at: null,
           stream_state: null,
-          error: { message: "freshness derivation failed", since: null },
+          error: { message: "freshness derivation failed", since: null, retrying: false, needs_person: false },
+          alarm: true,
           unreadable: null,
         };
         // connection_id and label are carried on the DEGRADED row too: this is exactly when an

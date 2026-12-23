@@ -224,7 +224,7 @@ export async function startPushConnectors(): Promise<() => void> {
       // push connectors.
       await pool
         .query(
-          `update connectors set status = 'active', last_error = null, last_error_at = null
+          `update connectors set status = 'active', last_error = null, last_error_at = null, failing_since = null
             where id = $1 and status = 'error'`,
           [connectionId],
         )

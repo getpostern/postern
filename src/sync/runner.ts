@@ -355,6 +355,17 @@ type PendingWrite =
 const EPOCH_IS_CURRENT = `coalesce((select l.epoch from change_log_load l where l.connection_id = $1), 0) = $3::bigint`;
 
 /**
+ * SQL: when the present run of failures began (connectors.failing_since, migration 0026), for every write
+ * of a failed run (markSyncing, markError). A row that is already 'syncing' or 'error' keeps its start: ten
+ * failed runs in a row are one run of failures, begun at the first, and a held refusal's daily attempt does
+ * not move it. A row that fails from any other status (after a good run, a resume or a reconnect), or from
+ * an unfinished run (which leaves none), starts a new one. The SET reads the row as it was before this
+ * write. A good or an unfinished run clears the column. core/freshness.ts serves it as error.since and
+ * counts the bound of a retrying row from it.
+ */
+const FAILING_SINCE = `failing_since = case when status in ('syncing', 'error') then coalesce(failing_since, now()) else now() end`;
+
+/**
  * The write buffer behind applyRecords: turns a stream of per-record writes into one statement per
  * batch, WITHOUT moving any semantics except the durability boundary.
  *
@@ -839,13 +850,16 @@ async function attemptSync(
     //    left 'syncing' with that reason: what it read is stored, and it is not a plain success. It is
     //    not a finished full read either, so it never ends the first load (step 8 is not reached).
     //    The count of entries the connector could not read (ctx.unreadable) is stored either way: it is
-    //    not a failure, and core/freshness.ts serves it on the connection's health.
+    //    not a failure, and core/freshness.ts serves it on the connection's health. An unfinished run is
+    //    not a failed run either: it ends a run of failures (failing_since = null), and core/freshness.ts
+    //    serves it calm, with its reason, never as an attempt that failed.
     const unreadable = ctx.unreadable != null && ctx.unreadable > 0 ? Math.floor(ctx.unreadable) : null;
     if (ctx.unfinished != null && ctx.unfinished !== "") {
       const reason = maskError(ctx.unfinished);
       await pool.query(
         `update connectors set cursor = case when ${EPOCH_IS_CURRENT.replace("$3", "$5")} then coalesce($2, cursor) else cursor end,
-                last_synced_at = now(), status = 'syncing', last_error = $3, last_error_at = now(), unreadable_count = $4
+                last_synced_at = now(), status = 'syncing', last_error = $3, last_error_at = now(), unreadable_count = $4,
+                failing_since = null
           where id = $1 and status not in ('paused', 'revoked')`,
         [connectionId, lastCursor, reason, unreadable, read.epoch],
       );
@@ -855,7 +869,8 @@ async function attemptSync(
     // An erase that landed while this run read cleared the cursor (resetFirstLoad): it stays cleared.
     await pool.query(
       `update connectors set cursor = case when ${EPOCH_IS_CURRENT} then coalesce($2, cursor) else cursor end,
-              last_synced_at = now(), status = 'active', last_error = null, last_error_at = null, unreadable_count = $4
+              last_synced_at = now(), status = 'active', last_error = null, last_error_at = null, unreadable_count = $4,
+              failing_since = null
         where id = $1 and status not in ('paused', 'revoked')`,
       [connectionId, lastCursor, read.epoch, unreadable],
     );
@@ -940,10 +955,11 @@ export async function syncConnection(connectionId: string, opts?: SyncOptions): 
   // Best-effort: flag the connection + record the (masked) reason so the scheduler/Console can
   // surface it. A TRANSIENT final failure is a RESUMABLE mid-sync, not a broken connector: it reads
   // status='syncing' (ADR 0016 — the scheduler keeps re-polling, the next run resumes from the
-  // checkpointed cursor, deriveFreshness maps it to the quiet 'syncing' state) while still recording
-  // the reason. TERMINAL stays status='error' (today's behaviour) so the Console offers Reconnect.
-  // A terminal failure that is the source REFUSING the credential also stamps refused_at, and the
-  // scheduler then stops sending it (src/sync/scheduler.ts) until the person acts.
+  // checkpointed cursor) while still recording the reason; deriveFreshness serves it as `syncing` with the
+  // failure and "Postern tries again", and as loud as an overdue connection once it has gone too long
+  // without a complete run (src/core/freshness.ts). TERMINAL stays status='error'. A terminal failure that
+  // is the source REFUSING the credential also stamps refused_at, and the scheduler then stops sending it
+  // (src/sync/scheduler.ts) until the person acts: only that one asks the person to reconnect.
   // What is RECORDED (and returned: fetch_live's errors[], "Sync now") is the connector's own sentence about
   // the source, or the one fixed sentence for anything else (src/sync/recorded.ts, the closed list), with
   // the detail in the log: a database driver's message carries a host and a port.
@@ -953,7 +969,7 @@ export async function syncConnection(connectionId: string, opts?: SyncOptions): 
   if (errorClass === "transient") {
     await markSyncing(connectionId, error);
   } else {
-    await markError(connectionId, error, { refused: verdict.refused });
+    await markError(connectionId, error, { refused: verdict.refused, needsPerson: verdict.needsPerson });
   }
   return {
     connectionId,
@@ -1033,7 +1049,7 @@ export async function ingestRecords(
     // must not be resurrected by this write — the operator verb wins.
     await pool.query(
       `update connectors set cursor = coalesce($2, cursor), last_synced_at = now(), status = 'active',
-              last_error = null, last_error_at = null
+              last_error = null, last_error_at = null, failing_since = null
         where id = $1 and status not in ('paused', 'revoked')`,
       [connectionId, lastCursor],
     );
@@ -1072,28 +1088,34 @@ export function maskError(msg: string): string {
 /**
  * Best-effort status flip to 'error'; swallows its own failure so syncConnection can't throw. When a
  * reason is supplied it is MASKED (secret-free) and recorded with a timestamp into last_error /
- * last_error_at (cleared by the next successful sync write-back). Exported (#39) for the HA
- * connector's mid-run terminal auth death — status='error' is what makes the Console offer Reconnect.
+ * last_error_at (cleared by the next successful sync write-back), and the start of the run of failures
+ * is kept or begun (FAILING_SINCE). Exported (#39) for the HA connector's mid-run terminal auth death:
+ * status='error' on a connection Postern does not poll is one that only the person can bring back.
  *
  * `refused` (migration 0025): the source refused the credential for good (explainSyncError). It is
  * written on EVERY call, now() or null, so refused_at always speaks for the failure that put the row in
  * 'error': the scheduler does not poll a row that is 'error' with refused_at set. Any write that moves
  * the row out of 'error' (a good run, a reconnect, a resume) ends that without touching the column.
+ *
+ * `needsPerson` (migration 0026): the rule that classified the failure says a human must act
+ * (explainSyncError). Written on every call, like refused_at (a refusal always needs the person), read only
+ * with status 'error'. The writers outside the poll path (Home Assistant) pass neither: the health tuple
+ * already says that nothing in Postern runs a push connection again (src/core/freshness.ts).
  */
 export async function markError(
   connectionId: string,
   error?: string,
-  opts?: { refused?: boolean },
+  opts?: { refused?: boolean; needsPerson?: boolean },
 ): Promise<void> {
   try {
     const masked = error != null && error !== "" ? maskError(error) : null;
     await pool.query(
       // status guard: an event-driven writer (HA mid-run death) can race an operator pause/revoke —
       // the operator verb must win, and a revoked row must never re-enter the push scan via 'error'.
-      `update connectors set status = 'error', last_error = $2, last_error_at = now(),
-              refused_at = case when $3::boolean then now() else null end
+      `update connectors set status = 'error', last_error = $2, last_error_at = now(), ${FAILING_SINCE},
+              refused_at = case when $3::boolean then now() else null end, needs_person = $4::boolean
         where id = $1 and status not in ('paused', 'revoked')`,
-      [connectionId, masked, opts?.refused === true],
+      [connectionId, masked, opts?.refused === true, opts?.refused === true || opts?.needsPerson === true],
     );
   } catch {
     // best-effort only — never let bookkeeping escape syncConnection
@@ -1132,10 +1154,11 @@ export async function markStreamState(
 
 /**
  * Best-effort status flip to 'syncing' for a RETRYABLE mid-sync failure (ADR 0016): the connection
- * is resumable, not broken, so it reads as "Syncing…" rather than a hard error, the scheduler keeps
- * re-polling it, and the next run resumes from the incrementally-checkpointed cursor. The (masked)
- * reason is still recorded in last_error/last_error_at so the cause stays inspectable; last_synced_at
- * is left untouched (stamped ONLY on a fully-successful cycle). Swallows its own failure (never throws).
+ * is resumable, not broken, so it never asks the person to reconnect, the scheduler keeps re-polling it,
+ * and the next run resumes from the incrementally-checkpointed cursor. The (masked) reason is recorded in
+ * last_error/last_error_at and served with the start of the run of failures (FAILING_SINCE), so the
+ * person and the agent see that the last attempt failed; last_synced_at is left untouched (stamped ONLY
+ * on a fully-successful cycle). Swallows its own failure (never throws).
  */
 async function markSyncing(connectionId: string, error?: string): Promise<void> {
   try {
@@ -1143,7 +1166,7 @@ async function markSyncing(connectionId: string, error?: string): Promise<void> 
     await pool.query(
       // Status guard (#41, the markError pattern): a retryable failure racing an operator
       // pause/revoke must not flip the row back to 'syncing' — the operator verb wins.
-      `update connectors set status = 'syncing', last_error = $2, last_error_at = now()
+      `update connectors set status = 'syncing', last_error = $2, last_error_at = now(), ${FAILING_SINCE}
         where id = $1 and status not in ('paused', 'revoked')`,
       [connectionId, masked],
     );

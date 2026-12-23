@@ -138,6 +138,8 @@ function FanoutGroup({
 }): JSX.Element {
   const navigate = useNavigate();
   const health = groupHealth(group.connectors);
+  // "Reconnect" is pressed on the person only when the served health says one of these is theirs to fix.
+  const needsPerson = group.connectors.some((c) => freshnessDisplay(c).needsPerson);
   const tileId = providerTileId(group.provider);
   const sorted = [...group.connectors].sort(
     (a, b) => (SECTOR_RANK[a.sector as Sector] ?? 9) - (SECTOR_RANK[b.sector as Sector] ?? 9),
@@ -155,11 +157,19 @@ function FanoutGroup({
   } else if (health === "down") {
     const rep = group.connectors.find((c) => freshnessDisplay(c).caption) ?? group.connectors[0];
     const d = freshnessDisplay(rep);
-    meta = d.caption || "needs you";
+    // "needs you" only where the served health says so (when-a-source-goes-quiet.md, review B4).
+    meta = d.caption || (needsPerson ? "needs you" : "not syncing");
     metaDown = true;
   } else {
     const held = groupUnhealthyCount(group.connectors);
-    meta = `feeds ${plural(group.connectors.length, "sector")} · ${group.connectors.length - held} flowing, ${held} held`;
+    const theirs = group.connectors.filter((c) => {
+      const d = freshnessDisplay(c);
+      return d.needsPerson && (d.tone === "error" || d.tone === "attention");
+    }).length;
+    const parts = [`${group.connectors.length - held} flowing`];
+    if (theirs > 0) parts.push(`${theirs} held`);
+    if (held - theirs > 0) parts.push(`${held - theirs} not syncing`);
+    meta = `feeds ${plural(group.connectors.length, "sector")} · ${parts.join(", ")}`;
   }
 
   return (
@@ -179,7 +189,7 @@ function FanoutGroup({
         <GroupDot health={health} />
         <button
           type="button"
-          className={`${styles.credAction} ${health !== "ok" ? styles.credActionStrong : ""}`}
+          className={`${styles.credAction} ${needsPerson ? styles.credActionStrong : ""}`}
           onClick={() => navigate(`/sources/${encodeURIComponent(sorted[0].connectionId)}`)}
         >
           Reconnect
@@ -560,6 +570,12 @@ export function SourcesPage(): JSX.Element {
         <>
           {" · "}
           <span className={styles.countNeed}>{summary.needsYou} need you</span>
+        </>
+      ) : null}
+      {summary.notSyncing > 0 ? (
+        <>
+          {" · "}
+          <span className={styles.countNeed}>{summary.notSyncing} not syncing</span>
         </>
       ) : null}
     </span>

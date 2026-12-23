@@ -910,7 +910,9 @@ describe.skipIf(!HAS_DB)("lifecycle DB round-trips", () => {
       });
       expect(out.error).toContain("socket closed");
       expect(out.stream_since).toBeTruthy();
-      expect(out.note).toContain("reconnect");
+      // when-a-source-goes-quiet.md: a stream that is retrying is not called the person's to reconnect; the
+      // connection's health says whether they must act (describe_context's one rule).
+      expect(out.note).toBe("push stream not connected — Postern keeps trying; the connection's health says whether you must act");
 
       const res = await pool.query(
         `select outcome, decision from audit_log

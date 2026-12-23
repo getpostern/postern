@@ -40,6 +40,8 @@ const input = (over: Partial<Input> = {}): Input => ({
   streamChangedAt: null,
   lastError: null,
   lastErrorAt: null,
+  failingSince: null,
+  refusedAt: null,
   ...over,
 });
 
@@ -85,7 +87,9 @@ describe("deriveFreshness — status rows (the row's own word wins outright)", (
       NOW,
     );
     expect(f.state).toBe("error");
-    expect(f.error).toEqual({ message: "bridge returned 500", since: minsAgo(10) });
+    // No failing_since (a row written before migration 0026): since falls back to the latest failure. A poll
+    // row the source did not refuse is polled again, so it is retrying and does not need the person.
+    expect(f.error).toEqual({ message: "bridge returned 500", since: minsAgo(10), retrying: true, needs_person: false });
   });
 
   it("error with NO recorded last_error still carries a non-empty error.message", () => {
@@ -124,7 +128,7 @@ describe("deriveFreshness — active push-stream", () => {
     );
     expect(f.state).toBe("unreachable");
     expect(f.stream_state).toBe("retrying");
-    expect(f.error).toEqual({ message: "socket closed — reconnecting", since: minsAgo(30) });
+    expect(f.error).toEqual({ message: "socket closed — reconnecting", since: minsAgo(30), retrying: true, needs_person: false });
     expect(f.next_expected_at).toBeNull();
   });
 
@@ -381,7 +385,7 @@ describe("deriveFreshness — the two poll thresholds (#116)", () => {
       NOW,
     );
     expect(f.state).toBe("error");
-    expect(f.error).toEqual({ message: "microsoft graph returned 401", since: minsAgo(1) });
+    expect(f.error).toEqual({ message: "microsoft graph returned 401", since: minsAgo(1), retrying: true, needs_person: false });
   });
 });
 
@@ -473,16 +477,21 @@ describe("pushKindOf — duck-typed transport kind", () => {
 // src/rest/finance-routes.ts that read a bank that is down as a lapsed consent, "Reconnect →"). The Item
 // errors come through Plaid's own classifier, so the codes are the real ones.
 describe("financeHealth — a bank that is down never asks the person to reconnect", () => {
-  const plaid = (errorCode: string | null, status = "active") =>
-    financeHealth({ provider: "plaid", status, itemStatus: classifyItemError(errorCode, null) });
+  /** The connection's own health: calm, loud, or loud and the person's (its tuple's alarm / needs_person). */
+  const CALM = { alarm: false, needsPerson: false };
+  const LOUD = { alarm: true, needsPerson: false };
+  const THEIRS = { alarm: true, needsPerson: true };
+  const plaid = (errorCode: string | null, status = "active", standing = CALM) =>
+    financeHealth({ provider: "plaid", status, itemStatus: classifyItemError(errorCode, null), ...standing });
 
   // Mutation: a transient Item reads 'error' again (the old providerHealth) → red.
-  it("the Item errors that heal read as the connection reads: ok while it is fine", () => {
+  it("the Item errors that heal read as the connection reads: ok while it is calm", () => {
     for (const code of ["INSTITUTION_DOWN", "INSTITUTION_NOT_RESPONDING", "INSTITUTION_NOT_AVAILABLE", "RATE_LIMIT_EXCEEDED"]) {
       expect(classifyItemError(code, null), code).toBe("transient");
       expect(plaid(code), code).toBe("ok");
-      expect(plaid(code, "syncing"), code).toBe("ok"); // its sync failed in passing: still not the person's
-      expect(plaid(code, "error"), code).toBe("error"); // the connection itself errored: that still shows
+      expect(plaid(code, "syncing"), code).toBe("ok"); // its sync failed in passing, inside its bound: calm
+      expect(plaid(code, "error", THEIRS), code).toBe("error"); // the person must act: that still shows
+      expect(plaid(code, "error", LOUD), code).toBe("failing"); // loud, not the person's: not syncing, no ask
     }
   });
 
@@ -490,13 +499,14 @@ describe("financeHealth — a bank that is down never asks the person to reconne
     expect(plaid("ITEM_LOGIN_REQUIRED")).toBe("action_required");
     expect(plaid("ITEM_NOT_FOUND")).toBe("error");
     expect(plaid(null)).toBe("ok"); // a healthy Item
-    expect(financeHealth({ provider: "plaid", status: "active", itemStatus: null })).toBe("unknown"); // just linked
+    expect(financeHealth({ provider: "plaid", status: "active", itemStatus: null, ...CALM })).toBe("unknown"); // just linked
   });
 
-  it("every other provider: the connection decides (the status word deriveFreshness reads)", () => {
-    expect(financeHealth({ provider: "simplefin", status: "active", itemStatus: null })).toBe("ok");
-    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null })).toBe("error");
-    expect(financeHealth({ provider: "simplefin", status: "revoked", itemStatus: null })).toBe("error");
-    expect(financeHealth({ provider: "simplefin", status: "paused", itemStatus: null })).toBe("unknown");
+  it("every other provider: the connection decides", () => {
+    expect(financeHealth({ provider: "simplefin", status: "active", itemStatus: null, ...CALM })).toBe("ok");
+    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, ...THEIRS })).toBe("error");
+    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, ...LOUD })).toBe("failing");
+    expect(financeHealth({ provider: "simplefin", status: "revoked", itemStatus: null, ...CALM })).toBe("error");
+    expect(financeHealth({ provider: "simplefin", status: "paused", itemStatus: null, ...CALM })).toBe("unknown");
   });
 });

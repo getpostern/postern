@@ -242,9 +242,12 @@ function DetailBody({
   // other (#96 §6).
   const disconnected = d.state === "disconnected";
   const broken = isUnhealthy(d) || disconnected;
-  // The served `error` state: the last run failed and needs the person. Its Sync now stays live (see
-  // StateControls): when the source refused the sign-in, Postern stops polling, and that click is the way back.
+  // The served `error` state: the last run failed. Its Sync now stays live (see StateControls): when the
+  // source refused the sign-in, Postern stops polling, and that click is the way back.
   const failed = d.state === "error";
+  // Only the person can bring it back (served: the source refused the sign-in, or nothing retries it).
+  // This alone lets the page ask them to reconnect (when-a-source-goes-quiet.md, Part 1).
+  const needsPerson = d.needsPerson;
   const mode = middleMode(c);
   // "Shared" is a claim about the blast radius, so it must be PROVEN, never assumed while the sibling
   // credentialIds are still resolving. An unresolved sibling set could understate what a revoke
@@ -415,25 +418,32 @@ function DetailBody({
       {/* the broken banner (§1.5) — the banner owns the action; the section's copy is suppressed */}
       {broken ? (
         <AttentionBanner
-          cause={brokenCause(c, providerName, sectorLabel, disconnected)}
+          cause={brokenCause(c, providerName, sectorLabel, disconnected, needsPerson)}
           detail={d.caption || null}
           action={
             // A removed connection's credential is gone from the vault, so Plaid's hosted update
-            // flow has nothing to update — offering it would be an action that cannot work.
-            c.provider === "plaid" && !disconnected
+            // flow has nothing to update — offering it would be an action that cannot work. And a
+            // failure Postern tries again is not the person's to fix: no reconnect is offered for it.
+            c.provider === "plaid" && !disconnected && needsPerson
               ? { label: "Reconnect at Plaid", onAct: () => relinkMutation.mutate() }
               : null
           }
           note={
             disconnected
               ? `Nothing will sync here again. Re-add ${providerName} from Add a source to start a new connection.`
-              : c.provider === "plaid"
-                ? null
-                : // #106: "isn't served to the Console yet" is a fact about our wire, told to someone
-                  // who only wants their source working again. The reason survives — Postern cannot
-                  // tell which sign-in this source used, so it cannot start the right one — but in
-                  // words about the source, and the remedy leads.
-                  `Re-add ${providerName} from Add a source. Postern can’t tell which sign-in this source used, so it can’t reconnect it for you.`
+              : !needsPerson
+                ? // when-a-source-goes-quiet.md, review B2: Postern does not know that the person must act,
+                  // and never claims there is nothing for them to do. What is true: it is not syncing, since
+                  // when, Postern does not know why and tries again, and a sign-in changed at the source is
+                  // a possible cause, for which connecting again is offered as an option.
+                  <NotTheirsNote c={c} d={d} providerName={providerName} />
+                : c.provider === "plaid"
+                  ? null
+                  : // #106: "isn't served to the Console yet" is a fact about our wire, told to someone
+                    // who only wants their source working again. The reason survives — Postern cannot
+                    // tell which sign-in this source used, so it cannot start the right one — but in
+                    // words about the source, and the remedy leads.
+                    `Postern can’t clear this by trying again. Do what the message above says, or re-add ${providerName} from Add a source if its sign-in changed: Postern can’t tell which sign-in this source used, so it can’t reconnect it for you.`
           }
         />
       ) : shared ? (
@@ -468,6 +478,8 @@ function DetailBody({
           c={c}
           broken={broken}
           failed={failed}
+          needsPerson={needsPerson}
+          retrying={d.retrying}
           disconnected={disconnected}
           onInterval={(sec) => intervalMutation.mutate(sec)}
           onWindow={(days) => windowMutation.mutate(days)}
@@ -482,6 +494,8 @@ function DetailBody({
           c={c}
           broken={broken}
           failed={failed}
+          needsPerson={needsPerson}
+          retrying={d.retrying}
           disconnected={disconnected}
           onReconnect={() => relinkMutation.mutate()}
           onSync={() => syncMutation.mutate()}
@@ -609,6 +623,8 @@ function PollMiddle({
   c,
   broken,
   failed,
+  needsPerson,
+  retrying,
   disconnected,
   onInterval,
   onWindow,
@@ -621,6 +637,8 @@ function PollMiddle({
   c: ConnectorDetail;
   broken: boolean;
   failed: boolean;
+  needsPerson: boolean;
+  retrying: boolean;
   disconnected: boolean;
   onInterval: (sec: number) => void;
   onWindow: (days: number) => void;
@@ -679,6 +697,8 @@ function PollMiddle({
         <StateControls
           broken={broken}
           failed={failed}
+          needsPerson={needsPerson}
+          retrying={retrying}
           disconnected={disconnected}
           paused={c.status === "paused"}
           held={held}
@@ -696,6 +716,8 @@ function PlaidMiddle({
   c,
   broken,
   failed,
+  needsPerson,
+  retrying,
   disconnected,
   onReconnect,
   onSync,
@@ -705,6 +727,8 @@ function PlaidMiddle({
   c: ConnectorDetail;
   broken: boolean;
   failed: boolean;
+  needsPerson: boolean;
+  retrying: boolean;
   disconnected: boolean;
   onReconnect: () => void;
   onSync: () => void;
@@ -738,8 +762,9 @@ function PlaidMiddle({
             Linked through Plaid Link. Plaid consent renews about once a year — if it lapses,
             Reconnect runs Plaid&rsquo;s hosted update flow. No re-paste, no re-link from scratch.
           </div>
-          {/* §1.5 rule 1: when the banner is showing it OWNS this action, so it is suppressed here. */}
-          {broken ? null : (
+          {/* §1.5 rule 1: when the banner is showing the action it OWNS it, so it is suppressed here; a
+              removed bank has no credential left for the hosted flow to update. */}
+          {disconnected || (broken && needsPerson) ? null : (
             <div className={styles.buttons}>
               <button type="button" className={styles.btnSecondary} onClick={onReconnect}>
                 Reconnect at Plaid
@@ -751,6 +776,8 @@ function PlaidMiddle({
         <StateControls
           broken={broken}
           failed={failed}
+          needsPerson={needsPerson}
+          retrying={retrying}
           disconnected={disconnected}
           paused={c.status === "paused"}
           onSync={onSync}
@@ -915,6 +942,8 @@ function DeliveryMiddle({
 function StateControls({
   broken,
   failed = false,
+  needsPerson = false,
+  retrying = false,
   disconnected,
   paused,
   held = false,
@@ -928,6 +957,10 @@ function StateControls({
    *  sign-in, Postern tries on its own only once a day (src/sync/scheduler.ts), so Sync now is the way back
    *  and stays live. Read off the served state word, never derived here. */
   failed?: boolean;
+  /** Served: only the person can bring it back (the source refused the sign-in). */
+  needsPerson?: boolean;
+  /** Served: an attempt failed and Postern tries again by itself at the next sync. */
+  retrying?: boolean;
   /** The credential is GONE from the vault (a revoked connection). Nothing here resumes on its own,
    *  and pausing a revoked connector is a no-op — so both claims have to change (#96 §6). */
   disconnected: boolean;
@@ -949,8 +982,8 @@ function StateControls({
           type="button"
           className={styles.btnPrimary}
           onClick={onSync}
-          disabled={busy || (broken && !failed) || held}
-          aria-disabled={(broken && !failed) || held || undefined}
+          disabled={busy || (broken && !failed && !retrying) || held}
+          aria-disabled={(broken && !failed && !retrying) || held || undefined}
         >
           Sync now
         </button>
@@ -971,10 +1004,19 @@ function StateControls({
           This connection was removed — its credential is gone from the vault. Syncing will not
           resume on its own; re-add the source to start a new connection.
         </div>
-      ) : failed ? (
+      ) : failed && needsPerson && retrying ? (
+        <div className={styles.disabledReason}>
+          Postern tries again at the next sync, but this does not clear until it is fixed as the message
+          above says. Then Sync now tries once, right away.
+        </div>
+      ) : failed && needsPerson ? (
         <div className={styles.disabledReason}>
           If the source refused the sign-in, Postern tries again on its own only once a day. Once it is
           fixed at the source, Sync now tries once, right away.
+        </div>
+      ) : failed || (broken && retrying) ? (
+        <div className={styles.disabledReason}>
+          Postern tries again at the next sync, on its own. Sync now tries once, right away.
         </div>
       ) : broken ? (
         <div className={styles.disabledReason}>
@@ -1018,18 +1060,66 @@ function detailSub(c: ConnectorDetail, mask: string | null): string {
   return `${SECTOR_LABEL[c.sector as Sector] ?? c.sector} sync`;
 }
 
+/**
+ * The banner's note for a loud connection that Postern does not know to be the person's (review B2). The
+ * time is the earliest the served tuple gives: when Postern last heard from the source, or when the run of
+ * failures began. The way to connect again is an option, in a sentence, never the banner's action.
+ */
+function NotTheirsNote({
+  c,
+  d,
+  providerName,
+}: {
+  c: ConnectorDetail;
+  d: FreshnessDisplay;
+  providerName: string;
+}): JSX.Element {
+  const since = earliestIso(d.lastHeardAt, c.freshness?.error?.since ?? null);
+  const notSince = since ? `It has not synced since ${ago(since)}.` : "It has not synced yet.";
+  const cause = "A password changed or a consent withdrawn at the source can cause this; if so,";
+  const option =
+    c.provider === "plaid" ? (
+      <> re-approve the bank with Reconnect at Plaid below.</>
+    ) : (
+      <>
+        {" "}
+        connect {providerName} again from <Link to="/connect">Add a source</Link>.
+      </>
+    );
+  return (
+    <>
+      {d.retrying
+        ? `The last sync failed, and Postern does not know why. It tries again on its own. ${notSince} `
+        : `Postern does not know why. ${notSince} `}
+      {cause}
+      {option}
+    </>
+  );
+}
+
+/** The earlier of two served ISO times, ignoring a missing one. */
+function earliestIso(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  return Date.parse(a) <= Date.parse(b) ? a : b;
+}
+
 function brokenCause(
   c: ConnectorDetail,
   providerName: string,
   sectorLabel: string,
   disconnected: boolean,
+  needsPerson: boolean,
 ): string {
   // Checked BEFORE the plaid branch: a removed Plaid item is removed, not lapsed — "needs
   // re-approving" would point at a flow whose credential no longer exists.
   if (disconnected) {
     return `${providerName} · ${sectorLabel} was removed — its credential is gone from the vault.`;
   }
-  if (c.provider === "plaid") return "This bank needs re-approving.";
+  // Re-approving is the person's act, so it is named only when the served health says it is theirs; a
+  // connection that Postern does not know to be theirs is said to be what it is, not to need them.
+  if (c.provider === "plaid" && needsPerson) return "This bank needs re-approving.";
+  if (!needsPerson) return `${providerName} · ${sectorLabel} is not syncing.`;
   return `${providerName} · ${sectorLabel} needs your attention.`;
 }
 
@@ -1115,8 +1205,9 @@ function coverageItems(
       { label: "Delivery", value: "push" },
     ];
   }
-  // "on hold" promises a resumption; a removed connection has none, so it claims nothing.
-  const nextText = disconnected ? "—" : broken ? "on hold" : (() => {
+  // "on hold" promises a resumption; a removed connection has none, so it claims nothing. A connection
+  // Postern is retrying is not on hold: it is tried again at the next sync.
+  const nextText = disconnected ? "—" : d.retrying ? "retrying" : broken ? "on hold" : (() => {
     const h = hence(c.freshness?.next_expected_at ?? c.next_sync_at ?? null);
     return h ? `~${h}` : "—";
   })();

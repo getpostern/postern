@@ -29,6 +29,7 @@ import {
 } from "../core/finance-dedup.js";
 import { QueryValidationError } from "../core/query.js";
 import { financeHealth } from "../core/freshness.js";
+import { FRESHNESS_COLS, rowFreshness, type FreshnessRow } from "../core/context.js";
 
 /** A single provider's contribution to a bank (one per distinct connector under the institution). */
 export interface FinanceBankProvider {
@@ -59,7 +60,8 @@ export interface FinanceBankSummary {
   dedupGroupId: string | null; // from #34b (the merged-bank anchor); null = single-provider bank
   providers: FinanceBankProvider[];
   accountCount: number; // live (deduped) accounts under this institution
-  health: "ok" | "action_required" | "error" | "unknown";
+  /** financeHealth (src/core/freshness.ts). `failing`: loud, not known to need the person; no reconnect. */
+  health: "ok" | "action_required" | "error" | "failing" | "unknown";
   unmergedDuplicate: boolean; // same mask, disagreeing canonical institution -> flagged un-merged pair
   classConflict: boolean; // same-key live pair the #34b class guard deliberately refused to merge
   /** SERVER-computed (listDedupCandidates): this card and `otherBankKey`'s card look like the same
@@ -82,7 +84,7 @@ export interface BankDedupInputs {
 type Health = FinanceBankSummary["health"];
 
 /** Severity order for the worst-wins health rollup. */
-const HEALTH_RANK: Record<Health, number> = { ok: 0, unknown: 1, action_required: 2, error: 3 };
+const HEALTH_RANK: Record<Health, number> = { ok: 0, unknown: 1, failing: 2, action_required: 3, error: 4 };
 
 // A connection's health in this view is derived in src/core/freshness.ts (financeHealth), the one
 // derivation: it used to be derived here, and read a bank that is down (a transient Item) as one whose
@@ -124,6 +126,9 @@ export interface FinanceConnectorRow {
   connection_id: string;
   provider: string;
   connector_status: string;
+  /** The connection's own health tuple (src/core/freshness.ts): loud, and whether the person must act. */
+  connector_alarm: boolean;
+  connector_needs_person: boolean;
   last_synced_at: string | null;
   item_status: string | null;
   external_item_id: string | null;
@@ -217,6 +222,12 @@ export function summarizeBanks(
   dedup?: BankDedupInputs,
 ): FinanceBankSummary[] {
   const groups = groupRows(rows);
+  // Each connection's own health, served on its connector row (loadFinanceConnectors loads every finance
+  // connector of the user). A row with no connector row (a caller that passes none) reads its status: an
+  // 'error' is loud, and nothing says the person must act.
+  const standing = new Map(connectors.map((c) => [c.connection_id, { alarm: c.connector_alarm, needsPerson: c.connector_needs_person }]));
+  const standingOf = (connectionId: string, status: string) =>
+    standing.get(connectionId) ?? { alarm: status === "error", needsPerson: false };
 
   // Cross-group mask collision: a mask mapping to >=2 DISTINCT canonical institutions is the alias-gap
   // the stress-test flagged — surface every group sharing that mask as an un-merged duplicate (flagged,
@@ -281,7 +292,12 @@ export function summarizeBanks(
     // health: worst over the provider entries' per-Item contributions.
     let health: Health = "ok";
     for (const r of byConn.values()) {
-      const h = financeHealth({ provider: r.provider, status: r.connector_status, itemStatus: r.provider === "plaid" ? r.item_status : null });
+      const h = financeHealth({
+        provider: r.provider,
+        status: r.connector_status,
+        itemStatus: r.provider === "plaid" ? r.item_status : null,
+        ...standingOf(r.connection_id, r.connector_status),
+      });
       if (HEALTH_RANK[h] > HEALTH_RANK[health]) health = h;
     }
     if (byConn.size === 0) health = "unknown";
@@ -342,7 +358,13 @@ export function summarizeBanks(
       dedupGroupId: null,
       providers: [{ provider: c.provider, connectionId: c.connection_id, itemStatus, lastSyncedAt: c.last_synced_at }],
       accountCount: 0,
-      health: financeHealth({ provider: c.provider, status: c.connector_status, itemStatus }),
+      health: financeHealth({
+        provider: c.provider,
+        status: c.connector_status,
+        itemStatus,
+        alarm: c.connector_alarm,
+        needsPerson: c.connector_needs_person,
+      }),
       unmergedDuplicate: false,
       classConflict: false,
     });
@@ -424,22 +446,28 @@ async function loadAccountRows(userId: string): Promise<AccountRow[]> {
 /** Load EVERY finance connector (read-only) so a zero-account connector still surfaces + is manageable. */
 async function loadFinanceConnectors(userId: string): Promise<FinanceConnectorRow[]> {
   const res = await pool.query(
-    `select c.id as connection_id, c.provider, c.status as connector_status, c.last_synced_at,
-            pc.item_status, pc.external_item_id
+    `select ${FRESHNESS_COLS}, pc.item_status, pc.external_item_id
        from connectors c
        left join provider_credentials pc on pc.id = c.credential_id
       where c.user_id = $1 and c.sector = 'finance'
       order by c.created_at, c.id`,
     [userId],
   );
-  return res.rows.map((r) => ({
-    connection_id: r.connection_id as string,
-    provider: r.provider as string,
-    connector_status: r.connector_status as string,
-    last_synced_at: r.last_synced_at ? new Date(r.last_synced_at as string).toISOString() : null,
-    item_status: (r.item_status as string | null) ?? null,
-    external_item_id: (r.external_item_id as string | null) ?? null,
-  }));
+  return res.rows.map((r) => {
+    // The connection's own health, from the ONE derivation (a finance connection never needs the cached
+    // count: it decides only syncing against never_synced, both calm).
+    const f = rowFreshness(r as FreshnessRow, null);
+    return {
+      connection_id: r.id as string,
+      provider: r.provider as string,
+      connector_status: r.status as string,
+      connector_alarm: f.alarm,
+      connector_needs_person: f.error?.needs_person === true,
+      last_synced_at: r.last_synced_at ? new Date(r.last_synced_at as string).toISOString() : null,
+      item_status: (r.item_status as string | null) ?? null,
+      external_item_id: (r.external_item_id as string | null) ?? null,
+    };
+  });
 }
 
 /**

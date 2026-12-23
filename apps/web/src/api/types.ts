@@ -132,6 +132,18 @@ export type StreamState = "connected" | "retrying" | "down";
  *  Drives the caption vocabulary only — never the badge. */
 export type PushKind = "stream" | "webhook";
 
+/** Mirror of core/freshness.ts `FreshnessError`: what is wrong, served. The two flags are absent on a
+ *  gateway that predates them (when-a-source-goes-quiet.md, Part 1). */
+export interface FreshnessError {
+  message: string;
+  /** When it began; for a failed run, the first failure in a row. */
+  since: string | null;
+  /** An attempt failed and Postern tries again by itself. */
+  retrying?: boolean;
+  /** Only the person can bring the connection back: the one complaint that asks them to reconnect. */
+  needs_person?: boolean;
+}
+
 /** Mirror of core/freshness.ts `Freshness`. The Console renders THIS — it never re-derives
  *  display state from raw status+timestamps (freshness-grammar ban #1). */
 export interface Freshness {
@@ -143,7 +155,9 @@ export interface Freshness {
   next_expected_at: string | null;
   /** Push-stream transport fact — feeds captions, never the badge. null for non-stream. */
   stream_state: StreamState | null;
-  error: { message: string; since: string | null } | null;
+  error: FreshnessError | null;
+  /** Loud (true) or calm (false), as the server derives it. Absent on a gateway that predates it. */
+  alarm?: boolean;
   /** Entries the source holds that this connection could not read, with the gateway's sentence; null
    *  when there are none. It changes no state word. Absent on a gateway that predates it. */
   unreadable?: { count: number; message: string } | null;
@@ -307,7 +321,9 @@ export interface FinanceBankSummary {
   providers: FinanceBankProvider[];
   /** Live (deduped) accounts under this institution. */
   accountCount: number;
-  health: "ok" | "action_required" | "error" | "unknown";
+  /** The bank's standing (src/core/freshness.ts financeHealth). `failing`: the connection is loud and the
+   *  person is not known to be needed — not syncing, and no reconnect is asked for. */
+  health: "ok" | "action_required" | "error" | "failing" | "unknown";
   /** Same mask, disagreeing canonical institution -> surfaced as a flagged un-merged pair. */
   unmergedDuplicate: boolean;
   /** Same institution+mask across providers, but the dedup engine's class guard refused the merge (the providers report different account kinds) -> both listed un-merged. */

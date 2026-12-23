@@ -201,7 +201,8 @@ export interface Cell {
 
 /**
  * The CADENCE column. Poll shows its effective interval; a live stream / device push name their
- * transport; a held (paused/errored) poll says so instead of quoting a schedule it isn't keeping.
+ * transport; a held (paused/errored) poll says so instead of quoting a schedule it isn't keeping. A poll
+ * that Postern is retrying (served `retrying`) keeps its schedule, so it keeps its cadence.
  *
  * A Plaid bank row inherits this cell from its own connector too (`plaidBankRows`) — it is only
  * displaced when that bank's consent has LAPSED, which is the one thing about a bank the schedule
@@ -216,7 +217,7 @@ export function cadenceCell(c: ConnectorStatus, d = freshnessDisplay(c)): Cell {
     // our word for the moment a device posts. Both now answer the question the column asks.
     return { text: c.push_kind === "webhook" ? "push · when sent" : "push · live", alarm: false };
   }
-  if (isUnhealthy(d)) return { text: "held", alarm: false };
+  if (isUnhealthy(d) && !d.retrying) return { text: "held", alarm: false };
   const iv = formatInterval(effectiveIntervalSec(c));
   return { text: iv ? `every ${iv} · poll` : "poll", alarm: false };
 }
@@ -470,11 +471,25 @@ export function plaidGroupCadence(connectors: ConnectorStatus[]): string {
  */
 export interface SourcesSummary extends GrainCounts {
   sectors: number;
+  /** Unhealthy connections whose served health says the person must act (error.needs_person). */
   needsYou: number;
+  /** Unhealthy connections Postern does not know to be the person's: they are not syncing, no more. */
+  notSyncing: number;
   sentence: string;
 }
 
-/** The whole masthead sub-sentence + the "N need you" tally. Pure, so the wording is tested. */
+/** The connections of a group that are loud, split by whether the served health says they need the person. */
+function unhealthySplit(connectors: ConnectorStatus[]): { theirs: number; other: number } {
+  const unhealthy = connectors.map((c) => freshnessDisplay(c)).filter(isUnhealthy);
+  const theirs = unhealthy.filter((d) => d.needsPerson).length;
+  return { theirs, other: unhealthy.length - theirs };
+}
+
+/**
+ * The whole masthead sub-sentence + the "N need you" / "N not syncing" tally. Pure, so the wording is
+ * tested. "Needs you" is said only of a connection whose served health says the person must act
+ * (when-a-source-goes-quiet.md, review B4); any other loud connection is said to be not syncing.
+ */
 export function sourcesSummary(groups: ProviderGroup[]): SourcesSummary {
   const { sources, connections } = sourceCounts(connectorsOf(groups));
   const sectorSet = new Set<string>();
@@ -488,7 +503,9 @@ export function sourcesSummary(groups: ProviderGroup[]): SourcesSummary {
   const affected = groups
     .map((g) => ({ g, health: groupHealth(g.connectors) }))
     .filter((x) => x.health !== "ok");
-  const needsYou = affected.reduce((n, x) => n + groupUnhealthyCount(x.g.connectors), 0);
+  const splits = affected.map((x) => unhealthySplit(x.g.connectors));
+  const needsYou = splits.reduce((n, x) => n + x.theirs, 0);
+  const notSyncing = splits.reduce((n, x) => n + x.other, 0);
 
   if (affected.length === 0) {
     return {
@@ -496,28 +513,41 @@ export function sourcesSummary(groups: ProviderGroup[]): SourcesSummary {
       connections,
       sectors,
       needsYou: 0,
+      notSyncing: 0,
       sentence: `${lead} — all flowing. One credential can feed several sectors; one app can feed several banks. Removing either takes everything under it.`,
     };
   }
 
-  const clauses = affected.map(({ g, health }) => {
+  const clauses = affected.map(({ g, health }, i) => {
     const name = providerDisplay(g.provider);
+    const { theirs, other } = splits[i];
     if (g.kind === "plaid") {
-      const k = groupUnhealthyCount(g.connectors);
-      return `${spelled(k, "Plaid bank is", "Plaid banks are")} due for re-approval`;
+      // Re-approval is the person's act: named only for the banks whose served health says it is theirs
+      // (when-a-source-goes-quiet.md). The others are counted as not syncing.
+      const parts: string[] = [];
+      if (theirs > 0) parts.push(`${spelled(theirs, "Plaid bank is", "Plaid banks are")} due for re-approval`);
+      if (other > 0) parts.push(`${spelled(other, "Plaid bank is", "Plaid banks are")} not syncing`);
+      return parts.join(" and ");
     }
-    if (health === "down" && g.connectors.length > 1) {
-      return `${name} needs you — ${spelled(g.connectors.length, "sector")} held at once`;
+    const whole = health === "down" && g.connectors.length > 1;
+    if (theirs > 0) {
+      return whole && other === 0 ? `${name} needs you — ${spelled(g.connectors.length, "sector")} held at once` : `${name} needs you`;
     }
-    return `${name} needs you`;
+    return whole ? `${name} is not syncing — ${spelled(g.connectors.length, "sector")} at once` : `${name} is not syncing`;
   });
 
-  const tally = `${cap(numberWord(needsYou))} ${needsYou === 1 ? "needs" : "need"} you`;
+  const tally = [
+    needsYou > 0 ? `${cap(numberWord(needsYou))} ${needsYou === 1 ? "needs" : "need"} you` : null,
+    notSyncing > 0 ? `${numberWord(notSyncing)} ${notSyncing === 1 ? "is" : "are"} not syncing` : null,
+  ]
+    .filter((x): x is string => x != null)
+    .join(", ");
   return {
     sources,
     connections,
     sectors,
     needsYou,
-    sentence: `${lead}. ${tally}: ${clauses.join(", and ")}. Everything else is flowing.`,
+    notSyncing,
+    sentence: `${lead}. ${cap(tally)}: ${clauses.join(", and ")}. Everything else is flowing.`,
   };
 }
