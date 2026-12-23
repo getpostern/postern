@@ -423,3 +423,29 @@ describe("connections.health by stream", () => {
     s.abort();
   });
 });
+
+describe("what an agent reads about connections.health", () => {
+  // MUTATION: a second rule for asking the person, or a sentence of these left out → red.
+  it("names the six words, follows describe_context's one rule for asking the person and states no second one, and says what the baseline, the cursor, a missing payload and silence mean", async () => {
+    const { HEALTH_WORDS } = await import("../core/health-word.js");
+    const d = events.HEALTH_EVENT_DESCRIPTION;
+    for (const w of HEALTH_WORDS) expect(d).toContain(`${w} (`);
+    expect(d).toContain("needs_person (Postern knows of something that only the person can fix; it does not say whether data still arrives");
+    expect(d).toContain("follow describe_context's rule for asking the person");
+    expect(d).not.toMatch(/must act|ask (them|the person) to/);
+    expect(d).toContain("carries no names, accounts, providers or errors");
+    expect(d).toContain("The first wake-up after you start is the baseline for the sectors you follow");
+    expect(d).toContain("a sector given back to your key after a look without it");
+    expect(d).toContain("Keep the `cursor` of your last poll answer or stream frame, and give it back");
+    expect(d).toContain("A wake-up without data: call describe_context");
+    expect(d).toMatch(/Silence means that nothing changed only up to a bound: .*own cadence and retries.*five minutes down.*within about a minute.*your interval.*only after two days/);
+    expect(d).toContain("Postern cannot tell you that Postern itself stopped: watch your poll or your stream fail");
+    // The sentence on silence, once, at the end of the two texts that tell of changes.
+    const { GET_CHANGES_DESCRIPTION } = await import("./server.js");
+    for (const t of [events.WAKE_EVENT_DESCRIPTION, GET_CHANGES_DESCRIPTION]) {
+      expect(t.endsWith(` ${events.SILENCE_SENTENCE}`)).toBe(true);
+      expect(t.split(events.SILENCE_SENTENCE)).toHaveLength(2);
+    }
+    expect(events.SILENCE_SENTENCE).toBe("No change can mean that a source stopped delivering: ask for connections.health, or read describe_context, before you trust silence.");
+  });
+});
