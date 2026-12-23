@@ -111,7 +111,8 @@ async function ageRow(minutes: number): Promise<void> {
     `update connectors set last_synced_at = last_synced_at - make_interval(mins => $2),
                            last_error_at = last_error_at - make_interval(mins => $2),
                            failing_since = failing_since - make_interval(mins => $2),
-                           refused_at = refused_at - make_interval(mins => $2)
+                           refused_at = refused_at - make_interval(mins => $2),
+                           activated_at = activated_at - make_interval(mins => $2)
       where id = $1`,
     [connectionId, minutes],
   );
