@@ -99,26 +99,36 @@ The design note may challenge each, with a reason.
 
 ### What the tuple says now
 
-- The health tuple's `error` is `{message, since, retrying, needs_person}`, and the tuple has a new field `alarm`. `retrying` is true when an attempt failed and Postern tries again by itself. `needs_person` is true when nothing changes until the person acts. They are never both true. `alarm` is true for `error`, `unreachable`, and `stale` with a complaint; every other state is calm. No state word was added, and the severity order is unchanged.
-- A run that failed in passing leaves the row `syncing`. It is served `syncing` with its failure (calm), and `stale` with the same failure (loud) once the bound has passed.
-- A run that stored what it read and said it could not finish is not a failed run. It is served `syncing` with its reason, `retrying: false`, and it stays calm however long it lasts.
-- `since` for a failed run is the first failure of the present run of failures. It is stored in a new column, `connectors.failing_since` (migration **0026**). A later failure does not move it, and the daily attempt of a held refusal does not move it either. A good run clears it, and so does an unfinished run. A failure from `active` (after a good run, a resume or a reconnect) starts a new run.
-- One derivation, in `src/core/freshness.ts`. It reads `failing_since` and `refused_at` from the connector row, which both callers already load: no new statement per connection. The banks view's health (`financeHealth`, in the same file) reads the refusal too.
+- The health tuple's `error` is `{message, since, retrying, needs_person}`, and the tuple has a new field `alarm`. `retrying` is true when an attempt failed and Postern tries again by itself. `needs_person` is true when Postern knows that nothing changes until the person acts. `alarm` is true for `error`, `unreachable`, and `stale` with a complaint; every other state is calm. No state word was added, and the severity order is unchanged.
+- A run that failed in passing leaves the row `syncing`. It is served `syncing` with its failure (calm), and `stale` with the same failure (loud) once **either** bound is crossed (below).
+- A run that stored what it read and said it could not finish is not a failed run. It is served `syncing` with its reason and `retrying: false`, and never says that an attempt failed. It is calm while runs keep ending; it becomes loud only past the far overdue threshold, when nothing has run it.
+- `since` for a failed run is the first failure of the present run of failures, stored in `connectors.failing_since` (migration **0026**). A later failure does not move it, nor does the daily attempt of a held refusal. A good run and an unfinished run clear it. A failure from `active` (after a good run, a resume or a reconnect) starts a new run.
+- "The person must act" is a declared fact of the one classification walk (`src/sync/retryability.ts`, `needsPerson` beside `refused`), stored by the runner in `connectors.needs_person` (also migration 0026) and served as `error.needs_person`.
+- One derivation, in `src/core/freshness.ts`. It reads `failing_since`, `refused_at` and `needs_person` from the connector row, which both callers already load: no new statement per connection. The banks view's standing (`financeHealth`) reads the connection's own tuple.
 
-### The bound
+### The bounds
 
-A connection that keeps retrying becomes loud when the far threshold of its cadence has passed since its first failure: `max(4 × cadence, cadence + 2 h)`, exported as `retryAlarmAtMs(failingSince, intervalSec)`. A connection with no cadence gets the 2 h floor. It is the same threshold as the overdue rule, for the reason written beside it: a passing fault (an outage, a rate-limit window) lasts roughly the same absolute time whatever the cadence, which is why there is a floor; for a slow source, four missed cadences is where its absence passes its own rhythm, which is why there is a factor. In practice: Microsoft (5 min) after 2 h 5 min of failures, a 10-minute mail connection after 2 h 10 min, Plaid (6 h) after 24 h. The start does not move and the clock only grows, so once crossed it stays crossed until a write changes the row.
+- **The retry bound.** A connection that keeps failing becomes loud when the far threshold of its cadence has passed since its first failure: `max(4 × cadence, cadence + 2 h)`, exported as `retryAlarmAtMs(failingSince, intervalSec)` (the 2 h floor when there is no cadence). The reason is the one written beside the far threshold. A passing fault (an outage, a rate-limit window) lasts roughly the same absolute time whatever the cadence, which is why there is a floor. For a slow source, four missed cadences is where its absence passes its own rhythm, which is why there is a factor. From the first failure: Microsoft (5 min) after 2 h 5 min, a 10-minute mail connection after 2 h 10 min, Plaid (6 h) after 24 h.
+- **The overdue bound still binds a `syncing` row.** It is loud when the far overdue threshold has passed since `last_heard_at`, whatever its status says. So one failed run never makes a loud connection calm: a row unheard for three days stays loud when its next run fails.
+- A row that was never heard has only the retry bound. Neither bound moves backwards, so once crossed, a row stays loud until a write changes it.
 
 ### Who must act, for each terminal state
 
-- **The person** (`needs_person: true`): a credential the source refused (`refused_at`: an IMAP or DAV sign-in refused, Plaid `ITEM_LOGIN_REQUIRED` or `INVALID_ACCESS_TOKEN`, an OAuth `invalid_grant` checked against the stored token, `invalid_client`, `unauthorized_client`); every Home Assistant `markError` (a token refused at start or revoked mid-run, no address, no credential), because nothing restarts the stream until the credential or address changes; a connection whose provider has no registered connector, because the scheduler skips it.
-- **Postern** (`retrying: true`): every other terminal failure of a poll connection, because the scheduler polls it again at its cadence. It stays `error` and loud (ADR 0034 decision 3).
-- **Not placed:** some failures on the Postern side are not healed by any poll. These are a vault that will not open, an OAuth app that is not configured, a token endpoint `invalid_scope`, `access_denied` or `no_access_token`, the provider patterns declared terminal (a Google API that is not enabled, a DAV 403, a redirect off Google's hosts, an answer that could not be read, a list of changes too long), and the universal words with no refusal code. They read "Postern tries again", which is true, because the scheduler does poll them. They stay loud. The row cannot tell them from the unknown default. Placing them on the person's side would need the runner to store which rule fired.
+- **The person** (`needs_person: true`):
+  - every refusal: an IMAP or DAV sign-in refused, Plaid `ITEM_LOGIN_REQUIRED` or `INVALID_ACCESS_TOKEN`, an OAuth `invalid_grant` checked against the stored token, `invalid_client`, `unauthorized_client`;
+  - a vault that will not open, and an app that is not set up: here "the person" is whoever runs Postern;
+  - the token-endpoint codes `invalid_scope`, `access_denied` and `no_access_token`;
+  - every provider pattern declared terminal: a Google API that is not enabled; Gmail calendar and contacts access denied (403), a redirect off Google's hosts, an answer that could not be read, a list of changes too long;
+  - the universal terminal words: unauthorized, forbidden, revoked, credential not found;
+  - every Home Assistant `markError`: a token refused at start or revoked mid-run, no address, no credential. Nothing restarts the stream until the credential or the address changes;
+  - a connection whose provider has no registered connector.
 
-### Not built
+  The scheduler still polls the ones that are not refusals, so they are also `retrying: true`.
+- **Postern does not know** (`needs_person: false`): the unknown default (for example `gmail: sync failed`, the iCloud DAV strings, `simplefin: account fetch failed`, a Plaid `failed: 400 <code>` other than the two refusal codes), an unchecked `invalid_grant`, a token-endpoint status with no code, and iCloud's "list of changes too long" (Apple declares no pattern). These read: the last sync failed, Postern does not know why, and it tries again. Once loud, they also say since when and that a changed password or a withdrawn consent at the source is a possible cause. Connecting again is offered as an option, never as a demand.
 
-- **A first load that never starts.** A connection that never synced still has no clock. The row cannot tell a first run in progress from one that never ran: nothing is written when a run starts, `last_synced_at` is stamped only at the end, and a first run streams the whole source in one attempt (a large first mail load can run for an hour, `active`, never synced). A threshold counted from creation would make that load loud.
-- **Microsoft's page and re-read budgets** throw a passing failure, not an unfinished run. During a large first load they read **Retrying** with their sentence, and they become loud if the load fails for longer than the bound. Changing them to an unfinished run would change the runner's in-run retries; it is a connector change.
+### The rule for asking the person
+
+One rule, stated once in the `describe_context` description and followed by every other text: ask the person to act only when `error.needs_person` is true or a Plaid connection's `health.status` is `action_required`. When `needs_person` is false, Postern does not claim that the person must act, and does not claim that there is nothing to do. If `alarm` is true, it says that the source has not synced since that time and that a new sign-in may be needed.
 
 ### The closed list of visible differences
 
@@ -129,27 +139,50 @@ A difference that is not on this list is a defect.
 1. Every `freshness.error` has two more keys, `retrying` and `needs_person`. `message` and `since` keep their names.
 2. Every tuple has a new key, `alarm`.
 3. A connection whose last run failed in passing read `syncing` with `error: null`. It now reads `syncing` with its error (`retrying: true`, `needs_person: false`).
-4. If it has been failing for longer than the bound, it reads `stale` with that error. Its `next_expected_at` is then the poll's computed next sync, as for an overdue connection.
-5. A connection whose last run could not finish read `syncing` with `error: null`. It now reads `syncing` with its reason (`retrying: false`). It never becomes `stale` by this rule.
-6. `error.since` on a failed run is the first failure of the run, not the latest.
-7. The description of `describe_context` changed. The pinned copy in `src/mcp/published-tools.json` changed with it, on purpose. It says what the new fields mean, and it says never to ask the person to reconnect when `needs_person` is false.
+4. Once either bound is crossed, it reads `stale` with that error and `alarm: true`. Its `next_expected_at` is then the poll's computed next sync, as for an overdue connection.
+5. A connection whose last run could not finish read `syncing` with `error: null`. It now reads `syncing` with its reason (`retrying: false`), and reads `stale` with it only past the far overdue threshold.
+6. A `syncing` row with no recorded reason reads `stale` with the overdue complaint past the far overdue threshold. No writer leaves such a row today.
+7. `error.since` on a failed run is the first failure of the run, not the latest.
+8. On an `error` row, `needs_person` is true for the person's failures above, and `retrying` is true when the scheduler polls the row again. Both can be true.
+9. Two pinned descriptions changed on purpose (`src/mcp/published-tools.json`).
+   - `describe_context` names `alarm` and `needs_person`, and states the rule for asking the person once.
+   - `fetch_live` no longer says "reconnect the source" for a stream; it says that `fetch_live` cannot fix a stream, and refers to that rule.
 
 **A REST caller:**
 
-8. `GET /api/connectors` and `GET /api/connectors/:id` serve the same tuple changes (1 to 6). `last_error_at` keeps its meaning (the latest failure). No raw field was added.
-9. `GET /api/finance/banks`: a bank whose connection is in `error` without a refusal read `error`. It now reads as a connection that failed in passing: `ok` (Plaid Item `transient` or `ok`, and every other provider) or `unknown` (Plaid Item not known yet). A refusal still reads `error`. The Item words `action_required` and `dead` are unchanged.
+10. `GET /api/connectors` and `GET /api/connectors/:id` serve the same tuple changes (1 to 8). `last_error_at` keeps its meaning (the latest failure). No raw field was added.
+11. "Sync now" (`POST /api/connectors/:id/sync`) on a push stream that is not connected answers the note "push stream not connected — Postern keeps trying; the connection's health says whether you must act". It said "push stream down — reconnect the source".
+12. `GET /api/finance/banks`: `health` has a new word, `failing`: the connection is loud and is not known to need the person. A bank whose connection is loud read `error` (connection in `error`) or `ok` (retrying past its bound, or a Plaid Item that said `ok`). It now reads `error` when the person must act, and `failing` otherwise. The Item words `action_required` and `dead`, and every calm connection, read as before.
 
 **A person in the Console:**
 
-10. A connection that failed in passing, inside the bound, shows the pill **Retrying** (calm) with the caption "{sentence} · {time} — trying again". It showed **Syncing…** and "syncing now".
-11. A connection whose last run could not finish shows **Syncing…** with "{reason} · {time}". It showed "syncing now".
-12. An `error` that Postern tries again has " — trying again" at the end of its caption.
-13. A connection that has failed for longer than the bound shows **Stale** (amber) in the Gatehouse's Needs attention band, with the caption "{sentence} · {time} — trying again".
-14. On the connection page, a loud connection that does not need the person no longer shows the "Re-add … from Add a source" note, and its banner offers no "Reconnect at Plaid". This covers an `error` that is not a refusal, an overdue connection and an unreachable stream. A Plaid bank's banner cause is "Plaid · Finance needs your attention.", where it was "This bank needs re-approving." When Postern retries, the note is "Nothing to reconnect: Postern keeps trying on its own." Otherwise there is no note.
-15. On a Plaid connection page, the Consent section's own "Reconnect at Plaid" button stays drawn when the banner does not offer it. It is still hidden for a removed bank.
-16. Under the state controls, an `error` that is not a refusal says "Postern tries again at the next sync, on its own. Sync now tries once, right away." A refusal keeps the old sentence. A connection loud past the bound keeps **Sync now** enabled, with the same sentence; it was disabled with "Syncing is held until the connection is restored". An overdue connection is unchanged.
-17. The Next poll cell reads "retrying" for a connection that Postern retries. It read "on hold" when loud, or the next time when calm.
-18. In the Sources list, the cadence cell of a connection that Postern retries keeps "every {t} · poll". It read "held".
-19. In the Sources masthead, an unhealthy Plaid bank that does not need the person is counted as "not syncing", not "due for re-approval".
-20. In the Sources list, a group's "Reconnect" button is emphasized only when one of its connections needs the person. Before, it was emphasized for every unhealthy group.
-21. In the Plaid bank rows, "consent lapsed" and "Reconnect →" no longer appear for a bank whose connection errored without a refusal (difference 9).
+13. A connection whose run failed in passing, inside its bounds, shows the pill **Retrying** (calm) with "{sentence} · {time} — trying again". It showed **Syncing…** and "syncing now".
+14. A connection whose last run could not finish shows **Syncing…** with "{reason} · {time}". It showed "syncing now".
+15. An `error` that Postern tries again, and that is not the person's, has " — trying again" at the end of its caption.
+16. An unreachable stream's caption drops ", retrying" when the served `error.retrying` is false.
+17. A connection past either bound shows **Stale** (amber) in the Gatehouse's Needs attention band, and the Gatehouse headline ("but one needs your attention.") counts it. Before, it was a quiet "Syncing…".
+18. The sector tiles take their rolled-up word from the worst connection, and between two of the same word a loud one beats a calm one. A loud retrying connection now raises its tile.
+19. On the connection page, a loud connection that is not known to need the person has a different banner. This covers an `error` that is not the person's, a row past either bound, an overdue connection and an unreachable stream.
+    - Cause: "{Provider} · {Sector} is not syncing." It was "… needs your attention.", or "This bank needs re-approving." for Plaid.
+    - Note, when an attempt failed: "The last sync failed, and Postern does not know why. It tries again on its own. It has not synced since {time}. A password changed or a consent withdrawn at the source can cause this; if so, connect {Provider} again from Add a source." "Add a source" is a link.
+    - Note, when no attempt failed: "Postern does not know why. It has not synced since {time}. A password changed or …", with the same ending.
+    - For Plaid the ending is "… if so, re-approve the bank with Reconnect at Plaid below."
+    - The banner offers no action. Before, it showed the "Re-add …" note, or the "Reconnect at Plaid" action.
+20. For a failure that needs the person, the banner note reads "Postern can’t clear this by trying again. Do what the message above says, or re-add {Provider} from Add a source if its sign-in changed: Postern can’t tell which sign-in this source used, so it can’t reconnect it for you." It read "Re-add {Provider} from Add a source. Postern can’t tell …".
+21. On a Plaid connection page, the Consent section's own "Reconnect at Plaid" stays drawn when the banner does not offer it. It is still hidden for a removed bank.
+22. The sentence under the state controls changed. An `error` that is not the person's: "Postern tries again at the next sync, on its own. Sync now tries once, right away." A failure that is the person's and still polled: "Postern tries again at the next sync, but this does not clear until it is fixed as the message above says. Then Sync now tries once, right away." A refusal keeps its old sentence. A row loud past its bound keeps **Sync now** enabled, where it was disabled with "Syncing is held until the connection is restored". An overdue connection is unchanged.
+23. The Next poll cell reads "retrying" for a connection that Postern retries.
+24. In the Sources list, the cadence cell of a connection that Postern retries keeps "every {t} · poll". It read "held".
+25. In the Sources masthead, "needs you" is said only of a connection that needs the person. Any other loud connection is "{Provider} is not syncing" (and "— N sectors at once" when a whole credential is down). The tally reads "One needs you, two are not syncing: …". A Plaid bank is "due for re-approval" only when it needs the person, and otherwise "not syncing". The count chip shows "N need you" and "N not syncing" apart.
+26. A Sources group's "Reconnect" is emphasized only when one of its connections needs the person. A wholly down group with no caption reads "not syncing" instead of "needs you". A partly down group reads "N flowing, M held, K not syncing", with "held" only for the person's failures.
+27. The sector lens verdict says "{name} needs you ({word})." only for a connection that needs the person. Any other loud connection is "{name} is not syncing ({word}).", and several are "N need you: …" and "N are not syncing: …" apart.
+28. In the Plaid bank rows, "consent lapsed" and "Reconnect →" appear only for `action_required` and `error`. A `failing` bank shows "not syncing" in the alarm colour, with "Manage →".
+
+### Known limits
+
+- **Providers that cannot tell a dead password from a blip.** For iCloud DAV and iCloud mail, SimpleFIN and Gmail mail, a revoked password and a passing fault throw the same text. Such a failure reads `needs_person: false`, and it gets the words above (Postern does not know why; a new sign-in may be needed). Teaching those connectors to recognize their own refusals is its own unit.
+- **Large Microsoft change sets.** A change set on the Microsoft connector that needs more than about 25 runs reads as retrying, and then loud. Its page and re-read budgets throw a passing failure, not an unfinished run.
+- **A connection that never synced has no clock.** The row cannot tell a first run in progress from one that never ran: nothing is written when a run starts, and a first run streams the whole source in one attempt.
+- **Concurrent runs.** A failed run that lands after a good concurrent run reads as retrying over fresh data, until the next run.
+- **Two smaller cases on the person's side.** An unchecked `invalid_grant` that a connector flattens into a plain `Error` matches the universal word "revoked" or `invalid_grant` and reads `needs_person: true`; its next failure records the truth. A row that was in `error` when migration 0026 applied reads `needs_person: false` until its next failure, unless its refusal was recorded.
+- **The Gatehouse.** It still says "needs your attention" for every loud connection: that is the attention band's word, not "needs you".
