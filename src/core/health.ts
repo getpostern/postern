@@ -8,9 +8,10 @@
 // sectors it was last answered for:
 //   * a sector it was answered for: every connection of it whose word changed after the mark, whatever the word
 //     (`delivering` again, `removed`), each connection once, with its present word;
-//   * a sector it was not answered for (a start, a reset, a sector the key gets back): the BASELINE, every
-//     connection of it that is not `delivering`, never a removal and never a step of the time the position did not
-//     follow it (ADR 0047 decision 8). `baseline` names those sectors.
+//   * a sector it was not answered for (a start, a reset, a sector the key gets back after a look without it): the
+//     BASELINE, every connection of it that is not `delivering`, and never a removal (ADR 0047 decision 8).
+//     `baseline` names those sectors. Every look narrows the position it gives back to the sectors it follows; a
+//     position held across the time a sector was away, with no look in between, reads that sector from its mark.
 // A start with no position answers nothing and owes the baseline: it is the next answer, never the answer that
 // starts, so a client that drops the events of a "start from now" answer loses nothing.
 //
@@ -28,8 +29,10 @@
 //   mark 8          a place of the order (0: none).
 //   answered 2      the sectors it was last answered for, as bits of CURSOR_SECTOR_BITS.
 //   reserved 2      zero.
-// A position that does not open, of another generation, ahead of every place handed out, or below the horizon
-// (a removal it may have missed was pruned) is a RESET: no entries, `reset: true`, and the baseline next.
+// A position that does not open, of another generation, ahead of every place handed out, or below the horizon of its
+// own user and one of the sectors it was answered for (a removal it may have missed was pruned) is a RESET: no
+// entries, `reset: true`, and the baseline next. Horizons are kept per user and sector, so nothing that another user
+// or another sector does can reset a position.
 
 import { pool } from "../db.js";
 import { AccessDenied, assertSector, ALL_SECTORS, type AuthContext } from "../auth/index.js";
@@ -89,7 +92,7 @@ function key(): Buffer {
     return purposeKey(PURPOSE);
   } catch (err) {
     process.stderr.write(`[pci-gateway] connections.health: the vault key could not be resolved: ${err instanceof Error ? err.message : String(err)}\n`);
-    throw new CursorKeyUnavailable();
+    throw new CursorKeyUnavailable("Reading the health of connections");
   }
 }
 
@@ -141,6 +144,10 @@ export function decodeHealthCursor(s: unknown, userId: string, k?: Buffer): Heal
   };
 }
 
+/** The most names a `sectors` list may hold, and the longest name: checked before anything walks the list. */
+export const MAX_SECTORS = 16;
+const MAX_SECTOR_CHARS = 64;
+
 /**
  * The sectors a read follows: those named (each checked first, in the read's own words: `get_changes`), or every
  * sector the key is granted now. Throws before any SQL.
@@ -150,8 +157,11 @@ export function healthSectors(ctx: AuthContext, sectors: unknown): string[] {
   if (!Array.isArray(sectors) || sectors.length === 0) {
     throw new QueryValidationError("sectors must name at least one sector (omit it for every granted sector)");
   }
+  // Bounded here, before anything walks the list, whatever the caller's own parser checked.
+  if (sectors.length > MAX_SECTORS) throw new QueryValidationError(`sectors may name at most ${MAX_SECTORS} sectors`);
   for (const s of sectors) {
     if (typeof s !== "string") throw new QueryValidationError("sectors takes sector names");
+    if (s.length > MAX_SECTOR_CHARS) throw new QueryValidationError(`sectors takes sector names of at most ${MAX_SECTOR_CHARS} characters`);
     assertSector(ctx, s); // the permission check, first, for every named sector
     if (s.includes(".")) throw new QueryValidationError(`sectors takes bare sector names (${s.split(".")[0]}, not ${s})`);
   }
@@ -165,13 +175,19 @@ const BASELINE_WORDS = HEALTH_WORDS.filter((w) => w !== CALM && w !== "removed")
 interface Facts {
   generation: string | null;
   handed: string;
+  /** The highest horizon of the caller's user over the sectors its position was answered for. */
   horizon: string;
   top: string;
 }
 
 /**
  * Read the health of the connections this key may see, from a position. One statement, so the rows, the newest
- * place, the generation, the places handed out and the horizon are read in one snapshot.
+ * place, the generation, the places handed out and the horizons are read in one snapshot.
+ *
+ * Every look narrows: the position it gives back was answered for the sectors this look follows, and no other.
+ * A sector the key does not hold now is dropped from it, so when the key gets that sector back, the next look
+ * gives that sector the baseline (ADR 0047 decision 8). A position held across that time with no look in between
+ * still names the sector, and reads its words from the mark, as a get_changes position reads the gap.
  */
 export async function readHealth(ctx: AuthContext, params: HealthParams = {}): Promise<HealthRead> {
   const followed = healthSectors(ctx, params.sectors);
@@ -191,12 +207,16 @@ async function readFrom(ctx: AuthContext, followed: string[], given: string | nu
     `with facts as (
        select (select generation::text from change_log_meta where id = 1) as generation,
               (select case when is_called then last_value else 0 end from connection_health_place)::text as handed,
-              (select place from connection_health_horizon where id)::text as horizon,
-              -- The newest committed place of the whole order (never below the horizon): one writer at a time gives
-              -- out places and commits before the next, so every place up to it is committed and in this snapshot.
-              -- Not the sequence's last value, which can be a place of a check that has not committed yet.
-              greatest((select coalesce(max(place), 0) from connection_health),
-                       (select place from connection_health_horizon where id))::text as top
+              -- Too old is decided from the caller's own user and the sectors its position was answered for, and from
+              -- nothing else: another user's or another sector's prune never moves it.
+              (select coalesce(max(place), 0) from connection_health_horizons where user_id = $1 and sector = any($2::text[]))::text as horizon,
+              -- The newest committed place of the whole order (an index read): one writer at a time gives out places
+              -- and commits before the next, so every place up to it is committed and in this snapshot. Not the
+              -- sequence's last value, which can be a place of a check that has not committed yet. Never below a
+              -- horizon of the caller's own followed sectors, so a position handed out is never too old at once.
+              greatest((select max(place) from connection_health where place is not null),
+                       (select max(place) from connection_health_horizons where user_id = $1 and sector = any($6::text[])),
+                       0)::text as top
      )
      select f.*,
             (select json_agg(json_build_object('connection_id', h.connection_id, 'sector', h.sector, 'word', h.word,
@@ -207,7 +227,7 @@ async function readFrom(ctx: AuthContext, followed: string[], given: string | nu
                 and ((h.sector = any($2::text[]) and h.place > $4::bigint)
                   or (h.sector = any($3::text[]) and h.word = any($5::text[])))) as rows
        from facts f`,
-    [ctx.userId, answered, fresh, mark, BASELINE_WORDS],
+    [ctx.userId, answered, fresh, mark, BASELINE_WORDS, followed],
   );
   const facts = r.rows[0];
   const generation = facts.generation;
@@ -220,35 +240,48 @@ async function readFrom(ctx: AuthContext, followed: string[], given: string | nu
     reset,
   });
   if (given === null) return restart(false);
-  if (
-    opened === null ||
-    opened.generation !== generation ||
-    BigInt(opened.mark) > BigInt(facts.handed) ||
-    BigInt(opened.mark) < BigInt(facts.horizon)
-  ) {
-    return restart(true);
-  }
+  if (opened === null || !continues(opened, generation, facts.handed, facts.horizon)) return restart(true);
   const entries: HealthEntry[] = (facts.rows ?? []).map((x) => ({ connection_id: x.connection_id, sector: x.sector, word: x.word, at: x.since }));
   const next = BigInt(top) > BigInt(mark) ? top : mark;
   return { entries, baseline: fresh, cursor: encodeHealthCursor({ generation, mark: next, answered: followed }, ctx.userId), reset: false };
 }
 
+/** Can a read continue from this position: the same generation, not ahead of every place, not below its horizon? */
+function continues(p: HealthPosition, generation: string, handed: string, horizon: string): boolean {
+  return p.generation === generation && BigInt(p.mark) <= BigInt(handed) && BigInt(p.mark) >= BigInt(horizon);
+}
+
+/** What the cheap question answers: whether there is something to tell, and the position to keep. */
+export interface HealthLook {
+  changed: boolean;
+  /**
+   * The position after this look, which the caller keeps in place of the one it gave: the same mark, answered for
+   * only the sectors this look follows. Keeping it is what makes a sector that is taken away and given back get the
+   * baseline (ADR 0047 decision 8). The same text when nothing narrowed.
+   */
+  cursor: string;
+}
+
 /**
  * The cheap question a stream and the wake tick ask before they read: is there anything to tell from this
  * position? True when a word of a followed sector changed after the mark, when a baseline is owed, or when the
- * position cannot be continued (then the read says so). One indexed statement.
+ * position cannot be continued (then the read says so). It is a look: the position it gives back is narrowed to
+ * the sectors followed now, even when there is nothing to tell. One indexed statement, or none.
  */
-export async function healthChangedAfter(ctx: AuthContext, params: HealthParams): Promise<boolean> {
+export async function healthChangedAfter(ctx: AuthContext, params: HealthParams): Promise<HealthLook> {
   const followed = healthSectors(ctx, params.sectors);
-  const opened = typeof params.cursor === "string" ? decodeHealthCursor(params.cursor, ctx.userId) : null;
-  if (opened === null) return true;
-  if (followed.some((s) => !opened.answered.includes(s))) return true;
+  const given = typeof params.cursor === "string" ? params.cursor : null;
+  const opened = given === null ? null : decodeHealthCursor(given, ctx.userId);
+  if (given === null || opened === null) return { changed: true, cursor: given ?? "" };
+  const covered = opened.answered.filter((s) => followed.includes(s));
+  const cursor = covered.length === opened.answered.length ? given : encodeHealthCursor({ ...opened, answered: covered }, ctx.userId);
+  if (followed.some((s) => !covered.includes(s))) return { changed: true, cursor };
   const r = await pool.query<{ any: boolean }>(
     `select exists (select 1 from connection_health where user_id = $1 and place > $2::bigint and sector = any($3::text[]))
          or (select generation::text from change_log_meta where id = 1) is distinct from $4
          or $2::bigint > (select case when is_called then last_value else 0 end from connection_health_place)
-         or $2::bigint < (select place from connection_health_horizon where id) as any`,
-    [ctx.userId, opened.mark, followed, opened.generation],
+         or $2::bigint < (select coalesce(max(place), 0) from connection_health_horizons where user_id = $1 and sector = any($3::text[])) as any`,
+    [ctx.userId, opened.mark, covered, opened.generation],
   );
-  return r.rows[0].any;
+  return { changed: r.rows[0].any, cursor };
 }

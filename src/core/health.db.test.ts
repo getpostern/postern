@@ -84,6 +84,7 @@ beforeEach(async () => {
   await pool.query(`delete from provider_credentials where user_id = any($1)`, [[...MINE]]);
   await run();
   await pool.query(`delete from connection_health where user_id = any($1)`, [[...MINE]]);
+  await pool.query(`delete from connection_health_horizons where user_id = any($1)`, [[...MINE]]);
 });
 
 afterEach(() => vi.useRealTimers());
@@ -242,7 +243,8 @@ describe.skipIf(!HAS_DB)("the check writes each connection's present word", () =
   });
 
   // Mutation: the prune takes rows whose connector still exists, or leaves the horizon where it was.
-  it("the prune: a removed connection's row goes after its bound, and the horizon moves past it", async () => {
+  // Mutation: the prune moves one horizon for every user and sector, or none.
+  it("the prune: a removed connection's row goes after its bound, and the horizon of its own user and sector moves past it", async () => {
     const old = await connector(U1, "mail");
     const young = await connector(U1, "home");
     const revoked = await connector(U1, "calendar");
@@ -259,8 +261,46 @@ describe.skipIf(!HAS_DB)("the check writes each connection's present word", () =
     expect(await stored(old)).toBeUndefined();
     expect((await stored(young)).word).toBe("removed");
     expect((await stored(revoked)).word).toBe("removed"); // its connector row is still there
-    const horizon = BigInt((await pool.query(`select place::text as p from connection_health_horizon where id`)).rows[0].p);
-    expect(horizon >= placeOld).toBe(true);
+    const horizons = (await pool.query(`select sector, place::text as p from connection_health_horizons where user_id = $1 order by sector`, [U1])).rows;
+    expect(horizons.map((h) => h.sector)).toEqual(["mail"]); // only the sector of the row that went
+    expect(BigInt(horizons[0].p) >= placeOld).toBe(true);
+    expect((await pool.query(`select count(*)::int as n from connection_health_horizons where user_id = $1`, [U2])).rows[0].n).toBe(0);
+  });
+
+  // Mutation: the check's transaction sets no bound of its own on the server.
+  it("a check frozen inside its transaction loses its session within the bound, and the next check runs", async () => {
+    const a = await connector(U1, "mail");
+    await run();
+    script.set(a, "stopped");
+    check.__setCheckBoundForTests(400);
+    let release!: () => void;
+    const frozen = new Promise<void>((r) => (release = r));
+    let inside!: () => void;
+    const entered = new Promise<void>((r) => (inside = r));
+    check.__beforeHealthWriteForTests(async () => {
+      inside();
+      await frozen; // the process stops answering while it holds the lock
+    });
+    try {
+      const first = run().then(
+        () => "committed",
+        () => "ended by the server",
+      );
+      await entered;
+      check.__beforeHealthWriteForTests(null);
+      let other = await run();
+      for (let i = 0; i < 100 && !other.ran; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        other = await run();
+      }
+      expect(other.ran).toBe(true); // another check got the lock while the first was still frozen
+      expect((await stored(a)).word).toBe("stopped");
+      release();
+      expect(await first).toBe("ended by the server");
+    } finally {
+      release();
+      check.__setCheckBoundForTests(null);
+    }
   });
 
   // Mutation: the loop's first check waits a full period, or its stop does not wait for the check in hand.
@@ -372,21 +412,51 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     expect(theirsRead.entries.map((e) => e.connection_id)).toEqual([theirs]);
   });
 
-  // Mutation: a sector given back is read from the mark → the key learns what happened while it could not see.
-  it("a sector given back gets the baseline only, never the steps of the time it was away", async () => {
-    const mail = await connector(U1, "mail");
+  // ADR 0047 decision 8, its first half. Mutation: a look that does not narrow its position (the read gives back the
+  // sectors it was answered for, or the cheap question gives back the old position) → the steps of the gap are read.
+  for (const look of ["a read", "the cheap question"] as const) {
+    it(`a sector given back after a look without it (${look}) gets the baseline only, not the steps of the time it was away`, async () => {
+      await connector(U1, "mail");
+      const calGone = await connector(U1, "calendar");
+      const calStopped = await connector(U1, "calendar");
+      await run();
+      const both = all(U1, ["mail", "calendar"]);
+      const held = await settled(both); // answered for mail and calendar
+      // Calendar is taken away, and the key looks without it.
+      const mailOnly = all(U1, ["mail"]);
+      const after =
+        look === "a read" ? (await health.readHealth(mailOnly, { cursor: held })).cursor : (await health.healthChangedAfter(mailOnly, { cursor: held })).cursor;
+      expect(health.decodeHealthCursor(after, U1)!.answered).toEqual(["mail"]);
+      // While the key cannot see calendar: one calendar connection is removed, another stops.
+      await pool.query(`delete from connectors where id = $1`, [calGone]);
+      script.set(calStopped, "stopped");
+      await run();
+      const back = await health.readHealth(both, { cursor: after }); // calendar given back
+      expect(back.baseline).toEqual(["calendar"]);
+      expect(back.entries.map((e) => [e.connection_id, e.word])).toEqual([[calStopped, "stopped"]]);
+    });
+  }
+
+  // ADR 0047 decision 8, its second half, pinned as it is: nothing records when a key lost a sector, so a position
+  // held across that time with no look in between reads that sector from its mark, as a get_changes position does.
+  it("a position held across the time a sector was away, with no look in between, reads that sector's words from its mark", async () => {
+    await connector(U1, "mail");
     const calGone = await connector(U1, "calendar");
     const calStopped = await connector(U1, "calendar");
     await run();
-    const mailOnly = all(U1, ["mail"]);
-    const cursor = await settled(mailOnly);
+    const both = all(U1, ["mail", "calendar"]);
+    const held = await settled(both);
     await pool.query(`delete from connectors where id = $1`, [calGone]);
     script.set(calStopped, "stopped");
     await run();
-    const back = await health.readHealth(all(U1, ["mail", "calendar"]), { cursor });
-    expect(back.baseline).toEqual(["calendar"]);
-    expect(back.entries.map((e) => [e.connection_id, e.word])).toEqual([[calStopped, "stopped"]]);
-    expect(back.entries.some((e) => e.connection_id === mail)).toBe(false);
+    const back = await health.readHealth(both, { cursor: held });
+    expect(back.baseline).toEqual([]);
+    expect(back.entries.map((e) => [e.connection_id, e.word]).sort()).toEqual(
+      [
+        [calGone, "removed"],
+        [calStopped, "stopped"],
+      ].sort(),
+    );
   });
 
   it("a sector taken away is not read, and is a baseline again when it comes back", async () => {
@@ -422,20 +492,16 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
       expect({ what, reset: r.reset, entries: r.entries }).toEqual({ what, reset: true, entries: [] });
       const next = await health.readHealth(ctx, { cursor: r.cursor });
       expect({ what, baseline: next.baseline.includes("mail") }).toEqual({ what, baseline: true });
-      expect(await health.healthChangedAfter(ctx, { cursor })).toBe(true);
+      expect((await health.healthChangedAfter(ctx, { cursor })).changed).toBe(true);
     }
-    // Below the horizon: a removal it may have missed was pruned.
-    const before = (await pool.query(`select place::text as p from connection_health_horizon where id`)).rows[0].p as string;
-    try {
-      // A mark that has seen every place, below a horizon moved past it: only the horizon says "too old".
-      await pool.query(`update connection_health_horizon set place = $1 where id`, [(BigInt(handed) + 5n).toString()]);
-      const old = health.encodeHealthCursor({ generation: gen, mark: handed, answered: ["mail"] }, U1);
-      const mailOnly = all(U1, ["mail"]); // it owes no baseline: only the horizon can say there is something to tell
-      expect((await health.readHealth(mailOnly, { cursor: old })).reset).toBe(true);
-      expect(await health.healthChangedAfter(mailOnly, { cursor: old })).toBe(true);
-    } finally {
-      await pool.query(`update connection_health_horizon set place = $1 where id`, [before]);
-    }
+    // Below the horizon of its own user and sector: a removal it may have missed was pruned. A mark that has seen
+    // every place, below a horizon moved past it: only the horizon says "too old".
+    const old = health.encodeHealthCursor({ generation: gen, mark: handed, answered: ["mail"] }, U1);
+    const mailOnly = all(U1, ["mail"]); // it owes no baseline: only the horizon can say there is something to tell
+    const past = (BigInt(handed) + 5n).toString();
+    await pool.query(`insert into connection_health_horizons (user_id, sector, place) values ($1, 'mail', $2)`, [U1, past]);
+    expect((await health.readHealth(mailOnly, { cursor: old })).reset).toBe(true);
+    expect((await health.healthChangedAfter(mailOnly, { cursor: old })).changed).toBe(true);
   });
 
   // Mutation: the mark taken from the sequence's last value → a word written by a check that has not committed
@@ -463,6 +529,105 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     await writing;
     const after = await health.readHealth(ctx, { cursor: during.cursor });
     expect(after.entries.map((e) => [e.connection_id, e.word])).toEqual([[a, "stopped"]]);
+  });
+
+  // S1. Mutation: one horizon for every user and sector, or "too old" read from every sector of the user.
+  it("another sector's or another user's removal, once pruned, changes no answer, no reset and no cheap question", async () => {
+    await connector(U1, "mail");
+    const cal = await connector(U1, "calendar");
+    const theirs = await connector(U2, "mail");
+    await run();
+    const mailOnly = all(U1, ["mail"]);
+    const stash = [await settled(mailOnly), await settled(mailOnly)];
+    const observe = async (cursor: string) => {
+      const r = await health.readHealth(mailOnly, { cursor });
+      return { reset: r.reset, entries: r.entries, baseline: r.baseline, changed: (await health.healthChangedAfter(mailOnly, { cursor })).changed };
+    };
+    const before = await Promise.all(stash.map(observe));
+    expect(before.every((o) => !o.reset && !o.changed)).toBe(true);
+    await pool.query(`delete from connectors where id = any($1)`, [[cal, theirs]]);
+    await run();
+    stash.push(await settled(mailOnly));
+    await pool.query(`update connection_health set since = now() - interval '31 days' where connection_id = any($1)`, [[cal, theirs]]);
+    expect((await run({ prune: true })).pruned).toBe(2);
+    const after = await Promise.all(stash.map(observe));
+    expect(after).toEqual([...before, before[0]]);
+  });
+
+  // Mutation: entries ordered by anything but their place.
+  it("entries come in the order their words were recorded", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 6; i++) ids.push(await connector(U1, "mail"));
+    await run();
+    const ctx = all(U1, ["mail"]);
+    const cursor = await settled(ctx);
+    // One change per check, in an order that is not the order of the ids.
+    const order = [...ids].sort().reverse();
+    for (const id of order) {
+      script.set(id, "stopped");
+      await run();
+    }
+    expect((await health.readHealth(ctx, { cursor })).entries.map((e) => e.connection_id)).toEqual(order);
+  });
+
+  // Mutation: a start or a reset hands out a mark other than the newest committed place (0, or the sequence's
+  // last value). The next answer is a baseline either way, so only the sealed position shows it.
+  it("a start and a reset hand out the newest committed place as their mark", async () => {
+    const a = await connector(U1, "mail");
+    script.set(a, "stopped");
+    await run();
+    const top = (await pool.query(`select max(place)::text as p from connection_health`)).rows[0].p as string;
+    const ctx = all(U1, ["mail"]);
+    const start = await health.readHealth(ctx, { cursor: null });
+    expect(health.decodeHealthCursor(start.cursor, U1)).toMatchObject({ mark: top, answered: [] });
+    const reset = await health.readHealth(ctx, { cursor: "x".repeat(health.HEALTH_CURSOR_CHARS) });
+    expect(reset.reset).toBe(true);
+    expect(health.decodeHealthCursor(reset.cursor, U1)).toMatchObject({ mark: top, answered: [] });
+  });
+
+  // Mutation: the sectors list is walked before it is bounded.
+  it("bounds the sectors list itself, before any statement", async () => {
+    const { capturing } = await import("../test-support/plans.js");
+    const ctx = all(U1, ["mail"]);
+    const many = Array.from({ length: health.MAX_SECTORS + 1 }, () => "mail");
+    const { sent } = await capturing(pool, () => health.readHealth(ctx, { sectors: many }).catch((e: Error) => e), () => true);
+    expect(sent).toEqual([]);
+    await expect(health.readHealth(ctx, { sectors: many })).rejects.toThrow(`at most ${health.MAX_SECTORS}`);
+    await expect(health.healthChangedAfter(ctx, { sectors: many, cursor: null })).rejects.toThrow(`at most ${health.MAX_SECTORS}`);
+    await expect(health.readHealth(ctx, { sectors: ["m".repeat(65)] })).rejects.toThrow("at most 64 characters");
+  });
+
+  // Mutation: the newest place read with a scan of the whole table (an expression the place index cannot serve).
+  it("the newest place is an index read: another user's rows are never scanned", async () => {
+    const { capturing } = await import("../test-support/plans.js");
+    const other = randomUUID();
+    await pool.query(`insert into users (id, label) values ($1, 'health-db-test-bulk')`, [other]);
+    try {
+      await pool.query(
+        `insert into connection_health (connection_id, user_id, sector, word, since, place)
+         select gen_random_uuid(), $1, 'mail', 'stopped', now(), nextval('connection_health_place') from generate_series(1, 20000)`,
+        [other],
+      );
+      await pool.query(`analyze connection_health`);
+      const ctx = all(U1, ["mail"]);
+      const cursor = await settled(ctx);
+      const { sent } = await capturing(pool, () => health.readHealth(ctx, { cursor }), (sql) => sql.includes("connection_health"));
+      expect(sent).toHaveLength(1);
+      const [sql, values] = sent[0];
+      const plan = (await pool.query(`explain (analyze, format json) ${sql}`, values)).rows[0]["QUERY PLAN"][0].Plan;
+      const scans: Array<{ type: string; rel: string; rows: number }> = [];
+      const walk = (n: Record<string, unknown>) => {
+        if (n["Relation Name"]) scans.push({ type: n["Node Type"] as string, rel: n["Relation Name"] as string, rows: (n["Actual Rows"] as number) * ((n["Actual Loops"] as number) || 1) });
+        for (const c of (n.Plans as Record<string, unknown>[] | undefined) ?? []) walk(c);
+      };
+      walk(plan);
+      const onRecord = scans.filter((x) => x.rel === "connection_health");
+      expect(onRecord.length).toBeGreaterThan(0);
+      expect(onRecord.filter((x) => x.type === "Seq Scan")).toEqual([]);
+      expect(Math.max(...onRecord.map((x) => x.rows))).toBeLessThan(100);
+    } finally {
+      await pool.query(`delete from users where id = $1`, [other]); // its rows go by the cascade
+    }
   });
 
   it("two positions for one mark share nothing, and every position has one length", async () => {
@@ -494,16 +659,16 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     await run();
     const mailOnly = all(U1, ["mail"]);
     const start = (await health.readHealth(mailOnly, { cursor: null })).cursor;
-    expect(await health.healthChangedAfter(mailOnly, { cursor: start })).toBe(true); // the baseline is owed
+    expect((await health.healthChangedAfter(mailOnly, { cursor: start })).changed).toBe(true); // the baseline is owed
     const cursor = (await health.readHealth(mailOnly, { cursor: start })).cursor;
-    expect(await health.healthChangedAfter(mailOnly, { cursor })).toBe(false);
+    expect((await health.healthChangedAfter(mailOnly, { cursor })).changed).toBe(false);
     script.set(home, "stopped");
     script.set(theirs, "stopped");
     await run();
-    expect(await health.healthChangedAfter(mailOnly, { cursor })).toBe(false);
+    expect((await health.healthChangedAfter(mailOnly, { cursor })).changed).toBe(false);
     script.set(mail, "stopped");
     await run();
-    expect(await health.healthChangedAfter(mailOnly, { cursor })).toBe(true);
+    expect((await health.healthChangedAfter(mailOnly, { cursor })).changed).toBe(true);
   });
 });
 

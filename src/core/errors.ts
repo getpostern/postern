@@ -53,8 +53,9 @@ export class FetchLiveUnavailableError extends Error {
  */
 export class CursorKeyUnavailable extends Error {
   override name = "CursorKeyUnavailable";
-  constructor() {
-    super("get_changes is unavailable: Postern cannot read its vault key. Tell the person who runs Postern.");
+  /** `what`: the read that is unavailable, in words true for its caller (a health read is not get_changes). */
+  constructor(what = "get_changes") {
+    super(`${what} is unavailable: Postern cannot read its vault key. Tell the person who runs Postern.`);
   }
 }
 
