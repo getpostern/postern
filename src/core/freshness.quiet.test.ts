@@ -70,30 +70,34 @@ describe("a connection that is retrying after a failed run says so", () => {
     expect(f.last_heard_at).toBe(minsAgo(40));
   });
 
-  // MUTATION: an unfinished run (no start) is read as a failed one (retrying, or loud by the bound) → red.
-  it("an unfinished run is not a failed run: calm for as long as it lasts, its reason said, no attempt failed", () => {
+  // MUTATION: an unfinished run (no start) is read as a failed one (retrying, or loud by the retry bound) → red.
+  it("an unfinished run is not a failed run: calm while runs keep ending, its reason said, no attempt failed", () => {
     // The runner's write for an unfinished run stamps last_synced_at (what it read is stored), leaves
-    // 'syncing' with the reason, and leaves no start of a run of failures.
-    for (const days of [0, 1, 7, 30]) {
-      const f = at({
-        status: "syncing",
-        lastSyncedAt: minsAgo(1),
-        lastError: "a calendar answered a full read with no events",
-        lastErrorAt: minsAgo(1),
-        failingSince: null,
-        intervalSec: 300,
-      });
-      const later = deriveFreshness(
-        row({ status: "syncing", lastSyncedAt: hoursAgo(24 * days), lastError: "x: part not read", lastErrorAt: hoursAgo(24 * days), intervalSec: 300 }),
-        NOW,
-      );
-      expect(f.state).toBe("syncing");
-      expect(f.alarm).toBe(false);
-      expect(f.error).toEqual({ message: "a calendar answered a full read with no events", since: minsAgo(1), retrying: false, needs_person: false });
-      expect(later.state, `${days} days`).toBe("syncing");
-      expect(later.alarm).toBe(false);
-      expect(later.error?.retrying).toBe(false);
-    }
+    // 'syncing' with the reason, and leaves no start of a run of failures. While the scheduler runs it, each
+    // run moves last_synced_at, so it never ages: calm, however many runs end that way.
+    const f = at({
+      status: "syncing",
+      lastSyncedAt: minsAgo(1),
+      lastError: "a calendar answered a full read with no events",
+      lastErrorAt: minsAgo(1),
+      failingSince: null,
+      intervalSec: 300,
+    });
+    expect(f.state).toBe("syncing");
+    expect(f.alarm).toBe(false);
+    expect(f.error).toEqual({ message: "a calendar answered a full read with no events", since: minsAgo(1), retrying: false, needs_person: false });
+  });
+
+  // Review B3 (lead's decision): an unfinished row that nothing has run for longer than the far threshold is
+  // as loud as an overdue one, and still says that no attempt failed. MUTATION: the unfinished branch ignores
+  // the overdue threshold → red.
+  it("an unfinished row nothing has run for longer than the far threshold is loud, and no attempt is said to have failed", () => {
+    const unheard = (m: number) =>
+      at({ status: "syncing", lastSyncedAt: minsAgo(m), lastError: "x: part not read", lastErrorAt: minsAgo(m), intervalSec: 300 });
+    expect(unheard(124)).toMatchObject({ state: "syncing", alarm: false }); // far grace for 300 s: 125 min
+    const loud = unheard(126);
+    expect(loud).toMatchObject({ state: "stale", alarm: true });
+    expect(loud.error).toEqual({ message: "x: part not read", since: minsAgo(126), retrying: false, needs_person: false });
   });
 
   it("a first load, and a row with no failure, stay calm as today", () => {
@@ -102,8 +106,12 @@ describe("a connection that is retrying after a failed run says so", () => {
     expect(at({ cachedCount: 0 })).toMatchObject({ state: "never_synced", error: null, alarm: false });
     // A healthy row, and one inside the near threshold.
     expect(at({ lastSyncedAt: minsAgo(3) })).toMatchObject({ state: "ok", error: null, alarm: false });
-    // A 'syncing' row with no recorded reason (no writer leaves one today) keeps the old calm word.
+    // A 'syncing' row with no recorded reason (no writer leaves one today) keeps the old calm word…
     expect(at({ status: "syncing", lastSyncedAt: minsAgo(3) })).toMatchObject({ state: "syncing", error: null, alarm: false });
+    // …until nothing has run it for longer than the far threshold (900 s + 2 h).
+    const unheard = at({ status: "syncing", lastSyncedAt: minsAgo(136) });
+    expect(unheard).toMatchObject({ state: "stale", alarm: true });
+    expect(unheard.error).toMatchObject({ message: POLL_ALARM_MESSAGE, retrying: false, needs_person: false });
   });
 
   // MUTATION: since read from last_error_at (the latest failure) → red.
@@ -126,9 +134,10 @@ describe("retrying is not calm for ever", () => {
   // (pollStaleGraceMs) as the bound → the 124-minute cell goes loud → red.
   it("past the far threshold, counted from the first failure, it is as loud as an overdue connection", () => {
     expect(pollAlarmGraceMs(300)).toBe(125 * MIN);
-    const calm = ms({ lastSyncedAt: minsAgo(130), failingSince: minsAgo(124) });
+    // Heard from just before the failures began, so only the retry bound can be crossed here.
+    const calm = ms({ lastSyncedAt: minsAgo(124), failingSince: minsAgo(124) });
     expect(calm).toMatchObject({ state: "syncing", alarm: false });
-    const loud = ms({ lastSyncedAt: minsAgo(130), failingSince: minsAgo(126) });
+    const loud = ms({ lastSyncedAt: null, failingSince: minsAgo(126) });
     expect(loud).toMatchObject({ state: "stale", alarm: true });
     expect(loud.error).toEqual({ message: "google: request failed", since: minsAgo(126), retrying: true, needs_person: false });
     // An overdue row (the scheduler never ran) past the same threshold: the same word, as loud.
@@ -139,19 +148,25 @@ describe("retrying is not calm for ever", () => {
   });
 
   it("the bound scales as the far threshold does: a floor for short cadences, a factor for long ones", () => {
-    const plaid = (h: number) => deriveFreshness(retrying({ intervalSec: 21600, lastSyncedAt: hoursAgo(h + 6), failingSince: hoursAgo(h) }), NOW);
+    // Never heard: the retry bound alone decides.
+    const plaid = (h: number) => deriveFreshness(retrying({ intervalSec: 21600, lastSyncedAt: null, failingSince: hoursAgo(h) }), NOW);
     expect(plaid(23.9).state).toBe("syncing"); // 4 × 6 h = 24 h
     expect(plaid(24.1).state).toBe("stale");
-    const mail = (m: number) => deriveFreshness(retrying({ intervalSec: 600, lastSyncedAt: minsAgo(m + 10), failingSince: minsAgo(m) }), NOW);
+    const mail = (m: number) => deriveFreshness(retrying({ intervalSec: 600, lastSyncedAt: null, failingSince: minsAgo(m) }), NOW);
     expect(mail(129).state).toBe("syncing"); // 600 s + 2 h = 130 min
     expect(mail(131).state).toBe("stale");
   });
 
-  // MUTATION: the bound is counted from last_synced_at → the first cell goes loud → red.
-  it("the clock is the start of the run of failures, which a later failure never moves", () => {
-    // The last good run was long ago (a resume, say); the failures began half an hour ago: calm.
-    expect(ms({ lastSyncedAt: hoursAgo(30), failingSince: minsAgo(30) }).state).toBe("syncing");
-    // A first load that never completed counts from its first failure too.
+  // Review B3 (lead's decision): a row is loud when EITHER bound is crossed. This replaces a cell that pinned
+  // the opposite (a failed run made an overdue row calm for one more bound). MUTATION: the failed branch
+  // ignores the overdue threshold → red. MUTATION: it ignores the retry bound → the never-heard cells → red.
+  it("a failed run never makes a loud connection calm: either bound makes a retrying row loud", () => {
+    // Unheard for 30 h (loud as an overdue row), then the next run fails in passing a minute ago: still loud.
+    expect(at({ intervalSec: 300, lastSyncedAt: hoursAgo(30) })).toMatchObject({ state: "stale", alarm: true });
+    const after = ms({ lastSyncedAt: hoursAgo(30), failingSince: minsAgo(1), lastErrorAt: minsAgo(1) });
+    expect(after).toMatchObject({ state: "stale", alarm: true });
+    expect(after.error).toMatchObject({ since: minsAgo(1), retrying: true, needs_person: false });
+    // A first load that never completed has only the retry bound, counted from its first failure.
     expect(ms({ lastSyncedAt: null, failingSince: minsAgo(30) }).state).toBe("syncing");
     expect(ms({ lastSyncedAt: null, failingSince: minsAgo(130) }).state).toBe("stale");
     // The latest failure is not the clock: a failure a minute ago does not make the row calm again.
@@ -217,6 +232,16 @@ describe("a refused sign-in is told apart from a failure Postern tries again", (
     expect(unknown.error).toEqual({ message: "gmail: sync failed", since: minsAgo(5), retrying: true, needs_person: false });
   });
 
+  // Review B1. MUTATION: the error branch ignores the stored needs_person → red.
+  it("a failure whose classification says a human must act needs the person, while the scheduler still tries it", () => {
+    const f = at({ ...failed, lastError: "google: calendar fetch returned 403 — the Google Calendar API is not enabled", needsPerson: true });
+    expect(f.state).toBe("error");
+    expect(f.error).toMatchObject({ retrying: true, needs_person: true });
+    // Without the stored fact, the same row is one Postern tries again and does not know whose it is.
+    expect(at({ ...failed, needsPerson: false }).error).toMatchObject({ retrying: true, needs_person: false });
+    expect(at({ ...failed }).error).toMatchObject({ needs_person: false }); // a caller that passes nothing
+  });
+
   it("a held refusal stays the same refusal after its daily attempt re-stamps it", () => {
     const f = at({ ...failed, lastError: "gmail: sign-in refused", refusedAt: minsAgo(1), failingSince: hoursAgo(49) });
     expect(f.error).toMatchObject({ since: hoursAgo(49), needs_person: true, retrying: false });
@@ -230,7 +255,7 @@ describe("a refused sign-in is told apart from a failure Postern tries again", (
     expect(at({ ...failed, mode: null }).error).toMatchObject({ retrying: false, needs_person: true });
   });
 
-  it("no complaint is ever both retrying and in need of the person, and the person's own acts are no complaint", () => {
+  it("a refusal and a stopped connection are never retrying, and the person's own acts are no complaint", () => {
     const seen = new Set<FreshnessState>();
     for (const status of ["active", "syncing", "error", "paused", "revoked"]) {
       for (const mode of ["poll", "push", null] as const) {
@@ -249,6 +274,8 @@ describe("a refused sign-in is told apart from a failure Postern tries again", (
                 cachedCount: 1,
               });
               seen.add(f.state);
+              // No stored fact in this grid: what needs the person here is a refusal or a connection nothing
+              // polls, and neither is retried.
               if (f.error) expect(f.error.retrying && f.error.needs_person, JSON.stringify(f)).toBe(false);
               if (status === "paused" || status === "revoked") expect(f.error).toBeNull();
             }
@@ -261,21 +288,32 @@ describe("a refused sign-in is told apart from a failure Postern tries again", (
   });
 });
 
-// The banks view's consent cell (src/rest/finance-routes.ts) is derived here too: it must not ask for the
-// person over a failure that is not a refusal.
-describe("financeHealth — only a refusal asks the person to reconnect", () => {
-  // MUTATION: financeHealth ignores `refused` (every 'error' reads error) → red.
-  it("an errored connection that the source did not refuse reads as one Postern tries again", () => {
-    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "transient", refused: false })).toBe("ok");
-    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: null, refused: false })).toBe("unknown");
-    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, refused: false })).toBe("ok");
+// The banks view's consent cell (src/rest/finance-routes.ts) is derived here too, from the connection's own
+// health tuple: it must not read `ok` while the connection is loud, and must not ask for the person unless
+// the tuple says so (review: "the banks view must not say ok for a finance connection that is loud").
+describe("financeHealth — loud is never ok, and only the person's failure asks for them", () => {
+  const LOUD = { alarm: true, needsPerson: false };
+  // MUTATION: financeHealth ignores `alarm` (a loud connection reads ok again) → red.
+  it("a loud connection that is not known to need the person reads failing, never ok", () => {
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "transient", ...LOUD })).toBe("failing");
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "ok", ...LOUD })).toBe("failing");
+    expect(financeHealth({ provider: "plaid", status: "syncing", itemStatus: "ok", ...LOUD })).toBe("failing"); // retrying past its bound
+    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, ...LOUD })).toBe("failing");
   });
 
-  it("a refused one still says so, and the Item's own word still wins", () => {
-    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "transient", refused: true })).toBe("error");
-    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, refused: true })).toBe("error");
-    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "action_required", refused: false })).toBe("action_required");
-    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "dead", refused: false })).toBe("error");
-    expect(financeHealth({ provider: "plaid", status: "revoked", itemStatus: null, refused: false })).toBe("error");
+  // MUTATION: financeHealth ignores `needsPerson` → red.
+  it("the person's failure reads error, and the Item's own word still wins", () => {
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "ok", alarm: true, needsPerson: true })).toBe("error");
+    expect(financeHealth({ provider: "simplefin", status: "error", itemStatus: null, alarm: true, needsPerson: true })).toBe("error");
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "action_required", ...LOUD })).toBe("action_required");
+    expect(financeHealth({ provider: "plaid", status: "error", itemStatus: "dead", ...LOUD })).toBe("error");
+    expect(financeHealth({ provider: "plaid", status: "revoked", itemStatus: null, alarm: false, needsPerson: false })).toBe("error");
+  });
+
+  it("a calm connection reads as its Item says", () => {
+    const calm = { alarm: false, needsPerson: false };
+    expect(financeHealth({ provider: "plaid", status: "syncing", itemStatus: "transient", ...calm })).toBe("ok");
+    expect(financeHealth({ provider: "plaid", status: "active", itemStatus: null, ...calm })).toBe("unknown");
+    expect(financeHealth({ provider: "simplefin", status: "active", itemStatus: null, ...calm })).toBe("ok");
   });
 });

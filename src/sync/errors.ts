@@ -6,8 +6,9 @@
 // RetryableError is the connector's OWN, AUTHORITATIVE declaration: `classifySyncError`
 // (./retryability.ts) checks it FIRST and returns "transient" whatever the message says. The runner
 // then retries the run in place (bounded, jittered) and — if it is still failing when the budget is
-// spent — writes status='syncing' rather than status='error', so the Console reads "Syncing…"
-// instead of a false "needs you". Any error the classifier cannot vouch for stays terminal ->
+// spent — writes status='syncing' rather than status='error'. The health tuple then says the last run
+// failed and Postern tries again (calm, then loud once it has lasted past its bound: src/core/freshness.ts),
+// never a false "needs you". Any error the classifier cannot vouch for stays terminal ->
 // status='error'.
 //
 // THIS IS THE SHAPE EVERY CONNECTOR SHOULD CONVERGE ON (#99, ADR 0034). Today only

@@ -234,6 +234,7 @@ interface StatusRow {
   /** connectors.failing_since / refused_at — read by the freshness derivation only, not served raw. */
   failing_since: unknown;
   refused_at: unknown;
+  needs_person?: boolean | null;
   scopes: unknown;
   webhook_secret_set_at: unknown;
   sync_window_days: number | null;
@@ -253,7 +254,8 @@ interface StatusRow {
 /** SELECT list shared by the list + detail reads (connectors joined to their credential). */
 const STATUS_SELECT = `
   select c.id, c.credential_id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
-         c.last_error_at, c.failing_since, c.refused_at, c.scopes, c.webhook_secret_set_at, c.sync_window_days,
+         c.last_error_at, c.failing_since, c.refused_at, c.needs_person, c.scopes, c.webhook_secret_set_at,
+         c.sync_window_days,
          c.sync_interval_sec,
          c.stream_state, c.stream_error, c.stream_changed_at, c.unreadable_count,
          pc.status as cred_status, pc.expires_at as cred_expires_at,
@@ -361,6 +363,7 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
       lastErrorAt: (r.last_error_at ?? null) as Date | string | null,
       failingSince: (r.failing_since ?? null) as Date | string | null,
       refusedAt: (r.refused_at ?? null) as Date | string | null,
+      needsPerson: r.needs_person ?? null,
       unreadableCount: r.unreadable_count ?? null,
     }),
     // #89 item 1 — the stored custody + the DECLARED transport, never a provider→custody map.
@@ -680,7 +683,7 @@ export async function syncNowConnection(ctx: AuthContext, connectionId: string):
         error: row.stream_error ? maskError(row.stream_error as string) : `push stream ${streamState}`,
         stream_state: streamState,
         stream_since: streamSince,
-        note: "push stream down — reconnect the source",
+        note: "push stream not connected — Postern keeps trying; the connection's health says whether you must act",
       };
     }
     auditAdmin(ctx.userId, "sync_now", { connectionId }, "ok");

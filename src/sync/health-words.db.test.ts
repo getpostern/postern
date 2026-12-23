@@ -321,17 +321,20 @@ describe.skipIf(!HAS_DB)("migration 0026's backfill", () => {
   it("gives a start to the rows that are failing, and none to an unfinished run or a healthy row", async () => {
     const { readFileSync } = await import("node:fs");
     const sql = readFileSync(new URL("../../db/migrations/0026_connector_failing_since.sql", import.meta.url), "utf8");
+    // Both backfills, with the column statement between them (it is a no-op here: the column exists).
     const backfill = sql.slice(sql.indexOf("update connectors set failing_since"));
     expect(backfill).toMatch(/^update connectors set failing_since = last_error_at/);
+    expect(backfill).toMatch(/update connectors set needs_person = true/);
     const client = await pool.connect();
     try {
       await client.query("begin");
+      let n = 0;
       const make = async (status: string, synced: string | null, errored: string | null) =>
         (
           await client.query(
             `insert into connectors (user_id, credential_id, sector, provider, status, last_synced_at, last_error, last_error_at)
              values ($1, $2, $3, 'gmail', $4, $5::timestamptz, 'x: why', $6::timestamptz) returning id`,
-            [TEST_USER, credentialId, `${status}-${synced ?? "never"}-${errored ?? "none"}`, status, synced, errored],
+            [TEST_USER, credentialId, `backfill-${n++}`, status, synced, errored],
           )
         ).rows[0].id as string;
       const at = "2026-12-20T10:00:00Z";
@@ -341,17 +344,58 @@ describe.skipIf(!HAS_DB)("migration 0026's backfill", () => {
       const firstLoadFailed = await make("syncing", null, later);
       const errored = await make("error", at, later);
       const healthy = await make("active", at, null);
-      await client.query(backfill);
-      const got = await client.query(`select id, failing_since from connectors where id = any($1)`, [
+      const refused = await make("error", at, later);
+      await client.query(`update connectors set refused_at = now(), needs_person = false where id = $1`, [refused]);
+      await client.query(`update connectors set failing_since = null, needs_person = false where id = any($1)`, [
         [unfinished, failed, firstLoadFailed, errored, healthy],
       ]);
+      await client.query(backfill);
+      const got = await client.query(`select id, failing_since, needs_person from connectors where id = any($1)`, [
+        [unfinished, failed, firstLoadFailed, errored, healthy, refused],
+      ]);
       const by = new Map(got.rows.map((r) => [r.id as string, r.failing_since as Date | null]));
+      const person = new Map(got.rows.map((r) => [r.id as string, r.needs_person as boolean]));
       expect(by.get(unfinished)).toBeNull();
       expect(by.get(healthy)).toBeNull();
       for (const id of [failed, firstLoadFailed, errored]) expect(by.get(id)?.toISOString()).toBe(new Date(later).toISOString());
+      // A recorded refusal needs the person; nothing else is known to.
+      expect(person.get(refused)).toBe(true);
+      for (const id of [unfinished, failed, firstLoadFailed, errored, healthy]) expect(person.get(id)).toBe(false);
     } finally {
       await client.query("rollback");
       client.release();
     }
+  });
+});
+
+describe.skipIf(!HAS_DB)("review B1 and B3, through the runner", () => {
+  // MUTATION: markError stops writing needs_person, or the runner stops passing the verdict's fact → red.
+  it("a failure the classification says is the person's is stored and served so, and a later unknown one clears it", async () => {
+    const { syncConnection } = await import("./index.js");
+    script = [() => new Error("gmail: calendar list of changes too long — one calendar sent more than 50 parts"), UNKNOWN];
+    await syncConnection(connectionId, NO_SLEEP);
+    expect((await pool.query(`select needs_person from connectors where id = $1`, [connectionId])).rows[0].needs_person).toBe(true);
+    for (const f of [await agentSees(), await consoleSees()]) {
+      expect(f.state).toBe("error");
+      expect(f.error).toMatchObject({ retrying: true, needs_person: true }); // polled, and only the person can clear it
+    }
+    await syncConnection(connectionId, NO_SLEEP); // the next failure is one no rule recognizes
+    expect((await pool.query(`select needs_person from connectors where id = $1`, [connectionId])).rows[0].needs_person).toBe(false);
+    expect((await agentSees()).error).toMatchObject({ retrying: true, needs_person: false });
+  });
+
+  // MUTATION: the failed 'syncing' branch ignores the overdue threshold → red.
+  it("a connection unheard for three days stays loud when its next run fails in passing", async () => {
+    const { syncConnection } = await import("./index.js");
+    await syncConnection(connectionId, NO_SLEEP); // a good run
+    await ageRow(72 * 60);
+    expect(await agentSees()).toMatchObject({ state: "stale", alarm: true });
+    calls = 0;
+    script = [PASSING, PASSING, PASSING];
+    await syncConnection(connectionId, NO_SLEEP);
+    const f = await agentSees();
+    expect(f).toMatchObject({ state: "stale", alarm: true });
+    expect(f.error).toMatchObject({ message: "gmail: calendar server returned 503", retrying: true, needs_person: false });
+    expect(await consoleSees()).toEqual(f);
   });
 });
