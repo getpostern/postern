@@ -290,11 +290,11 @@ export async function postConnector(ctx: RouteContext, body: unknown): Promise<v
            values ($1, $2, $3, $4, 'paused')
            on conflict (credential_id, sector) do update set status =
              case when connectors.status in ('paused', 'revoked') then 'paused' else connectors.status end,
-             activated_at = now()
+             activated_at = clock_timestamp()
            returning id, provider, sector, status`
         : `insert into connectors (user_id, credential_id, sector, provider, status)
            values ($1, $2, $3, $4, 'active')
-           on conflict (credential_id, sector) do update set status = 'active', activated_at = now()
+           on conflict (credential_id, sector) do update set status = 'active', activated_at = clock_timestamp()
            returning id, provider, sector, status`,
       [LOCAL_USER_ID, credentialId, sector, provider],
     );
@@ -370,7 +370,7 @@ export async function postAppleOnboard(ctx: RouteContext, body: unknown): Promis
       const cr = await client.query(
         `insert into connectors (user_id, credential_id, sector, provider, status)
          values ($1, $2, $3, 'apple', 'active')
-         on conflict (credential_id, sector) do update set status = 'active', activated_at = now()
+         on conflict (credential_id, sector) do update set status = 'active', activated_at = clock_timestamp()
          returning id, sector, status`,
         [LOCAL_USER_ID, credentialId, sector],
       );

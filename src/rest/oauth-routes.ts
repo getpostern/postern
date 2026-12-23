@@ -301,7 +301,7 @@ export async function oauthAppSet(ctx: RouteContext): Promise<void> {
   // scheduler polls it at its next scan (src/sync/scheduler.ts pollable). A hold for the person's own
   // grant ends too: one attempt, and a grant that is still refused is held again.
   await pool.query(
-    `update connectors set refused_at = null, activated_at = now() where provider = $1 and status = 'error' and refused_at is not null`,
+    `update connectors set refused_at = null, activated_at = clock_timestamp() where provider = $1 and status = 'error' and refused_at is not null`,
     [provider],
   );
   sendJson(ctx.res, 200, { ok: true });
@@ -447,7 +447,7 @@ export async function oauthCallback(ctx: RouteContext): Promise<void> {
          values ($1, $2, $3, $4, case when $5::boolean then 'paused' else 'active' end)
          on conflict (credential_id, sector) do update set status =
            case when $5::boolean and connectors.status in ('paused', 'revoked') then 'paused' else 'active' end,
-           activated_at = now()
+           activated_at = clock_timestamp()
          returning status`,
         [LOCAL_USER_ID, credentialId, sector, provider, hold],
       );

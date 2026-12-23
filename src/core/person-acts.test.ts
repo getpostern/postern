@@ -40,7 +40,9 @@ function statements(): { where: string; sql: string }[] {
 const RECONNECT = /on conflict \(credential_id, sector\) do update/i;
 const HOLD_ENDS = /set refused_at = null/i;
 const RESUME = /update connectors set status = 'active'.*status = 'paused'/i;
-const STAMP = /activated_at = now\(\)/i;
+// The moment of the write, not the transaction's start: a run that ends between a reconnect's begin and its write
+// must not count as a run after the act.
+const STAMP = /activated_at = clock_timestamp\(\)/i;
 
 describe("every act of the person that makes a connection deliver again stamps activated_at", () => {
   const all = statements();
