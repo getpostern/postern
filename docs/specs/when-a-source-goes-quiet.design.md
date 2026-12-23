@@ -270,3 +270,17 @@ What the build holds that the sections above did not, and why. Where a line here
 - A connection first seen `removed` and then connected again with the same id is told `delivering`: its first told word.
 - Setting an OAuth provider's app again stamps the act for every user's connections of that provider whose hold it ends.
 - Migration 0027's comment names `src/core/health-word.ts` as where the window lives; it is now `src/core/freshness.ts`. The comment is fixed when the migrations are folded.
+
+## As built: poll and push (C)
+
+What C holds that the sections above did not, and why.
+
+1. **Webhook is not offered yet.** `events/list` offers `connections.health` by poll and push to every caller. A saved request of it (`events/subscribe`, `events/unsubscribe`) is refused as a delivery not offered (`-32026`), audited, until D.
+2. **The arguments are parsed and bounded before anything else runs**, the caller's resolution included. A refused call resolves its caller afterwards, for its audit line only, so the line still names the key.
+3. **A health stream keeps one position**, where its next wake-up starts. Every check is a look (`healthChangedAfter`), and the stream keeps the position it hands back, also when there is nothing to tell. Its heartbeat carries that position, so a client that keeps the last frame's cursor keeps the narrowed one. Only when there is something to tell does it read, and a wake-up is exactly that read.
+4. **The burst rule, on what the read lists**: a wake-up goes out when spaced by the interval from the last one, and once a look finds the same list as the look before (the read's event id did not change), or the first of it has waited the interval. So a change after a quiet time is told at the second look, about 10 s, as section 3 says.
+5. **What a stream's open owes is told at once.** A start, or a position that cannot be continued, owes the baseline: the stream reads it at its open, so it is the first frame after `active`. A backlog since the cursor given is told at once too. Both wait for the interval only when the same key and arguments got a wake-up within it (a client reconnecting in a loop), as for changes; that memory is kept per event type.
+6. **One registry for both types.** The placement under the caps (4 streams per key, 64 per process, counted over both types; a key's fifth stream replaces its least live one, of either type) and the grant re-read moved out of the changes stream unchanged, and both streams use them. Each stream carries its event's name, and the Console's list (`GET /api/wake-ups`) says it, with a health stream's arguments as `{sectors, intervalSeconds}`. Until D, the Console's page draws a health stream like a changes stream.
+7. **A poll answer** is one read: `events` holds at most one wake-up, `truncated` is the read's reset, `hasMore` is always false (no pages), `nextPollMs` is the interval.
+8. **The texts.** The description of `connections.health` follows describe_context's one rule for asking the person instead of stating that the person must act, and says that `needs_person` does not say whether data still arrives. It names the bound on silence and says that a sector given back after a look gets the baseline. The sentence on silence is one constant, carried by `changes.matched` and get_changes.
+9. **Costs at a stream's open**: a start reads twice (the start, then its baseline); a cursor asks the cheap question, and reads once only when there is something to tell.
