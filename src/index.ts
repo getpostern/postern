@@ -11,6 +11,7 @@ import {
 } from "./bootstrap.js";
 import { startScheduler } from "./sync/scheduler.js";
 import { startWakeUps } from "./wake/index.js";
+import { startHealthCheck } from "./wake/health-check.js";
 import { awaitDbReady, closePool } from "./db.js";
 import { runMigrations } from "./db/migrate.js";
 import { beginShutdown } from "./rest/index.js";
@@ -25,6 +26,8 @@ export interface Subsystems {
   stopPush: (() => void) | null;
   /** The webhook way's matcher and sender (src/wake/); absent where they were not started. */
   stopWakeUps?: (() => Promise<void>) | null;
+  /** The check that records each connection's health word (src/wake/health-check.ts); absent where not started. */
+  stopHealthCheck?: (() => Promise<void>) | null;
   httpEdge: { close(): Promise<void> } | null;
   rest: { close(): Promise<void> } | null;
   server: { close(): Promise<void> };
@@ -75,6 +78,7 @@ export function buildShutdown(subsystems: Subsystems, deps: ShutdownDeps = {}): 
       subsystems.stopScheduler?.();
       subsystems.stopPush?.();
       await subsystems.stopWakeUps?.();
+      await subsystems.stopHealthCheck?.();
       await subsystems.httpEdge?.close();
       await subsystems.rest?.close();
       await subsystems.server.close();
@@ -232,12 +236,23 @@ export async function main(): Promise<void> {
     console.error("[pci-gateway] wake-ups failed to start (continuing):", err);
   }
 
+  // The check that records each connection's health word (ADR 0047): in every process, always, one at a time by
+  // a lock in its own transaction. Same best-effort posture as the scheduler.
+  let stopHealthCheck: (() => Promise<void>) | null = null;
+  try {
+    stopHealthCheck = startHealthCheck();
+    console.error("[pci-gateway] health check started");
+  } catch (err) {
+    console.error("[pci-gateway] health check failed to start (continuing):", err);
+  }
+
   // Wire graceful shutdown over the captured handles. process.once so a repeated signal is ignored
   // (shutdown() is also idempotent on its own flag).
   const shutdown = buildShutdown({
     stopScheduler,
     stopPush,
     stopWakeUps,
+    stopHealthCheck,
     httpEdge,
     rest,
     server: { close: () => server.close() },
