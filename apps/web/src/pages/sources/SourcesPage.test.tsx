@@ -989,3 +989,26 @@ describe("a group's Reconnect is pressed on the person only when the served heal
     expect(screen.getByRole("button", { name: "Reconnect" }).className).toContain(strong);
   });
 });
+
+// Review B4: a partly loud group says "not syncing" for a connection Postern does not know to be the
+// person's, and "held" only for one that is. MUTATION: the partial meta says "held" for every loud one → red.
+describe("a partly loud group names each loud connection for what it is", () => {
+  const loud = (needsPerson: boolean) =>
+    fresh("error", { error: { message: "microsoft: failed", since: null, retrying: !needsPerson, needs_person: needsPerson }, alarm: true });
+  it("one flowing and one Postern tries again", () => {
+    h.connectors = [
+      conn({ provider: "microsoft", sector: "mail", credentialId: "ms-1", freshness: fresh("ok") }),
+      conn({ provider: "microsoft", sector: "calendar", credentialId: "ms-1", status: "error", freshness: loud(false) }),
+    ];
+    renderPage();
+    expect(screen.getByText("feeds 2 sectors · 1 flowing, 1 not syncing")).toBeTruthy();
+  });
+  it("one flowing and one the person must fix", () => {
+    h.connectors = [
+      conn({ provider: "microsoft", sector: "mail", credentialId: "ms-1", freshness: fresh("ok") }),
+      conn({ provider: "microsoft", sector: "calendar", credentialId: "ms-1", status: "error", freshness: loud(true) }),
+    ];
+    renderPage();
+    expect(screen.getByText("feeds 2 sectors · 1 flowing, 1 held")).toBeTruthy();
+  });
+});
