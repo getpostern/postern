@@ -66,6 +66,7 @@ export interface HealthRow {
   stream_changed_at: Date | null;
   unreadable_count: number | null;
   refused_at: Date | null;
+  needs_person: boolean | null;
   activated_at: Date | null;
   item_status: string | null;
 }
@@ -139,7 +140,7 @@ export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; pr
         `select now() as db_now,
                 k.id, k.user_id, k.sector, k.provider, k.status, k.last_synced_at, k.last_error, k.last_error_at, k.failing_since,
                 k.sync_interval_sec, k.stream_state, k.stream_error, k.stream_changed_at, k.unreadable_count,
-                k.refused_at, k.activated_at, k.item_status,
+                k.refused_at, k.needs_person, k.activated_at, k.item_status,
                 h.connection_id as h_id, h.user_id as h_user, h.sector as h_sector, h.word as h_word
            from (select c.*, pc.item_status
                    from connectors c join provider_credentials pc on pc.id = c.credential_id) k

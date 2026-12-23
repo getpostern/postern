@@ -727,6 +727,8 @@ describe.skipIf(!HAS_DB)("the same truth: the word recorded is the word describe
       overdue: await row(`last_synced_at = now() - interval '30 hours'`),
       refused: await row(`status = 'error', last_error = 'invented refusal', last_error_at = now(), failing_since = now(), refused_at = now()`),
       failing: await row(`status = 'syncing', last_synced_at = now() - interval '4 hours', last_error = 'invented 503', last_error_at = now(), failing_since = now() - interval '3 hours'`),
+      // Postern polls it again, and its failure's classification says a human must act (an API not enabled).
+      humanMustAct: await row(`status = 'error', last_synced_at = now() - interval '5 minutes', last_error = 'invented: API not enabled', last_error_at = now(), failing_since = now(), needs_person = true`),
       // A first load whose every run has failed for three hours: only the start of its run of failures says so.
       firstLoad: await row(`status = 'syncing', last_error = 'invented 503', last_error_at = now(), failing_since = now() - interval '3 hours'`),
       bank: await row(`last_synced_at = now() - interval '1 minute'`, "plaid", "action_required"),
@@ -752,6 +754,7 @@ describe.skipIf(!HAS_DB)("the same truth: the word recorded is the word describe
       overdue: "stopped",
       refused: "needs_person",
       failing: "stopped",
+      humanMustAct: "needs_person",
       firstLoad: "stopped",
       bank: "needs_person",
       paused: "paused",
