@@ -165,8 +165,8 @@ export function retryAlarmAtMs(failingSince: Date | string, intervalSec: number 
 // was paused or broken for hours read overdue the moment the person acted, until its first run ended: the
 // person's own act told as a fault (when-a-source-goes-quiet.design.md, 1.4). `connectors.activated_at` is stamped
 // by the person's acts that make a connection deliver again (a resume, every reconnect path, the end of a hold);
-// this derivation stays calm from it until a run ends after it, within a bound, and the word of its health
-// follows from this tuple.
+// this derivation turns a loud tuple calm from it until a run ends after it, within a bound, and the word of its
+// health follows from this tuple. A tuple that is calm anyway stays as it is: a first load still reads as one.
 //
 // ONLY FOR AN ACT AFTER WHICH A RUN WILL FOLLOW. The window would otherwise hide a fault that the act did not
 // clear: a reconnect that is held (the other Google path reads the sector) leaves the row refused and unpolled, so
@@ -325,8 +325,23 @@ export function financeHealth(input: {
   return input.itemStatus === "ok" || input.itemStatus === "transient" ? "ok" : "unknown";
 }
 
-export function deriveFreshness(
-  input: {
+export function deriveFreshness(input: FreshnessInput, now?: Date): Freshness {
+  const derived = deriveFromRow(input, now);
+  // The person's act turns a loud tuple calm, until a run ends after it, within its bound, when a run will follow
+  // (see "The person's act" above). A calm tuple stays as it is (a first load, a late tick, a webhook source's
+  // quiet): the window exists so that the person's own act is never told as a fault, and it changes nothing else.
+  // A pause and a removal are never loud, so they win outright.
+  if (!derived.alarm || input.activatedAt == null) return derived;
+  const nowMs = (now ?? new Date()).getTime();
+  const acted = new Date(input.activatedAt).getTime();
+  const ends = [input.lastSyncedAt, input.lastErrorAt].filter((v): v is Date | string => v != null).map((v) => new Date(v).getTime());
+  const ranSince = ends.some((t) => t >= acted);
+  if (ranSince || nowMs - acted >= calmAfterActMs(input.mode, input.pushKind, input.intervalSec) || !runsAfterAct(input)) return derived;
+  return { ...derived, state: "syncing", error: null, alarm: false };
+}
+
+/** What deriveFreshness reads: the connector row, its registered connector's policy, and the person's last act. */
+export type FreshnessInput = {
     status: string;
     mode: "poll" | "push" | "on_demand" | null;
     pushKind: "stream" | "webhook" | null;
@@ -355,9 +370,10 @@ export function deriveFreshness(
      * reader of a connector row passes it; optional so that a caller with no such column reads no act.
      */
     activatedAt?: Date | string | null;
-  },
-  now?: Date,
-): Freshness {
+};
+
+/** The tuple from the row alone, before the person's act is weighed (deriveFreshness). */
+function deriveFromRow(input: FreshnessInput, now?: Date): Freshness {
   const nowMs = (now ?? new Date()).getTime();
   const lastHeardAt = toIso(input.lastSyncedAt);
   const streamState =
@@ -400,16 +416,6 @@ export function deriveFreshness(
     input.intervalSec != null &&
     lastHeardAt != null &&
     nowMs - new Date(lastHeardAt).getTime() > pollAlarmGraceMs(input.intervalSec);
-  // The person's act: calm until a run ends after it, within its bound, when a run will follow (see above). A
-  // pause and a removal win outright before it; nothing after it is read while it holds.
-  if (word !== "paused" && word !== "disconnected" && input.activatedAt != null) {
-    const acted = new Date(input.activatedAt).getTime();
-    const ends = [input.lastSyncedAt, input.lastErrorAt].filter((v): v is Date | string => v != null).map((v) => new Date(v).getTime());
-    const ranSince = ends.some((t) => t >= acted);
-    if (!ranSince && nowMs - acted < calmAfterActMs(input.mode, input.pushKind, input.intervalSec) && runsAfterAct(input)) {
-      return tuple("syncing", { next_expected_at: nextExpected });
-    }
-  }
   if (word === "error") {
     // Who brings it back: the scheduler polls an 'error' row again at its cadence, unless the source
     // refused the credential (src/sync/scheduler.ts pollable); a connection that is not polled has nothing

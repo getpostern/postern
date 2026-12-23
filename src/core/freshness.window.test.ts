@@ -1,6 +1,6 @@
 // The calm after the person's act, in the one derivation (ADR 0047 decision 3; design note 1.4; after the reviews):
-// a resume or a reconnect reads calm until a run ends after it, within a bound that depends on the kind of
-// connection, and only when a run will follow. Pure, on a driven clock.
+// after a resume or a reconnect, a tuple that would be loud reads calm until a run ends after it, within a bound that
+// depends on the kind of connection, and only when a run will follow. Pure, on a driven clock.
 
 import { describe, it, expect } from "vitest";
 import { STREAM_DWELL_MS, WEBHOOK_STALE_MS, calmAfterActMs, deriveFreshness, pollAlarmGraceMs, runsAfterAct } from "./freshness.js";
@@ -68,9 +68,14 @@ describe("the calm after the person's act", () => {
     const stream = { mode: "push" as const, pushKind: "stream" as const, intervalSec: null, streamState: "down", streamChangedAt: ago(30 * HOUR) };
     expect(calm({ ...stream, activatedAt: ago(STREAM_DWELL_MS - 1) }).state).toBe("syncing");
     expect(calm({ ...stream, activatedAt: ago(STREAM_DWELL_MS) })).toMatchObject({ state: "unreachable", alarm: true });
+  });
+
+  // Mutation: the window replaces a tuple that is calm anyway.
+  it("changes nothing on a tuple that is calm anyway: a first load, a late tick, a webhook source's quiet", () => {
+    expect(calm({ lastSyncedAt: null })).toEqual({ state: "never_synced", alarm: false, error: null });
+    expect(calm({ lastSyncedAt: ago(30 * MIN) })).toEqual({ state: "stale", alarm: false, error: null });
     const webhook = { mode: "push" as const, pushKind: "webhook" as const, intervalSec: null, lastSyncedAt: ago(WEBHOOK_STALE_MS + HOUR) };
-    expect(calm({ ...webhook, activatedAt: ago(WEBHOOK_STALE_MS - 1) }).state).toBe("syncing");
-    expect(calm({ ...webhook, activatedAt: ago(WEBHOOK_STALE_MS) }).state).toBe("stale");
+    expect(calm({ ...webhook })).toEqual({ state: "stale", alarm: false, error: null }); // not a fault, before or after
   });
 
   // F2. Mutation: the window covers a row that no run will follow.
