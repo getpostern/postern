@@ -585,6 +585,26 @@ describe.skipIf(!HAS_DB)("the read from a position", () => {
     expect(health.decodeHealthCursor(reset.cursor, U1)).toMatchObject({ mark: top, answered: [] });
   });
 
+  // Mutation: the mark handed out is not floored at the caller's own horizons → every position of a user whose
+  // removed row held the newest place is too old the moment it is handed out, for ever.
+  it("a position handed out is never below a horizon of its own followed sectors", async () => {
+    const a = await connector(U1, "mail");
+    const b = await connector(U1, "mail");
+    script.set(a, "stopped");
+    await run();
+    await pool.query(`delete from connectors where id = $1`, [b]); // its removal holds the newest place
+    await run();
+    await pool.query(`update connection_health set since = now() - interval '31 days' where connection_id = $1`, [b]);
+    expect((await run({ prune: true })).pruned).toBe(1);
+    const horizon = BigInt((await pool.query(`select place::text as p from connection_health_horizons where user_id = $1 and sector = 'mail'`, [U1])).rows[0].p);
+    const top = BigInt((await pool.query(`select max(place)::text as p from connection_health`)).rows[0].p as string);
+    expect(top < horizon).toBe(true); // the row that held the newest place is gone
+    const ctx = all(U1, ["mail"]);
+    const settledAt = await settled(ctx);
+    expect(BigInt(health.decodeHealthCursor(settledAt, U1)!.mark) >= horizon).toBe(true);
+    expect((await health.readHealth(ctx, { cursor: settledAt })).reset).toBe(false);
+  });
+
   // Mutation: the sectors list is walked before it is bounded.
   it("bounds the sectors list itself, before any statement", async () => {
     const { capturing } = await import("../test-support/plans.js");
