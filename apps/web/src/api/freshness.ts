@@ -128,14 +128,20 @@ function nextLineFor(input: FreshnessInput): string {
 
 /**
  * A served complaint as one line: the served sentence, when it began, and — when the server says an
- * attempt failed and Postern tries again — that it does. Nothing here is decided: every part is served.
+ * attempt failed and Postern tries again, and that it is not the person's to fix — that it does. A failure
+ * that needs the person is not promised another try that cannot clear it. Every part is served.
  */
 function complaintLine(f: Freshness): string {
   const msg = f.error?.message;
   if (!msg) return "";
   const since = f.error?.since ?? f.last_heard_at;
   const line = since ? `${msg} · ${ago(since)}` : msg;
-  return f.error?.retrying === true ? `${line} — trying again` : line;
+  return f.error?.retrying === true && f.error.needs_person !== true ? `${line} — trying again` : line;
+}
+
+/** Loud, as served (`alarm`); a gateway that predates it is read by its word and its complaint. */
+function isLoud(f: Freshness): boolean {
+  return f.alarm ?? (f.state === "error" || f.state === "unreachable" || (f.state === "stale" && f.error != null));
 }
 
 function captionFor(input: FreshnessInput): string {
@@ -185,10 +191,12 @@ function captionFor(input: FreshnessInput): string {
         : `last synced ${ago(heard)}`;
     }
     case "unreachable": {
+      // "retrying" only where the server says the stream's loop is trying (a gateway that predates the
+      // flag said it of every unreachable stream).
       const since = f.error?.since ?? heard;
-      return since
-        ? `can't reach source — since ${ago(since)}, retrying`
-        : "can't reach source — retrying";
+      const retrying = f.error?.retrying !== false;
+      if (!since) return retrying ? "can't reach source — retrying" : "can't reach source";
+      return retrying ? `can't reach source — since ${ago(since)}, retrying` : `can't reach source — since ${ago(since)}`;
     }
     case "error":
       return complaintLine(f);
@@ -258,7 +266,7 @@ function toneFor(input: FreshnessInput): Tone {
       // never carries an error, so its advisory calm is preserved by the general rule rather than
       // by a transport special case. The server now states loud-or-calm itself (`alarm`); a gateway
       // that predates it is read by its complaint, as before.
-      return (input.freshness.alarm ?? input.freshness.error != null) ? "attention" : "idle";
+      return isLoud(input.freshness) ? "attention" : "idle";
     case "syncing":
     case "paused":
     case "disconnected":
@@ -415,7 +423,9 @@ export function freshnessRollup(cs: ConnectorStatus[]): FreshnessDisplay {
     const rank = FRESHNESS_SEVERITY.indexOf(t.f.state);
     // Unknown state (a newer gateway word) sorts last rather than crashing or winning.
     const r = rank === -1 ? FRESHNESS_SEVERITY.length : rank;
-    if (r < worstRank) {
+    // Within one word, a loud connection outranks a calm one: a calm `stale` (a late tick) must never
+    // stand for the tile while another connection of the sector is loud.
+    if (r < worstRank || (r === worstRank && isLoud(t.f) && !isLoud(rep.f))) {
       worstRank = r;
       worst = t.f.state;
       rep = t;

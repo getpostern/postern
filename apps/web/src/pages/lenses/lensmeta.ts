@@ -167,7 +167,8 @@ export function composeVerdict(input: {
   connectionCount: number;
   providerCount: number;
   agentCount: number;
-  unhealthy: { name: string; label: string }[];
+  /** `needsPerson`: the served health says the person must act (error.needs_person). */
+  unhealthy: { name: string; label: string; needsPerson: boolean }[];
   rollupState: FreshnessDisplay["state"];
 }): string {
   const { connectionCount, providerCount, agentCount, unhealthy } = input;
@@ -183,11 +184,19 @@ export function composeVerdict(input: {
   const read = ` · ${sectorAgentsClause(agentCount)}`;
 
   if (unhealthy.length > 0) {
-    const names = unhealthy.map((u) => u.name).join(", ");
-    const lead =
-      unhealthy.length === 1
-        ? `${unhealthy[0].name} needs you (${unhealthy[0].label.toLowerCase()}).`
-        : `${count(unhealthy.length)} need you: ${names}.`;
+    // "Needs you" only for a connection whose served health says the person must act; any other loud
+    // connection is not syncing, and is said to be so (when-a-source-goes-quiet.md, review B4).
+    const clause = (group: { name: string; label: string }[], one: string, many: string): string | null => {
+      if (group.length === 0) return null;
+      if (group.length === 1) return `${group[0].name} ${one} (${group[0].label.toLowerCase()}).`;
+      return `${count(group.length)} ${many}: ${group.map((u) => u.name).join(", ")}.`;
+    };
+    const lead = [
+      clause(unhealthy.filter((u) => u.needsPerson), "needs you", "need you"),
+      clause(unhealthy.filter((u) => !u.needsPerson), "is not syncing", "are not syncing"),
+    ]
+      .filter((x): x is string => x != null)
+      .join(" ");
     return `${lead} Everything else is flowing — ${conn}${behind}${read}.`;
   }
 
@@ -195,7 +204,7 @@ export function composeVerdict(input: {
 }
 
 /**
- * The connections that need the operator, and the word the API served for each (never derived). The
+ * The loud connections, the word the API served for each and whether it needs the person (never derived). The
  * healthy state (`ok`) and the merely-quiet states never appear — they are not exceptions. Used both
  * by the verdict sentence and by the attention banner the lens raises.
  */
@@ -203,12 +212,12 @@ export function unhealthyConnections(
   connectors: ConnectorStatus[],
   displayOf: (c: ConnectorStatus) => FreshnessDisplay,
   nameOf: (c: ConnectorStatus) => string,
-): { name: string; label: string; connectionId: string }[] {
-  const OUT: { name: string; label: string; connectionId: string }[] = [];
+): { name: string; label: string; connectionId: string; needsPerson: boolean }[] {
+  const OUT: { name: string; label: string; connectionId: string; needsPerson: boolean }[] = [];
   for (const c of connectors) {
     const d = displayOf(c);
     if (d.tone === "error" || d.tone === "attention") {
-      OUT.push({ name: nameOf(c), label: d.label ?? d.state, connectionId: c.connectionId });
+      OUT.push({ name: nameOf(c), label: d.label ?? d.state, connectionId: c.connectionId, needsPerson: d.needsPerson });
     }
   }
   return OUT;

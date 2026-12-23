@@ -157,11 +157,19 @@ function FanoutGroup({
   } else if (health === "down") {
     const rep = group.connectors.find((c) => freshnessDisplay(c).caption) ?? group.connectors[0];
     const d = freshnessDisplay(rep);
-    meta = d.caption || "needs you";
+    // "needs you" only where the served health says so (when-a-source-goes-quiet.md, review B4).
+    meta = d.caption || (needsPerson ? "needs you" : "not syncing");
     metaDown = true;
   } else {
     const held = groupUnhealthyCount(group.connectors);
-    meta = `feeds ${plural(group.connectors.length, "sector")} · ${group.connectors.length - held} flowing, ${held} held`;
+    const theirs = group.connectors.filter((c) => {
+      const d = freshnessDisplay(c);
+      return d.needsPerson && (d.tone === "error" || d.tone === "attention");
+    }).length;
+    const parts = [`${group.connectors.length - held} flowing`];
+    if (theirs > 0) parts.push(`${theirs} held`);
+    if (held - theirs > 0) parts.push(`${held - theirs} not syncing`);
+    meta = `feeds ${plural(group.connectors.length, "sector")} · ${parts.join(", ")}`;
   }
 
   return (
@@ -562,6 +570,12 @@ export function SourcesPage(): JSX.Element {
         <>
           {" · "}
           <span className={styles.countNeed}>{summary.needsYou} need you</span>
+        </>
+      ) : null}
+      {summary.notSyncing > 0 ? (
+        <>
+          {" · "}
+          <span className={styles.countNeed}>{summary.notSyncing} not syncing</span>
         </>
       ) : null}
     </span>
