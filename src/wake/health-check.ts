@@ -16,8 +16,8 @@
 // by `derive` (the one function, src/core/health-word.ts, over the facts of its row), on that clock. Only the words
 // that changed are written, in one statement: a changed word gets a new place in the order and the database's time
 // as its `since`. A connection first seen `delivering` or `removed` gets no place: it is never told. A deleted
-// connector is `removed`; its row stays, and is deleted once it is older than the record's age bound, and the
-// horizon moves past its place.
+// connector is `removed`; its row stays, and is deleted once it is older than the record's age bound and its
+// connector row is gone, and the horizon of that row's own user and sector moves past its place.
 //
 // THE START HOLD. In the first minutes after its process starts, a check does not record a word that time alone can
 // begin (`clockMayBegin`: stopped, quiet) unless that word is already recorded. After a long downtime every
@@ -26,8 +26,12 @@
 //
 // Started at boot in every process (src/index.ts), stopped at shutdown before the pool closes.
 //
-// COST. Idle: four statements (begin, the lock, the read, commit), about a millisecond for a hundred connections
-// (the design note's probe). Nothing here calls out, and no transaction is held across anything slow.
+// BOUNDED ON THE SERVER. The transaction sets `idle_in_transaction_session_timeout` and `statement_timeout` for
+// itself (CHECK_TRANSACTION_BOUND_MS), so a process that freezes while it holds the lock loses its session, and the
+// lock with it, within that bound.
+//
+// COST. Idle: five statements (begin, the bound, the lock, the read, commit), about a millisecond for a hundred
+// connections (the design note's probe). Nothing here calls out, and no transaction is held across anything slow.
 
 import { pool } from "../db.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
@@ -81,6 +85,14 @@ export interface CheckResult {
   pruned: number;
 }
 
+/** How long a check's transaction may last on the server, in all and idle, before the server ends it. */
+export const CHECK_TRANSACTION_BOUND_MS = 10_000;
+let transactionBoundMs = CHECK_TRANSACTION_BOUND_MS;
+/** Test seam: a shorter bound (null: CHECK_TRANSACTION_BOUND_MS). */
+export function __setCheckBoundForTests(ms: number | null): void {
+  transactionBoundMs = ms ?? CHECK_TRANSACTION_BOUND_MS;
+}
+
 let beforeWrite: (() => Promise<void>) | null = null;
 /** Test seam: run inside the check's transaction, after its read and before its write. */
 export function __beforeHealthWriteForTests(f: typeof beforeWrite): void {
@@ -106,8 +118,17 @@ interface Read extends HealthRow {
  */
 export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; prune?: boolean }): Promise<CheckResult> {
   const c = await pool.connect();
+  // The server may end this session (the bound below): its error is answered at the next statement, never thrown
+  // out of the process by an event that nobody listens to.
+  const quiet = (): void => {};
+  c.on("error", quiet);
+  let failed: Error | undefined;
   try {
     await c.query("begin");
+    // The transaction ends by itself on the server within a bound: a process that is frozen while it holds the
+    // lock (a stdio process on a laptop that sleeps) cannot hold it longer, and the next check in any process runs.
+    const bound = `${Math.max(1, Math.floor(transactionBoundMs))}ms`;
+    await c.query(`select set_config('idle_in_transaction_session_timeout', $1, true), set_config('statement_timeout', $1, true)`, [bound]);
     const got = (await c.query<{ ok: boolean }>(`select pg_try_advisory_xact_lock(hashtext('postern'), hashtext($1)) as ok`, [LOCK])).rows[0].ok;
     if (!got) {
       await c.query("rollback");
@@ -176,14 +197,18 @@ export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; pr
     }
     let pruned = 0;
     if (opts.prune) {
+      // The horizon moves for that row's own user and sector only, so nothing that one user or sector removes can
+      // make a position of another user, or of another sector, too old.
       const p = await c.query<{ n: number }>(
         `with gone as (
            delete from connection_health h
             where h.word = 'removed' and h.since < $1::timestamptz - make_interval(days => $2::int)
               and not exists (select 1 from connectors c where c.id = h.connection_id)
-           returning h.place)
+           returning h.user_id, h.sector, h.place)
          , moved as (
-           update connection_health_horizon set place = greatest(place, (select coalesce(max(place), 0) from gone)) where id
+           insert into connection_health_horizons (user_id, sector, place)
+           select user_id, sector, max(place) from gone where place is not null group by user_id, sector
+           on conflict (user_id, sector) do update set place = greatest(connection_health_horizons.place, excluded.place)
            returning 1)
          select (select count(*) from gone)::int as n, (select count(*) from moved) as m`,
         [now, REMOVED_KEPT_DAYS],
@@ -194,10 +219,12 @@ export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; pr
     await c.query("commit");
     return { ran: true, written: ids.length, pruned };
   } catch (e) {
+    failed = e instanceof Error ? e : new Error(String(e));
     await c.query("rollback").catch(() => {});
     throw e;
   } finally {
-    c.release();
+    c.off("error", quiet);
+    c.release(failed); // a session the server ended is not given back to the pool
   }
 }
 
