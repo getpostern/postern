@@ -8,7 +8,7 @@ import { getChanges, changesAuditSector, CHANGE_KINDS } from "../core/changes.js
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { AccessDenied, sectorOf, type AuthContext } from "../auth/index.js";
 import { errorDetail, InternalCallError, isCallerError, logInternalError } from "../core/errors.js";
-import { eventsExtension, type EventsDeps } from "./events.js";
+import { eventsExtension, SILENCE_SENTENCE, type EventsDeps } from "./events.js";
 
 /**
  * Resolve *who is asking* for a given tool call. The package hands the handler its context
@@ -233,7 +233,8 @@ export const GET_CHANGES_DESCRIPTION =
   "serves them (null = query no longer serves it). In mail, `removed` means no longer in the folders Postern syncs: " +
   "archived and deleted look the same. In finance, a bank that gives old transactions new ids looks like removals " +
   "and appearances. Changes to Gmail labels and stars are not recorded. Postern sees a change " +
-  "when it syncs, so a change undone between two syncs is never seen.";
+  "when it syncs, so a change undone between two syncs is never seen. " +
+  SILENCE_SENTENCE;
 
 /**
  * Tool inputs are published to agents as JSON Schema, and that document is part of the product: it is

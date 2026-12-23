@@ -1,9 +1,14 @@
 // The MCP Events extension (`io.modelcontextprotocol/events`, revision 2026-07-28), served by Postern itself
 // (ADR 0046 decision 9; plan docs/specs/tell-the-agent.md; design note docs/specs/tell-the-agent.design.md).
 //
-// ONE EVENT TYPE, `changes.matched`: "changes you asked about were recorded; read them with get_changes".
-// A wake-up is a hint. It carries counts, kinds, sectors, record types and two positions, and no value of
-// the person's data. It counts exactly what get_changes returns from `data.from` (core `countChanges`).
+// TWO EVENT TYPES, listed in this order, so a client that reads only the first entry is unchanged:
+//   * `changes.matched`: "changes you asked about were recorded; read them with get_changes". A wake-up is a
+//     hint. It carries counts, kinds, sectors, record types and two positions, and no value of the person's
+//     data. It counts exactly what get_changes returns from `data.from` (core `countChanges`).
+//   * `connections.health` (ADR 0047): "the health of connections you can read changed". A wake-up lists, for
+//     each connection, its id, its sector, one word and when Postern recorded it, and the sectors it is the
+//     baseline for: exactly what the core read `readHealth` returns from the same position (src/core/health.ts,
+//     its meaning in src/wake/health-event.ts). It is offered by poll and push; not yet by webhook.
 // Every cursor here is sealed text from the core: nothing in this file reads one, builds one, compares two,
 // or keys anything on one (one position never gives the same text twice).
 //
@@ -40,6 +45,15 @@
 // waiting change has waited `intervalSeconds`. A heartbeat at least every 15 s keeps tunnels from cutting a
 // quiet stream.
 //
+// A HEALTH STREAM keeps one position: where its next wake-up starts. Each check is a look: the cheap question
+// (`healthChangedAfter`) hands back that position narrowed to the sectors the key follows now, and the stream
+// keeps it, also when there is nothing to tell, so a sector taken away and given back gets the baseline. Only
+// when there is something to tell does it read, and a wake-up is what that read returns. The burst rule is the
+// one above, on what the read lists: told when spaced from the last wake-up, and once a look finds the same
+// list as the look before it (or it has waited the interval). A start, or a position that cannot be continued,
+// owes the baseline, which is the first wake-up after `active`. Every stream of a key, of either type, counts
+// against the same caps, and ends the same ways.
+//
 // SERVING IT TO A SESSION OF AN OLDER REVISION IS A REGISTRATION. The handlers depend on nothing but the
 // resolver and the audit that the tools use, so adding `eventsExtension(deps)` to a legacy instance is all
 // it would take (the plan, "After the design check"). Today only modern instances list it (server.ts).
@@ -57,6 +71,7 @@ import {
   type ChangesCount,
   type ChangesGroup,
 } from "../core/changes.js";
+import { healthChangedAfter, readHealth, type HealthRead } from "../core/health.js";
 import { QueryValidationError } from "../core/query.js";
 import { REGISTRY } from "../core/schema.js";
 import { timed } from "../obs/duration.js";
@@ -75,6 +90,15 @@ import {
 export { INTERVAL_SECONDS, WAKE_EVENT_NAME, parseArguments, stillGranted, wakeOf, occurrence, type Wake, type WakeArgs };
 import type { CtxResolver, EdgeAudit } from "./server.js";
 import { canonicalArgs, REMOVED_MESSAGE, subscribe, unsubscribe, WakeRefusal } from "../wake/requests.js";
+import {
+  HEALTH_EVENT_NAME,
+  HEALTH_INPUT_SCHEMA,
+  HEALTH_PAYLOAD_SCHEMA,
+  healthEventIdOf,
+  healthOccurrence,
+  parseHealthArguments,
+  type HealthArgs,
+} from "../wake/health-event.js";
 import { originOf } from "../wake/url.js";
 
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
@@ -103,6 +127,13 @@ export function __setStreamTimingForTests(t: Partial<typeof DEFAULT_TIMING> | nu
   timing = { ...DEFAULT_TIMING, ...(t ?? {}) };
 }
 
+/**
+ * The one sentence that `changes.matched` and get_changes each carry (ADR 0047): silence from them is not proof that
+ * a source still delivers.
+ */
+export const SILENCE_SENTENCE =
+  "No change can mean that a source stopped delivering: ask for connections.health, or read describe_context, before you trust silence.";
+
 export const WAKE_EVENT_DESCRIPTION =
   "A wake-up says that changes you asked about were recorded: how many (`data.count`), of which `kinds`, in " +
   "which `sectors` and record types (`objects`). It carries no values: read the changes with get_changes. " +
@@ -125,7 +156,8 @@ export const WAKE_EVENT_DESCRIPTION =
   "the record is now (a removed one as it was last served; a removal that can no longer be checked is told). A " +
   "record that leaves the condition is not told, so a condition on a state misses the change back: to hear both " +
   "directions, name the record (such as `entity_id`), not its state. Read with the same `object` and `where`. " +
-  "Postern sees a change when it syncs, so nothing here is real time.";
+  "Postern sees a change when it syncs, so nothing here is real time. " +
+  SILENCE_SENTENCE;
 
 /** The published JSON Schema of the arguments (events/list). */
 export const WAKE_INPUT_SCHEMA = {
@@ -156,6 +188,38 @@ export const WAKE_PAYLOAD_SCHEMA = {
   required: ["status", "count", "more", "kinds", "sectors", "objects", "from"],
   additionalProperties: false,
 } as const;
+
+/**
+ * What an agent reads about `connections.health` (events/list; pinned in published-tools.json). It follows the one
+ * rule for asking the person that describe_context states, and states no second one. The bounds it names are the
+ * check's (src/wake/health-check.ts: every 30 s, a 2-minute hold after a start), a stream's look (5 s) and the
+ * dwells of ADR 0047 decision 2.
+ */
+export const HEALTH_EVENT_DESCRIPTION =
+  "A health wake-up says that the health of connections you can read changed. Each entry of `data.connections` " +
+  "names a connection (`connection_id`, as describe_context names it), its `sector`, one `word`, and when Postern " +
+  "recorded that word (`at`). The words: delivering (its data arrives; this includes a first load, a run in " +
+  "progress and a fault that has not lasted); quiet (a source that sends when it wants has sent nothing for two " +
+  "days, which is not a fault); stopped (no new data arrives, and Postern keeps trying); needs_person (Postern " +
+  "knows of something that only the person can fix; it does not say whether data still arrives: read the " +
+  "connection in describe_context, and follow describe_context's rule for asking the person); paused (the person " +
+  "paused it); removed (the person removed it; describe_context no longer lists it). A wake-up carries no names, " +
+  "accounts, providers or errors: read describe_context for them. `data.baseline` names the sectors that this " +
+  "wake-up is the baseline for: for those, it lists every connection that is not delivering, so a connection of " +
+  "them that it does not list is delivering. The first wake-up after you start is the baseline for the sectors " +
+  "you follow, and so is the first one for a sector given back to your key after a look without it; otherwise a " +
+  "wake-up lists each connection whose word changed, once, with its word now. Keep the `cursor` of your last " +
+  "poll answer or stream frame, and give it back. `truncated: true` on a poll answer or on a stream's `active`: " +
+  "your position could not be continued, and the next wake-up is the baseline. A wake-up without data: call " +
+  "describe_context. Silence means that nothing changed only up to a bound: Postern tells that a source stopped " +
+  "once describe_context has shown it loud for as long as it waits for that kind of source (a poll source that " +
+  "fails or is overdue: its own cadence and retries; a stream: five minutes down), then within about a minute " +
+  "(two after Postern starts), and never sooner than your interval after your last wake-up; a source that sends " +
+  "when it wants is told quiet only after two days. Postern cannot tell you that Postern itself stopped: watch " +
+  "your poll or your stream fail. Arguments, all optional: `sectors` (default: every sector you are granted at " +
+  `each look) and \`intervalSeconds\` (at most one wake-up per this many seconds, ${INTERVAL_SECONDS.min} to ` +
+  `${INTERVAL_SECONDS.max}, default ${INTERVAL_SECONDS.default}). A poll answer carries at most one wake-up; ask ` +
+  "again after `nextPollMs`. A stream ends after an hour at most: open it again with its cursor.";
 
 export function requireEventName(name: unknown): void {
   if (name !== WAKE_EVENT_NAME) {
@@ -213,7 +277,9 @@ interface StreamEntry {
   readonly agentId: string;
   /** Through the agent's key, through a sign-in of the OAuth bridge, or over stdio as the operator (no key). */
   readonly via: "key" | "sign-in" | "local";
-  readonly args: WakeArgs;
+  /** The event type it tells: `changes.matched` or `connections.health`. */
+  readonly name: string;
+  readonly args: WakeArgs | HealthArgs;
   readonly owner: object | undefined;
   readonly openedAt: number;
   /** When its lifetime ends at the latest. */
@@ -292,12 +358,20 @@ export function recentWakeCount(): number {
   return recentWakes.size;
 }
 
+/** A health stream's arguments, as the Console's list shows them. */
+export interface HealthStreamArguments {
+  sectors: string[] | null;
+  intervalSeconds: number;
+}
+
 /** One open stream, as the Console's list shows it (src/rest/wake-routes.ts). No cursor, token or transport id. */
 export interface StreamView {
   id: string;
   agentId: string;
   via: "key" | "sign-in" | "local";
-  arguments: ReturnType<typeof canonicalArgs>;
+  /** The event type it tells. */
+  name: string;
+  arguments: ReturnType<typeof canonicalArgs> | HealthStreamArguments;
   openedAt: string;
   endsAt: string;
   lastMatchAt: string | null;
@@ -320,7 +394,8 @@ export function listStreams(userId: string, agentId?: string): StreamView[] {
       id: s.id,
       agentId: s.agentId,
       via: s.via,
-      arguments: canonicalArgs(s.args),
+      name: s.name,
+      arguments: s.name === HEALTH_EVENT_NAME ? { sectors: s.args.sectors ?? null, intervalSeconds: s.args.intervalSeconds } : canonicalArgs(s.args as WakeArgs),
       openedAt: new Date(s.openedAt).toISOString(),
       endsAt: new Date(s.endsAt).toISOString(),
       lastMatchAt: isoOrNull(v.lastMatchAt),
@@ -351,6 +426,87 @@ export function openStreamCount(owner?: object): number {
   let n = 0;
   for (const s of streams) if (owner === undefined || s.owner === owner) n++;
   return n;
+}
+
+/** What a stream fills in once it is held. Until then, an end or a sweep that reaches it is kept in `early`. */
+interface StreamHooks {
+  recheck(): void;
+  end(r: EndReason): void;
+  backedUp(): boolean;
+  view(): StreamActivity;
+}
+
+/**
+ * Take a stream's place in the registry, under the caps that every event type shares: at the key's own cap, its
+ * stream that gives the least sign of life is replaced (ADR 0037's precedent: behind a tunnel that keeps dead
+ * connections open, refusing would lock the agent out of its own key's push); the process's cap never takes
+ * another key's stream: it refuses. The place is taken before the first read, so two opens at once cannot both
+ * pass the cap. A stream must be able to check its key again without a request: only the operator over stdio has
+ * no grant row (and no revoke), so a remote caller without one is refused rather than held unchecked.
+ */
+async function placeStream(
+  deps: EventsDeps,
+  opened: AuthContext,
+  name: string,
+  args: WakeArgs | HealthArgs,
+  settled: Promise<void>,
+): Promise<{ entry: StreamEntry; key: string; hooks: StreamHooks; early: { recheck: boolean; end?: EndReason } }> {
+  if (!opened.grant && opened !== (await resolveLocal())) throw new AccessDenied(undefined, "revoked");
+  // One key is one grant, whichever credential of it (a static key, any of its bridge tokens) opened it.
+  const key = opened.grant ? `grant:${opened.grant.id}` : `local:${opened.userId}`;
+  let mine = 0;
+  for (const s of streams) if (s.key === key) mine++;
+  if (mine >= STREAMS_PER_KEY) victimOf(key)?.end("replaced");
+  if (streams.size >= STREAMS_PER_PROCESS) {
+    throw new ProtocolError(CODES.resourceExhausted, `Stream limit reached: at most ${STREAMS_PER_PROCESS} open streams`, { limit: "streams", max: STREAMS_PER_PROCESS });
+  }
+  // Until the stream is held, a sweep or an end that reaches it is kept, and acted on once it is held. An end
+  // gives its place up at once, so that the caps count it no more.
+  const early: { recheck: boolean; end?: EndReason } = { recheck: false };
+  const hooks: StreamHooks = {
+    recheck: () => void (early.recheck = true),
+    end: (r) => {
+      early.end ??= r;
+      streams.delete(entry); // only ever called once the entry below exists
+    },
+    backedUp: () => false,
+    view: () => ({ lastMatchAt: null, lastWakeAt: null, wakeUps: 0 }),
+  };
+  const openedAt = Date.now();
+  const entry: StreamEntry = {
+    id: `str_${randomBytes(16).toString("base64url")}`,
+    key,
+    userId: opened.userId,
+    agentId: opened.agentId,
+    via: !opened.grant ? "local" : opened.grant.bridgeTokenId !== undefined ? "sign-in" : "key",
+    name,
+    args,
+    owner: deps.streamOwner,
+    openedAt,
+    endsAt: openedAt + timing.lifetimeMs,
+    settled,
+    backedUp: () => hooks.backedUp(),
+    recheck: () => hooks.recheck(),
+    end: (r) => hooks.end(r),
+    view: () => hooks.view(),
+  };
+  streams.add(entry);
+  return { entry, key, hooks, early };
+}
+
+/**
+ * What a held stream's key may see now: its grant re-read BY ITS ROW ID, and the sectors it named that are still
+ * granted (one of several taken away narrows it; the last, or every sector of a key that named none, ends it).
+ */
+async function currentAccess(grant: AuthContext["grant"], ctx0: AuthContext, named: string[] | undefined): Promise<{ ctx: AuthContext; sectors: string[] | undefined }> {
+  const ctx = grant ? await resolveGrant(grant) : ctx0;
+  if (grant?.bridgeTokenId !== undefined && !bridgeTokensAcceptable()) throw new AccessDenied(undefined, "revoked");
+  if (ctx.expiresAt != null && ctx.expiresAt.getTime() <= Date.now()) throw new AccessDenied(undefined, "expired");
+  const sectors = stillGranted(ctx, named);
+  if (!named && ![...ctx.grantedSectors].some((s) => ALL_SECTORS.includes(s))) {
+    throw new AccessDenied(undefined, undefined, "this key is granted no sector any more");
+  }
+  return { ctx, sectors };
 }
 
 // ── The extension ──────────────────────────────────────────────────────────────────────────────────
@@ -408,7 +564,9 @@ export function eventsExtension(deps: EventsDeps): ServerExtension {
     id: EVENTS_EXTENSION_ID,
     setup(ext) {
       // Webhook is offered only to a caller with a key: a saved request belongs to a grant, which every later
-      // step re-reads. The operator over stdio has none, and is offered poll and push.
+      // step re-reads. The operator over stdio has none, and is offered poll and push. `changes.matched` comes
+      // first, so a client that reads only the first entry is unchanged. `connections.health` is offered by poll
+      // and push to every caller.
       ext.setRequestHandler("events/list", { params: LIST_PARAMS }, async (_params, sctx) => {
         const ctx = await deps.resolveCtx(sctx).catch(() => undefined);
         return {
@@ -420,13 +578,26 @@ export function eventsExtension(deps: EventsDeps): ServerExtension {
               inputSchema: WAKE_INPUT_SCHEMA,
               payloadSchema: WAKE_PAYLOAD_SCHEMA,
             },
+            {
+              name: HEALTH_EVENT_NAME,
+              description: HEALTH_EVENT_DESCRIPTION,
+              delivery: ["poll", "push"],
+              inputSchema: HEALTH_INPUT_SCHEMA,
+              payloadSchema: HEALTH_PAYLOAD_SCHEMA,
+            },
           ],
         };
       });
-      ext.setRequestHandler("events/subscribe", { params: SUBSCRIBE_PARAMS }, (params, sctx) => subscribeHandler(deps, params, sctx));
-      ext.setRequestHandler("events/unsubscribe", { params: UNSUBSCRIBE_PARAMS }, (params, sctx) => unsubscribeHandler(deps, params, sctx));
-      ext.setRequestHandler("events/poll", { params: POLL_PARAMS }, (params, sctx) => poll(deps, params, sctx));
-      ext.setRequestHandler("events/stream", { params: STREAM_PARAMS }, (params, sctx) => stream(deps, params, sctx));
+      // Each method answers by the event named; every name but these two is refused as unknown, as before.
+      const isHealth = (p: { name: string }): boolean => p.name === HEALTH_EVENT_NAME;
+      ext.setRequestHandler("events/subscribe", { params: SUBSCRIBE_PARAMS }, (params, sctx) =>
+        isHealth(params) ? webhookNotOffered(deps, "events_subscribe", params, sctx) : subscribeHandler(deps, params, sctx),
+      );
+      ext.setRequestHandler("events/unsubscribe", { params: UNSUBSCRIBE_PARAMS }, (params, sctx) =>
+        isHealth(params) ? webhookNotOffered(deps, "events_unsubscribe", params, sctx) : unsubscribeHandler(deps, params, sctx),
+      );
+      ext.setRequestHandler("events/poll", { params: POLL_PARAMS }, (params, sctx) => (isHealth(params) ? healthPoll(deps, params, sctx) : poll(deps, params, sctx)));
+      ext.setRequestHandler("events/stream", { params: STREAM_PARAMS }, (params, sctx) => (isHealth(params) ? healthStream(deps, params, sctx) : stream(deps, params, sctx)));
     },
   };
 }
@@ -476,6 +647,55 @@ async function poll(deps: EventsDeps, params: PollParams, sctx: ServerContext): 
   }
 }
 
+/**
+ * `events/poll` for `connections.health`: one read of the core from the cursor the client sends, so a poll keeps
+ * nothing. The arguments are checked and bounded before anything else runs; a named sector is checked by the read,
+ * in its own words, before any SQL. A start with no cursor answers nothing and owes the baseline: the next answer
+ * is the baseline. At most one event per answer, and no pages (`hasMore` is always false).
+ */
+async function healthPoll(deps: EventsDeps, params: PollParams, sctx: ServerContext): Promise<Record<string, unknown>> {
+  const requestId = requestIdOf(sctx);
+  const auditArgs = { name: params.name, arguments: params.arguments, cursor: params.cursor ?? null };
+  let ctx: AuthContext | undefined;
+  let args: HealthArgs | undefined;
+  try {
+    args = parseHealthArguments(params.arguments);
+    ctx = await deps.resolveCtx(sctx);
+    const read = await readHealth(ctx, { cursor: params.cursor ?? null, sectors: args.sectors });
+    deps.audit({
+      userId: ctx.userId,
+      agentId: ctx.agentId,
+      tool: "events_poll",
+      sector: changesAuditSector({ sectors: args.sectors }),
+      decision: "allow",
+      args: auditArgs,
+      resultCount: read.entries.length,
+      outcome: "ok",
+      requestId,
+    });
+    const ev = healthOccurrence(args, read);
+    return { events: ev ? [ev] : [], cursor: read.cursor, truncated: read.reset, hasMore: false, nextPollMs: args.intervalSeconds * timing.secondMs };
+  } catch (e) {
+    // Refused before the caller was resolved (its arguments): the caller is resolved for the audit line only.
+    ctx ??= await deps.resolveCtx(sctx).catch(() => undefined);
+    auditFailure(deps, "events_poll", ctx, e, auditArgs, args, requestId);
+    throw wireError(e);
+  }
+}
+
+/** `connections.health` is offered by poll and push; a saved request of it is refused as a delivery not offered. */
+async function webhookNotOffered(
+  deps: EventsDeps,
+  tool: "events_subscribe" | "events_unsubscribe",
+  params: { name: string; arguments?: unknown; delivery: { url?: unknown } },
+  sctx: ServerContext,
+): Promise<Record<string, unknown>> {
+  const e = new ProtocolError(CODES.unsupported, `${HEALTH_EVENT_NAME} is offered by poll (events/poll) and push (events/stream)`);
+  const ctx = await deps.resolveCtx(sctx).catch(() => undefined);
+  auditFailure(deps, tool, ctx, e, { name: params.name, arguments: params.arguments, origin: originOf(params.delivery.url) }, undefined, requestIdOf(sctx));
+  throw e;
+}
+
 /** One audit line for a refused or failed events request: deny for an access denial, else an error. */
 function auditFailure(
   deps: EventsDeps,
@@ -483,7 +703,7 @@ function auditFailure(
   ctx: AuthContext | undefined,
   e: unknown,
   auditArgs: unknown,
-  args: WakeArgs | undefined,
+  args: { sectors?: string[] } | undefined,
   requestId: string | null,
 ): void {
   const sector = changesAuditSector({ sectors: args?.sectors });
@@ -620,50 +840,10 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     requireEventName(params.name);
     opened = await deps.resolveCtx(sctx);
     args = parseArguments(params.arguments);
-    // A stream must be able to check its key again without a request. Only the operator over stdio has no
-    // grant row (and no revoke): a remote caller without one is refused rather than held unchecked.
-    if (!opened.grant && opened !== (await resolveLocal())) throw new AccessDenied(undefined, "revoked");
-    // One key is one grant, whichever credential of it (a static key, any of its bridge tokens) opened it.
-    const key = opened.grant ? `grant:${opened.grant.id}` : `local:${opened.userId}`;
-    let mine = 0;
-    for (const s of streams) if (s.key === key) mine++;
-    // At the key's own cap, its stream that gives the least sign of life is replaced (ADR 0037's precedent:
-    // behind a tunnel that keeps dead connections open, refusing would lock the agent out of its own key's
-    // push). The process's cap never takes another key's stream: it refuses.
-    if (mine >= STREAMS_PER_KEY) victimOf(key)?.end("replaced");
-    if (streams.size >= STREAMS_PER_PROCESS) {
-      throw new ProtocolError(CODES.resourceExhausted, `Stream limit reached: at most ${STREAMS_PER_PROCESS} open streams`, { limit: "streams", max: STREAMS_PER_PROCESS });
-    }
-    // Until the stream is held, a sweep or an end that reaches it is kept, and acted on once it is held. An
-    // end gives its place up at once, so that the caps count it no more.
-    let early: { recheck: boolean; end?: EndReason } = { recheck: false };
-    const self: { recheck: () => void; end: (r: EndReason) => void; backedUp: () => boolean; view: () => StreamActivity } = {
-      recheck: () => void (early.recheck = true),
-      end: (r) => {
-        early.end ??= r;
-        if (entry) streams.delete(entry);
-      },
-      backedUp: () => false,
-      view: () => ({ lastMatchAt: null, lastWakeAt: null, wakeUps: 0 }),
-    };
-    const openedAt = Date.now();
-    entry = {
-      id: `str_${randomBytes(16).toString("base64url")}`,
-      key,
-      userId: opened.userId,
-      agentId: opened.agentId,
-      via: !opened.grant ? "local" : opened.grant.bridgeTokenId !== undefined ? "sign-in" : "key",
-      args,
-      owner: deps.streamOwner,
-      openedAt,
-      endsAt: openedAt + timing.lifetimeMs,
-      settled,
-      backedUp: () => self.backedUp(),
-      recheck: () => self.recheck(),
-      end: (r) => self.end(r),
-      view: () => self.view(),
-    };
-    streams.add(entry); // the place is taken before the first read, so two opens at once cannot both pass the cap
+    const placement = await placeStream(deps, opened, WAKE_EVENT_NAME, args, settled);
+    const { key, early } = placement;
+    const self = placement.hooks;
+    entry = placement.entry;
     const placed = entry;
     let first: ChangesCount;
     try {
@@ -798,17 +978,7 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     self.view = () => ({ lastMatchAt, lastWakeAt, wakeUps: events });
 
     /** What the key may see now: its grant re-read, and the sectors it named that are still granted. */
-    const current = async (): Promise<{ ctx: AuthContext; sectors: string[] | undefined }> => {
-      const ctx = grant ? await resolveGrant(grant) : ctx0;
-      if (grant?.bridgeTokenId !== undefined && !bridgeTokensAcceptable()) throw new AccessDenied(undefined, "revoked");
-      if (ctx.expiresAt != null && ctx.expiresAt.getTime() <= Date.now()) throw new AccessDenied(undefined, "expired");
-      const named = a.sectors;
-      const sectors = stillGranted(ctx, named);
-      if (!named && ![...ctx.grantedSectors].some((s) => ALL_SECTORS.includes(s))) {
-        throw new AccessDenied(undefined, undefined, "this key is granted no sector any more");
-      }
-      return { ctx, sectors };
-    };
+    const current = (): Promise<{ ctx: AuthContext; sectors: string[] | undefined }> => currentAccess(grant, ctx0, a.sectors);
 
     const send = (): void => {
       const groups = [...waiting.values()];
@@ -978,7 +1148,278 @@ async function stream(deps: EventsDeps, params: StreamParams, sctx: ServerContex
     if (signal.aborted) finish("client");
     if (early.end) finish(early.end);
     schedule(early.recheck ? 0 : timing.checkMs);
-    early = { recheck: false };
+    await ended;
+    return { _meta: meta };
+  } catch (e) {
+    if (entry) streams.delete(entry);
+    auditFailure(deps, "events_stream", opened, e, { ...auditArgs, phase: "open" }, args, requestId);
+    throw wireError(e);
+  } finally {
+    resolveSettled();
+  }
+}
+
+/**
+ * `events/stream` for `connections.health`. The same registry, caps, ends, frames and audit as a changes stream;
+ * what it looks at is the core read of health (`readHealth`) and its cheap question (`healthChangedAfter`).
+ */
+async function healthStream(deps: EventsDeps, params: StreamParams, sctx: ServerContext): Promise<Record<string, unknown>> {
+  const requestId = requestIdOf(sctx);
+  const meta = { [SUBSCRIPTION_ID_META_KEY]: sctx.mcpReq.id };
+  const auditArgs = { name: params.name, arguments: params.arguments, cursor: params.cursor ?? null };
+  const flow = deps.flowOf?.(sctx);
+  let opened: AuthContext | undefined;
+  let args: HealthArgs | undefined;
+  let entry: StreamEntry | undefined;
+  // Settles when this handler is done, whatever way it ends: every client of the pool it took is back.
+  let resolveSettled!: () => void;
+  const settled = new Promise<void>((r) => (resolveSettled = r));
+  unsettled.add(settled);
+  void settled.then(() => unsettled.delete(settled));
+  try {
+    // The arguments first, checked and bounded before anything else runs.
+    args = parseHealthArguments(params.arguments);
+    opened = await deps.resolveCtx(sctx);
+    const placement = await placeStream(deps, opened, HEALTH_EVENT_NAME, args, settled);
+    const { key, early, hooks } = placement;
+    entry = placement.entry;
+    const placed = entry;
+    const a = args;
+    // The first look. With a cursor: the cheap question, whose narrowed position is the one to keep, then the read
+    // when there is something to tell. A start, or a position that cannot be continued, answers nothing and owes
+    // the baseline, which is read now, so that it is the first wake-up after `active`.
+    let pos: string;
+    let truncated = false;
+    let owed: HealthRead | null = null;
+    try {
+      if (params.cursor != null) {
+        const look = await healthChangedAfter(opened, { cursor: params.cursor, sectors: a.sectors });
+        pos = look.cursor;
+        if (look.changed) owed = await readHealth(opened, { cursor: pos, sectors: a.sectors });
+        if (owed?.reset) {
+          truncated = true;
+          pos = owed.cursor;
+          owed = null;
+        }
+      } else {
+        pos = (await readHealth(opened, { cursor: null, sectors: a.sectors })).cursor;
+      }
+      if (params.cursor == null || truncated) owed = await readHealth(opened, { cursor: pos, sectors: a.sectors });
+    } catch (e) {
+      streams.delete(placed);
+      throw e;
+    }
+
+    // ── Held. From here on every path ends through `finish`, which removes the entry and every timer.
+    const ctx0 = opened;
+    const grant = opened.grant;
+    let done = false;
+    let resolveDone!: () => void;
+    const ended = new Promise<void>((r) => (resolveDone = r));
+    let chain: Promise<void> = Promise.resolve();
+    let checkTimer: NodeJS.Timeout | undefined;
+    let beatTimer: NodeJS.Timeout | undefined;
+    const lifeTimer = setTimeout(() => finish("lifetime"), timing.lifetimeMs);
+    lifeTimer.unref?.();
+    let checking = false;
+    let inflight: Promise<void> = Promise.resolve();
+    let checkAgain = false;
+    let events = 0;
+    let failures = 0;
+    let stalled = 0;
+    // What waits: the wake-up the last look found (by its id), since when, and when what it lists last changed.
+    let waitingId: string | null = null;
+    let waitingSince: number | null = null;
+    let lastNewAt = 0;
+    let lastSentAt: number | null = null;
+    let lastMatchAt: number | null = null;
+    let lastWakeAt: number | null = null;
+    const heartbeatMs = Math.min(Math.max(params.heartbeatMs ?? timing.heartbeatMaxMs, timing.heartbeatMinMs), timing.heartbeatMaxMs);
+    const wakeKey = `${key}\u0000${JSON.stringify([HEALTH_EVENT_NAME, a.sectors ?? "*", a.intervalSeconds])}`;
+    const recent = recentWakes.get(wakeKey);
+    if (recent !== undefined && Date.now() - recent < a.intervalSeconds * timing.secondMs) lastSentAt = recent;
+
+    const write = (method: string, p: Record<string, unknown>): void => {
+      if (done) return;
+      chain = chain
+        .then(() => sctx.mcpReq.notify({ method, params: { ...p, _meta: meta } }))
+        .catch(() => finish("client"));
+      armBeat();
+    };
+    const armBeat = (): void => {
+      if (beatTimer) clearTimeout(beatTimer);
+      if (done) return;
+      beatTimer = setTimeout(() => write("notifications/events/heartbeat", { cursor: pos }), heartbeatMs);
+      beatTimer.unref?.();
+    };
+    const schedule = (ms: number): void => {
+      if (done) return;
+      if (checkTimer) clearTimeout(checkTimer);
+      checkTimer = setTimeout(() => {
+        inflight = check();
+      }, ms);
+      checkTimer.unref?.();
+    };
+    const finish = (reason: EndReason, text?: string): void => {
+      if (done) return;
+      done = true;
+      for (const t of [checkTimer, beatTimer, lifeTimer]) if (t) clearTimeout(t);
+      streams.delete(placed);
+      const error = terminatedError(reason, text);
+      if (error) {
+        chain = chain.then(() => sctx.mcpReq.notify({ method: "notifications/events/terminated", params: { error, _meta: meta } })).catch(() => {});
+      }
+      const denied = DENIED.has(reason);
+      const failed = reason === "failing" || reason === "invalid";
+      deps.audit({
+        userId: ctx0.userId,
+        agentId: ctx0.agentId,
+        tool: "events_stream",
+        sector: changesAuditSector({ sectors: a.sectors }),
+        decision: denied ? "deny" : "allow",
+        ...(denied ? { denyReason: reason } : { outcome: failed ? ("error" as const) : ("ok" as const) }),
+        args: { ...auditArgs, phase: "end", reason, events },
+        resultCount: events,
+        requestId,
+      });
+      if (reason === "stalled") flow?.cut();
+      void Promise.all([chain, inflight]).then(() => resolveDone());
+    };
+    hooks.end = (r) => finish(r);
+    hooks.recheck = () => {
+      if (done) return;
+      if (checking) {
+        checkAgain = true;
+        return;
+      }
+      schedule(0);
+    };
+    hooks.backedUp = () => flow?.backedUp() === true;
+    hooks.view = () => ({ lastMatchAt, lastWakeAt, wakeUps: events });
+
+    const clearWaiting = (): void => {
+      waitingId = null;
+      waitingSince = null;
+    };
+    /** Tell what one read lists: the wake-up is that read, and the position moves to the read's own. */
+    const send = (read: HealthRead): void => {
+      const ev = healthOccurrence(a, read);
+      if (!ev) return;
+      events++;
+      write("notifications/events/event", { ...ev, cursor: read.cursor });
+      pos = read.cursor;
+      clearWaiting();
+      lastSentAt = Date.now();
+      lastWakeAt = lastSentAt;
+      noteWake(wakeKey, lastSentAt);
+    };
+    /** The burst rule, on what a read lists: told when spaced from the last wake-up and the list has settled. */
+    const consider = (read: HealthRead, now: number): void => {
+      const id = healthEventIdOf(a, read);
+      if (id !== waitingId) {
+        waitingId = id;
+        lastNewAt = now;
+        lastMatchAt = now;
+        waitingSince ??= now;
+      }
+      const intervalMs = a.intervalSeconds * timing.secondMs;
+      const spaced = lastSentAt === null || now - lastSentAt >= intervalMs;
+      const calm = now - lastNewAt >= timing.checkMs || now - (waitingSince ?? now) >= intervalMs;
+      if (spaced && calm) send(read);
+    };
+
+    const check = async (): Promise<void> => {
+      checkTimer = undefined;
+      if (done) return;
+      checking = true;
+      try {
+        stalled = flow?.backedUp() ? stalled + 1 : 0;
+        if (stalled >= STALLED_CHECKS) {
+          finish("stalled");
+          return;
+        }
+        const { ctx, sectors } = await currentAccess(grant, ctx0, a.sectors);
+        if (done) return;
+        const now = Date.now();
+        // A look: the position it hands back is the one to keep, also when there is nothing to tell.
+        const look = await healthChangedAfter(ctx, { cursor: pos, sectors });
+        if (done) return;
+        pos = look.cursor;
+        failures = 0;
+        if (!look.changed) {
+          clearWaiting();
+        } else {
+          const read = await readHealth(ctx, { cursor: pos, sectors });
+          if (done) return;
+          if (read.reset) {
+            pos = read.cursor;
+            clearWaiting();
+            write("notifications/events/active", { cursor: pos, truncated: true, heartbeatMs });
+          } else if (read.entries.length === 0) {
+            pos = read.cursor; // nothing to tell (a baseline of sectors that all deliver): the position still moves
+            clearWaiting();
+          } else {
+            consider(read, now);
+          }
+        }
+      } catch (e) {
+        if (done) return;
+        if (e instanceof AccessDenied) {
+          finish(endReasonOf(e), e.message);
+          return;
+        }
+        if (e instanceof QueryValidationError || e instanceof ProtocolError) {
+          finish("invalid", e.message);
+          return;
+        }
+        failures++;
+        if (failures >= MAX_CHECK_FAILURES) {
+          finish("failing");
+          return;
+        }
+        write("notifications/events/error", { error: { code: ProtocolErrorCode.InternalError, message: "Internal error" } });
+      } finally {
+        checking = false;
+      }
+      if (checkAgain) {
+        checkAgain = false;
+        schedule(0);
+      } else {
+        schedule(timing.checkMs);
+      }
+    };
+
+    const signal = sctx.mcpReq.signal;
+    signal.addEventListener("abort", () => finish("client"), { once: true });
+
+    deps.audit({
+      userId: ctx0.userId,
+      agentId: ctx0.agentId,
+      tool: "events_stream",
+      sector: changesAuditSector({ sectors: a.sectors }),
+      decision: "allow",
+      outcome: "ok",
+      args: { ...auditArgs, phase: "open" },
+      requestId,
+    });
+
+    // The first frame: where the stream starts, and whether the position given could not be continued.
+    write("notifications/events/active", { cursor: pos, truncated, heartbeatMs });
+    if (owed && owed.entries.length > 0) {
+      // What the position owes is told at once, unless the same key and arguments got a wake-up within the
+      // interval (a client reconnecting in a loop): then the burst rule tells it.
+      lastMatchAt = Date.now();
+      if (lastSentAt === null) send(owed);
+      else {
+        waitingId = healthEventIdOf(a, owed);
+        lastNewAt = waitingSince = Date.now();
+      }
+    } else if (owed) {
+      pos = owed.cursor;
+    }
+    if (signal.aborted) finish("client");
+    if (early.end) finish(early.end);
+    schedule(early.recheck ? 0 : timing.checkMs);
     await ended;
     return { _meta: meta };
   } catch (e) {
