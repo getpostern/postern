@@ -263,7 +263,7 @@ Console installs leave no code in the bundle: `react-router-dom` only re-exports
 
 ### Development tree — resolved from the lockfile, not redistributed
 
-The two lockfiles hold 505 distinct packages, counted as name and version, including the builds of the
+The two lockfiles hold 496 distinct packages, counted as name and version, including the builds of the
 tooling for other operating systems. Besides MIT and ISC, the licences seen are Apache-2.0 (24),
 MPL-2.0 (13), BSD-2-Clause (9), BSD-3-Clause (5), BlueOak-1.0.0 (4), MIT-0 (2), Python-2.0 (1,
 `argparse`), CC0-1.0 (1, `mdn-data`), CC-BY-4.0 (1, `caniuse-lite`) and MIT OR EUPL-1.1+ (1). None is

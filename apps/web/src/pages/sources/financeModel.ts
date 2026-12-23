@@ -77,10 +77,10 @@ function providerIn(
  *
  * `ok` returns NULL and not a word: a healthy state earns no cell (§14.1a), and the `consent ok` it
  * used to return was rendered through the same component that holds a real schedule everywhere else.
- * The LAPSE predicate is untouched and is load-bearing — `lastHeard.alarm` and `needsReconnect` both
- * hang off `alarm`, and `needsReconnect` is what turns the row's action from *Manage →* into
- * *Reconnect →*. Dropping the derivation with the string would have silently disabled the one
- * affordance that clears the lapse.
+ * The LAPSE predicate is load-bearing — `lastHeard.alarm` hangs off `alarm`, and `needsReconnect`
+ * (`asksReconnect`: a lapse or an error the person must fix) is what turns the row's action from
+ * *Manage →* into *Reconnect →*. Dropping the derivation with the string would have silently disabled
+ * the one affordance that clears the lapse. A `failing` bank raises the alarm and asks nothing.
  *
  * **`unknown` returns null too, and that is #95 item 3.** Removing `consent ok` from the cadence lane
  * (§18.2 — a column heading is a promise about every cell beneath it) left `unknown` behind, and
@@ -93,7 +93,16 @@ function providerIn(
  */
 function consentCell(health: FinanceBankSummary["health"]): Cell | null {
   if (health === "ok" || health === "unknown") return null;
+  // `failing` (when-a-source-goes-quiet.md): the bank's connection is loud and Postern does not know that
+  // the person must act. It is not syncing — and that is all the row says: it is no lapse, and it asks for
+  // no reconnect (see `needsReconnect` below).
+  if (health === "failing") return { text: "not syncing", alarm: true };
   return { text: "consent lapsed", alarm: true };
+}
+
+/** The bank asks the person to reconnect only when its served standing is theirs to fix. */
+function asksReconnect(health: FinanceBankSummary["health"]): boolean {
+  return health === "action_required" || health === "error";
 }
 
 /** Worst-of over the served health words, the server's own ordering (`finance-routes.ts` HEALTH_RANK).
@@ -102,8 +111,9 @@ function consentCell(health: FinanceBankSummary["health"]): Cell | null {
 const HEALTH_RANK: Record<FinanceBankSummary["health"], number> = {
   ok: 0,
   unknown: 1,
-  action_required: 2,
-  error: 3,
+  failing: 2,
+  action_required: 3,
+  error: 4,
 };
 
 /**
@@ -193,7 +203,7 @@ export function plaidBankRows(
       cadence: consent?.alarm ? consent : cadenceCell(connector),
       consent,
       lastHeard: { text: ago(fold.provider.lastSyncedAt), alarm: consent?.alarm ?? false },
-      needsReconnect: consent?.alarm ?? false,
+      needsReconnect: asksReconnect(health),
     });
   }
   return rows;

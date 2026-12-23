@@ -603,7 +603,7 @@ export async function exchangeAndStore(publicToken: string): Promise<ExchangeSto
   const conn = await pool.query(
     `insert into connectors (user_id, credential_id, sector, provider, status)
      values ($1, $2, 'finance', 'plaid', 'active')
-     on conflict (credential_id, sector) do update set status = 'active', activated_at = now()
+     on conflict (credential_id, sector) do update set status = 'active', activated_at = clock_timestamp()
      returning id`,
     [LOCAL_USER_ID, credentialId],
   );

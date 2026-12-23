@@ -27,9 +27,11 @@ freshness: {
 }
 ```
 
-`error.since` is when the problem began; for a failed run, the first failure in a row (a later failure, or a held refusal's daily attempt, never moves it). `error.retrying`: an attempt failed and Postern tries again by itself. `error.needs_person`: nothing changes until the person acts (the source refused the sign-in, or nothing in Postern runs the connection again); it is the **only** state in which any surface asks the person to reconnect. `alarm` is true for `error`, `unreachable`, and `stale` with a complaint; everything else is calm, including `syncing` with a complaint.
+`error.since` is when the problem began; for a failed run, the first failure in a row (a later failure, or a held refusal's daily attempt, never moves it). `error.retrying`: an attempt failed and Postern tries again by itself. `error.needs_person`: Postern knows that nothing changes until the person acts (a refusal, a failure the classification says is theirs, or nothing in Postern runs the connection again). Both can be true. It is the **only** state in which any surface asks the person to reconnect, re-approve, or say "needs you". `alarm` is true for `error`, `unreachable`, and `stale` with a complaint; everything else is calm, including `syncing` with a complaint inside its bounds.
 
-Served identically by `GET /api/connectors`, `describe_context` (agents see the same words), `sync-now` responses, and `fetch_live` per-connection results. Severity order for rollups — **error > unreachable > stale > syncing > never_synced > paused > ok** — worst wins the tile.
+When `needs_person` is false, Postern does not know that the person must act, and no surface claims there is nothing to do either. A loud connection then says what is true: it is not syncing, since when, Postern does not know why and tries again, and a password changed or a consent withdrawn at the source can cause it. Connecting again is offered as an option, in a sentence, never as the banner's action.
+
+Served identically by `GET /api/connectors`, `describe_context` (agents see the same words), `sync-now` responses, and `fetch_live` per-connection results. Severity order for rollups — **error > unreachable > stale > syncing > never_synced > paused > ok** — worst wins the tile, and between two connections of one word, a loud one beats a calm one.
 
 ## The four transport models (why "next" isn't always a timestamp)
 
@@ -49,13 +51,13 @@ No synonyms anywhere in the app. `{t}` via the one shared relative-time helper.
 | `ok` | **none** — timestamp only | — | "Last synced {t}" + the mode's next-line (below) |
 | `syncing` | `syncing` | **Syncing…** / **Syncing… ({n})** · with a complaint that is `retrying`: **Retrying** | "first sync in progress" / "syncing now" · with a complaint: "{served message} · {t}", plus " — trying again" when `retrying` (calm either way) |
 | `stale` | `stale` | **Stale** | webhook: "last heard from your device {t}" (advisory tone — device controlled) · poll, server states a complaint: "{served message} · {t}", plus " — trying again" when `retrying` · poll, no complaint: "last synced {t} — next check is late" |
-| `unreachable` | `error` | **Unreachable** | "can't reach source — since {t}, retrying" |
+| `unreachable` | `error` | **Unreachable** | "can't reach source — since {t}, retrying" (", retrying" only when `error.retrying`) |
 | `error` | `error` | **Error** (the pill never carries the verb, #73) | "{last_error} · {t}", plus " — trying again" when `retrying`. Reconnect is offered only when `needs_person` |
 | `paused` | `paused` | **Paused** | "syncing stopped — cached data still serves" |
 | `disconnected` | `deleted` | **Disconnected** | — |
 | `never_synced` | `awaiting` | **Awaiting first sync** / **Awaiting first push** | — |
 
-Tone rule: `unreachable`/`error` are alarms. Webhook `stale` is **advisory** (nothing to fix on our side — the phone just hasn't sent); render it calm, not red. An alarm is not an ask: only `error.needs_person` asks the person to reconnect or re-approve; a failure Postern tries again stays loud and says that Postern keeps trying.
+Tone rule: `unreachable`/`error` are alarms, and a `stale` row's tone reads the served `alarm`. Webhook `stale` is **advisory** (nothing to fix on our side — the phone just hasn't sent); render it calm, not red. An alarm is not an ask: only `error.needs_person` asks the person to act; any other loud connection is "not syncing", with the words above.
 
 ⚠️ **The `stale` row and this tone rule were both corrected on 2026-07-26** — they had gone two ways stale and a future agent reading them as the contract would have reverted two shipped fixes.
 

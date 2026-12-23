@@ -37,10 +37,16 @@ import { RetryableError } from "./errors.js";
 export type SyncErrorClass = "transient" | "terminal";
 
 /**
- * The classification, with the one fact the scheduler needs beside it: whether the terminal rule that
- * fired is one that RECOGNIZES the source refusing the credential for good (a rejected app password, a
- * dead OAuth grant, a bank login that needs the person). It is not a second classification: it is
- * computed by the same walk, in the same order, and is true only when `class` is "terminal".
+ * The classification, with two facts beside it, computed by the same walk, in the same order. Neither is
+ * a second classification: both are true only when `class` is "terminal", and each comes from the rule
+ * that fired.
+ *  - `refused`: the rule RECOGNIZES the source refusing the credential for good (a rejected app password,
+ *    a dead OAuth grant, a bank login that needs the person). The scheduler stops sending it.
+ *  - `needsPerson`: the rule says, in its note, that a human must act, so no retry of Postern heals it (a
+ *    vault that will not open, an app that is not set up, a Google API that is not enabled, every refusal).
+ *    "The person" includes whoever runs Postern. The runner stores it on the row (connectors.needs_person)
+ *    and the health tuple serves it (src/core/freshness.ts, error.needs_person). A failure no rule
+ *    recognizes (the unknown default) does not say so: Postern does not know.
  *
  * Why the scheduler cannot simply stop on every terminal error: unknown is terminal by design (ADR 0034
  * D3), and that default rests on the next poll to clear a false "needs you". A provider whose messages
@@ -52,6 +58,8 @@ export interface SyncErrorVerdict {
   readonly class: SyncErrorClass;
   /** The source refused the credential for good: the scheduler stops polling until the person acts. */
   readonly refused: boolean;
+  /** The rule that fired says a human must act: no retry heals it. True for every refusal. */
+  readonly needsPerson: boolean;
 }
 
 /**
@@ -63,7 +71,10 @@ export interface ProviderRetryability {
   readonly provider: string;
   /** Anchored patterns matching messages this provider emits for a TRANSIENT condition. */
   readonly transient: readonly RegExp[];
-  /** Patterns that are TERMINAL even when a universal transient rule would otherwise match. */
+  /**
+   * Patterns that are TERMINAL even when a universal transient rule would otherwise match. A declared
+   * terminal pattern says that a human must act (its `note` says why), so it also sets `needsPerson`.
+   */
   readonly terminal?: readonly RegExp[];
   /**
    * Terminal patterns that say the SOURCE REFUSED THE CREDENTIAL (a rejected password, a closed
@@ -217,7 +228,7 @@ export function isTransientHttpStatus(status: number): boolean {
 /**
  * Universal TERMINAL vocabulary. These words mean "a human must act" whatever else the message says,
  * so they are checked BEFORE any status parsing — a `400 ITEM_LOGIN_REQUIRED` must read "reconnect
- * me", not "retry me".
+ * me", not "retry me". So a match also sets `needsPerson`.
  */
 const UNIVERSAL_TERMINAL =
   /\b(unauthorized|forbidden|invalid[_ -]grant|revoked|ITEM_LOGIN_REQUIRED|INVALID_ACCESS_TOKEN|credential not found)\b/i;
@@ -349,9 +360,13 @@ export function classifySyncError(provider: string, err: unknown): SyncErrorClas
   return explainSyncError(provider, err).class;
 }
 
-const TRANSIENT: SyncErrorVerdict = { class: "transient", refused: false };
-const TERMINAL: SyncErrorVerdict = { class: "terminal", refused: false };
-const REFUSED: SyncErrorVerdict = { class: "terminal", refused: true };
+const TRANSIENT: SyncErrorVerdict = { class: "transient", refused: false, needsPerson: false };
+/** Terminal, and no rule says who heals it: the unknown default and the unchecked cases. */
+const TERMINAL: SyncErrorVerdict = { class: "terminal", refused: false, needsPerson: false };
+/** Terminal, and the rule says a human must act. */
+const PERSON: SyncErrorVerdict = { class: "terminal", refused: false, needsPerson: true };
+/** The source refused the credential: terminal, held, and the person's. */
+const REFUSED: SyncErrorVerdict = { class: "terminal", refused: true, needsPerson: true };
 
 /**
  * The same walk as classifySyncError, also saying whether the terminal rule that fired recognizes the
@@ -362,6 +377,12 @@ const REFUSED: SyncErrorVerdict = { class: "terminal", refused: true };
  * token that is no longer good (step 6, UNIVERSAL_REFUSED). Every other terminal is not a refusal: a vault
  * that will not open and an unconfigured app never reach the source, and the unknown default (step 10) is a
  * guess that the next poll must be free to correct. When in doubt it is not a refusal. Never throws.
+ *
+ * `needsPerson` is set by every rule whose note says that a human must act: every refusal; a vault that will
+ * not open (step 2); an app that is not configured (step 3); the OAuth codes invalid_scope, access_denied
+ * and no_access_token (step 4); a provider's declared terminal pattern (step 5); the universal terminal
+ * words (step 6). Not by an unchecked invalid_grant (another process may have rotated the token), a token
+ * endpoint status with no code, or the unknown default (step 10): Postern does not know.
  */
 export function explainSyncError(provider: string, err: unknown): SyncErrorVerdict {
   try {
@@ -371,17 +392,25 @@ export function explainSyncError(provider: string, err: unknown): SyncErrorVerdi
     // Both the `name` property and the constructor name — see namesOf(). Either alone is insufficient:
     // a flattened literal has no constructor, and a class with no `override name` has no useful `name`.
     const names = namesOf(err);
-    // 2. A vault that will not open is a dead credential (src/secrets/index.ts:42).
-    if (names.includes("SecretAuthError")) return TERMINAL;
+    // 2. A vault that will not open is a dead credential (src/secrets/index.ts:42): whoever runs Postern
+    //    must act (the key, or a new sign-in).
+    if (names.includes("SecretAuthError")) return PERSON;
     // 3. Provider app not configured (src/oauth/providers.ts:27) — a human must act.
-    if (names.includes("ConfigError")) return TERMINAL;
+    if (names.includes("ConfigError")) return PERSON;
     // 4. Token endpoint (src/oauth/exchange.ts:40-55): the OAuth error CODE outranks the status.
     if (names.includes("TokenEndpointError")) {
       const code = (err as { code?: unknown }).code;
       if (typeof code === "string" && TERMINAL_OAUTH_CODES.has(code)) {
         if (HOLDING_OAUTH_APP_CODES.has(code)) return REFUSED;
-        const checked = (err as { storedCredentialChecked?: unknown }).storedCredentialChecked === true;
-        return code === "invalid_grant" && checked ? REFUSED : TERMINAL;
+        if (code === "invalid_grant") {
+          // Unchecked, it may be another process that rotated the token first: the next poll reads the
+          // stored one, so Postern does not know that the person must act.
+          const checked = (err as { storedCredentialChecked?: unknown }).storedCredentialChecked === true;
+          return checked ? REFUSED : TERMINAL;
+        }
+        // invalid_scope, access_denied, no_access_token: the grant is not what it must be; only a new
+        // consent changes it.
+        return PERSON;
       }
       const status = (err as { status?: unknown }).status;
       if (typeof status === "number") return isTransientHttpStatus(status) ? TRANSIENT : TERMINAL;
@@ -395,11 +424,11 @@ export function explainSyncError(provider: string, err: unknown): SyncErrorVerdi
       if (re.test(message)) return REFUSED;
     }
     for (const re of declared?.terminal ?? []) {
-      if (re.test(message)) return TERMINAL;
+      if (re.test(message)) return PERSON;
     }
     // 6. Universal terminal vocabulary — checked before any status parsing. Only Plaid's two codes for a
-    //    login or token that is no longer good are a refusal; the rest is a plain terminal.
-    if (UNIVERSAL_TERMINAL.test(message)) return UNIVERSAL_REFUSED.test(message) ? REFUSED : TERMINAL;
+    //    login or token that is no longer good are a refusal; the rest says a human must act, no more.
+    if (UNIVERSAL_TERMINAL.test(message)) return UNIVERSAL_REFUSED.test(message) ? REFUSED : PERSON;
     // 7. Transport codes (today's connectors discard the cause; a future one, or the refresh path,
     //    may not) plus the two abort/timeout error names.
     for (const code of codesOf(err)) {
@@ -418,7 +447,7 @@ export function explainSyncError(provider: string, err: unknown): SyncErrorVerdi
       if (!Number.isFinite(status) || status < 100 || status > 599) continue;
       if (isTransientHttpStatus(status)) return TRANSIENT;
     }
-    // 10. Unknown ⇒ terminal, so a genuine connector bug stays loud.
+    // 10. Unknown ⇒ terminal, so a genuine connector bug stays loud. No rule says who heals it.
     return TERMINAL;
   } catch {
     // The classifier must never be the thing that breaks a sync run.

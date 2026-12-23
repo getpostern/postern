@@ -321,7 +321,9 @@ export interface FinanceBankSummary {
   providers: FinanceBankProvider[];
   /** Live (deduped) accounts under this institution. */
   accountCount: number;
-  health: "ok" | "action_required" | "error" | "unknown";
+  /** The bank's standing (src/core/freshness.ts financeHealth). `failing`: the connection is loud and the
+   *  person is not known to be needed — not syncing, and no reconnect is asked for. */
+  health: "ok" | "action_required" | "error" | "failing" | "unknown";
   /** Same mask, disagreeing canonical institution -> surfaced as a flagged un-merged pair. */
   unmergedDuplicate: boolean;
   /** Same institution+mask across providers, but the dedup engine's class guard refused the merge (the providers report different account kinds) -> both listed un-merged. */

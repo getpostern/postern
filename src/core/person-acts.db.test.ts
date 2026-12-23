@@ -9,6 +9,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Connector, RawRecord } from "../connectors/types.js";
 import { ALL_SECTORS, type AuthContext } from "../auth/index.js";
@@ -178,5 +179,34 @@ describe.skipIf(!HAS_DB)("freshness is judged on the database's clock (design no
     const c = (await describeContext(ctx)).connections.find((x) => x.connection_id === id)!;
     expect(c.freshness.state).toBe("stale");
     expect(c.freshness.error).not.toBeNull();
+  });
+});
+
+describe.skipIf(!HAS_DB)("a reconnect that is held keeps the person's word (F2, after the reviews)", () => {
+  // Mutation: the calm after the act covers a row that the act left refused and unpolled.
+  it("re-adding an app password while the other Google path reads the sector: still needs the person, and no run follows", async () => {
+    const { registerConnectors } = await import("../bootstrap.js");
+    registerConnectors(); // the real gmail and google policies decide the hold
+    const { postConnector } = await import("../rest/admin.js");
+    const { describeContext } = await import("./context.js");
+    const { pollable } = await import("../sync/scheduler.js");
+    const local: AuthContext = { userId: LOCAL_USER, agentId: "person-acts-test", grantedSectors: new Set(ALL_SECTORS) };
+    const g = await pool.query(`insert into provider_credentials (user_id, provider, custody, status, external_item_id) values ($1, 'google', 'first_party', 'active', $2) returning id`, [LOCAL_USER, randomUUID()]);
+    creds.push(g.rows[0].id as string);
+    await pool.query(`insert into connectors (user_id, credential_id, sector, provider, status, last_synced_at) values ($1, $2, 'mail', 'google', 'active', now())`, [LOCAL_USER, g.rows[0].id]);
+    const m = await pool.query(`insert into provider_credentials (user_id, provider, custody, status, external_item_id) values ($1, 'gmail', 'static_token', 'active', $2) returning id`, [LOCAL_USER, randomUUID()]);
+    creds.push(m.rows[0].id as string);
+    const id = (
+      await pool.query(
+        `insert into connectors (user_id, credential_id, sector, provider, status, last_synced_at, last_error, last_error_at, failing_since, refused_at, needs_person)
+         values ($1, $2, 'mail', 'gmail', 'error', now() - interval '1 hour', 'invented refusal', now() - interval '10 minutes', now() - interval '10 minutes', now() - interval '10 minutes', true) returning id`,
+        [LOCAL_USER, m.rows[0].id],
+      )
+    ).rows[0].id as string;
+    await postConnector(routeCtx(), { credentialId: m.rows[0].id, sector: "mail" }); // held: the other path reads mail
+    const row = (await pool.query(`select status, refused_at, activated_at from connectors where id = $1`, [id])).rows[0];
+    expect([row.status, row.refused_at !== null, row.activated_at !== null, pollable(row)]).toEqual(["error", true, true, false]);
+    const c = (await describeContext(local)).connections.find((x) => x.connection_id === id)!;
+    expect([c.freshness.error?.needs_person, c.health_word]).toEqual([true, "needs_person"]);
   });
 });

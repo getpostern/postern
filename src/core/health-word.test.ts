@@ -3,7 +3,7 @@
 // rules is pinned by rows where two rules apply at once.
 
 import { describe, it, expect } from "vitest";
-import { CALM_WORD, HEALTH_WORDS, STREAM_DWELL_MS, clockMayBegin, healthWordOf, healthWordOfRow, itemStanding, type HealthFacts } from "./health-word.js";
+import { CALM_WORD, HEALTH_WORDS, STREAM_DWELL_MS, clockMayBegin, healthFactsOf, healthWordOf, healthWordOfRow, itemStanding, type HealthFacts } from "./health-word.js";
 import { deriveFreshness, pollAlarmGraceMs, WEBHOOK_STALE_MS } from "./freshness.js";
 
 const NOW = new Date("2026-12-21T12:00:00Z");
@@ -21,9 +21,6 @@ const facts = (over: Partial<HealthFacts> = {}): HealthFacts => ({
   failureBoundMs: BOUND,
   silent: false,
   finance: null,
-  personActedAt: null,
-  lastRunEndedAt: ago(5 * MIN),
-  calmAfterActMs: BOUND,
   ...over,
 });
 const word = (over: Partial<HealthFacts> = {}, now = NOW) => healthWordOf(facts(over), now);
@@ -36,7 +33,6 @@ describe("the six words", () => {
 
   it("a connection with nothing wrong is delivering", () => {
     expect(word()).toBe("delivering");
-    expect(word({ lastRunEndedAt: null })).toBe("delivering"); // never synced: a first load is calm
   });
 });
 
@@ -44,52 +40,12 @@ describe("the person's acts are states, told at once", () => {
   it("removed, whatever else is true", () => {
     expect(word({ removed: true })).toBe("removed");
     expect(word({ removed: true, paused: true, tone: "person", finance: "error", silent: true })).toBe("removed");
-    expect(word({ removed: true, personActedAt: ago(MIN), lastRunEndedAt: null })).toBe("removed");
   });
 
   it("paused, whatever else is true but a removal", () => {
     expect(word({ paused: true })).toBe("paused");
     expect(word({ paused: true, tone: "person", finance: "action_required" })).toBe("paused");
     expect(word({ paused: true, tone: "loud", loud: { by: "clock", since: ago(9 * HOUR) } })).toBe("paused");
-    expect(word({ paused: true, personActedAt: ago(MIN), lastRunEndedAt: null })).toBe("paused");
-  });
-});
-
-describe("after a resume or a reconnect: calm until the first run after the act ends, within a bound", () => {
-  const overdue: Partial<HealthFacts> = { tone: "loud", loud: { by: "clock", since: ago(30 * HOUR) }, lastRunEndedAt: ago(30 * HOUR) };
-
-  it("a connection paused for a day and resumed a minute ago is delivering, not overdue", () => {
-    expect(word({ ...overdue })).toBe("stopped"); // without the act: overdue
-    expect(word({ ...overdue, personActedAt: ago(MIN) })).toBe("delivering");
-  });
-
-  it("the calm wins over every fault the tuple still shows from before the act", () => {
-    const acted = { personActedAt: ago(MIN), lastRunEndedAt: ago(3 * HOUR) };
-    expect(word({ ...acted, tone: "person" })).toBe("delivering"); // reconnected a refused credential
-    expect(word({ ...acted, finance: "action_required" })).toBe("delivering"); // relinked the bank
-    expect(word({ ...acted, silent: true })).toBe("delivering");
-    expect(word({ ...acted, tone: "loud", loud: { by: "failure", since: ago(9 * HOUR) } })).toBe("delivering");
-    expect(word({ ...acted, tone: "loud", loud: { by: "stream", since: ago(HOUR) } })).toBe("delivering");
-  });
-
-  it("ends when a run ends after the act, or at the same moment: then the tuple decides", () => {
-    const acted = ago(10 * MIN);
-    expect(word({ tone: "person", personActedAt: acted, lastRunEndedAt: ago(11 * MIN) })).toBe("delivering");
-    expect(word({ tone: "person", personActedAt: acted, lastRunEndedAt: acted })).toBe("needs_person");
-    expect(word({ tone: "person", personActedAt: acted, lastRunEndedAt: ago(9 * MIN) })).toBe("needs_person");
-  });
-
-  it("ends at its bound when no run ends", () => {
-    expect(word({ ...overdue, personActedAt: ago(BOUND - 1) })).toBe("delivering");
-    expect(word({ ...overdue, personActedAt: ago(BOUND) })).toBe("stopped");
-  });
-
-  it("a connection that never ran a run is calm from the act", () => {
-    expect(word({ tone: "person", personActedAt: ago(MIN), lastRunEndedAt: null })).toBe("delivering");
-  });
-
-  it("an act stamped ahead of the clock still counts as an act now", () => {
-    expect(word({ ...overdue, personActedAt: new Date(NOW.getTime() + MIN) })).toBe("delivering");
   });
 });
 
@@ -188,114 +144,195 @@ describe("itemStanding: financeHealth over the Item alone", () => {
 
 // ── The adapter, over the real freshness derivation (part 1's tuple) ─────────────────────────────────────────
 
-describe("the word of a connector row, through its freshness tuple", () => {
-  type Row = Parameters<typeof healthWordOfRow>[0];
-  type Tuple = Parameters<typeof deriveFreshness>[0];
-  const CADENCE = 600; // a 10-minute poll: its far threshold is 2 h 10 min
-  const FAR = pollAlarmGraceMs(CADENCE);
-  const iso = (d: Date | null) => (d === null ? null : d.toISOString());
-  const poll = { mode: "poll" as const, pushKind: null, intervalSec: CADENCE };
-  /** One connection: its tuple from the one derivation, then its word, both on NOW. */
-  const of = (r: Partial<Row> & { tuple?: Partial<Tuple> } = {}) => {
-    const row: Row = { provider: "gmail", status: "active", ...poll, lastSyncedAt: ago(5 * MIN), lastErrorAt: null, activatedAt: null, itemStatus: null, ...r };
-    const t: Tuple = {
-      status: row.status,
-      mode: row.mode,
-      pushKind: row.pushKind,
-      lastSyncedAt: row.lastSyncedAt,
-      nextSyncAt: null,
-      intervalSec: row.intervalSec,
-      cachedCount: 0,
-      streamState: null,
-      streamError: null,
-      streamChangedAt: null,
-      lastError: null,
-      lastErrorAt: row.lastErrorAt,
-      failingSince: null,
-      refusedAt: null,
-      ...r.tuple,
-    };
-    return healthWordOfRow(row, deriveFreshness(t, NOW), NOW);
+type Row = Parameters<typeof healthWordOfRow>[0];
+type Tuple = Parameters<typeof deriveFreshness>[0];
+const CADENCE = 600; // a 10-minute poll: its far threshold is 2 h 10 min
+const FAR = pollAlarmGraceMs(CADENCE);
+const iso = (d: Date | null) => (d === null ? null : d.toISOString());
+const poll = { mode: "poll" as const, pushKind: null, intervalSec: CADENCE };
+type Kind = Partial<Row> & { tuple?: Partial<Tuple> };
+/** One connection: its tuple from the one derivation, and its word from that tuple, both on NOW. */
+const both = (r: Kind = {}) => {
+  const row: Row = { provider: "gmail", status: "active", ...poll, itemStatus: null, ...r };
+  const t: Tuple = {
+    status: row.status,
+    mode: row.mode,
+    pushKind: row.pushKind,
+    lastSyncedAt: iso(ago(5 * MIN)),
+    nextSyncAt: null,
+    intervalSec: row.intervalSec,
+    cachedCount: 0,
+    streamState: null,
+    streamError: null,
+    streamChangedAt: null,
+    lastError: null,
+    lastErrorAt: null,
+    failingSince: null,
+    refusedAt: null,
+    needsPerson: null,
+    activatedAt: null,
+    ...r.tuple,
   };
+  const tuple = deriveFreshness(t, NOW);
+  return { row, tuple, word: healthWordOfRow(row, tuple, NOW) };
+};
+const of = (r: Kind = {}) => both(r).word;
+const stream = { mode: "push" as const, pushKind: "stream" as const, intervalSec: null };
+const webhook = { mode: "push" as const, pushKind: "webhook" as const, intervalSec: null };
+const bank = { provider: "plaid", intervalSec: 21_600 };
 
+describe("the word of a connector row, through its freshness tuple", () => {
   it("a healthy connection, a late tick and a first load are delivering", () => {
     expect(of()).toBe("delivering");
-    expect(of({ lastSyncedAt: ago(30 * MIN) })).toBe("delivering"); // past the near threshold: late, not broken
-    expect(of({ lastSyncedAt: null })).toBe("delivering"); // never synced (part 1 gives it no clock)
+    expect(of({ tuple: { lastSyncedAt: iso(ago(30 * MIN)) } })).toBe("delivering"); // past the near threshold: late, not broken
+    expect(of({ tuple: { lastSyncedAt: null } })).toBe("delivering"); // never synced (part 1 gives it no clock)
   });
 
   it("an overdue schedule is stopped at once", () => {
-    expect(of({ lastSyncedAt: ago(FAR + MIN) })).toBe("stopped");
+    expect(of({ tuple: { lastSyncedAt: iso(ago(FAR + MIN)) } })).toBe("stopped");
   });
 
   it("a run that failed in passing is delivering inside the bound and stopped past it", () => {
-    const failing = (since: number) => of({ status: "syncing", lastSyncedAt: ago(since + 5 * MIN), lastErrorAt: ago(MIN), tuple: { lastError: "invented 503", failingSince: iso(ago(since)) } });
+    const failing = (since: number) =>
+      of({ status: "syncing", tuple: { lastSyncedAt: iso(ago(since + 5 * MIN)), lastErrorAt: iso(ago(MIN)), lastError: "invented 503", failingSince: iso(ago(since)) } });
     expect(failing(10 * MIN)).toBe("delivering");
     expect(failing(FAR + MIN)).toBe("stopped");
   });
 
   // A failure Postern cannot classify is loud in the tuple at once (ADR 0034 D3); it is told only once it lasts.
   it("an unknown failure is told only once it has lasted the bound", () => {
-    const unknown = (since: number) => of({ status: "error", lastSyncedAt: ago(since + 5 * MIN), lastErrorAt: ago(MIN), tuple: { lastError: "invented failure", failingSince: iso(ago(since)) } });
+    const unknown = (since: number) =>
+      of({ status: "error", tuple: { lastSyncedAt: iso(ago(since + 5 * MIN)), lastErrorAt: iso(ago(MIN)), lastError: "invented failure", failingSince: iso(ago(since)) } });
     expect(unknown(10 * MIN)).toBe("delivering");
     expect(unknown(FAR + MIN)).toBe("stopped");
   });
 
-  it("a refused credential, a stream that cannot restart and an unregistered provider need the person, at once", () => {
-    expect(of({ status: "error", lastErrorAt: ago(MIN), tuple: { lastError: "invented refusal", failingSince: iso(ago(MIN)), refusedAt: iso(ago(MIN)) } })).toBe("needs_person");
-    expect(of({ status: "error", mode: "push", pushKind: "stream", intervalSec: null, tuple: { lastError: "auth failed: invalid token", streamState: "down" } })).toBe("needs_person");
+  it("a refused credential, a stream that cannot restart, an unregistered provider and a stored 'a human must act' need the person, at once", () => {
+    expect(of({ status: "error", tuple: { lastErrorAt: iso(ago(MIN)), lastError: "invented refusal", failingSince: iso(ago(MIN)), refusedAt: iso(ago(MIN)) } })).toBe("needs_person");
+    expect(of({ status: "error", ...stream, tuple: { lastError: "auth failed: invalid token", streamState: "down" } })).toBe("needs_person");
     expect(of({ status: "error", mode: null, intervalSec: null, tuple: { lastError: "no connector registered" } })).toBe("needs_person");
+    // Both facts at once: Postern polls it again (retrying) and a human must act (an API not enabled): the person.
+    const r = both({ status: "error", tuple: { lastErrorAt: iso(ago(MIN)), lastError: "invented: API not enabled", failingSince: iso(ago(MIN)), needsPerson: true } });
+    expect([r.tuple.error?.retrying, r.tuple.error?.needs_person, r.word]).toEqual([true, true, "needs_person"]);
   });
 
-  it("a run that could not finish is delivering, however long it lasts", () => {
-    expect(of({ status: "syncing", lastSyncedAt: ago(MIN), lastErrorAt: ago(MIN), tuple: { lastError: "invented: more to read" } })).toBe("delivering");
+  it("a run that could not finish is delivering while runs end, and stopped once nothing has run it past the far threshold", () => {
+    expect(of({ status: "syncing", tuple: { lastSyncedAt: iso(ago(MIN)), lastErrorAt: iso(ago(MIN)), lastError: "invented: more to read" } })).toBe("delivering");
+    expect(of({ status: "syncing", tuple: { lastSyncedAt: iso(ago(FAR + MIN)), lastErrorAt: iso(ago(FAR + MIN)), lastError: "invented: more to read" } })).toBe("stopped");
   });
 
-  // Mutation: the adapter takes the tuple's word for an overdue connection whose next run failed.
+  // Mutation: the adapter reads an overdue connection whose next run failed as a failure, with its dwell.
   it("a connection that was overdue and then fails a run stays stopped (no stopped, delivering, stopped)", () => {
-    const row = { lastSyncedAt: ago(30 * HOUR) };
-    expect(of(row)).toBe("stopped");
-    expect(of({ ...row, status: "syncing", lastErrorAt: ago(MIN), tuple: { lastError: "invented 503", failingSince: iso(ago(MIN)) } })).toBe("stopped");
+    const overdue = { lastSyncedAt: iso(ago(30 * HOUR)) };
+    expect(of({ tuple: overdue })).toBe("stopped");
+    expect(of({ status: "syncing", tuple: { ...overdue, lastErrorAt: iso(ago(MIN)), lastError: "invented 503", failingSince: iso(ago(MIN)) } })).toBe("stopped");
   });
 
   it("a stream: down for a reason that is not its credential is stopped after its dwell; a silent one at once", () => {
-    const stream = { mode: "push" as const, pushKind: "stream" as const, intervalSec: null };
     const down = (since: number) => of({ ...stream, tuple: { streamState: "retrying", streamError: "invented drop", streamChangedAt: iso(ago(since)) } });
     expect(of({ ...stream, tuple: { streamState: "connected" } })).toBe("delivering");
     expect(down(STREAM_DWELL_MS - MIN)).toBe("delivering");
     expect(down(STREAM_DWELL_MS)).toBe("stopped");
-    expect(of({ ...stream, lastSyncedAt: ago(20 * MIN) })).toBe("stopped"); // no stream_state, silent past 15 min (#40)
+    expect(of({ ...stream, tuple: { lastSyncedAt: iso(ago(20 * MIN)) } })).toBe("stopped"); // no stream_state, silent past 15 min (#40)
   });
 
   it("a source that sends when it wants is quiet after two days, never stopped", () => {
-    const webhook = { mode: "push" as const, pushKind: "webhook" as const, intervalSec: null };
-    expect(of({ ...webhook, lastSyncedAt: ago(WEBHOOK_STALE_MS - HOUR) })).toBe("delivering");
-    expect(of({ ...webhook, lastSyncedAt: ago(WEBHOOK_STALE_MS + HOUR) })).toBe("quiet");
+    expect(of({ ...webhook, tuple: { lastSyncedAt: iso(ago(WEBHOOK_STALE_MS - HOUR)) } })).toBe("delivering");
+    expect(of({ ...webhook, tuple: { lastSyncedAt: iso(ago(WEBHOOK_STALE_MS + HOUR)) } })).toBe("quiet");
   });
 
   it("the person's states: paused, removed", () => {
-    expect(of({ status: "paused", lastSyncedAt: ago(30 * HOUR) })).toBe("paused");
+    expect(of({ status: "paused", tuple: { lastSyncedAt: iso(ago(30 * HOUR)) } })).toBe("paused");
     expect(of({ status: "revoked" })).toBe("removed");
   });
 
   it("a bank link that needs re-consent or a fresh link needs the person while it still syncs; a passing outage does not", () => {
-    const bank = { provider: "plaid", intervalSec: 21_600 };
     expect(of({ ...bank, itemStatus: "action_required" })).toBe("needs_person");
     expect(of({ ...bank, itemStatus: "dead" })).toBe("needs_person");
     expect(of({ ...bank, itemStatus: "transient" })).toBe("delivering");
     expect(of({ ...bank, itemStatus: "ok" })).toBe("delivering");
   });
 
-  // Mutation: the adapter leaves out activated_at, or the end of the last run.
-  it("after a resume or a reconnect: calm until the first run after it ends", () => {
-    const resumed = { lastSyncedAt: ago(30 * HOUR), activatedAt: ago(MIN) };
-    expect(of({ lastSyncedAt: ago(30 * HOUR) })).toBe("stopped");
-    expect(of(resumed)).toBe("delivering");
-    // The first run after it ended: refused again → the person must act; the tuple decides again.
-    expect(of({ ...resumed, status: "error", lastErrorAt: ago(10_000), tuple: { lastError: "invented refusal", failingSince: iso(ago(10_000)), refusedAt: iso(ago(10_000)) } })).toBe("needs_person");
-    // A bank re-approved while its row still reads 'error': calm until the sync proves otherwise.
-    expect(of({ provider: "plaid", intervalSec: 21_600, status: "error", lastSyncedAt: ago(30 * HOUR), lastErrorAt: ago(5 * HOUR), activatedAt: ago(MIN), tuple: { lastError: "invented ITEM_LOGIN_REQUIRED", failingSince: iso(ago(30 * HOUR)) } })).toBe("delivering");
-    // No run for the whole window: the tuple decides again.
-    expect(of({ lastSyncedAt: ago(30 * HOUR), activatedAt: ago(FAR + MIN) })).toBe("stopped");
+  // The window lives in the tuple (src/core/freshness.window.test.ts has its table); the word follows it.
+  it("after a resume or a reconnect, the word follows the calm tuple, and the tuple decides again after the first run", () => {
+    const resumed = { lastSyncedAt: iso(ago(30 * HOUR)), activatedAt: iso(ago(MIN)) };
+    const r = both({ tuple: resumed });
+    expect([r.tuple.alarm, r.word]).toEqual([false, "delivering"]);
+    expect(of({ status: "error", tuple: { ...resumed, lastErrorAt: iso(ago(10_000)), lastError: "invented refusal", failingSince: iso(ago(10_000)), refusedAt: iso(ago(10_000)) } })).toBe("needs_person");
+  });
+});
+
+// ── The tuple and the word beside it never contradict each other ─────────────────────────────────────────────
+//
+// For every kind of row: the word is `paused` exactly when the tuple is; `needs_person` exactly when the tuple
+// asks the person or the bank's standing does; `stopped` only on a loud tuple; `quiet` only on a calm `stale` of a
+// webhook source; `delivering` only on a calm tuple, or on a loud one whose fault has not yet lasted its dwell (a
+// stream's drop, a failure Postern retries: ADR 0047 decision 2). And the adapter's own overdue rule is never true
+// on a calm tuple. Mutation targets: any rule of the word or of the adapter that reads past the tuple.
+
+const KINDS: Record<string, Kind> = {
+  healthy: {},
+  "never synced": { tuple: { lastSyncedAt: null } },
+  "a late tick": { tuple: { lastSyncedAt: iso(ago(30 * MIN)) } },
+  overdue: { tuple: { lastSyncedAt: iso(ago(30 * HOUR)) } },
+  "failed in passing": { status: "syncing", tuple: { lastSyncedAt: iso(ago(20 * MIN)), lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(10 * MIN)) } },
+  "failing past the bound": { status: "syncing", tuple: { lastSyncedAt: iso(ago(FAR + HOUR)), lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(FAR + MIN)) } },
+  "overdue, then a failure": { status: "syncing", tuple: { lastSyncedAt: iso(ago(30 * HOUR)), lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(MIN)) } },
+  "could not finish": { status: "syncing", tuple: { lastSyncedAt: iso(ago(MIN)), lastErrorAt: iso(ago(MIN)), lastError: "x" } },
+  "could not finish, nothing ran it since": { status: "syncing", tuple: { lastSyncedAt: iso(ago(FAR + MIN)), lastErrorAt: iso(ago(FAR + MIN)), lastError: "x" } },
+  "an unknown failure, young": { status: "error", tuple: { lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(10 * MIN)) } },
+  "an unknown failure, old": { status: "error", tuple: { lastSyncedAt: iso(ago(FAR + HOUR)), lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(FAR + MIN)) } },
+  refused: { status: "error", tuple: { lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(MIN)), refusedAt: iso(ago(MIN)) } },
+  "a human must act, still polled": { status: "error", tuple: { lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(MIN)), needsPerson: true } },
+  "unregistered, failed": { status: "error", mode: null, intervalSec: null, tuple: { lastError: "x" } },
+  paused: { status: "paused", tuple: { lastSyncedAt: iso(ago(30 * HOUR)) } },
+  "resumed after a long pause": { tuple: { lastSyncedAt: iso(ago(30 * HOUR)), activatedAt: iso(ago(MIN)) } },
+  "resumed, then the first run failed": { status: "syncing", tuple: { lastSyncedAt: iso(ago(30 * HOUR)), lastErrorAt: iso(ago(10_000)), lastError: "x", failingSince: iso(ago(10_000)), activatedAt: iso(ago(MIN)) } },
+  "a held reconnect (refused, unpolled)": { status: "error", tuple: { lastSyncedAt: iso(ago(HOUR)), lastErrorAt: iso(ago(10 * MIN)), lastError: "x", failingSince: iso(ago(10 * MIN)), refusedAt: iso(ago(10 * MIN)), needsPerson: true, activatedAt: iso(ago(MIN)) } },
+  "a hold ended by the person (re-approval)": { status: "error", tuple: { lastSyncedAt: iso(ago(30 * HOUR)), lastErrorAt: iso(ago(5 * HOUR)), lastError: "x", failingSince: iso(ago(30 * HOUR)), needsPerson: true, activatedAt: iso(ago(MIN)) } },
+  "stream connected": { ...stream, tuple: { streamState: "connected" } },
+  "stream dropped, young": { ...stream, tuple: { streamState: "retrying", streamChangedAt: iso(ago(MIN)) } },
+  "stream down, old": { ...stream, tuple: { streamState: "down", streamChangedAt: iso(ago(HOUR)) } },
+  "stream silent, never stamped": { ...stream, tuple: { lastSyncedAt: iso(ago(20 * MIN)) } },
+  "stream token refused": { status: "error", ...stream, tuple: { lastError: "x", streamState: "down" } },
+  "stream resumed": { ...stream, tuple: { lastSyncedAt: iso(ago(30 * HOUR)), streamState: "down", streamChangedAt: iso(ago(30 * HOUR)), activatedAt: iso(ago(MIN)) } },
+  "webhook sent": { ...webhook, tuple: { lastSyncedAt: iso(ago(HOUR)) } },
+  "webhook silent": { ...webhook, tuple: { lastSyncedAt: iso(ago(WEBHOOK_STALE_MS + HOUR)) } },
+  "webhook resumed": { ...webhook, tuple: { lastSyncedAt: iso(ago(WEBHOOK_STALE_MS + HOUR)), activatedAt: iso(ago(MIN)) } },
+  "bank fine": { ...bank, itemStatus: "ok" },
+  "bank re-consent": { ...bank, itemStatus: "action_required" },
+  "bank dead": { ...bank, itemStatus: "dead" },
+  "bank, a passing outage": { ...bank, itemStatus: "transient", status: "syncing", tuple: { lastErrorAt: iso(ago(MIN)), lastError: "x", failingSince: iso(ago(MIN)) } },
+};
+
+describe("the tuple and the word beside it never contradict each other", () => {
+  for (const [kind, r] of Object.entries(KINDS)) {
+    it(kind, () => {
+      const { row, tuple, word } = both(r);
+      const bankNeeds = ["action_required", "error"].includes(itemStanding(row.provider, row.itemStatus));
+      const needs = tuple.error?.needs_person === true || bankNeeds;
+      const facts = healthFactsOf(row, tuple, NOW);
+      expect({ kind, paused: word === "paused" }).toEqual({ kind, paused: tuple.state === "paused" });
+      expect({ kind, needs: word === "needs_person" }).toEqual({ kind, needs: needs && tuple.state !== "paused" });
+      if (word === "stopped") expect({ kind, alarm: tuple.alarm }).toEqual({ kind, alarm: true });
+      if (word === "quiet") expect({ kind, quiet: [tuple.state, tuple.alarm, row.pushKind] }).toEqual({ kind, quiet: ["stale", false, "webhook"] });
+      if (word === "delivering" && tuple.alarm) {
+        // Calmer than the tuple only inside a fault's dwell, never past it.
+        const since = new Date(tuple.error?.since ?? 0).getTime();
+        const dwell = tuple.state === "unreachable" ? STREAM_DWELL_MS : tuple.error?.retrying ? FAR : 0;
+        expect({ kind, insideDwell: NOW.getTime() - since < dwell }).toEqual({ kind, insideDwell: true });
+      }
+      // The adapter's overdue rule agrees with the tuple: it never makes a calm tuple loud.
+      if (!tuple.alarm) expect({ kind, loud: facts.tone === "loud" }).toEqual({ kind, loud: false });
+    });
+  }
+
+  // The word tells nothing that the tuple and the row's served facts do not (the security review's C10): it is
+  // decided from them alone, so two rows with equal tuples and equal served facts get one word.
+  it("two rows with equal tuples get equal words, whatever else differs on the rows", () => {
+    const x = both({ tuple: { lastSyncedAt: iso(ago(30 * HOUR)) } });
+    const y = both({ tuple: { lastSyncedAt: iso(ago(30 * HOUR)), activatedAt: iso(ago(FAR + MIN)), lastErrorAt: iso(ago(FAR + 2 * MIN)) } });
+    expect(y.tuple).toEqual(x.tuple);
+    expect(y.word).toBe(x.word);
   });
 });

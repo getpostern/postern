@@ -74,7 +74,7 @@ describe("Gmail mail: only AUTHENTICATIONFAILED is a refused credential", () => 
       const gmail = new GmailConnector((opts) => new ImapFlow({ ...opts, host: "127.0.0.1", port, secure: false, logger: false }) as never);
       const err = await thrownBy(gmail.sync(ctx()));
       expect((err as Error).message).toBe(refused ? AUTH_REFUSED_MESSAGE : "gmail: sync failed");
-      expect(explainSyncError("gmail", err)).toEqual({ class: "terminal", refused });
+      expect(explainSyncError("gmail", err)).toEqual({ class: "terminal", refused, needsPerson: refused });
     }, 20_000);
   }
 });
@@ -86,7 +86,7 @@ describe("iCloud mail: no answer to LOGIN is read as a refusal (its messages can
       const icloud = new IcloudMailConnector((opts) => new ImapFlow({ ...opts, host: "127.0.0.1", port, secure: false, logger: false }) as never);
       const err = await thrownBy(icloud.sync(ctx()));
       expect((err as Error).message).toBe("icloud-mail: sync failed");
-      expect(explainSyncError("apple", err)).toEqual({ class: "terminal", refused: false });
+      expect(explainSyncError("apple", err)).toEqual({ class: "terminal", refused: false, needsPerson: false });
     }, 20_000);
   }
 });

@@ -67,7 +67,7 @@ describe("composeVerdict — exceptions-first (build-notes §14.4)", () => {
       connectionCount: 5,
       providerCount: 2,
       agentCount: 1,
-      unhealthy: [{ name: "Plaid", label: "Error" }],
+      unhealthy: [{ name: "Plaid", label: "Error", needsPerson: true }],
       rollupState: "error",
     });
     expect(s.startsWith("Plaid needs you")).toBe(true);
@@ -81,8 +81,8 @@ describe("composeVerdict — exceptions-first (build-notes §14.4)", () => {
       providerCount: 2,
       agentCount: 0,
       unhealthy: [
-        { name: "Whoop", label: "Stale" },
-        { name: "Apple Health", label: "Stale" },
+        { name: "Whoop", label: "Stale", needsPerson: true },
+        { name: "Apple Health", label: "Stale", needsPerson: true },
       ],
       rollupState: "stale",
     });
@@ -359,5 +359,24 @@ describe("summarizeSectorSync — a sector sync reports what actually happened (
     const s = summarizeSectorSync("Finance", []);
     expect(s.tone).toBe("ok");
     expect(s.message).toContain("Nothing to sync");
+  });
+});
+
+// when-a-source-goes-quiet.md, review B4. MUTATION: composeVerdict says "needs you" for every unhealthy
+// connection again → red.
+describe("the sector verdict says 'needs you' only when the person must act", () => {
+  it("names each kind for what it is", () => {
+    const s = composeVerdict({
+      sector: "mail",
+      connectionCount: 3,
+      providerCount: 2,
+      agentCount: 0,
+      unhealthy: [
+        { name: "Gmail", label: "Error", needsPerson: false },
+        { name: "Microsoft", label: "Error", needsPerson: true },
+      ],
+      rollupState: "error",
+    });
+    expect(s.startsWith("Microsoft needs you (error). Gmail is not syncing (error).")).toBe(true);
   });
 });

@@ -696,3 +696,32 @@ describe("provider vocabulary", () => {
     expect(providerTileId("apple_health")).toBe("apple_health");
   });
 });
+
+// when-a-source-goes-quiet.md, review B4: the masthead says "needs you" only for a connection whose served
+// health says the person must act. MUTATION: count every unhealthy connection as needing you → red.
+describe("the Sources masthead says 'needs you' only when the person must act", () => {
+  const loud = { message: "gmail: sync failed", since: null, retrying: true, needs_person: false };
+  const theirs = { message: "gmail: sign-in refused", since: null, retrying: false, needs_person: true };
+  it("counts and names each kind for what it is", () => {
+    const s = sourcesSummary(
+      groupConnectors([
+        conn({ provider: "gmail", sector: "mail", credentialId: "g-1", status: "error", freshness: fresh("error", { error: loud, alarm: true }) }),
+        conn({ provider: "microsoft", sector: "mail", credentialId: "m-1", status: "error", freshness: fresh("error", { error: theirs, alarm: true }) }),
+      ]),
+    );
+    expect(s.needsYou).toBe(1);
+    expect(s.notSyncing).toBe(1);
+    expect(s.sentence).toContain("One needs you, one is not syncing:");
+    expect(s.sentence).toContain("Gmail is not syncing");
+    expect(s.sentence).toContain("Microsoft needs you");
+  });
+
+  it("a credential wholly down that Postern tries again is not 'held'", () => {
+    const cs = ["mail", "calendar"].map((sector) =>
+      conn({ provider: "apple", sector: sector as Sector, credentialId: "apple-1", status: "error", freshness: fresh("error", { error: loud, alarm: true }) }),
+    );
+    const s = sourcesSummary(groupConnectors(cs));
+    expect(s.sentence).toContain("iCloud is not syncing — two sectors at once");
+    expect(s.sentence).not.toMatch(/needs? you|held/);
+  });
+});

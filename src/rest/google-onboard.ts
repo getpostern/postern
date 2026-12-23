@@ -421,7 +421,7 @@ export async function postGoogleOnboard(ctx: RouteContext, raw: unknown): Promis
          values ($1, $2, $3, 'gmail', 'active')
          on conflict (credential_id, sector) do update set status =
            case when connectors.status = 'paused' then 'paused' else 'active' end,
-           activated_at = now()
+           activated_at = clock_timestamp()
          returning id, sector, status`,
         [userId, credentialId, sector],
       );

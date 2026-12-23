@@ -445,3 +445,25 @@ describe("the Plaid lane is one row per (connection × institution), not per car
     expect(rows[0].mergedNote).toBe("also arrives via SimpleFIN — served as one");
   });
 });
+
+// when-a-source-goes-quiet.md (review): a bank whose connection is loud and not known to need the person is
+// served `failing`. MUTATION: consentCell reads `failing` as a lapse, or `needsReconnect` keys off the alarm
+// again → red.
+describe("a failing bank is not syncing, and asks for no reconnect", () => {
+  it("shows 'not syncing' in the alarm colour, with Manage →, never 'consent lapsed' or Reconnect →", () => {
+    const [row] = plaidBankRows([bank({ health: "failing" })], [plaidConn()]);
+    expect(row.cadence).toEqual({ text: "not syncing", alarm: true });
+    expect(row.lastHeard.alarm).toBe(true);
+    expect(row.needsReconnect).toBe(false);
+    const [lapsed] = plaidBankRows([bank({ health: "action_required" })], [plaidConn()]);
+    expect(lapsed.cadence.text).toBe("consent lapsed");
+    expect(lapsed.needsReconnect).toBe(true);
+  });
+
+  it("a card that merged with a failing connector does not hide a lapse, and is not hidden by an ok one", () => {
+    const failing = bank({ health: "failing", bankKey: "k-a" });
+    const lapsed = bank({ health: "action_required", bankKey: "k-b" });
+    expect(plaidBankRows([failing, lapsed], [plaidConn()])[0].cadence.text).toBe("consent lapsed");
+    expect(plaidBankRows([bank({ health: "ok", bankKey: "k-c" }), failing], [plaidConn()])[0].cadence.text).toBe("not syncing");
+  });
+});
