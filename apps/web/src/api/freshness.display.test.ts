@@ -799,3 +799,44 @@ describe("renderFreshness — retrying, unfinished, and who must act", () => {
     expect(render(fresh("stale", { error: err({}), alarm: false })).tone).toBe("idle");
   });
 });
+
+// Review smaller points: the unreachable caption says "retrying" only when the server says so, and a
+// rollup lets a loud connection stand for the tile over a calm one of the same word. MUTATIONS: the caption
+// ignores error.retrying → red; the rollup keeps the first `stale` → red.
+describe("unreachable and the sector rollup read the served loudness", () => {
+  it("an unreachable stream whose loop is not trying does not say retrying", () => {
+    const f = (retrying: boolean) =>
+      renderFreshness({
+        freshness: fresh("unreachable", { error: { message: "x", since: iso(5 * MIN), retrying, needs_person: false }, alarm: true }),
+        mode: "push",
+        pushKind: "stream",
+      }).caption;
+    expect(f(true)).toBe("can't reach source — since 5m ago, retrying");
+    expect(f(false)).toBe("can't reach source — since 5m ago");
+  });
+
+  it("a loud stale connection stands for the tile, whatever the order", () => {
+    const calm = conn({ connectionId: "a", policy_mode: "poll", push_kind: null, freshness: fresh("stale", { last_heard_at: iso(20 * MIN), alarm: false }) });
+    const loud = conn({
+      connectionId: "b",
+      policy_mode: "poll",
+      push_kind: null,
+      freshness: fresh("stale", { error: { message: "google: request failed", since: iso(3 * HOUR), retrying: true, needs_person: false }, alarm: true }),
+    });
+    for (const order of [[calm, loud], [loud, calm]]) {
+      const d = freshnessRollup(order);
+      expect(d.tone).toBe("attention");
+      expect(d.caption).toMatch(/^google: request failed/);
+    }
+  });
+
+  it("a failure that needs the person is not promised another try in its caption", () => {
+    const d = renderFreshness({
+      freshness: fresh("error", { error: { message: "google: API not enabled", since: iso(MIN), retrying: true, needs_person: true }, alarm: true }),
+      mode: "poll",
+      pushKind: null,
+    });
+    expect(d.caption).toBe("google: API not enabled · 1m ago");
+    expect(d).toMatchObject({ needsPerson: true, retrying: true });
+  });
+});

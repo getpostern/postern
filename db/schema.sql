@@ -576,8 +576,11 @@ alter table connectors add column if not exists refused_at timestamptz;
 -- ── When the present run of failures began (migration 0026_connector_failing_since.sql). Set by the
 -- runner on a failed run when the row is not already 'syncing' or 'error', kept while it stays so, cleared
 -- on a good run and on an unfinished one; served by core/freshness.ts as error.since. last_error_at stays
--- the latest failure. Keep in sync with migration 0026. Idempotent. ──
+-- the latest failure. needs_person: the failure that put the row in 'error' needs a human (src/sync/
+-- retryability.ts); written by markError on every call, read only with that status, served as
+-- error.needs_person. Keep in sync with migration 0026. Idempotent. ──
 alter table connectors add column if not exists failing_since timestamptz;
+alter table connectors add column if not exists needs_person boolean not null default false;
 
 -- ── When the person last made a connection deliver again (migration 0027_connector_activated_at.sql):
 -- stamped by a resume, every reconnect path and the end of a hold; the one word of a connection's health

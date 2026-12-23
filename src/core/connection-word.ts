@@ -19,6 +19,8 @@ export interface ConnectorWordRow {
   last_error_at: unknown;
   failing_since: unknown;
   refused_at: unknown;
+  /** connectors.needs_person (migration 0026): the failure's classification says a human must act. */
+  needs_person?: boolean | null;
   sync_interval_sec: number | null;
   stream_state: string | null;
   stream_error: string | null;
@@ -65,6 +67,7 @@ export function tupleOfRow(row: ConnectorWordRow, now: Date, cachedCount: number
       lastErrorAt: at(row.last_error_at),
       failingSince: at(row.failing_since),
       refusedAt: at(row.refused_at),
+      needsPerson: row.needs_person ?? null,
       unreadableCount: row.unreadable_count ?? null,
     },
     now,

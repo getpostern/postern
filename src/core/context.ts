@@ -19,18 +19,19 @@ function toIso(v: unknown): string | null {
 }
 
 /**
- * The connectors columns every freshness derivation reads (describe_context + fetch_live), and the
- * database's own clock (`db_now`). The times judged here are stamped by the database (`now()` in the runner),
- * so they are judged on its clock too, never the clock of the process that serves the read: two processes
- * need not share a clock (a server in a container inside a virtual machine and a stdio process on the host),
- * and the check that records each connection's health judges on the database's clock as well
- * (when-a-source-goes-quiet.design.md, section 1.7).
+/**
+ * The connectors columns every freshness derivation reads (describe_context, fetch_live, and the banks view in
+ * src/rest/finance-routes.ts), aliased `c`, and the database's own clock (`db_now`). The times judged here are
+ * stamped by the database (`now()` in the runner), so they are judged on its clock too, never the clock of the
+ * process that serves the read: two processes need not share a clock (a server in a container inside a virtual
+ * machine and a stdio process on the host), and the check that records each connection's health judges on the
+ * database's clock as well (when-a-source-goes-quiet.design.md, section 1.7).
  */
-const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
-       c.last_error_at, c.failing_since, c.refused_at, c.sync_interval_sec, c.stream_state, c.stream_error,
-       c.stream_changed_at, c.unreadable_count, c.activated_at, now() as db_now`;
+export const FRESHNESS_COLS = `c.id, c.provider, c.sector, c.status, c.last_synced_at, c.last_error,
+       c.last_error_at, c.failing_since, c.refused_at, c.needs_person, c.sync_interval_sec, c.stream_state,
+       c.stream_error, c.stream_changed_at, c.unreadable_count, c.activated_at, now() as db_now`;
 
-interface FreshnessRow {
+export interface FreshnessRow {
   id: string;
   provider: string;
   sector: string;
@@ -40,6 +41,7 @@ interface FreshnessRow {
   last_error_at: unknown;
   failing_since: unknown;
   refused_at: unknown;
+  needs_person?: boolean | null;
   sync_interval_sec: number | null;
   stream_state: string | null;
   stream_error: string | null;
@@ -68,8 +70,17 @@ async function freshnessForRow(userId: string, row: FreshnessRow): Promise<Fresh
       cachedCount += cr.rows[0].n as number;
     }
   }
-  // The one derivation (src/core/connection-word.ts), the same that the health check runs over the row.
-  return tupleOfRow(row, nowOf(row), cachedCount);
+  return rowFreshness(row, cachedCount);
+}
+
+/**
+ * The pure half of freshnessForRow: the tuple from the row and a cached-row count (which decides only
+ * syncing against never_synced for a connection never heard from; null reads as none). No query. On the
+ * database's clock read with the row unless `now` is given. The one derivation (src/core/connection-word.ts),
+ * the same that the health check runs over the row.
+ */
+export function rowFreshness(row: FreshnessRow, cachedCount: number | null, now?: Date): Freshness {
+  return tupleOfRow(row, now ?? nowOf(row), cachedCount);
 }
 
 /** The database's clock read with the row, or the process clock for a row read without it. */

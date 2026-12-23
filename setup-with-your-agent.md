@@ -360,7 +360,7 @@ GET  /api/connectors
 - `"ok": false` with an `"error"` string — failed; the string is the gateway's sanitized cause.
 - `"ran": true, "timed_out": true, "note": "sync still running"` — and **no `ok` key at all**: a big first sync outran the route's fixed 30-second wait and is still going in the background. Poll `GET /api/connectors/<connectionId>` — `freshness.state` reads `syncing` and `cached_count` climbs while it runs. **Never POST `/sync` again to "check"** — the route has no in-flight guard, and a second POST starts a second, concurrent pull against the provider.
 
-(Push sources — home_assistant, apple_health — answer `"ran": false`, `"event-driven connector; no manual pull"` — or `"ok": false` with `"push stream down — reconnect the source"` when the stream is not up: their health is the stream state, not a pull.)
+(Push sources — home_assistant, apple_health — answer `"ran": false`, `"event-driven connector; no manual pull"` — or `"ok": false` with `"push stream not connected — Postern keeps trying; the connection's health says whether you must act"` when the stream is not up: their health is the stream state, not a pull.)
 
 Each connection reports one freshness state: `ok | syncing | stale | unreachable | error | paused | disconnected | never_synced`. A row that sits at `never_synced` while looking otherwise healthy usually means a provider or sector string typo. The fix — disconnect it and redo with the exact string:
 

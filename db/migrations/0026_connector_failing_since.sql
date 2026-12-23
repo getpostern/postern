@@ -1,4 +1,5 @@
--- 0026 — when the present run of failures began (docs/specs/when-a-source-goes-quiet.md, Part 1).
+-- 0026 — when the present run of failures began, and whether the person must act
+-- (docs/specs/when-a-source-goes-quiet.md, Part 1).
 --
 -- A failed run used to re-stamp last_error_at, so a connection that had failed ten runs in a row showed
 -- the tenth failure as "since". This column holds the first one: the runner sets it on a failed run when
@@ -26,3 +27,14 @@ alter table connectors add column if not exists failing_since timestamptz;
 update connectors set failing_since = last_error_at
  where failing_since is null and last_error_at is not null
    and (status = 'error' or (status = 'syncing' and last_error_at is distinct from last_synced_at));
+
+-- needs_person: the classification of the failure that put the row in 'error' says that a human must act
+-- (src/sync/retryability.ts explainSyncError, `needsPerson`: a refusal, a vault that will not open, an app
+-- that is not set up, a declared terminal pattern, the universal terminal words). markError writes it on
+-- EVERY call, as it writes refused_at, so it always speaks for the failure that put the row in 'error', and
+-- it is read only with that status. core/freshness.ts serves it as error.needs_person. It is not refused_at:
+-- refused_at says "stop sending this credential", and only a recognized refusal sets it. A row that is in
+-- 'error' when this applies gets true when its refusal is recorded (every refusal needs the person), false
+-- otherwise, and its next failure records the truth.
+alter table connectors add column if not exists needs_person boolean not null default false;
+update connectors set needs_person = true where status = 'error' and refused_at is not null and not needs_person;

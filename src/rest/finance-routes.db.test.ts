@@ -83,7 +83,6 @@ describe("summarizeBanks (pure)", () => {
       shadowed_by_id: null,
       source_object_id: p.id,
       connector_status: "active",
-      connector_refused: false,
       last_synced_at: null,
       item_status: null,
       ...p,
@@ -173,7 +172,7 @@ describe("summarizeBanks (pure)", () => {
   });
 
   it("a zero-account connector card serves orgDomain null (a stated absence)", () => {
-    const banks = summarizeBanks([], [{ connection_id: "cz", provider: "simplefin", connector_status: "active", connector_refused: false, last_synced_at: null, item_status: null, external_item_id: null }]);
+    const banks = summarizeBanks([], [{ connection_id: "cz", provider: "simplefin", connector_status: "active", connector_alarm: false, connector_needs_person: false, last_synced_at: null, item_status: null, external_item_id: null }]);
     expect(banks[0].orgDomain).toBeNull();
     expect("orgDomain" in banks[0]).toBe(true); // present-and-null, not absent
   });
@@ -204,7 +203,7 @@ describe("summarizeBanks (pure)", () => {
 
   // ── #33 FIX 1 — a finance connector with ZERO served accounts still surfaces (manageable) ──
   function conn(p: Partial<FinanceConnectorRow> & { connection_id: string; provider: string }): FinanceConnectorRow {
-    return { connector_status: "active", connector_refused: false, last_synced_at: null, item_status: null, external_item_id: null, ...p };
+    return { connector_status: "active", connector_alarm: false, connector_needs_person: false, last_synced_at: null, item_status: null, external_item_id: null, ...p };
   }
 
   it("a finance connector with ZERO accounts appears as a standalone zero-account card", () => {
@@ -226,19 +225,19 @@ describe("summarizeBanks (pure)", () => {
       [],
       [
         conn({ connection_id: "cp", provider: "plaid", external_item_id: null, item_status: null }),
-        conn({ connection_id: "ce", provider: "simplefin", connector_status: "error", connector_refused: true }),
-        conn({ connection_id: "cf", provider: "simplefin", connector_status: "error", connector_refused: false }),
+        conn({ connection_id: "ce", provider: "simplefin", connector_status: "error", connector_alarm: true, connector_needs_person: true }),
+        conn({ connection_id: "cf", provider: "simplefin", connector_status: "error", connector_alarm: true, connector_needs_person: false }),
       ],
     );
     const plaid = banks.find((b) => b.providers[0].connectionId === "cp")!;
     const err = banks.find((b) => b.providers[0].connectionId === "ce")!;
     const failed = banks.find((b) => b.providers[0].connectionId === "cf")!;
     expect(plaid.institution).toBe("Plaid (connecting…)");
-    expect(err.health).toBe("error"); // refused: the person must act
+    expect(err.health).toBe("error"); // the person must act
     expect(err.accountCount).toBe(0);
-    // Errored but not refused: Postern tries it again, so the banks view does not ask for the person
-    // (when-a-source-goes-quiet.md); it still surfaces as a card.
-    expect(failed.health).toBe("ok");
+    // Loud, and not known to need the person: Postern tries it again. The banks view says it is failing,
+    // never ok, and never asks for a reconnect (when-a-source-goes-quiet.md); it still surfaces as a card.
+    expect(failed.health).toBe("failing");
     expect(failed.accountCount).toBe(0);
   });
 
@@ -476,21 +475,53 @@ describe.skipIf(!HAS_DB)("GET /api/finance/banks (DB)", () => {
     ]);
   });
 
-  // when-a-source-goes-quiet.md: the loaders read the refusal (connectors.refused_at) beside the status.
-  // MUTATION: either loader reads connector_refused as always false (or always true) → red.
-  it("an errored connection asks for the person only when the source refused it, through both loaders", async () => {
+  // when-a-source-goes-quiet.md: each finance connection's standing comes from its own health tuple, through
+  // both loaders. MUTATION: the loader reads `alarm` as always false (a loud bank reads ok) → red; it ignores
+  // needs_person → red; summarizeBanks ignores the connector's standing for account-backed cards → red.
+  it("a loud connection reads failing, never ok; the person's failure reads error; through both loaders", async () => {
     const pool = await db();
+    const { registerConnector } = await import("../sync/index.js");
+    // The real banks view runs with its connectors registered: poll connectors, so a failure is retried.
+    for (const provider of ["simplefin", "plaid"]) {
+      registerConnector({
+        provider,
+        sector: "finance",
+        objectType: "account",
+        policy: { mode: "poll", defaultIntervalSec: 21600, supportsIncremental: true },
+        actions: [],
+        // eslint-disable-next-line require-yield
+        async *sync() {
+          return;
+        },
+        normalize: () => ({}),
+        strongKeys: () => ({}),
+        execute: async () => ({ ok: true }),
+      });
+    }
     const health = async (conn: string, mask: string | null) =>
       (await rawBanks()).find((b) => b.mask === mask && b.providers.some((p) => p.connectionId === conn))?.health;
     try {
-      await pool.query(`update connectors set status = 'error', refused_at = null where id = any($1)`, [[connZero, connSfin]]);
-      expect(await health(connZero, null)).toBe("ok"); // zero-account card: loadFinanceConnectors
-      expect(await health(connSfin, "5555")).toBe("ok"); // account-backed card: loadAccountRows
-      await pool.query(`update connectors set refused_at = now() where id = any($1)`, [[connZero, connSfin]]);
+      await pool.query(
+        `update connectors set status = 'error', last_error = 'simplefin: account fetch failed', last_error_at = now(),
+                failing_since = now(), refused_at = null, needs_person = false
+          where id = any($1)`,
+        [[connZero, connSfin]],
+      );
+      expect(await health(connZero, null)).toBe("failing"); // zero-account card: loadFinanceConnectors
+      expect(await health(connSfin, "5555")).toBe("failing"); // account-backed card: its connector's standing
+      await pool.query(`update connectors set needs_person = true where id = any($1)`, [[connZero, connSfin]]);
+      expect(await health(connZero, null)).toBe("error");
+      expect(await health(connSfin, "5555")).toBe("error");
+      await pool.query(`update connectors set needs_person = false, refused_at = now() where id = any($1)`, [[connZero, connSfin]]);
       expect(await health(connZero, null)).toBe("error");
       expect(await health(connSfin, "5555")).toBe("error");
     } finally {
-      await pool.query(`update connectors set status = 'active', refused_at = null where id = any($1)`, [[connZero, connSfin]]);
+      await pool.query(
+        `update connectors set status = 'active', last_error = null, last_error_at = null, failing_since = null,
+                refused_at = null, needs_person = false, last_synced_at = now()
+          where id = any($1)`,
+        [[connZero, connSfin]],
+      );
     }
   });
 

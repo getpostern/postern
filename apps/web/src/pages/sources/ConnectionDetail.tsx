@@ -432,16 +432,18 @@ function DetailBody({
             disconnected
               ? `Nothing will sync here again. Re-add ${providerName} from Add a source to start a new connection.`
               : !needsPerson
-                ? d.retrying
-                  ? "Nothing to reconnect: Postern keeps trying on its own."
-                  : null
+                ? // when-a-source-goes-quiet.md, review B2: Postern does not know that the person must act,
+                  // and never claims there is nothing for them to do. What is true: it is not syncing, since
+                  // when, Postern does not know why and tries again, and a sign-in changed at the source is
+                  // a possible cause, for which connecting again is offered as an option.
+                  <NotTheirsNote c={c} d={d} providerName={providerName} />
                 : c.provider === "plaid"
                   ? null
                   : // #106: "isn't served to the Console yet" is a fact about our wire, told to someone
                     // who only wants their source working again. The reason survives — Postern cannot
                     // tell which sign-in this source used, so it cannot start the right one — but in
                     // words about the source, and the remedy leads.
-                    `Re-add ${providerName} from Add a source. Postern can’t tell which sign-in this source used, so it can’t reconnect it for you.`
+                    `Postern can’t clear this by trying again. Do what the message above says, or re-add ${providerName} from Add a source if its sign-in changed: Postern can’t tell which sign-in this source used, so it can’t reconnect it for you.`
           }
         />
       ) : shared ? (
@@ -1002,6 +1004,11 @@ function StateControls({
           This connection was removed — its credential is gone from the vault. Syncing will not
           resume on its own; re-add the source to start a new connection.
         </div>
+      ) : failed && needsPerson && retrying ? (
+        <div className={styles.disabledReason}>
+          Postern tries again at the next sync, but this does not clear until it is fixed as the message
+          above says. Then Sync now tries once, right away.
+        </div>
       ) : failed && needsPerson ? (
         <div className={styles.disabledReason}>
           If the source refused the sign-in, Postern tries again on its own only once a day. Once it is
@@ -1053,6 +1060,50 @@ function detailSub(c: ConnectorDetail, mask: string | null): string {
   return `${SECTOR_LABEL[c.sector as Sector] ?? c.sector} sync`;
 }
 
+/**
+ * The banner's note for a loud connection that Postern does not know to be the person's (review B2). The
+ * time is the earliest the served tuple gives: when Postern last heard from the source, or when the run of
+ * failures began. The way to connect again is an option, in a sentence, never the banner's action.
+ */
+function NotTheirsNote({
+  c,
+  d,
+  providerName,
+}: {
+  c: ConnectorDetail;
+  d: FreshnessDisplay;
+  providerName: string;
+}): JSX.Element {
+  const since = earliestIso(d.lastHeardAt, c.freshness?.error?.since ?? null);
+  const notSince = since ? `It has not synced since ${ago(since)}.` : "It has not synced yet.";
+  const cause = "A password changed or a consent withdrawn at the source can cause this; if so,";
+  const option =
+    c.provider === "plaid" ? (
+      <> re-approve the bank with Reconnect at Plaid below.</>
+    ) : (
+      <>
+        {" "}
+        connect {providerName} again from <Link to="/connect">Add a source</Link>.
+      </>
+    );
+  return (
+    <>
+      {d.retrying
+        ? `The last sync failed, and Postern does not know why. It tries again on its own. ${notSince} `
+        : `Postern does not know why. ${notSince} `}
+      {cause}
+      {option}
+    </>
+  );
+}
+
+/** The earlier of two served ISO times, ignoring a missing one. */
+function earliestIso(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  return Date.parse(a) <= Date.parse(b) ? a : b;
+}
+
 function brokenCause(
   c: ConnectorDetail,
   providerName: string,
@@ -1065,8 +1116,10 @@ function brokenCause(
   if (disconnected) {
     return `${providerName} · ${sectorLabel} was removed — its credential is gone from the vault.`;
   }
-  // Re-approving is the person's act, so it is named only when the served health says it is theirs.
+  // Re-approving is the person's act, so it is named only when the served health says it is theirs; a
+  // connection that Postern does not know to be theirs is said to be what it is, not to need them.
   if (c.provider === "plaid" && needsPerson) return "This bank needs re-approving.";
+  if (!needsPerson) return `${providerName} · ${sectorLabel} is not syncing.`;
   return `${providerName} · ${sectorLabel} needs your attention.`;
 }
 

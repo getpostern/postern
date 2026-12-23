@@ -969,7 +969,7 @@ export async function syncConnection(connectionId: string, opts?: SyncOptions): 
   if (errorClass === "transient") {
     await markSyncing(connectionId, error);
   } else {
-    await markError(connectionId, error, { refused: verdict.refused });
+    await markError(connectionId, error, { refused: verdict.refused, needsPerson: verdict.needsPerson });
   }
   return {
     connectionId,
@@ -1096,11 +1096,16 @@ export function maskError(msg: string): string {
  * written on EVERY call, now() or null, so refused_at always speaks for the failure that put the row in
  * 'error': the scheduler does not poll a row that is 'error' with refused_at set. Any write that moves
  * the row out of 'error' (a good run, a reconnect, a resume) ends that without touching the column.
+ *
+ * `needsPerson` (migration 0026): the rule that classified the failure says a human must act
+ * (explainSyncError). Written on every call, like refused_at (a refusal always needs the person), read only
+ * with status 'error'. The writers outside the poll path (Home Assistant) pass neither: the health tuple
+ * already says that nothing in Postern runs a push connection again (src/core/freshness.ts).
  */
 export async function markError(
   connectionId: string,
   error?: string,
-  opts?: { refused?: boolean },
+  opts?: { refused?: boolean; needsPerson?: boolean },
 ): Promise<void> {
   try {
     const masked = error != null && error !== "" ? maskError(error) : null;
@@ -1108,9 +1113,9 @@ export async function markError(
       // status guard: an event-driven writer (HA mid-run death) can race an operator pause/revoke —
       // the operator verb must win, and a revoked row must never re-enter the push scan via 'error'.
       `update connectors set status = 'error', last_error = $2, last_error_at = now(), ${FAILING_SINCE},
-              refused_at = case when $3::boolean then now() else null end
+              refused_at = case when $3::boolean then now() else null end, needs_person = $4::boolean
         where id = $1 and status not in ('paused', 'revoked')`,
-      [connectionId, masked, opts?.refused === true],
+      [connectionId, masked, opts?.refused === true, opts?.refused === true || opts?.needsPerson === true],
     );
   } catch {
     // best-effort only — never let bookkeeping escape syncConnection

@@ -88,7 +88,6 @@ describe("summarizeBanks — dedup trust annotations (pure)", () => {
       shadowed_by_id: null,
       source_object_id: p.id,
       connector_status: "active",
-      connector_refused: false,
       last_synced_at: null,
       item_status: null,
       ...p,

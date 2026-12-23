@@ -19,13 +19,13 @@ import { financeHealth, pollAlarmGraceMs, WEBHOOK_STALE_MS, type FinanceHealth, 
 
 /**
  * A finance connection's standing for the word: `financeHealth` over its Item alone. The row's own status is
- * left out on purpose (passed as 'active', with no refusal), because a failed run is the tuple's to judge (loud, or
- * the person must act), never the Item's. So:
+ * left out on purpose (passed as 'active', calm, and not needing the person), because a failed run is the tuple's
+ * to judge (loud, or the person must act), never the Item's. So:
  * `action_required` (a login or consent to renew, a consent that ends within days) and `error` (a dead Item: a
  * fresh link) for Plaid; `ok` or `unknown` otherwise.
  */
 export function itemStanding(provider: string, itemStatus: string | null): FinanceHealth {
-  return financeHealth({ provider, status: "active", itemStatus, refused: false });
+  return financeHealth({ provider, status: "active", itemStatus, alarm: false, needsPerson: false });
 }
 
 /** The six words, in one closed list (ADR 0047 decision 1). Order is not meaning. */
