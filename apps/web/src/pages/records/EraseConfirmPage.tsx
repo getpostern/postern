@@ -19,11 +19,23 @@ import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Masthead } from "../../shell";
 import { ConfirmBar, FoldedNote, useToast } from "../../kit";
-import { SECTORS, type EraseScope } from "../../api/types";
+import { SECTORS, type EraseScope, type PlaidUnlinkOutcome } from "../../api/types";
 import { useConnectors, useInvalidateConnectors, useInvalidateData } from "../../api/hooks";
 import { api } from "../../api/client";
 import { humanize } from "../../api/format";
-import { ERASE_SCOPES, eraseBodyFrom, eraseConsequence, eraseReach, eraseTargetReady } from "./erase";
+import {
+  ERASE_FINISH_LATER,
+  ERASE_SCOPES,
+  ERASE_STILL_LINKED,
+  ERASE_STILL_LINKED_PAUSED,
+  bankName,
+  bankOutcomeLine,
+  eraseBodyFrom,
+  eraseConsequence,
+  eraseReach,
+  eraseTargetReady,
+  erasedLine,
+} from "./erase";
 import { downloadExport } from "./download";
 import styles from "./EraseConfirmPage.module.css";
 
@@ -111,6 +123,66 @@ function EraseSeal({
   );
 }
 
+/**
+ * After an erase that reached a Plaid bank: what Plaid answered, bank by bank (after-an-erase-a-bank-is-told-
+ * truly.md, Acceptance 6). The page stays, so a bank Plaid did not unlink stays in view with its cost, and
+ * "Try again" repeats the erase for that one bank, which asks Plaid again.
+ */
+function EraseResultPanel({
+  total,
+  banks,
+  paused,
+  retrying,
+  onRetry,
+}: {
+  total: number;
+  banks: PlaidUnlinkOutcome[];
+  /** The banks the person paused: one that is still linked fills again only once it is resumed. */
+  paused: ReadonlySet<string>;
+  retrying: string | null;
+  onRetry: (connectionId: string) => void;
+}): JSX.Element {
+  // The live regions hold text only: a region that wraps a control is read out whole each time it changes.
+  return (
+    <div className={styles.result}>
+      <p className={styles.resultLine} role="status">
+        {erasedLine(total)}
+      </p>
+      <ul className={styles.bankList}>
+        {banks.map((b) => (
+          <li key={b.connectionId} className={styles.bankItem}>
+            <div className={styles.bankRow}>
+              <span className={styles.resultLine} role="status">
+                {bankOutcomeLine(b)}
+              </span>
+              {b.unlinked ? null : (
+                <button
+                  type="button"
+                  className={styles.btn}
+                  disabled={retrying !== null}
+                  aria-label={`Try again: ${bankName(b)}`}
+                  onClick={() => onRetry(b.connectionId)}
+                >
+                  {retrying === b.connectionId ? "Trying…" : "Try again"}
+                </button>
+              )}
+            </div>
+            {b.unlinked ? null : (
+              <p className={styles.bankWarn}>
+                {paused.has(b.connectionId) ? ERASE_STILL_LINKED_PAUSED : ERASE_STILL_LINKED}
+                <FoldedNote about="finishing later">{ERASE_FINISH_LATER}</FoldedNote>
+              </p>
+            )}
+          </li>
+        ))}
+      </ul>
+      <Link to="/settings" className={styles.back}>
+        ← Settings
+      </Link>
+    </div>
+  );
+}
+
 export function EraseConfirmPage(): JSX.Element {
   const navigate = useNavigate();
   const toast = useToast();
@@ -123,6 +195,9 @@ export function EraseConfirmPage(): JSX.Element {
   const [connectionId, setConnectionId] = useState("");
   const [sector, setSector] = useState("");
   const [busy, setBusy] = useState(false);
+  // An erase that reached a Plaid bank: its answer, kept in view (null: no erase yet, or none reached Plaid).
+  const [result, setResult] = useState<{ total: number; banks: PlaidUnlinkOutcome[] } | null>(null);
+  const [retrying, setRetrying] = useState<string | null>(null);
 
   const connectionOptions = useMemo(
     () =>
@@ -171,15 +246,60 @@ export function EraseConfirmPage(): JSX.Element {
   async function onConfirm() {
     setBusy(true);
     try {
-      await api.erase(eraseBodyFrom(scope, { connectionId, sector }));
+      const r = await api.erase(eraseBodyFrom(scope, { connectionId, sector }));
       invalidateData(scope === "sector" ? sector : undefined);
       invalidateConnectors();
+      const banks = r?.plaid ?? [];
+      if (banks.length > 0) {
+        // Each bank's outcome is the answer; it stays on the page (a toast would fade with a live link in it).
+        setResult({ total: r.total, banks });
+        setBusy(false);
+        return;
+      }
       toast.show({ message: "Erased.", tone: "ok" });
       navigate("/settings");
     } catch (e) {
       toast.show({ message: `Erase failed — ${(e as Error).message}`, tone: "error" });
       setBusy(false);
     }
+  }
+
+  /** Erase one bank again: the same act on part of what the person confirmed, which asks Plaid again. */
+  async function onRetry(id: string) {
+    setRetrying(id);
+    try {
+      const r = await api.erase(eraseBodyFrom("connection", { connectionId: id }));
+      const again = r?.plaid?.find((b) => b.connectionId === id);
+      invalidateData("finance");
+      invalidateConnectors();
+      // The rows are gone, so the new answer has no name for the bank: keep the one the first answer gave.
+      if (again) {
+        setResult((cur) =>
+          cur
+            ? { ...cur, banks: cur.banks.map((b) => (b.connectionId === id ? { ...again, institution: again.institution ?? b.institution } : b)) }
+            : cur,
+        );
+      }
+    } catch (e) {
+      toast.show({ message: `Erase failed — ${(e as Error).message}`, tone: "error" });
+    } finally {
+      setRetrying(null);
+    }
+  }
+
+  if (result) {
+    return (
+      <div className={styles.page}>
+        <Masthead kicker="Your data" verdict="Erase data" sub="Hard-delete by scope." />
+        <EraseResultPanel
+          total={result.total}
+          banks={result.banks}
+          paused={new Set((connectors ?? []).filter((c) => c.status === "paused").map((c) => c.connectionId))}
+          retrying={retrying}
+          onRetry={(id) => void onRetry(id)}
+        />
+      </div>
+    );
   }
 
   return (

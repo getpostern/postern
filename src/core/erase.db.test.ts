@@ -328,6 +328,8 @@ describe.skipIf(!HAS_DB)("erase DB round-trips", () => {
         scope: "connection",
         deleted: { finance_transactions: 2, finance_accounts: 1 },
         total: 3,
+        // No Plaid bank in scope: nothing to unlink (after-an-erase-a-bank-is-told-truly.md).
+        plaid: [],
       });
       expect(await countByConn("finance_transactions", connRT)).toBe(0);
       expect(await countByConn("finance_accounts", connRT)).toBe(0);
@@ -340,7 +342,8 @@ describe.skipIf(!HAS_DB)("erase DB round-trips", () => {
       expect(entry.decision).toBe("allow");
       expect(entry.outcome).toBe("ok");
       expect(entry.resultCount).toBe(3);
-      expect(entry.args).toEqual({ scope: "connection", connectionId: connRT });
+      // The two counts of bank links, zero here; never which bank.
+      expect(entry.args).toEqual({ scope: "connection", connectionId: connRT, plaidUnlinked: 0, plaidAlreadyUnlinked: 0, plaidNotUnlinked: 0 });
       // No secret/token anywhere in the audit payload.
       expect(JSON.stringify(audited).toLowerCase()).not.toContain("secret");
     });

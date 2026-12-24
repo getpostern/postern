@@ -2,7 +2,7 @@
 // lesson (right scope, right blast radius, enforced export-first, typed guard) is provable without a
 // DOM. The token is a FAT-FINGER GUARD, not auth: loopback is the only authz (build-notes §4).
 
-import type { ConnectorStatus, EraseBody, EraseScope } from "../../api/types";
+import type { ConnectorStatus, EraseBody, EraseScope, PlaidUnlinkOutcome } from "../../api/types";
 
 /** The literal token the operator types. A mismatch just disables the seal button; it is not a
  *  password (a loopback caller is already the operator). */
@@ -31,10 +31,17 @@ export function eraseTargetReady(scope: EraseScope, t: EraseTarget): boolean {
   return true;
 }
 
-/** The wire body for the chosen scope. `confirm` is always the literal token — the server re-checks
- *  it as its own fat-finger guard. Scope-irrelevant target fields are omitted, not sent null. */
+/** The server's own fat-finger token for the "all" scope (`src/rest/erase-routes.ts`). */
+export const ERASE_ALL_CONFIRM = "ERASE-ALL";
+
+/** The wire body for the chosen scope. `confirm` is the token the SERVER checks, which echoes the target:
+ *  the connection id, the sector, or ERASE-ALL (`src/rest/erase-routes.ts`). It is not the word the person
+ *  types: ERASE_TOKEN is the Console's guard, checked by ConfirmBar before this body is built. Sending
+ *  ERASE_TOKEN here was refused by the server with a 400, so no erase from the Console ever ran
+ *  (after-an-erase-a-bank-is-told-truly.design.md). Scope-irrelevant target fields are omitted, not sent null. */
 export function eraseBodyFrom(scope: EraseScope, t: EraseTarget): EraseBody {
-  const body: EraseBody = { scope, confirm: ERASE_TOKEN };
+  const confirm = scope === "connection" ? (t.connectionId ?? "") : scope === "sector" ? (t.sector ?? "") : ERASE_ALL_CONFIRM;
+  const body: EraseBody = { scope, confirm };
   if (scope === "connection" && t.connectionId) body.connectionId = t.connectionId;
   if (scope === "sector" && t.sector) body.sector = t.sector;
   return body;
@@ -48,17 +55,17 @@ export function eraseBodyFrom(scope: EraseScope, t: EraseTarget): EraseBody {
  *  · `plaid` — a LIVE Plaid bank. The server asks Plaid to remove every Plaid Item in scope before it
  *    deletes a row (`src/core/erase.ts` `stopPlaidItems`: the connection when it is a Plaid bank, every
  *    Plaid bank for the finance sector and for everything). A removed Item cannot sync again; the bank
- *    needs a NEW link, never the update-mode Reconnect. The step is best-effort: the server does not
- *    check that Plaid confirmed, so the copy says what Postern ASKS and how the person can tell it did
- *    not happen, never that the bank is gone.
+ *    needs a NEW link, never the update-mode Reconnect. Before the act, the copy says what Postern ASKS;
+ *    after it, the server's answer says, bank by bank, whether Plaid confirmed (`bankOutcomeLine` below).
  *  · `pushed` — a live source whose data only its device can send (Apple Health). Postern cannot pull
  *    it, so nothing reads it back (docs/SETUP.md §3.4: a faithful cache of a push, not a backup).
  *  · `stream` — a live push stream (Home Assistant). It has no sync: after an erase its connector reads
  *    the whole source again once its stream is open (`src/connectors/homeassistant.ts`, the first-load
  *    check, and every start or reconnect).
  *  · `removed` — a revoked connection. The revoke nulled its credential's secrets
- *    (`src/core/lifecycle.ts` `revokeCredential`), so nothing syncs it again, and the Plaid step has no
- *    token to send (`removePlaidItem(null)` returns at once): what remains is deleted and that is all.
+ *    (`src/core/lifecycle.ts` `revokeCredential`), so nothing syncs it again, and the Plaid step leaves it
+ *    out (it has no token to send): what remains is deleted and that is all. A Plaid bank whose link is
+ *    already gone (served `link_gone`) is the same: Plaid is not asked again, and nothing reads it again.
  *  · `polled` — any other live connection. Its next sync reads the source again.
  *
  * Read off the connections list, the same list the page draws the connection picker from. When the
@@ -80,8 +87,10 @@ const ANY_REACH: EraseReach = { plaid: true, pushed: true, stream: true, removed
 /** An ordinary live connection, and nothing else. */
 const POLLED_ONLY: EraseReach = { plaid: false, pushed: false, stream: false, removed: false, polled: true };
 
+/** Revoked, or a bank whose link is already gone at Plaid (the served `link_gone`): Postern sends Plaid nothing
+ *  for either, and nothing reads either source again (after-an-erase-a-bank-is-told-truly.md). */
 function isRemoved(c: ConnectorStatus): boolean {
-  return c.status === "revoked";
+  return c.status === "revoked" || c.freshness?.error?.link_gone === true;
 }
 
 function isPlaid(c: ConnectorStatus): boolean {
@@ -245,3 +254,30 @@ export function eraseConsequence(
     verb: "Erase this connection",
   };
 }
+
+// ── After the act: what Plaid answered, bank by bank (after-an-erase-a-bank-is-told-truly.md, Acceptance 6) ──
+
+/** The result's first line: that the erase ran, and how many cached rows it deleted. */
+export function erasedLine(total: number): string {
+  return total === 1 ? "Erased. 1 cached row is gone." : `Erased. ${total.toLocaleString("en-US")} cached rows are gone.`;
+}
+
+/** A bank's name in the result: its served name, else the connection's short id (the picker's own form). */
+export function bankName(o: PlaidUnlinkOutcome): string {
+  return o.institution ?? `Plaid bank · ${o.connectionId.slice(0, 8)}`;
+}
+
+/** What one bank's line says. Plaid confirmed: unlinked. Not confirmed: said so, and the cost stays in view. */
+export function bankOutcomeLine(o: PlaidUnlinkOutcome): string {
+  return o.unlinked ? `${bankName(o)}: unlinked at Plaid.` : `${bankName(o)}: Plaid did not confirm the unlink.`;
+}
+
+/** Under a bank Plaid did not unlink. It protects the person (a live link is billed), so it is never folded.
+ *  True either way: the erase cleared its cursor, so a link that is still live reads it all again. */
+export const ERASE_STILL_LINKED = "It may still be linked and billed. If so, it fills again at its next sync.";
+
+/** The same, for a bank the person paused: nothing syncs it until they resume it. */
+export const ERASE_STILL_LINKED_PAUSED = "It may still be linked and billed. If so, it fills again once you resume it.";
+
+/** The fold under it: the two other ways to finish later, each of which asks Plaid again. */
+export const ERASE_FINISH_LATER = "Later, erase this bank again here, or disconnect it from its page. Each asks Plaid again.";

@@ -22,6 +22,8 @@ import {
   itemGet,
   accountsBalanceGet,
   investmentsHoldingsGet,
+  itemRemove,
+  plaidConfirmsRemoval,
   type AccountRow,
   type TransactionRow,
   type HoldingRow,
@@ -791,6 +793,42 @@ describe("Plaid thin client", () => {
     } catch (err) {
       expect((err as Error).message).not.toContain(ACCESS);
     }
+  });
+
+  // An erase or a disconnect says a bank link is gone only when Plaid confirmed it
+  // (after-an-erase-a-bank-is-told-truly.md, Acceptance 1). The answers below are in the shape plaidPost
+  // already reads (a 2xx body, or a non-2xx `{error_code}`): the project holds no recorded /item/remove
+  // answer, so these tests pin what Postern does with each shape, not what Plaid sends.
+  // MUTATION: plaidConfirmsRemoval returns true for any failure (the old `stamp dead whatever happened`) → red.
+  it("/item/remove: a 2xx and ITEM_NOT_FOUND confirm the removal; every other answer does not", async () => {
+    const answer = (status: number, body: unknown) => {
+      globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(body), { status })) as unknown as typeof globalThis.fetch;
+    };
+    const outcome = async (): Promise<boolean> => {
+      try {
+        await itemRemove("access-sandbox-tok");
+        return true;
+      } catch (err) {
+        expect((err as Error).message).not.toContain("access-sandbox-tok");
+        return plaidConfirmsRemoval(err);
+      }
+    };
+    answer(200, { request_id: "r" });
+    expect(await outcome()).toBe(true);
+    answer(400, { error_type: "ITEM_ERROR", error_code: "ITEM_NOT_FOUND" });
+    expect(await outcome()).toBe(true);
+    answer(400, { error_type: "INVALID_INPUT", error_code: "INVALID_ACCESS_TOKEN" });
+    expect(await outcome()).toBe(false);
+    answer(500, { error_type: "API_ERROR", error_code: "INTERNAL_SERVER_ERROR" });
+    expect(await outcome()).toBe(false);
+    answer(429, { error_code: "RATE_LIMIT_EXCEEDED" });
+    expect(await outcome()).toBe(false);
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error("socket hang up");
+    }) as unknown as typeof globalThis.fetch;
+    expect(await outcome()).toBe(false);
+    // Only /item/remove's own answer counts: the same code from another call is not a removal.
+    expect(plaidConfirmsRemoval(new Error("plaid transactions_sync failed: 400 ITEM_NOT_FOUND"))).toBe(false);
   });
 
   it(

@@ -595,14 +595,15 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
   // grouping-rule change away, the same borrowed safety that shipped #92's "feeds 1 banks". Both go
   // through the ONE spelled count-with-noun rule now.
   //
-  // MUTATION: hand-roll either plural back (`${n} Plaid banks are`) and the singular cell goes red.
+  // MUTATION: hand-roll either plural back (`${n} Plaid banks need`) and the singular cell goes red.
+  // MUTATION: say "due for re-approval" again (false for a bank whose link is gone) → red.
   it("agrees the Plaid clause's verb with its count", () => {
     const one = sourcesSummary(
       groupConnectors([
         conn({ provider: "plaid", sector: "finance", credentialId: "p-a", freshness: fresh("error") }),
       ]),
     );
-    expect(one.sentence).toBe("One Plaid bank is due for re-approval.");
+    expect(one.sentence).toBe("One Plaid bank needs you.");
 
     const two = sourcesSummary(
       groupConnectors([
@@ -610,26 +611,26 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
         conn({ provider: "plaid", sector: "finance", credentialId: "p-b", freshness: fresh("error") }),
       ]),
     );
-    expect(two.sentence).toBe("Two Plaid banks are due for re-approval.");
+    expect(two.sentence).toBe("Two Plaid banks need you.");
   });
 
-  // when-a-source-goes-quiet.md: re-approval is named only for a bank the served health says is the
-  // person's. MUTATION: count every unhealthy bank as due for re-approval → red.
-  it("a Plaid bank whose sync fails in passing is not due for re-approval", () => {
+  // when-a-source-goes-quiet.md: the person is named only for a bank the served health says is theirs.
+  // MUTATION: count every unhealthy bank as needing the person → red.
+  it("a Plaid bank whose sync fails in passing does not need the person", () => {
     const passing = { message: "plaid transactions_sync failed: 400 INSTITUTION_DOWN", since: null, retrying: true, needs_person: false };
     const refused = { message: "plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED", since: null, retrying: false, needs_person: true };
     const only = sourcesSummary(
       groupConnectors([conn({ provider: "plaid", sector: "finance", credentialId: "p-a", freshness: fresh("error", { error: passing, alarm: true }) })]),
     );
     expect(only.sentence).toBe("One Plaid bank is not syncing.");
-    expect(only.sentence).not.toContain("re-approval");
+    expect(only.sentence).not.toContain("needs you");
     const both = sourcesSummary(
       groupConnectors([
         conn({ provider: "plaid", sector: "finance", credentialId: "p-a", freshness: fresh("error", { error: passing, alarm: true }) }),
         conn({ provider: "plaid", sector: "finance", credentialId: "p-b", freshness: fresh("error", { error: refused, alarm: true }) }),
       ]),
     );
-    expect(both.sentence).toBe("One Plaid bank is due for re-approval; one is not syncing.");
+    expect(both.sentence).toBe("One Plaid bank needs you; one is not syncing.");
   });
 
   // "held" also meant "not retrying" on this page (the cadence cell); "needs you" already says it.

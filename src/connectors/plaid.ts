@@ -44,6 +44,7 @@ import { open, seal } from "../secrets/index.js";
 import { ConfigError } from "../oauth/providers.js";
 import { loadPlaidApp } from "../plaid/app-config.js";
 import { classifyItemError } from "../plaid/health.js";
+import { ITEM_REMOVED } from "../core/freshness.js";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
 
 // ── Normalized row shapes (decimals carried as STRINGS → exact numeric, never JS float) ─────────
@@ -523,10 +524,24 @@ export async function itemRemove(accessToken: string): Promise<void> {
 }
 
 /**
+ * Did Plaid confirm that the Item is gone, by this failure of /item/remove? Only for `ITEM_NOT_FOUND`,
+ * Plaid's word for an Item that does not exist (the code's own `DEAD` bucket, src/plaid/health.ts). An
+ * Item that an earlier removal already took answers so, which is what lets an erase that stopped half way
+ * finish when it runs again. Every other answer (a network failure, a 5xx, a refused or unknown token, a
+ * vault that will not open, a missing app) is NOT a confirmation: the Item may still be live, and billed.
+ * plaidPost embeds the bare error_code at the end of its secret-free message.
+ */
+export function plaidConfirmsRemoval(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /^plaid item_remove failed: \d{3} ITEM_NOT_FOUND$/.test(msg);
+}
+
+/**
  * Open a Plaid connection's sealed access token (purpose 'access') and call /item/remove — the wiring
- * disconnect/erase use to stop the billable Item upstream BEFORE dropping local rows. BEST-EFFORT:
- * returns true when the Item was removed, false on a missing ref / open failure / Plaid error, so the
- * destructive op never blocks on it (the operator still wants their rows gone). NEVER logs the token.
+ * disconnect/erase use to stop the billable Item upstream BEFORE dropping local rows. Returns true ONLY
+ * when Plaid confirmed that the Item is gone (a 2xx, or `ITEM_NOT_FOUND`, see plaidConfirmsRemoval), and
+ * false otherwise (a missing ref, an open failure, any other Plaid answer). Never throws: the caller
+ * decides what a false means, and an erase never stops on it. NEVER logs the token.
  */
 export async function removePlaidItem(secretRef: string | null, userId: string): Promise<boolean> {
   if (!secretRef) return false;
@@ -534,8 +549,8 @@ export async function removePlaidItem(secretRef: string | null, userId: string):
     const token = (await open(secretRef, { userId, provider: "plaid", purpose: "access" })).toString("utf8");
     await itemRemove(token);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return plaidConfirmsRemoval(err);
   }
 }
 
@@ -655,6 +670,11 @@ function plaidDateToIso(date?: string | null, datetime?: string | null): string 
  * Persist a per-Item /item/get health read onto its credential row (sub-unit B): the classified status
  * + the raw error_code + the consent clock. Joined connector→credential so the connectionId suffices.
  * Best-effort by its callers (a failure must never break the sync). No secret material is written/logged.
+ *
+ * Never over an Item that Postern removed at Plaid and Plaid confirmed (ITEM_REMOVED, written by an
+ * erase): its token is void, and what Plaid answers for it later is not known from the code (an unknown
+ * code reads `action_required`, which would offer an update-mode Reconnect that cannot work). Only a new
+ * exchange of the same Item (exchangeAndStore) makes it live again.
  */
 async function persistItemHealth(connectionId: string, info: PlaidItemGet): Promise<void> {
   const status = classifyItemError(info.errorCode, info.consentExpirationTime);
@@ -662,8 +682,8 @@ async function persistItemHealth(connectionId: string, info: PlaidItemGet): Prom
     `update provider_credentials pc
         set item_status = $2, item_error_code = $3, consent_expiration_time = $4
        from connectors c
-      where c.id = $1 and c.credential_id = pc.id`,
-    [connectionId, status, info.errorCode, info.consentExpirationTime],
+      where c.id = $1 and c.credential_id = pc.id and pc.item_status is distinct from $5`,
+    [connectionId, status, info.errorCode, info.consentExpirationTime, ITEM_REMOVED],
   );
 }
 

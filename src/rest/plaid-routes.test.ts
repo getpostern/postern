@@ -321,6 +321,33 @@ describe.skipIf(!HAS_DB)("Plaid routes (DB; fetch mocked)", () => {
     expect(lastCreateBody?.access_token).toBe("access-relink-secret");
   });
 
+  // after-an-erase-a-bank-is-told-truly.md, Acceptance 4. MUTATION: drop the ITEM_REMOVED refusal → an
+  // update-mode Link is minted for a void token → red.
+  it("relink: a bank link removed at Plaid is refused, and Plaid is not asked to renew it", async () => {
+    const { postPlaidRelink } = await import("./plaid-routes.js");
+    const { seal } = await import("../secrets/index.js");
+    const { pool } = await import("../db.js");
+    const secretRef = await seal({ userId: LOCAL_USER, provider: "plaid", purpose: "access" }, "access-removed-secret");
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody, secret_ref, external_item_id, item_status, status)
+       values ($1, 'plaid', 'byo_app', $2, 'item-removed', 'removed', 'active') returning id`,
+      [LOCAL_USER, secretRef],
+    );
+    const conn = await pool.query(
+      `insert into connectors (user_id, credential_id, sector, provider, status)
+       values ($1, $2, 'finance', 'plaid', 'active') returning id`,
+      [LOCAL_USER, cred.rows[0].id],
+    );
+    const { ctx } = ctxFor({ connectionId: conn.rows[0].id });
+    const refused = await postPlaidRelink(ctx).then(
+      () => null,
+      (e: unknown) => (e instanceof Error ? e.message : String(e)),
+    );
+    expect(refused).toEqual(expect.stringMatching(/removed at Plaid; add the bank again/));
+    expect(String(refused)).not.toContain("access-removed-secret");
+    expect(lastCreateBody).toBeUndefined();
+  });
+
   // ── small-debts item 1, review B2: the re-approval's completion ends the hold ──
   // Mutation: relink/poll writes nothing on completion → the held bank is never polled until its daily attempt.
   it("relink/poll: a held bank's hold ends when Plaid reports the re-approval finished, and not before", async () => {

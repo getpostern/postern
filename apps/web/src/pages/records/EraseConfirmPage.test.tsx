@@ -75,8 +75,9 @@ describe("#74 — scope selection and the typed guard", () => {
     expect(await screen.findByRole("button", { name: "Erase this connection" })).toBeTruthy();
   });
 
+  // MUTATION: send the typed word ("ERASE") as the wire token again → RED: the server answers it with a 400.
   it("erase-everything: the seal is inert until export IS taken AND ERASE is typed, then sends the right body", async () => {
-    const erase = vi.spyOn(api, "erase").mockResolvedValue({});
+    const erase = vi.spyOn(api, "erase").mockResolvedValue({ scope: "all", deleted: {}, total: 0, plaid: [] });
     vi.spyOn(api, "exportBundle").mockResolvedValue({ ok: true });
     renderErase();
 
@@ -94,7 +95,7 @@ describe("#74 — scope selection and the typed guard", () => {
 
     fireEvent.click(btn);
     await waitFor(() =>
-      expect(erase).toHaveBeenCalledWith({ scope: "all", confirm: "ERASE" }),
+      expect(erase).toHaveBeenCalledWith({ scope: "all", confirm: "ERASE-ALL" }),
     );
   });
 
@@ -174,7 +175,7 @@ describe("the export seal unlocks only once the export has worked", () => {
 
   it("a failing export says so in the bar and leaves the seal locked", async () => {
     vi.spyOn(api, "exportBundle").mockRejectedValue(new Error("The gate answered 500."));
-    const erase = vi.spyOn(api, "erase").mockResolvedValue({});
+    const erase = vi.spyOn(api, "erase").mockResolvedValue({ scope: "all", deleted: {}, total: 0, plaid: [] });
     const seal = await armEverything();
 
     fireEvent.click(screen.getByRole("button", { name: "Export first" }));
@@ -208,7 +209,7 @@ describe("the export seal unlocks only once the export has worked", () => {
   // after the page said the export failed.
   it("an export that never answers ends failed after the bound, stops the request, keeps the seal", async () => {
     const exp = vi.spyOn(api, "exportBundle").mockReturnValue(new Promise(() => undefined));
-    const erase = vi.spyOn(api, "erase").mockResolvedValue({});
+    const erase = vi.spyOn(api, "erase").mockResolvedValue({ scope: "all", deleted: {}, total: 0, plaid: [] });
     const seal = await armEverything();
     vi.useFakeTimers();
     try {
@@ -349,6 +350,23 @@ describe("the erase tells a removed connection only what is true for it", () => 
     expect(body).not.toMatch(/asks Plaid|stays connected|next sync/);
   });
 
+  // after-an-erase-a-bank-is-told-truly.md: a bank whose link is already gone is not asked again.
+  // MUTATION: drop the `link_gone` half of `isRemoved` → RED: the page promises an unlink it will not ask for.
+  it("one bank whose link is already gone: Plaid is not promised to be asked", async () => {
+    const linkGone: ConnectorStatus = {
+      ...conn, connectionId: "conn_lgone001", provider: "plaid", status: "active",
+      freshness: { state: "error", last_heard_at: null, next_expected_at: null, stream_state: null, alarm: true,
+        error: { message: "gone", since: null, retrying: false, needs_person: true, link_gone: true } },
+    };
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, linkGone]);
+    renderErase();
+    fireEvent.change(await screen.findByLabelText("Which connection to erase"), { target: { value: "conn_lgone001" } });
+    await screen.findByRole("button", { name: "Erase this connection" });
+    const body = document.body.textContent ?? "";
+    expect(body).toContain(ERASE_REMOVED_ONE);
+    expect(body).not.toMatch(/asks Plaid/);
+  });
+
   it("everything, with only a removed bank: no Plaid sentence, and the removed one is named", async () => {
     vi.mocked(api.listConnectors).mockResolvedValue([conn, goneBank]);
     renderErase();
@@ -358,5 +376,107 @@ describe("the erase tells a removed connection only what is true for it", () => 
     const body = document.body.textContent ?? "";
     expect(body).not.toContain(ERASE_PLAID_ALL);
     expect(body).toContain(ERASE_REMOVED_ALL);
+  });
+});
+
+// ── After the act: what Plaid answered, bank by bank (after-an-erase-a-bank-is-told-truly.md, 3 and 6) ──
+describe("after an erase that reached Plaid banks, each bank is told whether it was unlinked", () => {
+  const A = "11111111-aaaa-4bbb-8ccc-000000000001";
+  const B = "22222222-aaaa-4bbb-8ccc-000000000002";
+  const banks: ConnectorStatus[] = [
+    { ...conn, connectionId: A, provider: "plaid" },
+    { ...conn, connectionId: B, provider: "plaid" },
+  ];
+
+  async function eraseEverything() {
+    vi.spyOn(api, "exportBundle").mockResolvedValue({ ok: true });
+    vi.mocked(api.listConnectors).mockResolvedValue(banks);
+    renderErase();
+    await screen.findByLabelText("Which connection to erase");
+    fireEvent.click(screen.getByText("Everything"));
+    const seal = (await screen.findByRole("button", { name: "Erase everything" })) as HTMLButtonElement;
+    fireEvent.change(screen.getByLabelText("Type ERASE to confirm"), { target: { value: "ERASE" } });
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    await waitFor(() => expect(seal.disabled).toBe(false));
+    fireEvent.click(seal);
+  }
+
+  // MUTATION: the page keeps its old `toast("Erased.") + navigate` for every answer → RED: the outcome of
+  // each bank, and the warning of the one still linked, are never shown.
+  it("one unlinked, one not: both named, the warning in plain view, and Try again asks Plaid again for that bank", async () => {
+    const erase = vi
+      .spyOn(api, "erase")
+      .mockResolvedValueOnce({
+        scope: "all",
+        deleted: { finance_transactions: 12 },
+        total: 12,
+        plaid: [
+          { connectionId: A, institution: "Example Bank", unlinked: true },
+          { connectionId: B, institution: "Sample Credit Union", unlinked: false },
+        ],
+      })
+      .mockResolvedValueOnce({
+        scope: "connection",
+        deleted: {},
+        total: 0,
+        plaid: [{ connectionId: B, institution: null, unlinked: true }],
+      });
+    await eraseEverything();
+
+    expect(await screen.findByText("Erased. 12 cached rows are gone.")).toBeTruthy();
+    expect(screen.getByText("Example Bank: unlinked at Plaid.")).toBeTruthy();
+    expect(screen.getByText("Sample Credit Union: Plaid did not confirm the unlink.")).toBeTruthy();
+    // The cost of a live link protects the person: it is on the page, not behind the fold.
+    const warn = screen.getByText(/It may still be linked and billed\./);
+    expect(warn.closest("[hidden]")).toBeNull();
+    expect(screen.getAllByRole("button", { name: /^Try again/ })).toHaveLength(1);
+
+    // MUTATION: Try again sends the typed word, or another scope → RED.
+    fireEvent.click(screen.getByRole("button", { name: "Try again: Sample Credit Union" }));
+    await waitFor(() => expect(erase).toHaveBeenLastCalledWith({ scope: "connection", confirm: B, connectionId: B }));
+    // The bank's line follows the new answer, and keeps its name: the retry's answer has none, the rows are gone.
+    // MUTATION: replace the whole outcome with the retry's (review S1) → the name is lost → RED.
+    expect(await screen.findByText("Sample Credit Union: unlinked at Plaid.")).toBeTruthy();
+    expect(screen.queryByText(/It may still be linked and billed\./)).toBeNull();
+  });
+
+  // Review N3. MUTATION: put role="status" back on the panel around the buttons → RED.
+  it("the live regions hold the outcome's words only, never a control", async () => {
+    vi.spyOn(api, "erase").mockResolvedValue({
+      scope: "all", deleted: {}, total: 2,
+      plaid: [{ connectionId: B, institution: "Sample Credit Union", unlinked: false }],
+    });
+    await eraseEverything();
+    await screen.findByText("Sample Credit Union: Plaid did not confirm the unlink.");
+    const regions = screen.getAllByRole("status").filter((r) => /Erased|Plaid/.test(r.textContent ?? ""));
+    expect(regions.length).toBeGreaterThan(0);
+    for (const r of regions) expect(r.querySelector("button, a")).toBeNull();
+  });
+
+  // Review N4. MUTATION: give a paused bank the "next sync" line → RED: nothing syncs it until it is resumed.
+  it("a paused bank still linked is told it fills again once resumed, not at its next sync", async () => {
+    vi.spyOn(api, "exportBundle").mockResolvedValue({ ok: true });
+    vi.mocked(api.listConnectors).mockResolvedValue([banks[0], { ...banks[1], status: "paused" }]);
+    vi.spyOn(api, "erase").mockResolvedValue({
+      scope: "all", deleted: {}, total: 2,
+      plaid: [{ connectionId: B, institution: "Sample Credit Union", unlinked: false }],
+    });
+    renderErase();
+    await screen.findByLabelText("Which connection to erase");
+    fireEvent.click(screen.getByText("Everything"));
+    const seal = (await screen.findByRole("button", { name: "Erase everything" })) as HTMLButtonElement;
+    fireEvent.change(screen.getByLabelText("Type ERASE to confirm"), { target: { value: "ERASE" } });
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    await waitFor(() => expect(seal.disabled).toBe(false));
+    fireEvent.click(seal);
+    expect(await screen.findByText(/If so, it fills again once you resume it\./)).toBeTruthy();
+    expect(screen.queryByText(/fills again at its next sync/)).toBeNull();
+  });
+
+  it("an erase that reached no Plaid bank leaves as before, with no bank line", async () => {
+    vi.spyOn(api, "erase").mockResolvedValue({ scope: "all", deleted: {}, total: 3, plaid: [] });
+    await eraseEverything();
+    expect(await screen.findByText("Erased.")).toBeTruthy();
+    expect(screen.queryByText(/at Plaid\.|did not confirm/)).toBeNull();
   });
 });

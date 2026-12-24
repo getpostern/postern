@@ -16,7 +16,7 @@ import { pool } from "../db.js";
 import { NotFoundError } from "./context.js";
 import { QueryValidationError } from "./query.js";
 import { tablesForSector, allDomainTables, type DomainTableRef } from "./schema.js";
-import { dbNow, deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
+import { dbNow, deriveFreshness, ITEM_REMOVED, pushKindOf, type Freshness } from "./freshness.js";
 import { connectionWordOf, type ConnectorWordRow } from "./connection-word.js";
 import type { HealthWord } from "./health-word.js";
 import { reconcileFinance } from "./finance-dedup.js";
@@ -72,7 +72,9 @@ export type AdminAuditTool =
   | "wake_resume"
   | "wake_remove"
   | "wake_end_stream"
-  | "set_private_origins";
+  | "set_private_origins"
+  // The person states they hold a copy of the vault key (src/rest/vault-key-routes.ts).
+  | "acknowledge_vault_key";
 
 /** Fire one async audit line for an operator admin op (decision always 'allow' — loopback-trusted).
  *  Exported so the loopback REST handlers (e.g. plaid_app set/delete) reuse the ONE admin-audit shape
@@ -358,6 +360,7 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
     needsPerson: r.needs_person ?? null,
     activatedAt: (r.activated_at ?? null) as Date | string | null,
     unreadableCount: r.unreadable_count ?? null,
+    itemStatus: r.cred_item_status ?? null,
   }, dbNow(r.db_now));
   return {
     connectionId: r.id,
@@ -768,7 +771,16 @@ export interface DisconnectResult {
   deleted: Record<string, number>;
   /** True ONLY when this was the credential's LAST connector (credential + vault secret removed). */
   credentialRemoved: boolean;
+  /**
+   * A Plaid bank: whether Plaid confirmed that its link is gone (now, or at an earlier erase). False only
+   * when the caller chose `removeEvenIfStillLinked`, or Postern held no token to ask with. null for every
+   * other provider.
+   */
+  plaid: { unlinked: boolean } | null;
 }
+
+/** The refusal code of a Plaid disconnect whose unlink Plaid did not confirm (REST: 409, nothing removed). */
+export const PLAID_NOT_UNLINKED = "plaid_not_unlinked";
 
 /**
  * Disconnect a connection — the clean-slate, connectionId-scoped HARD remove (#18). NOT a tombstone:
@@ -779,6 +791,11 @@ export interface DisconnectResult {
  *      for scope 'connection'), NOT auth — a mismatch is a QueryValidationError (400) BEFORE any read
  *      or delete. Reaching this loopback path already implies operator trust.
  *   3. best-effort stop() the live connector (close a push socket so it doesn't linger).
+ *   3a. a Plaid bank: ask Plaid to remove the Item. When Plaid does not confirm, NOTHING is removed and
+ *      a ConflictError (409, PLAID_NOT_UNLINKED) says so, unless the caller passed
+ *      `removeEvenIfStillLinked` — the person's deliberate choice to remove it here anyway. Deleting the
+ *      token is what would leave a live, billed Item that Postern could never reach again
+ *      (after-an-erase-a-bank-is-told-truly.md, Disconnect).
  *   4. delete every domain row for the connection (per frozen REGISTRY table; counted, like erase).
  *   5. delete the connectors row.
  *   6. if this was the credential's LAST connector, delete the provider_credentials row AND its vault
@@ -788,7 +805,7 @@ export interface DisconnectResult {
 export async function disconnectConnection(
   ctx: AuthContext,
   connectionId: string,
-  opts: { confirmToken?: string } = {},
+  opts: { confirmToken?: string; removeEvenIfStillLinked?: boolean } = {},
 ): Promise<DisconnectResult> {
   if (!UUID_RE.test(connectionId)) throw new NotFoundError(`no connection with id '${connectionId}'`);
 
@@ -815,13 +832,29 @@ export async function disconnectConnection(
 
   // Plaid OUT-bound /item/remove BEFORE dropping rows (wave 13): invalidate the token + STOP the paid
   // Production monthly Transactions subscription — deleting local rows alone leaves a billable zombie
-  // Item. Best-effort (returns false on failure); the disconnect proceeds regardless. NOT an agent action.
+  // Item. The bank leaves Postern only once Plaid confirmed (or the person chose to remove it anyway):
+  // the token deleted below is the only handle on a live Item. An Item an erase already removed is not
+  // asked again; a credential with no token cannot be asked, so nothing waits on it. NOT an agent action.
+  let plaid: DisconnectResult["plaid"] = null;
+  // The link was gone before this disconnect (an erase removed it): the audit line says so, not "unlinked now".
+  let plaidAlready = false;
   if (provider === "plaid") {
     const credForRemove = await pool.query(
-      `select secret_ref from provider_credentials where id = $1 and user_id = $2`,
+      `select secret_ref, item_status from provider_credentials where id = $1 and user_id = $2`,
       [credentialId, ctx.userId],
     );
-    await removePlaidItem((credForRemove.rows[0]?.secret_ref ?? null) as string | null, ctx.userId);
+    const cred = credForRemove.rows[0] as { secret_ref: string | null; item_status: string | null } | undefined;
+    const ref = cred?.secret_ref ?? null;
+    plaidAlready = cred?.item_status === ITEM_REMOVED;
+    const unlinked = plaidAlready || (ref != null && (await removePlaidItem(ref, ctx.userId)));
+    if (!unlinked && ref != null && opts.removeEvenIfStillLinked !== true) {
+      auditAdmin(ctx.userId, "disconnect", { connectionId, sector, plaidUnlinked: false }, "error");
+      throw new ConflictError(
+        "Plaid did not confirm the unlink, so nothing was removed. Try again, or remove it here anyway (removeEvenIfStillLinked).",
+        PLAID_NOT_UNLINKED,
+      );
+    }
+    plaid = { unlinked };
   }
 
   // Delete every domain row for THIS connection (live + tombstoned), counted per backing table. Only
@@ -900,8 +933,13 @@ export async function disconnectConnection(
     }
   }
 
-  auditAdmin(ctx.userId, "disconnect", { connectionId, sector }, "ok");
-  return { connectionId, deleted, credentialRemoved };
+  auditAdmin(
+    ctx.userId,
+    "disconnect",
+    { connectionId, sector, ...(plaid ? { plaidUnlinked: plaid.unlinked && !plaidAlready, plaidAlreadyUnlinked: plaidAlready } : {}) },
+    "ok",
+  );
+  return { connectionId, deleted, credentialRemoved, plaid };
 }
 
 // ── Sync window (wave 12a) ───────────────────────────────────────────────────────

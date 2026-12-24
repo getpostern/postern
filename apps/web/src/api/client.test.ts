@@ -130,3 +130,27 @@ describe("api.exportBundle", () => {
     expect(plain.signal).toBeUndefined();
   });
 });
+
+// after-an-erase-a-bank-is-told-truly.md, review B1: the person's "Remove here only" must reach the gateway.
+describe("api.disconnectConnection", () => {
+  // MUTATION: the client drops `removeEvenIfStillLinked` from the DELETE body → red.
+  it("sends the confirm token, and the flag only when the person chose to remove the bank anyway", async () => {
+    const fetchFn = stubFetch(200, { connectionId: "c1", deleted: {}, credentialRemoved: true, plaid: { unlinked: false } });
+    await api.disconnectConnection("c1", "c1");
+    await api.disconnectConnection("c1", "c1", { removeEvenIfStillLinked: true });
+    const calls = fetchFn.mock.calls as unknown as Array<[string, RequestInit]>;
+    expect(calls.map(([url, init]) => [url, init.method])).toEqual([
+      ["/api/connectors/c1", "DELETE"],
+      ["/api/connectors/c1", "DELETE"],
+    ]);
+    expect(JSON.parse(calls[0][1].body as string)).toEqual({ confirmToken: "c1" });
+    expect(JSON.parse(calls[1][1].body as string)).toEqual({ confirmToken: "c1", removeEvenIfStillLinked: true });
+  });
+
+  it("a 409 keeps its code, which the page answers", async () => {
+    stubFetch(409, { error: "Plaid did not confirm the unlink, so nothing was removed.", code: "plaid_not_unlinked" });
+    const err = await api.disconnectConnection("c1", "c1").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RestError);
+    expect(((err as RestError).body as { code?: string }).code).toBe("plaid_not_unlinked");
+  });
+});

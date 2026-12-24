@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, existsSync, statSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, statSync, readFileSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -220,6 +220,77 @@ describe("vaultKeyStatus / acknowledgeVaultKey / vaultBackupNotice (#97)", () =>
     // The generation line now also carries the volume name + the irreversible-loss warning.
     expect(errs.join("")).toContain("pci_master_key");
     expect(errs.join("")).toContain("down -v");
+  });
+});
+
+// ADR 0033, addendum 2026-12-24 (after-an-erase-a-bank-is-told-truly.md, review S7): an acknowledgement is for
+// ONE key. A new key at the same path must be asked about again; `touch <keyPath>.backed-up` still works for the
+// key that is there; the marker never holds the key or anything derived from its bytes.
+describe("an acknowledgement belongs to the key file it was made for", () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  async function acknowledged(keyPath: string) {
+    process.env.PCI_MASTER_KEY_PATH = keyPath;
+    const mod = await freshKeyModule();
+    writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
+    mod.acknowledgeVaultKey();
+    expect(mod.vaultKeyStatus().backupAcknowledged).toBe(true);
+    return mod;
+  }
+
+  it("a new key written at the same path is not acknowledged, and the boot banner asks again", async () => {
+    const keyPath = join(tmp, "master.key");
+    const mod = await acknowledged(keyPath);
+    await wait(5);
+    rmSync(keyPath);
+    writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
+    expect(mod.vaultKeyStatus().backupAcknowledged).toBe(false);
+    expect(mod.vaultBackupNotice()).not.toBeNull();
+  });
+
+  // MUTATION: drop the `mark.mtimeNs < key.ctimeNs` check → the swapped key keeps the old acknowledgement → red.
+  it("a key copied over the old file in place, with its old times kept, is not acknowledged", async () => {
+    const keyPath = join(tmp, "master.key");
+    const mod = await acknowledged(keyPath);
+    const before = statSync(keyPath);
+    await wait(5);
+    writeFileSync(keyPath, randomBytes(32)); // same inode
+    utimesSync(keyPath, before.atime, before.mtime); // `cp -p` keeps the old times; the change time still moves
+    expect(statSync(keyPath).ino).toBe(before.ino);
+    expect(mod.vaultKeyStatus().backupAcknowledged).toBe(false);
+  });
+
+  // MUTATION: drop the inode comparison → a marker made for another key file counts → red.
+  it("a marker that names another key file does not count, however new it is", async () => {
+    const keyPath = join(tmp, "master.key");
+    const mod = await acknowledged(keyPath);
+    const { ino } = statSync(keyPath, { bigint: true });
+    writeFileSync(`${keyPath}.backed-up`, `2026-12-24T00:00:00.000Z\nkey-file ${ino + 1n}\n`, { mode: 0o600 });
+    expect(mod.vaultKeyStatus().backupAcknowledged).toBe(false);
+  });
+
+  it("the documented `touch` still acknowledges the key that is there, and not one written after it", async () => {
+    const keyPath = join(tmp, "master.key");
+    process.env.PCI_MASTER_KEY_PATH = keyPath;
+    const mod = await freshKeyModule();
+    writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
+    await wait(5);
+    writeFileSync(`${keyPath}.backed-up`, ""); // what `touch` makes
+    expect(mod.vaultKeyStatus().backupAcknowledged).toBe(true);
+    await wait(5);
+    rmSync(keyPath);
+    writeFileSync(keyPath, randomBytes(32), { mode: 0o600 });
+    expect(mod.vaultKeyStatus().backupAcknowledged).toBe(false);
+  });
+
+  // MUTATION: acknowledgeVaultKey writes only the timestamp (no key-file line) → red.
+  it("the marker holds a timestamp and which file, and nothing of the key", async () => {
+    const keyPath = join(tmp, "master.key");
+    await acknowledged(keyPath);
+    const key = readFileSync(keyPath);
+    const { ino } = statSync(keyPath, { bigint: true });
+    const marker = readFileSync(`${keyPath}.backed-up`, "utf8");
+    expect(marker).toMatch(new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[^\\n]+\\nkey-file ${ino}\\n$`));
+    for (const form of [key.toString("hex"), key.toString("base64"), key.toString("base64url")]) expect(marker).not.toContain(form);
   });
 });
 

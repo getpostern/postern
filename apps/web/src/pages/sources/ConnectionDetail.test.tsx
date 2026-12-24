@@ -1027,3 +1027,87 @@ describe("the connection page offers what it can do, and says only what is true"
     expect(screen.queryByText(/^Synced/)).toBeNull();
   });
 });
+
+// ── after-an-erase-a-bank-is-told-truly.md: a bank whose link is gone, and a Disconnect Plaid did not confirm ──
+describe("a Plaid bank whose link is gone, and a Disconnect that Plaid did not confirm", () => {
+  /** The tuple the gateway serves for a bank link removed at Plaid (src/core/freshness.ts LINK_GONE_MESSAGE). */
+  const GONE_MESSAGE = "the bank link was removed at Plaid when its data was erased; add the bank again, as a new connection, to read it";
+  const gone = () =>
+    detail({
+      connectionId: "c1", provider: "plaid", sector: "finance", status: "active", health_word: "needs_person",
+      freshness: fresh("error", { alarm: true, error: { message: GONE_MESSAGE, since: null, retrying: false, needs_person: true, link_gone: true } }),
+    });
+
+  function renderWithRoutes() {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={["/sources/c1"]}>
+            <Routes>
+              <Route path="/sources/:connectionId" element={<ConnectionDetail />} />
+              <Route path="/connect/:provider" element={<p>connect screen</p>} />
+              <Route path="/sources" element={<p>sources list</p>} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+  }
+
+  // MUTATION: drop the linkGone branches (cause and action) → the page says "needs re-approving" and offers the
+  // update-mode Reconnect for a void token → red.
+  it("says the link is gone, shows the served reason, and leads to adding the bank again, never to Reconnect", async () => {
+    const relink = vi.spyOn(api, "plaidRelink");
+    h.detail = gone();
+    h.all = [h.detail as ConnectorStatus];
+    renderWithRoutes();
+    expect(screen.getByText("This bank's link is gone.")).toBeTruthy();
+    // The served reason, as served (the pill's caption and the banner's detail both carry it, as for any error).
+    expect(screen.getAllByText(new RegExp(`^${GONE_MESSAGE}`)).length).toBeGreaterThan(0);
+    expect(screen.getByText("Then disconnect this entry. It cannot sync again.")).toBeTruthy();
+    expect(screen.queryByText("This bank needs re-approving.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect at Plaid" })).toBeNull();
+    // Nothing to run: a sync of a void link cannot help, and nothing is "on hold".
+    expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText("on hold")).toBeNull();
+    expect(screen.getByText("Removes this entry. Its link at Plaid is already gone.")).toBeTruthy();
+    for (const t of ["This bank's link is gone.", "Then disconnect this entry. It cannot sync again."]) {
+      for (const n of sentenceLengths(t)) expect(n).toBeLessThanOrEqual(14);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Add the bank again" }));
+    expect(await screen.findByText("connect screen")).toBeTruthy();
+    expect(relink).not.toHaveBeenCalled();
+  });
+
+  // MUTATION: the onError branch for plaid_not_unlinked is dropped → the refusal is a passing toast and the
+  // person has no way to finish → red. MUTATION: "Remove here only" sends no removeEvenIfStillLinked → red.
+  it("a Disconnect Plaid did not confirm keeps the bank, says so in view, and offers Try again or Remove here only", async () => {
+    const words = "Plaid did not confirm the unlink, so nothing was removed. (invented)";
+    const disconnect = vi
+      .spyOn(api, "disconnectConnection")
+      .mockRejectedValueOnce(new RestError(409, words, { error: words, code: "plaid_not_unlinked" }))
+      .mockRejectedValueOnce(new RestError(409, words, { error: words, code: "plaid_not_unlinked" }))
+      .mockResolvedValueOnce({ connectionId: "c1", deleted: {}, credentialRemoved: true, plaid: { unlinked: false } });
+    h.detail = detail({ connectionId: "c1", provider: "plaid", sector: "finance", status: "active" });
+    h.all = [h.detail as ConnectorStatus];
+    renderWithRoutes();
+
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
+    fireEvent.change(screen.getByLabelText(/Type disconnect to confirm/), { target: { value: "disconnect" } });
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect Finance" }));
+    expect(await screen.findByText("Plaid did not confirm the unlink")).toBeTruthy();
+    expect(screen.getByText(/Nothing was removed\. If you remove it here only, Plaid may keep the link, and bill it\./)).toBeTruthy();
+    expect(disconnect).toHaveBeenLastCalledWith("c1", "c1", undefined);
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(disconnect).toHaveBeenCalledTimes(2));
+    expect(disconnect).toHaveBeenLastCalledWith("c1", "c1", undefined);
+    expect(await screen.findByText("Plaid did not confirm the unlink")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove here only" }));
+    await waitFor(() => expect(disconnect).toHaveBeenLastCalledWith("c1", "c1", { removeEvenIfStillLinked: true }));
+    expect(await screen.findByText("Removed here. Plaid did not confirm the unlink.")).toBeTruthy();
+    expect(await screen.findByText("sources list")).toBeTruthy();
+  });
+});

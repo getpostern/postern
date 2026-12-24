@@ -74,7 +74,25 @@ export interface FreshnessError {
   since: string | null;
   retrying: boolean;
   needs_person: boolean;
+  /**
+   * Present, and true, only when the source no longer holds this connection's link: a Plaid Item that
+   * Postern removed at Plaid and Plaid confirmed (ITEM_REMOVED). Nothing renews it and no run can clear
+   * it, so it never comes with `retrying`, and it always comes with `needs_person`: the person adds the
+   * source again, as a new connection, or disconnects this one.
+   */
+  link_gone?: true;
 }
+
+/**
+ * The Item standing (provider_credentials.item_status) that an erase writes when Plaid confirmed the
+ * removal of the bank link (src/core/erase.ts). A fact about what Postern did and what Plaid answered.
+ * Not `dead`: that also names a terminal Plaid quota, where the Item still exists (src/plaid/health.ts).
+ */
+export const ITEM_REMOVED = "removed";
+
+/** The complaint of a connection whose link is gone (ITEM_REMOVED). Secret-free; no account detail. */
+export const LINK_GONE_MESSAGE =
+  "the bank link was removed at Plaid when its data was erased; add the bank again, as a new connection, to read it";
 
 /** The sentence an `unreadable` count carries. Secret-free and provider-agnostic. */
 export function unreadableMessage(count: number): string {
@@ -297,7 +315,8 @@ export type FinanceHealth = "ok" | "action_required" | "error" | "failing" | "un
  * It reads the connection's own health tuple (`alarm`, `error.needs_person`: deriveFreshness above, for the
  * same row) beside the Plaid Item's health (src/plaid/health.ts classifyItemError), in this order:
  *  - Item `action_required` (a login or consent the person must renew) → action_required: "Reconnect";
- *  - Item `dead` (the Item is gone: a fresh Link is needed), or a removed connection → error;
+ *  - Item `dead` (a fresh Link is needed), Item `removed` (ITEM_REMOVED: Postern removed it at Plaid and
+ *    Plaid confirmed), or a removed connection → error;
  *  - the connection needs the person (needs_person) → error;
  *  - the connection is loud and the person is not known to be needed → failing: not syncing, Postern tries
  *    again, and no reconnect is asked for (when-a-source-goes-quiet.md: a bank must never read `ok` while
@@ -316,7 +335,7 @@ export function financeHealth(input: {
 }): FinanceHealth {
   const plaid = input.provider === "plaid";
   if (plaid && input.itemStatus === "action_required") return "action_required";
-  if (plaid && input.itemStatus === "dead") return "error";
+  if (plaid && (input.itemStatus === "dead" || input.itemStatus === ITEM_REMOVED)) return "error";
   const word = statusWord(input.status);
   if (word === "disconnected" || input.needsPerson) return "error";
   if (input.alarm) return "failing";
@@ -330,8 +349,9 @@ export function deriveFreshness(input: FreshnessInput, now?: Date): Freshness {
   // The person's act turns a loud tuple calm, until a run ends after it, within its bound, when a run will follow
   // (see "The person's act" above). A calm tuple stays as it is (a first load, a late tick, a webhook source's
   // quiet): the window exists so that the person's own act is never told as a fault, and it changes nothing else.
-  // A pause and a removal are never loud, so they win outright.
-  if (!derived.alarm || input.activatedAt == null) return derived;
+  // A pause and a removal are never loud, so they win outright. A link that is gone is never calmed: no run can
+  // clear it.
+  if (!derived.alarm || input.activatedAt == null || derived.error?.link_gone === true) return derived;
   const nowMs = (now ?? new Date()).getTime();
   const acted = new Date(input.activatedAt).getTime();
   const ends = [input.lastSyncedAt, input.lastErrorAt].filter((v): v is Date | string => v != null).map((v) => new Date(v).getTime());
@@ -370,6 +390,12 @@ export type FreshnessInput = {
      * reader of a connector row passes it; optional so that a caller with no such column reads no act.
      */
     activatedAt?: Date | string | null;
+    /**
+     * provider_credentials.item_status: the Plaid Item's standing, null for every other provider. Read here for
+     * one fact only, a link that is gone (ITEM_REMOVED); the rest of the Item's standing is financeHealth's.
+     * Every reader of a connector row passes it; optional so that a caller with no such column reads none.
+     */
+    itemStatus?: string | null;
 };
 
 /** The tuple from the row alone, before the person's act is weighed (deriveFreshness). */
@@ -402,6 +428,17 @@ function deriveFromRow(input: FreshnessInput, now?: Date): Freshness {
       unreadable,
     };
   };
+
+  // ── A link that is gone (after-an-erase-a-bank-is-told-truly.md). Postern removed the bank link at Plaid
+  //    and Plaid confirmed: nothing renews it, no run can clear it, and Postern does not try to. It wins over
+  //    every status but a revoked one (whose credential is gone too): a paused or failing bank whose link is
+  //    gone is a bank whose link is gone, and its last run's complaint is only a consequence of that. ──
+  if (input.itemStatus === ITEM_REMOVED && input.status !== "revoked") {
+    return tuple("error", {
+      stream_state: null,
+      error: { message: LINK_GONE_MESSAGE, since: null, retrying: false, needs_person: true, link_gone: true },
+    });
+  }
 
   // ── Non-active statuses win outright (the row's own word about itself). ──
   const word = statusWord(input.status);

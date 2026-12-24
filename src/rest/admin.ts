@@ -11,7 +11,7 @@ import { pool } from "../db.js";
 import { seal, deleteSecret } from "../secrets/index.js";
 import { LOCAL_USER_ID } from "../auth/sectors.js";
 import { resolveLocal } from "../auth/resolve.js";
-import { disconnectConnection } from "../core/lifecycle.js";
+import { ConflictError, disconnectConnection } from "../core/lifecycle.js";
 import { claimSetupToken } from "../connectors/simplefin.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
 import { killBridgeRowsForGrant } from "../mcp/oauth-bridge.js";
@@ -142,7 +142,11 @@ const grantPatchBody = z.object({
 });
 
 /** DELETE /api/connectors/:connectionId body — the confirm token is a fat-finger guard (NOT auth). */
-const disconnectBody = z.object({ confirmToken: z.string().min(1).optional() });
+const disconnectBody = z.object({
+  confirmToken: z.string().min(1).optional(),
+  // A Plaid bank whose unlink Plaid did not confirm: remove it from Postern anyway (the person's choice).
+  removeEvenIfStillLinked: z.boolean().optional(),
+});
 
 /** Parse a validated body or throw ValidationError (→ 400) with a safe message. */
 function parse<T>(schema: z.ZodType<T>, raw: unknown): T {
@@ -414,17 +418,28 @@ export async function listConnectors(ctx: RouteContext): Promise<void> {
  * (+ its vault secret) ONLY when this was its last connector. The confirm token (must echo the
  * connectionId) is a fat-finger guard, NOT auth — the loopback Host-allowlist is the only authz. A
  * mismatch → QueryValidationError (400); a foreign/unknown id → NotFoundError (404); both raised by
- * disconnectConnection and mapped by the edge's errorToStatus. The audit line is fired inside the core
- * verb (tool 'disconnect'), off the response path.
+ * disconnectConnection and mapped by the edge's errorToStatus. A Plaid bank whose unlink Plaid did not
+ * confirm → 409 `plaid_not_unlinked` with nothing removed, unless the body says `removeEvenIfStillLinked`.
+ * The audit line is fired inside the core verb (tool 'disconnect'), off the response path.
  */
 export async function deleteConnectorRoute(ctx: RouteContext, body: unknown): Promise<void> {
   const parsed = disconnectBody.safeParse(body);
   if (!parsed.success) throw new ValidationError("invalid request body");
   const operator = await resolveLocal();
-  const result = await disconnectConnection(operator, ctx.params.connectionId, {
-    confirmToken: parsed.data.confirmToken,
-  });
-  sendJson(ctx.res, 200, result);
+  try {
+    const result = await disconnectConnection(operator, ctx.params.connectionId, {
+      confirmToken: parsed.data.confirmToken,
+      removeEvenIfStillLinked: parsed.data.removeEvenIfStillLinked,
+    });
+    sendJson(ctx.res, 200, result);
+  } catch (e) {
+    // A Plaid bank whose unlink Plaid did not confirm: nothing was removed (409, with its code).
+    if (e instanceof ConflictError) {
+      sendJson(ctx.res, 409, { error: e.message, ...(e.code != null ? { code: e.code } : {}) });
+      return;
+    }
+    throw e;
+  }
 }
 
 /**

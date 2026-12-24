@@ -142,6 +142,9 @@ export interface FreshnessError {
   retrying?: boolean;
   /** Only the person can bring the connection back: the one complaint that asks them to reconnect. */
   needs_person?: boolean;
+  /** Present, and true, only when the source no longer holds this connection's link (a bank link removed at
+   *  Plaid): nothing renews it, so no page offers to; the person adds the source again. */
+  link_gone?: boolean;
 }
 
 /** Mirror of core/freshness.ts `Freshness`. The Console renders THIS — it never re-derives
@@ -263,7 +266,13 @@ export interface DisconnectResult {
   deleted: Record<string, number>;
   /** True only when this was the credential's LAST connector (credential + vault secret removed). */
   credentialRemoved: boolean;
+  /** A Plaid bank: whether Plaid confirmed that its link is gone. null for other providers; absent on an
+   *  older gateway. A disconnect Plaid did not confirm is refused instead (409 `plaid_not_unlinked`). */
+  plaid?: { unlinked: boolean } | null;
 }
+
+/** The refusal code of a Plaid disconnect whose unlink Plaid did not confirm: nothing was removed. */
+export const PLAID_NOT_UNLINKED = "plaid_not_unlinked";
 
 /** POST /api/connectors/:id/sync result. */
 export interface SyncNowResult {
@@ -671,6 +680,35 @@ export interface EraseBody {
   connectionId?: string;
   sector?: string;
   confirm: string;
+}
+
+/** One Plaid bank in an erase's scope: whether Plaid confirmed that its link is gone (src/core/erase.ts). */
+export interface PlaidUnlinkOutcome {
+  connectionId: string;
+  /** The bank's name, read before its rows went; null when none was cached. */
+  institution: string | null;
+  /** False: Plaid did not confirm, so the link may still be live and billed. */
+  unlinked: boolean;
+  /** The link was gone before this erase, so Plaid was not asked again. Absent on an older gateway. */
+  alreadyUnlinked?: boolean;
+}
+
+/** POST /api/erase. `plaid` is absent on a gateway that predates it. */
+export interface EraseResult {
+  scope: EraseScope;
+  deleted: Record<string, number>;
+  total: number;
+  plaid?: PlaidUnlinkOutcome[];
+}
+
+/** GET /api/vault-key — where the vault key lives and whether its backup is acknowledged. Never the key. */
+export interface VaultKeyStatus {
+  /** 'env': the person manages it (PCI_MASTER_KEY); 'file': Postern keeps it in a file. */
+  custody: "env" | "file";
+  /** The key file's absolute path (custody 'file'); null for 'env'. */
+  keyPath: string | null;
+  keyExists: boolean;
+  backupAcknowledged: boolean;
 }
 
 // ── The four primitives the Console could not reach — NOW SERVED ON THE OPERATOR EDGE ──

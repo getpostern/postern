@@ -721,7 +721,21 @@ describe("renderFreshness — the kit's entry point takes served facts only", ()
       unreadable: null,
       needsPerson: false,
       retrying: false,
+      linkGone: false,
     });
+  });
+
+  // The served `link_gone` (after-an-erase-a-bank-is-told-truly.md): passed through as served, so a page can lead
+  // to adding the source again instead of a reconnect. MUTATION: renderFreshness reads it as false → red.
+  it("passes the served link_gone through, and reads its absence as false", () => {
+    const gone = renderFreshness({
+      freshness: fresh("error", { error: { message: "gone", since: null, retrying: false, needs_person: true, link_gone: true }, alarm: true }),
+      mode: "poll",
+    });
+    expect(gone.linkGone).toBe(true);
+    expect(gone.needsPerson).toBe(true);
+    const failed = renderFreshness({ freshness: fresh("error", { error: { message: "x", since: null, needs_person: true } }), mode: "poll" });
+    expect(failed.linkGone).toBe(false);
   });
 
   // The gateway's count of entries it could not read (src/core/freshness.ts): passed through as served,
