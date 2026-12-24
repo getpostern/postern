@@ -458,6 +458,28 @@ describe("connections.health by stream", () => {
     expect(methods(s.frames)).toEqual(["active", "heartbeat"]);
     s.abort();
   });
+
+  // MUTATION: the open's baseline, a look, or the read after a look follows every granted sector instead of the
+  // named ones → red.
+  it("a stream that names its sectors keeps to them at every look: another granted sector is never told, before the open or after", async () => {
+    record("c-cal-before", "calendar", "stopped");
+    const s = await open({ arguments: { sectors: ["mail"], intervalSeconds: 10 } });
+    expect(methods(s.frames)).toEqual(["active"]);
+    await vi.advanceTimersByTimeAsync(CHECK);
+    const reads = readMock.mock.calls.length;
+    record("c-cal-after", "calendar", "needs_person");
+    await vi.advanceTimersByTimeAsync(3 * CHECK);
+    // Nothing told, the position never moved (every frame carries the cursor of `active`), and nothing read: each
+    // look asked only about mail, which did not change.
+    expect(eventsOf(s.frames)).toEqual([]);
+    expect(new Set(s.frames.map((f) => f.params.cursor))).toEqual(new Set([s.frames[0].params.cursor]));
+    expect(readMock.mock.calls.length).toBe(reads);
+    // Not vacuous: a step of the named sector is told, alone, and as no baseline.
+    record("c-mail", "mail", "stopped");
+    await vi.advanceTimersByTimeAsync(3 * CHECK);
+    expect(eventsOf(s.frames).map((e) => [listed(e), e.data.baseline])).toEqual([[[["c-mail", "stopped"]], []]]);
+    s.abort();
+  });
 });
 
 describe("what an agent reads about connections.health", () => {
