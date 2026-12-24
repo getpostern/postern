@@ -343,13 +343,17 @@ export function freshnessTupleOf(c: ConnectorStatus): Freshness {
 
 /** Turn one connection into its rendered display. */
 export function freshnessDisplay(c: ConnectorStatus): FreshnessDisplay {
-  return renderFreshness({
+  const d = renderFreshness({
     freshness: freshnessTupleOf(c),
     mode: c.policy_mode,
     // A pre-`push_kind` gateway says nothing about the next update rather than guessing.
     pushKind: c.push_kind ?? null,
     cachedCount: c.cached_count,
   });
+  // THE ONE RULE for asking the person (describe_context states it): ask when the served word is
+  // `needs_person`, which it is whenever `error.needs_person` is true or the bank's standing asks for the person
+  // (a consent to renew, a dead link). Only when no word is served does `error.needs_person` decide.
+  return typeof c.health_word === "string" ? { ...d, needsPerson: c.health_word === "needs_person" } : d;
 }
 
 /** The display for a sector/tile with NO connections at all. Deliberately wordless: a rollup over

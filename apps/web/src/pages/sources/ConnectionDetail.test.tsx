@@ -783,6 +783,15 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     expect(screen.getByText(/if so, re-approve the bank with Reconnect at Plaid below\./)).toBeTruthy();
   });
 
+  // MUTATION: ask the person on error.needs_person alone, ignoring the served word → red.
+  it("a bank link the served word says needs the person asks for re-approval, though its tuple is calm (a dead link)", () => {
+    h.detail = detail({ connectionId: "c1", provider: "plaid", sector: "finance", status: "active", freshness: fresh("ok"), health_word: "needs_person" });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.getByText("This bank needs re-approving.")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Reconnect at Plaid" }).length).toBeGreaterThan(0);
+  });
+
   // MUTATION: StateControls keeps Sync now disabled for a loud retrying row → red.
   it("a connection retrying past its bound is loud, keeps Sync now, and is not held", () => {
     h.detail = detail({ provider: "gmail", freshness: fresh("stale", { error: failing({ message: "gmail: calendar server returned 503" }), alarm: true }) });

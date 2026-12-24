@@ -241,13 +241,13 @@ function DetailBody({
   // on its own, ever. Splitting it out is what stops the banner and the controls contradicting each
   // other (#96 §6).
   const disconnected = d.state === "disconnected";
-  const broken = isUnhealthy(d) || disconnected;
+  // Only the person can bring it back (the served word says so: a refused sign-in, a bank link to renew or
+  // relink). This alone lets the page ask them to reconnect, and it is a reason for the banner on its own.
+  const needsPerson = d.needsPerson;
+  const broken = isUnhealthy(d) || disconnected || needsPerson;
   // The served `error` state: the last run failed. Its Sync now stays live (see StateControls): when the
   // source refused the sign-in, Postern stops polling, and that click is the way back.
   const failed = d.state === "error";
-  // Only the person can bring it back (served: the source refused the sign-in, or nothing retries it).
-  // This alone lets the page ask them to reconnect (when-a-source-goes-quiet.md, Part 1).
-  const needsPerson = d.needsPerson;
   const mode = middleMode(c);
   // "Shared" is a claim about the blast radius, so it must be PROVEN, never assumed while the sibling
   // credentialIds are still resolving. An unresolved sibling set could understate what a revoke

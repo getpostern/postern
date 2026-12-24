@@ -204,6 +204,8 @@ export interface ConnectorStatus {
   /** The server-derived freshness tuple (ADR 0023). Optional for one release of tolerance:
    *  a gateway that predates it omits the field and the Console falls back to the raw fields. */
   freshness?: Freshness;
+  /** The one word for the connection's health (describe_context's rule); null when not derived, absent from an older gateway. */
+  health_word?: "delivering" | "quiet" | "stopped" | "needs_person" | "paused" | "removed" | null;
   /**
    * **SERVED (#89 item 1, commit 8529bd3)** on every connector row, list AND detail, by
    * `src/core/lifecycle.ts`. The server-named discriminant that chooses the attention banner's button.
