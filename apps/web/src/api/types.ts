@@ -929,6 +929,8 @@ export interface WakeUpRequest {
    * conditions (`object`, `where`). Typed loosely on purpose: a key this Console does not know is shown as it
    * is, never dropped and never a reason to fail.
    */
+  /** The event it asks for: `changes.matched` or `connections.health` (absent from an older gateway: changes). */
+  name?: string;
   arguments: Record<string, unknown>;
   createdAt: string;
   refreshedAt: string | null;
@@ -953,6 +955,8 @@ export interface WakeUpStream {
   /** Through the agent's key, through a sign-in of the OAuth bridge, or over stdio as the operator (no key). */
   via: "key" | "sign-in" | "local";
   /** What it asks for, as the agent sent it (with a condition: `object` and `where`). */
+  /** The event it tells: `changes.matched` or `connections.health` (absent from an older gateway: changes). */
+  name?: string;
   arguments: Record<string, unknown>;
   openedAt: string;
   /** Its lifetime's end at the latest (an hour); the agent may open it again. */

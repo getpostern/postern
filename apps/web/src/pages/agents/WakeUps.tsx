@@ -28,6 +28,8 @@ import { GrantChip } from "./SectorToggle";
 import { ConfirmOverlay } from "./ConfirmOverlay";
 import { errMsg } from "./helpers";
 import {
+  HEALTH_ASKS,
+  HEALTH_EVENT,
   NO_WAKE_UPS,
   REMOVE_BLAST,
   STATE_WORD,
@@ -57,11 +59,15 @@ import styles from "./WakeUps.module.css";
 /** One row of the list: a saved request, or an open stream this process holds. */
 type Row = { kind: "request"; r: WakeUpRequest } | { kind: "stream"; s: WakeUpStream };
 
-/** What it asks for: the sectors (the register's chips), then the kinds, the interval, a condition and the rest. */
-function AsksFor({ args }: { args: Record<string, unknown> }): JSX.Element {
+/**
+ * What it asks for: the sectors (the register's chips), then the kinds, the interval, a condition and the rest. A
+ * request or stream about the health of its connections says so first, then its sectors and its interval.
+ */
+function AsksFor({ args, name }: { args: Record<string, unknown>; name?: string }): JSX.Element {
   const s = sectorsOf(args);
   return (
     <span className={styles.stack}>
+      {name === HEALTH_EVENT ? <span className={styles.sub}>{HEALTH_ASKS}</span> : null}
       {s.all ? (
         <span className={styles.every}>every sector it is granted</span>
       ) : (
@@ -76,7 +82,7 @@ function AsksFor({ args }: { args: Record<string, unknown> }): JSX.Element {
           ))}
         </span>
       )}
-      {detailLines(args).map((line, i) => (
+      {detailLines(args, name).map((line, i) => (
         <span key={i} className={styles.sub}>
           {line}
         </span>
@@ -228,7 +234,7 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
           },
         ]
       : []),
-    { field: "asks", header: "Asks to be told about", render: (x) => <AsksFor args={x.kind === "request" ? x.r.arguments : x.s.arguments} /> },
+    { field: "asks", header: "Asks to be told about", render: (x) => <AsksFor args={x.kind === "request" ? x.r.arguments : x.s.arguments} name={x.kind === "request" ? x.r.name : x.s.name} /> },
     { field: "delivery", header: "Delivered by", width: "220px", render: (x) => (x.kind === "request" ? <Delivery r={x.r} /> : <StreamDelivery s={x.s} />) },
     { field: "activity", header: "Last", width: "160px", render: (x) => (x.kind === "request" ? <Activity r={x.r} /> : <StreamActivity s={x.s} />) },
     { field: "state", header: "State", width: "220px", render: (x) => (x.kind === "request" ? <State r={x.r} /> : <StreamState s={x.s} />) },
@@ -279,7 +285,7 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
 
   return (
     <section className={styles.section} aria-label="Wake-ups" id={agentId === undefined ? "wake-ups" : undefined} tabIndex={-1}>
-      <SectionRule label="Wake-ups" gloss="counts and kinds · never the content" />
+      <SectionRule label="Wake-ups" gloss="never the content" />
       <div className={styles.help}>
         {WAKE_UPS_HELP.map((line) => (
           <p key={line} className={styles.helpLine}>
