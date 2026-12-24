@@ -539,3 +539,45 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(screen.getByText(WAKE_UPS_ACTIONS_NOTE)).toBeTruthy();
   });
 });
+
+describe("a request or a stream about the health of its connections (connections.health)", () => {
+  // MUTATION: read a health request's arguments as a changes request's (kinds, conditions) → red.
+  it("says what it asks for: the health of its connections, its sectors or every sector, and its interval; never kinds or a condition", async () => {
+    expect(detailLines({ sectors: null, intervalSeconds: 60 }, "connections.health")).toEqual(["at most one wake-up every 1 min"]);
+    expect(detailLines({ sectors: ["mail"], intervalSeconds: 10, window: 5 }, "connections.health")).toEqual(["at most one wake-up every 10 s", "window: 5"]);
+    expect(detailLines({ sectors: null, intervalSeconds: 60 }, "changes.matched")).toEqual(["every kind of change · at most one wake-up every 1 min"]);
+    served(
+      [req({ name: "connections.health", arguments: { sectors: null, intervalSeconds: 60 } })],
+      [stream({ name: "connections.health", arguments: { sectors: ["mail"], intervalSeconds: 10 } })],
+    );
+    ui(<WakeUpsSection />);
+    expect(await screen.findAllByText("the health of its connections")).toHaveLength(2);
+    expect(screen.getByText("every sector it is granted")).toBeTruthy();
+    expect(screen.getByText("at most one wake-up every 1 min")).toBeTruthy();
+    expect(screen.getByText("at most one wake-up every 10 s")).toBeTruthy();
+    expect(screen.queryByText(/every kind of change/)).toBeNull();
+  });
+
+  // MUTATION: a health request resumed with the changes request's sentence → red.
+  it("a resume says what is told: from where it stopped, the health it has not been told yet", () => {
+    expect(resumedToast({ agentId: "study-helper", suspended: false, name: "connections.health" })).toBe(
+      "Resumed. study-helper is told, from where it stopped, the health it has not been told yet.",
+    );
+    expect(resumedToast({ agentId: "study-helper", suspended: false, name: "changes.matched" })).toBe("Resumed. study-helper is told about what matched while it was paused.");
+    expect(resumedToast({ agentId: "study-helper", suspended: true, name: "connections.health" })).toBe("Resumed. It stays suspended until study-helper renews it.");
+  });
+
+  // MUTATION: drop the health paragraph, or keep the gloss about counts and kinds → red.
+  it("the section's words: the help tells what a health wake-up carries and never carries; the gloss and the empty lists name no counts", async () => {
+    expect(WAKE_UPS_HELP).toContain(
+      "An agent can also ask to be told when one of your sources stops delivering, needs you, or delivers again. That wake-up names the connection and one word for its state. It never carries the source’s name, the account or the error.",
+    );
+    expect(NO_WAKE_UPS).toBe("No agent has asked to be told about a change or about a source’s health.");
+    expect(noWakeUpsFor("study-helper")).toBe("study-helper has not asked to be told about a change or about a source’s health.");
+    served([]);
+    ui(<WakeUpsSection />);
+    expect(await screen.findByText(NO_WAKE_UPS)).toBeTruthy();
+    expect(screen.getByText("never the content")).toBeTruthy();
+    expect(screen.queryByText(/counts and kinds/)).toBeNull();
+  });
+});

@@ -163,7 +163,7 @@ afterEach(async () => {
 });
 
 describe("events/list", () => {
-  it("lists two types with their schemas, changes.matched first: by poll, push and webhook to a caller with a key; by poll and push to the operator; connections.health by poll and push to both", async () => {
+  it("lists two types with their schemas, changes.matched first: each by poll, push and webhook to a caller with a key; by poll and push to the operator", async () => {
     const { HEALTH_INPUT_SCHEMA, HEALTH_PAYLOAD_SCHEMA } = await import("../wake/health-event.js");
     const local = await resolveLocal();
     resolved = local;
@@ -186,7 +186,7 @@ describe("events/list", () => {
         {
           name: "connections.health",
           description: events.HEALTH_EVENT_DESCRIPTION,
-          delivery: ["poll", "push"],
+          delivery: ["poll", "push", "webhook"],
           inputSchema: HEALTH_INPUT_SCHEMA,
           payloadSchema: HEALTH_PAYLOAD_SCHEMA,
         },

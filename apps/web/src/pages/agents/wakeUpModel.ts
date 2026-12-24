@@ -9,6 +9,14 @@ import { isSector, type Sector, type WakeFailureCategory, type WakeUpRequest, ty
 
 /** The arguments this Console reads in words. Any other key is shown as it is stored (`otherArguments`). */
 const KNOWN = new Set(["sectors", "kinds", "intervalSeconds", "object", "where"]);
+/** A request or stream about the health of connections (ADR 0047) asks for its sectors and its interval only. */
+const KNOWN_HEALTH = new Set(["sectors", "intervalSeconds"]);
+
+/** The event a request or a stream asks for; a gateway that does not say is one of changes. */
+export const HEALTH_EVENT = "connections.health";
+export const isHealth = (x: { name?: string }): boolean => x.name === HEALTH_EVENT;
+/** What a health request or stream asks to be told about, first in its row. */
+export const HEALTH_ASKS = "the health of its connections";
 
 /**
  * The help text above the list. Addressed to "you", plain and short, and true: a wake-up carries counts and a
@@ -18,11 +26,12 @@ export const WAKE_UPS_HELP = [
   "An agent can ask your gate to tell it when something it reads has changed. Your gate then calls an address the agent named, or tells it on a stream the agent holds open.",
   "A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when, with a position to read from. It never carries their content. The agent reads the changes with its own key, and sees only what you allow. Your gate tells; it does not act.",
   "Your gate sees a change when it syncs a source, then tells at the pace the agent chose, from every ten seconds to once a day, and later while the agent’s address fails. It is not real time.",
+  "An agent can also ask to be told when one of your sources stops delivering, needs you, or delivers again. That wake-up names the connection and one word for its state. It never carries the source’s name, the account or the error.",
 ] as const;
 
 /** What the two actions do, said once under the list. */
 export const WAKE_UPS_ACTIONS_NOTE =
-  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose; a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. End closes a stream and tells the agent why. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
+  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose (about the health of its connections: from where it stopped, what it has not been told yet); a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. End closes a stream and tells the agent why. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
 
 /**
  * What the list of streams can know, said beside it (design note §19). A stream lives in the memory of the ONE
@@ -54,8 +63,8 @@ export function streamTimesWords(s: WakeUpStream, now: Date = new Date()): [stri
 }
 
 /** The empty list, for the whole gate and for one agent. */
-export const NO_WAKE_UPS = "No agent has asked to be told about a change.";
-export const noWakeUpsFor = (agentId: string): string => `${agentId} has not asked to be told about a change.`;
+export const NO_WAKE_UPS = "No agent has asked to be told about a change or about a source’s health.";
+export const noWakeUpsFor = (agentId: string): string => `${agentId} has not asked to be told about a change or about a source’s health.`;
 
 /** The words of a removal, for the confirm and the toasts. Postern TRIES to tell: an address may not answer. */
 export const REMOVE_BLAST =
@@ -64,9 +73,10 @@ export function removedToast(agentId: string): string {
   return `Removed. ${agentId} gets no more wake-ups from this request; your gate tries to tell it that the request ended.`;
 }
 /** A resume says what happens next: a suspended request stays suspended until its agent renews it. */
-export function resumedToast(r: Pick<WakeUpRequest, "agentId" | "suspended">): string {
-  return r.suspended
-    ? `Resumed. It stays suspended until ${r.agentId} renews it.`
+export function resumedToast(r: Pick<WakeUpRequest, "agentId" | "suspended" | "name">): string {
+  if (r.suspended) return `Resumed. It stays suspended until ${r.agentId} renews it.`;
+  return isHealth(r)
+    ? `Resumed. ${r.agentId} is told, from where it stopped, the health it has not been told yet.`
     : `Resumed. ${r.agentId} is told about what matched while it was paused.`;
 }
 
@@ -167,8 +177,16 @@ export function conditionWords(args: Record<string, unknown>): string | null {
  * The lines under the sectors: the kinds and the interval, then a condition in words (`object`, `where`),
  * then every other key exactly as it is stored.
  */
-export function detailLines(args: Record<string, unknown>): string[] {
+export function detailLines(args: Record<string, unknown>, name?: string): string[] {
   const out: string[] = [];
+  if (name === HEALTH_EVENT) {
+    // No kinds and no condition: a health request asks for its sectors (drawn above) and its interval.
+    const interval = intervalWords(args.intervalSeconds);
+    if (interval) out.push(interval);
+    else if (args.intervalSeconds !== undefined) out.push(`intervalSeconds: ${asStored(args.intervalSeconds)}`);
+    for (const [k, v] of Object.entries(args)) if (!KNOWN_HEALTH.has(k)) out.push(`${k}: ${asStored(v)}`);
+    return out;
+  }
   const interval = intervalWords(args.intervalSeconds);
   out.push(interval ? `${kindsWords(args.kinds)} · ${interval}` : kindsWords(args.kinds));
   if (args.intervalSeconds !== undefined && interval === null) out.push(`intervalSeconds: ${asStored(args.intervalSeconds)}`);

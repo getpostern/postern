@@ -241,13 +241,15 @@ function DetailBody({
   // on its own, ever. Splitting it out is what stops the banner and the controls contradicting each
   // other (#96 §6).
   const disconnected = d.state === "disconnected";
+  // Two facts, each with its own sentences and cells. `broken`: the connection is not syncing (the tuple says so,
+  // or it was removed). `needsPerson`: only the person can bring it back (the served word says so: a refused
+  // sign-in, a bank link to renew or relink). The banner shows for either; what it says of syncing follows
+  // `broken` only, so a dead bank link whose syncs run on time is asked for, and is never called late.
+  const needsPerson = d.needsPerson;
   const broken = isUnhealthy(d) || disconnected;
   // The served `error` state: the last run failed. Its Sync now stays live (see StateControls): when the
   // source refused the sign-in, Postern stops polling, and that click is the way back.
   const failed = d.state === "error";
-  // Only the person can bring it back (served: the source refused the sign-in, or nothing retries it).
-  // This alone lets the page ask them to reconnect (when-a-source-goes-quiet.md, Part 1).
-  const needsPerson = d.needsPerson;
   const mode = middleMode(c);
   // "Shared" is a claim about the blast radius, so it must be PROVEN, never assumed while the sibling
   // credentialIds are still resolving. An unresolved sibling set could understate what a revoke
@@ -416,7 +418,7 @@ function DetailBody({
       />
 
       {/* the broken banner (§1.5) — the banner owns the action; the section's copy is suppressed */}
-      {broken ? (
+      {broken || needsPerson ? (
         <AttentionBanner
           cause={brokenCause(c, providerName, sectorLabel, disconnected, needsPerson)}
           detail={d.caption || null}
@@ -974,6 +976,9 @@ function StateControls({
   onPause: () => void;
   busy: boolean;
 }): JSX.Element {
+  // These controls are drawn only for a source Postern pulls (poll, Plaid): a run can always be asked for, a late
+  // one included. Only a revoked connection (its credential is gone) has nothing to run.
+  const noRun = disconnected;
   return (
     <div className={styles.field}>
       <div className={styles.fieldLabel}>State</div>
@@ -982,8 +987,8 @@ function StateControls({
           type="button"
           className={styles.btnPrimary}
           onClick={onSync}
-          disabled={busy || (broken && !failed && !retrying) || held}
-          aria-disabled={(broken && !failed && !retrying) || held || undefined}
+          disabled={busy || noRun || held}
+          aria-disabled={noRun || held || undefined}
         >
           Sync now
         </button>
@@ -1020,8 +1025,8 @@ function StateControls({
         </div>
       ) : broken ? (
         <div className={styles.disabledReason}>
-          Syncing is held until the connection is restored — there is nothing to poll for. It resumes
-          on its own once the source answers again.
+          Its scheduled syncs are late. Postern runs it again on its own schedule; Sync now tries once,
+          right away.
         </div>
       ) : paused && heldUnknown ? (
         <div className={styles.disabledReason}>Checking which Google connections read this sector.</div>

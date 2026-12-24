@@ -104,8 +104,9 @@ export function providerMark(provider: string): ProviderId | null {
  *  quiet by design (build-notes §14.1a): none raise the band. The tone is read off `freshnessDisplay`
  *  — the client never compares a timestamp to decide health. */
 export function needsAttention(c: ConnectorStatus): boolean {
-  const tone = freshnessDisplay(c).tone;
-  return tone === "attention" || tone === "error";
+  const d = freshnessDisplay(c);
+  // Or the person must act on it (the one rule: the served word, loud or not; a dead bank link on time).
+  return d.tone === "attention" || d.tone === "error" || d.needsPerson;
 }
 
 /** Worst-first, mirroring the server's own severity order — so a band lists the most broken source

@@ -725,3 +725,19 @@ describe("the Sources masthead says 'needs you' only when the person must act", 
     expect(s.sentence).not.toMatch(/needs? you|held/);
   });
 });
+
+describe("the one rule in the summaries: a row whose served word is needs_person needs the person, loud or not", () => {
+  // MUTATION: count only loud rows as needing the person (in the Sources tally, the lens verdict or the Gatehouse band) → red.
+  it("a dead bank link whose syncs run on time counts as needing you in the Sources tally, the sector lens and the Gatehouse band", async () => {
+    const { unhealthyConnections } = await import("../lenses/lensmeta");
+    const { needsAttention } = await import("../gatehouse/helpers");
+    const { freshnessDisplay } = await import("../../api/freshness");
+    const dead = conn({ provider: "plaid", sector: "finance", freshness: fresh("ok"), health_word: "needs_person" });
+    const fine = conn({ provider: "plaid", sector: "finance", freshness: fresh("ok"), health_word: "delivering" });
+    const summary = sourcesSummary(groupConnectors([dead, fine]));
+    expect([summary.needsYou, summary.notSyncing]).toEqual([1, 0]);
+    expect(unhealthyConnections([dead, fine], freshnessDisplay, (c) => c.connectionId).map((u) => [u.connectionId, u.needsPerson])).toEqual([[dead.connectionId, true]]);
+    expect([needsAttention(dead), needsAttention(fine)]).toEqual([true, false]);
+  });
+});
+

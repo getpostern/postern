@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { HEALTH_WORDS } from "../core/health-word.js";
 import { QueryValidationError } from "../core/query.js";
-import { ALL_SECTORS } from "../auth/index.js";
+import { ALL_SECTORS } from "../auth/sectors.js"; // where it is defined: read when this module loads
 import type { HealthRead } from "../core/health.js";
 import { INTERVAL_SECONDS } from "./event.js";
 

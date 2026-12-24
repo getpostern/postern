@@ -302,10 +302,12 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     });
   }
 
-  it("a removed connection never says syncing resumes on its own", () => {
+  // MUTATION: let Sync now run for a revoked connection → red.
+  it("a removed connection never says syncing resumes on its own, and has no run to ask for", () => {
     h.detail = revoked();
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
+    expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(/resumes on its own/)).toBeNull();
     expect(
       screen.getByText(
@@ -314,17 +316,19 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     ).toBeTruthy();
   });
 
-  it("a still-broken (overdue) connection keeps the resumes-on-its-own reason", () => {
-    // The regression guard: the removal copy must NOT be over-applied to every broken state. (This cell
-    // used an `error` row until small-debts item 1: an `error` row no longer promises to resume on its own,
-    // because a refused sign-in is not polled again. The overdue alarm still does.)
+  // MUTATION: hold Sync now for a late poll row again (or say nothing about it) → red.
+  it("an overdue poll connection keeps Sync now and says its scheduled syncs are late, never that there is nothing to poll for", () => {
+    // The regression guard: the removal copy must NOT be over-applied to every broken state. These controls are
+    // drawn only for a source Postern pulls, so a run can always be asked for: "nothing to poll for" was false.
     h.detail = detail({
       connectionId: "c1", provider: "gmail", sector: "mail", status: "active",
       freshness: fresh("stale", { error: { message: "scheduled sync overdue by several cadences", since: null } }),
     });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText(/resumes on its own once the source answers again/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByText(/Its scheduled syncs are late\. Postern runs it again on its own schedule; Sync now tries once,\s+right away\./)).toBeTruthy();
+    expect(screen.queryByText(/nothing to poll for/)).toBeNull();
     expect(screen.queryByText(/gone from the vault/)).toBeNull();
   });
 
@@ -777,6 +781,17 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     // The standing consent control stays where it always is; the banner offers nothing of its own.
     expect(screen.getAllByRole("button", { name: "Reconnect at Plaid" })).toHaveLength(1);
     expect(screen.getByText(/if so, re-approve the bank with Reconnect at Plaid below\./)).toBeTruthy();
+  });
+
+  // MUTATION: ask the person on error.needs_person alone, ignoring the served word → red.
+  it("a bank link the served word says needs the person asks for re-approval, though its tuple is calm (a dead link)", () => {
+    h.detail = detail({ connectionId: "c1", provider: "plaid", sector: "finance", status: "active", freshness: fresh("ok"), health_word: "needs_person" });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    const { container } = renderDetail();
+    expect(screen.getByText("This bank needs re-approving.")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Reconnect at Plaid" }).length).toBeGreaterThan(0);
+    // MUTATION: fold "needs the person" into "not syncing" → red. Its syncs run on time: nothing says otherwise.
+    expect(container.textContent ?? "").not.toMatch(/scheduled syncs are late|on hold|not syncing/);
   });
 
   // MUTATION: StateControls keeps Sync now disabled for a loud retrying row → red.

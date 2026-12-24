@@ -241,14 +241,22 @@ describe("connections.health by poll", () => {
     expect(audits.filter((a) => (a.args as { name?: string }).name === NAME).every((a) => a.agentId === "a" && a.outcome === "error")).toBe(true);
   });
 
-  it("a saved request is refused as a delivery not offered: subscribe and unsubscribe answer -32026", async () => {
+  // MUTATION: a saved health request parsed by the changes parser → red.
+  it("a saved request is parsed by its own parser, before anything is read or saved", async () => {
     for (const method of ["events/subscribe", "events/unsubscribe"]) {
       await expect(
-        handlers().get(method)!({ name: NAME, arguments: {}, delivery: { mode: "webhook", url: "https://agent.example.test/hook", secret: "x".repeat(32) } }, requestCtx(1).ctx),
-      ).rejects.toMatchObject({ code: -32026, message: "connections.health is offered by poll (events/poll) and push (events/stream)" });
+        handlers().get(method)!({ name: NAME, arguments: { kinds: ["appeared"] }, delivery: { mode: "webhook", url: "https://agent.example.test/hook", secret: "x".repeat(32) } }, requestCtx(1).ctx),
+      ).rejects.toMatchObject({ code: -32602, message: "unknown argument: kinds (allowed: sectors, intervalSeconds)" });
     }
     expect(readMock).not.toHaveBeenCalled();
     expect(JSON.stringify(audits)).not.toContain("/hook"); // the audit keeps the origin, never the path
+    // MUTATION: audit the refusal before the caller is resolved (with nobody) → red.
+    // Each refusal names its user and its agent, as every other refusal does.
+    const refused = audits.filter((x) => x.tool === "events_subscribe" || x.tool === "events_unsubscribe");
+    expect(refused.map((x) => [x.tool, x.userId, x.agentId, x.outcome])).toEqual([
+      ["events_subscribe", "u-1", "a", "error"],
+      ["events_unsubscribe", "u-1", "a", "error"],
+    ]);
   });
 });
 
@@ -501,6 +509,8 @@ describe("what an agent reads about connections.health", () => {
     expect(d).toContain("A wake-up without data: call describe_context");
     expect(d).toMatch(/Silence means that nothing changed only up to a bound: .*own cadence and retries.*five minutes down.*within about a minute.*your interval.*only after two days/);
     expect(d).toContain("Postern cannot tell you that Postern itself stopped: watch your poll or your stream fail");
+    // MUTATION: leave out the clause for an agent told only by callback → red.
+    expect(d).toContain("Told only through a callback address, you get no such sign: poll now and then, or read describe_context, to check.");
     // The sentence on silence, once, at the end of the two texts that tell of changes.
     const { GET_CHANGES_DESCRIPTION } = await import("./server.js");
     for (const t of [events.WAKE_EVENT_DESCRIPTION, GET_CHANGES_DESCRIPTION]) {

@@ -840,3 +840,18 @@ describe("unreachable and the sector rollup read the served loudness", () => {
     expect(d).toMatchObject({ needsPerson: true, retrying: true });
   });
 });
+
+describe("the one rule for asking the person", () => {
+  // MUTATION: decide on error.needs_person while a word is served → red.
+  it("the served word decides; only when no word is served does error.needs_person", async () => {
+    const { freshnessDisplay } = await import("./freshness");
+    const row = (over: Record<string, unknown>) =>
+      ({ policy_mode: "poll", push_kind: null, cached_count: 1, freshness: { state: "ok", last_heard_at: null, next_expected_at: null, stream_state: null, error: null, unreadable: null, alarm: false }, ...over }) as never;
+    expect(freshnessDisplay(row({ health_word: "needs_person" })).needsPerson).toBe(true);
+    expect(freshnessDisplay(row({ health_word: "delivering" })).needsPerson).toBe(false);
+    const asks = { state: "error", last_heard_at: null, next_expected_at: null, stream_state: null, unreadable: null, alarm: true, error: { message: "m", since: null, retrying: false, needs_person: true } };
+    expect(freshnessDisplay(row({ freshness: asks })).needsPerson).toBe(true);
+    expect(freshnessDisplay(row({ freshness: asks, health_word: null })).needsPerson).toBe(true);
+  });
+});
+
