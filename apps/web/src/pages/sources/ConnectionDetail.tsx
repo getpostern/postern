@@ -974,6 +974,9 @@ function StateControls({
   onPause: () => void;
   busy: boolean;
 }): JSX.Element {
+  // These controls are drawn only for a source Postern pulls (poll, Plaid): a run can always be asked for, a late
+  // one included. Only a revoked connection (its credential is gone) has nothing to run.
+  const noRun = disconnected;
   return (
     <div className={styles.field}>
       <div className={styles.fieldLabel}>State</div>
@@ -982,8 +985,8 @@ function StateControls({
           type="button"
           className={styles.btnPrimary}
           onClick={onSync}
-          disabled={busy || (broken && !failed && !retrying) || held}
-          aria-disabled={(broken && !failed && !retrying) || held || undefined}
+          disabled={busy || noRun || held}
+          aria-disabled={noRun || held || undefined}
         >
           Sync now
         </button>
@@ -1020,8 +1023,8 @@ function StateControls({
         </div>
       ) : broken ? (
         <div className={styles.disabledReason}>
-          Syncing is held until the connection is restored — there is nothing to poll for. It resumes
-          on its own once the source answers again.
+          Its scheduled syncs are late. Postern runs it again on its own schedule; Sync now tries once,
+          right away.
         </div>
       ) : paused && heldUnknown ? (
         <div className={styles.disabledReason}>Checking which Google connections read this sector.</div>
