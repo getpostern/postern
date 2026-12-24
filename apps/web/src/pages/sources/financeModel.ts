@@ -97,7 +97,10 @@ function consentCell(health: FinanceBankSummary["health"]): Cell | null {
   // the person must act. It is not syncing — and that is all the row says: it is no lapse, and it asks for
   // no reconnect (see `needsReconnect` below).
   if (health === "failing") return { text: "not syncing", alarm: true };
-  return { text: "consent lapsed", alarm: true };
+  // "consent lapsed" is a consent matter, so it is said only for one (after-an-erase-a-bank-is-told-truly.md,
+  // Acceptance 5). `error` also covers a bank link that is gone, a removed connection and any fault the person
+  // must fix: "needs you", the Sources page's word for the same served state.
+  return health === "action_required" ? { text: "consent lapsed", alarm: true } : { text: "needs you", alarm: true };
 }
 
 /** The bank asks the person to reconnect only when its served standing is theirs to fix. */

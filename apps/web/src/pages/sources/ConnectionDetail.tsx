@@ -22,7 +22,7 @@ import { RestError, api } from "../../api/client";
 import { sectorsReadBy } from "../../api/googleAccounts";
 import { freshnessDisplay, type FreshnessDisplay, type Tone } from "../../api/freshness";
 import { ago, hence } from "../../api/format";
-import type { ConnectorDetail, ConnectorStatus, Sector } from "../../api/types";
+import { PLAID_NOT_UNLINKED, type ConnectorDetail, type ConnectorStatus, type Sector } from "../../api/types";
 import {
   cadencePresets,
   coverageNoun,
@@ -259,6 +259,9 @@ function DetailBody({
   // sign-in, a bank link to renew or relink). The banner shows for either; what it says of syncing follows
   // `broken` only, so a dead bank link whose syncs run on time is asked for, and is never called late.
   const needsPerson = d.needsPerson;
+  // The served `link_gone`: the bank link was removed at Plaid. Nothing renews it, so the page leads to adding
+  // the bank again and offers no Reconnect, no Sync now and no "on hold" (after-an-erase-a-bank-is-told-truly).
+  const linkGone = d.linkGone === true;
   const broken = isUnhealthy(d) || disconnected;
   // The served `error` state: the last run failed. Its Sync now stays live (see StateControls): when the
   // source refused the sign-in, Postern stops polling, and that click is the way back.
@@ -275,6 +278,8 @@ function DetailBody({
   const crumbLast = mode === "plaid" && institution ? institution : sectorLabel;
 
   const [confirm, setConfirm] = useState<null | "disconnect" | "revoke">(null);
+  // A Plaid disconnect that Plaid did not confirm: nothing was removed, and the person chooses what next.
+  const [plaidRefused, setPlaidRefused] = useState(false);
   const [revealSecret, setRevealSecret] = useState<string | null>(null);
 
   const refresh = (touchData = false) => {
@@ -372,15 +377,28 @@ function DetailBody({
   });
 
   const disconnectMutation = useMutation({
-    mutationFn: () => api.disconnectConnection(c.connectionId, c.connectionId),
-    onSuccess: () => {
+    // `anyway`: the person's choice to remove a bank from Postern although Plaid did not confirm the unlink.
+    mutationFn: (anyway: boolean) =>
+      api.disconnectConnection(c.connectionId, c.connectionId, anyway ? { removeEvenIfStillLinked: true } : undefined),
+    onSuccess: (r) => {
       setConfirm(null);
+      setPlaidRefused(false);
       invalidateConnectors();
       invalidateData(c.sector);
-      toast.show({ tone: "ok", message: "Disconnected." });
+      toast.show({
+        tone: "ok",
+        message: r?.plaid == null ? "Disconnected." : r.plaid.unlinked ? "Disconnected. Plaid unlinked the bank." : "Removed here. Plaid did not confirm the unlink.",
+      });
       navigate("/sources");
     },
-    onError: (e) => toast.show({ tone: "error", message: e instanceof Error ? e.message : "Disconnect failed." }),
+    onError: (e) => {
+      if (e instanceof RestError && codeOf(e) === PLAID_NOT_UNLINKED) {
+        setConfirm(null);
+        setPlaidRefused(true);
+        return;
+      }
+      toast.show({ tone: "error", message: e instanceof Error ? e.message : "Disconnect failed." });
+    },
   });
 
   const revokeMutation = useMutation({
@@ -451,15 +469,18 @@ function DetailBody({
       {/* the broken banner (§1.5) — the banner owns the action; the section's copy is suppressed */}
       {broken || needsPerson ? (
         <AttentionBanner
-          cause={brokenCause(c, providerName, sectorLabel, disconnected, needsPerson)}
+          cause={brokenCause(c, providerName, sectorLabel, disconnected, needsPerson, linkGone)}
           detail={d.caption || null}
           action={
             // A removed connection's credential is gone from the vault, so Plaid's hosted update
             // flow has nothing to update — offering it would be an action that cannot work. And a
             // failure Postern tries again is not the person's to fix: no reconnect is offered for it.
-            c.provider === "plaid" && !disconnected && needsPerson
-              ? { label: "Reconnect at Plaid", onAct: () => relinkMutation.mutate() }
-              : null
+            // A link that is gone cannot be renewed: the one action that works is a new link.
+            linkGone
+              ? { label: "Add the bank again", onAct: () => navigate("/connect/plaid") }
+              : c.provider === "plaid" && !disconnected && needsPerson
+                ? { label: "Reconnect at Plaid", onAct: () => relinkMutation.mutate() }
+                : null
           }
           note={
             disconnected ? (
@@ -468,6 +489,9 @@ function DetailBody({
                 Its credential is gone. Re-add {providerName} from <Link to="/connect">Add a source</Link> to
                 start a new connection.
               </>
+            ) : linkGone ? (
+              // The served complaint (the banner's detail) says why; this says what follows the new link.
+              <>Then disconnect this entry. It cannot sync again.</>
             ) : !needsPerson ? (
               // when-a-source-goes-quiet.md, review B2: Postern does not know that the person must act,
               // and never claims there is nothing for them to do. What is true: it is not syncing, since
@@ -538,7 +562,8 @@ function DetailBody({
           failed={failed}
           needsPerson={needsPerson}
           retrying={d.retrying}
-          disconnected={disconnected}
+          // A link that is gone has nothing to run or pause, as a removed connection has not.
+          disconnected={disconnected || linkGone}
           onReconnect={() => relinkMutation.mutate()}
           onSync={() => syncMutation.mutate()}
           onPause={() => pauseMutation.mutate()}
@@ -557,7 +582,7 @@ function DetailBody({
       )}
 
       {/* coverage strip */}
-      <CoverageStrip items={coverageItems(c, d, broken, disconnected)} />
+      <CoverageStrip items={coverageItems(c, d, broken, disconnected || linkGone)} />
 
       {/* lifecycle */}
       <div>
@@ -569,12 +594,42 @@ function DetailBody({
           <div className={styles.lifeRow}>
             <div className={styles.lifeText}>
               <div className={styles.lifeTitle}>Disconnect {sectorLabel}</div>
-              <div className={styles.lifeDesc}>{disconnectDesc(c, siblings, disconnected)}</div>
+              <div className={styles.lifeDesc}>{disconnectDesc(c, siblings, disconnected, linkGone)}</div>
             </div>
             <button type="button" className={styles.btnDanger} onClick={() => setConfirm("disconnect")}>
               Disconnect
             </button>
           </div>
+          {plaidRefused ? (
+            // Plaid did not confirm the unlink, so nothing was removed: the token is the one handle on a link
+            // that may be live and billed. Its cost is said beside the act that accepts it.
+            <div className={styles.sharedCred} role="status">
+              <div className={styles.sharedCredBody}>
+                <div className={styles.sharedCredLabel}>Plaid did not confirm the unlink</div>
+                <div className={styles.sharedCredText}>
+                  Nothing was removed. If you remove it here only, Plaid may keep the link, and bill it.
+                </div>
+                <div className={styles.buttons}>
+                  <button
+                    type="button"
+                    className={styles.btnSecondary}
+                    disabled={disconnectMutation.isPending}
+                    onClick={() => disconnectMutation.mutate(false)}
+                  >
+                    Try again
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.btnDanger}
+                    disabled={disconnectMutation.isPending}
+                    onClick={() => disconnectMutation.mutate(true)}
+                  >
+                    Remove here only
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
           {showRevokeRow ? (
             <>
               <div className={styles.lifeDivider} aria-hidden="true" />
@@ -603,10 +658,10 @@ function DetailBody({
           <ConfirmBar
             verb={`Disconnect ${sectorLabel}`}
             consequence={`Disconnect ${title}`}
-            blastRadius={disconnectDesc(c, siblings, disconnected)}
+            blastRadius={disconnectDesc(c, siblings, disconnected, linkGone)}
             requireTyped="disconnect"
             busy={disconnectMutation.isPending}
-            onConfirm={() => disconnectMutation.mutate()}
+            onConfirm={() => disconnectMutation.mutate(false)}
             onCancel={() => setConfirm(null)}
           />
         </div>
@@ -1095,6 +1150,7 @@ function brokenCause(
   sectorLabel: string,
   disconnected: boolean,
   needsPerson: boolean,
+  linkGone: boolean,
 ): string {
   // Checked BEFORE the plaid branch: a removed Plaid item is removed, not lapsed — "needs
   // re-approving" would point at a flow whose credential no longer exists.
@@ -1102,6 +1158,8 @@ function brokenCause(
     // That the credential is gone is the note's first sentence.
     return `${providerName} · ${sectorLabel} was removed.`;
   }
+  // The served `link_gone`: the bank link was removed at Plaid. Not "needs re-approving": nothing renews it.
+  if (linkGone) return "This bank's link is gone.";
   // Re-approving is the person's act, so it is named only when the served health says it is theirs; a
   // connection that Postern does not know to be theirs is said to be what it is, not to need them.
   if (c.provider === "plaid" && needsPerson) return "This bank needs re-approving.";
@@ -1123,6 +1181,7 @@ function disconnectDesc(
   c: ConnectorDetail,
   siblings: ConnectorStatus[],
   disconnected: boolean,
+  linkGone = false,
 ): string {
   const sectorLabel = SECTOR_LABEL[c.sector as Sector] ?? c.sector;
   // The row STAYS enabled for a removed connection — purging the cached rows and the connector row
@@ -1131,6 +1190,8 @@ function disconnectDesc(
     // "The credential is already gone": the banner says it.
     return `Removes ${sectorLabel}'s cached data and this connection row.`;
   }
+  // The link is already gone at Plaid, so Postern does not ask Plaid again (src/core/lifecycle.ts).
+  if (c.provider === "plaid" && linkGone) return "Removes this entry. Its link at Plaid is already gone.";
   if (c.provider === "plaid") {
     // `/item/remove` is Plaid's route name, which nobody managing their own bank link recognises —
     // the fact that matters is that the link is revoked AT Plaid, not just forgotten here (#106).

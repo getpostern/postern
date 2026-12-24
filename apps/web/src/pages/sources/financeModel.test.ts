@@ -132,7 +132,8 @@ describe("plaidBankRows", () => {
     ["ok", "every 2h · poll", false] as const,
     ["unknown", "every 2h · poll", false] as const,
     ["action_required", "consent lapsed", true] as const,
-    ["error", "consent lapsed", true] as const,
+    // MUTATION: consentCell says "consent lapsed" for `error` again (a link that is gone, a removed connection) → red.
+    ["error", "needs you", true] as const,
   ])("health=%s puts %o in the cadence lane", (health, text, isAlarm) => {
     const [row] = plaidBankRows([bank({ health })], [plaidConn()]);
     expect(row.cadence).toEqual({ text, alarm: isAlarm });

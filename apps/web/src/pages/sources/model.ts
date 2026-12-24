@@ -543,9 +543,11 @@ export function sourcesSummary(groups: ProviderGroup[]): SourcesSummary {
     const name = providerDisplay(g.provider);
     const { theirs, other } = splits[i];
     if (g.kind === "plaid") {
-      // Re-approval is the person's act: named only for the banks whose served health says it is theirs
-      // (when-a-source-goes-quiet.md). The others are counted as not syncing.
-      const due = theirs > 0 ? `${spelled(theirs, "Plaid bank is", "Plaid banks are")} due for re-approval` : null;
+      // The person's act is named only for the banks whose served health says it is theirs
+      // (when-a-source-goes-quiet.md). The others are counted as not syncing. "needs you", not "due for
+      // re-approval": a bank link that is gone needs adding again, and renewing it cannot work
+      // (after-an-erase-a-bank-is-told-truly.md); each bank's own page says which act it needs.
+      const due = theirs > 0 ? `${spelled(theirs, "Plaid bank needs", "Plaid banks need")} you` : null;
       if (due && other > 0) return `${cap(due)}; ${numberWord(other)} ${other === 1 ? "is" : "are"} not syncing.`;
       if (due) return `${cap(due)}.`;
       return `${cap(spelled(other, "Plaid bank is", "Plaid banks are"))} not syncing.`;
