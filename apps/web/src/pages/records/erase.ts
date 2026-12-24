@@ -276,5 +276,8 @@ export function bankOutcomeLine(o: PlaidUnlinkOutcome): string {
  *  True either way: the erase cleared its cursor, so a link that is still live reads it all again. */
 export const ERASE_STILL_LINKED = "It may still be linked and billed. If so, it fills again at its next sync.";
 
+/** The same, for a bank the person paused: nothing syncs it until they resume it. */
+export const ERASE_STILL_LINKED_PAUSED = "It may still be linked and billed. If so, it fills again once you resume it.";
+
 /** The fold under it: the two other ways to finish later, each of which asks Plaid again. */
 export const ERASE_FINISH_LATER = "Later, erase this bank again here, or disconnect it from its page. Each asks Plaid again.";

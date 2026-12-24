@@ -45,13 +45,13 @@ export interface PlaidBankRow {
   coverage: string;
   /**
    * The CADENCE cell — the schedule this bank's own connector is on, exactly like every other row in
-   * that lane, displaced only by a consent LAPSE. A column heading is a promise about every cell
+   * that lane, displaced only by an alarm (the bank needs the person, or it is not syncing). A column heading is a promise about every cell
    * beneath it, and this lane used to answer `consent ok` on healthy banks while the same 150px lane
    * on every other row held a real schedule (§18.2).
    */
   cadence: Cell;
-  /** The consent LAPSE, else null — neither a healthy nor an as-yet-unknown consent earns a cell
-   *  (§14.1a, #95 item 3). This is also the predicate the reconnect affordance hangs off. */
+  /** The alarm ("needs you", "not syncing"), else null — neither a healthy nor an as-yet-unknown standing earns
+   *  a cell (§14.1a, #95 item 3). This is also the predicate the reconnect affordance hangs off. */
   consent: Cell | null;
   lastHeard: { text: string; alarm: boolean };
   /** true → the row's action is "Reconnect →" (seal), else "Manage →". */
@@ -76,7 +76,8 @@ function providerIn(
 }
 
 /**
- * Plaid health → the consent LAPSE, or null when consent has nothing to say.
+ * Plaid health → the row's alarm ("needs you", "not syncing"), or null when the standing has nothing to say.
+ * (It said "consent lapsed" for every standing that asks the person; the served word does not say why.)
  *
  * `ok` returns NULL and not a word: a healthy state earns no cell (§14.1a), and the `consent ok` it
  * used to return was rendered through the same component that holds a real schedule everywhere else.
@@ -100,10 +101,12 @@ function consentCell(health: FinanceBankSummary["health"]): Cell | null {
   // the person must act. It is not syncing — and that is all the row says: it is no lapse, and it asks for
   // no reconnect (see `needsReconnect` below).
   if (health === "failing") return { text: "not syncing", alarm: true };
-  // "consent lapsed" is a consent matter, so it is said only for one (after-an-erase-a-bank-is-told-truly.md,
-  // Acceptance 5). `error` also covers a bank link that is gone, a removed connection and any fault the person
-  // must fix: "needs you", the Sources page's word for the same served state.
-  return health === "action_required" ? { text: "consent lapsed", alarm: true } : { text: "needs you", alarm: true };
+  // "needs you", the Sources page's word for a served state that asks the person, and never "consent lapsed"
+  // (after-an-erase-a-bank-is-told-truly.md, Acceptance 5). The banks view serves no reason: `action_required`
+  // is a lapsed consent, a consent that ends within days, a login to renew, or a code Postern does not know
+  // (src/plaid/health.ts), and `error` a link that is gone or a fault the person must fix. The page does not
+  // guess which; the bank's own page says what to do.
+  return { text: "needs you", alarm: true };
 }
 
 /** The bank asks the person to reconnect only when its served standing is theirs to fix. */

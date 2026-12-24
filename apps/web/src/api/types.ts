@@ -689,6 +689,8 @@ export interface PlaidUnlinkOutcome {
   institution: string | null;
   /** False: Plaid did not confirm, so the link may still be live and billed. */
   unlinked: boolean;
+  /** The link was gone before this erase, so Plaid was not asked again. Absent on an older gateway. */
+  alreadyUnlinked?: boolean;
 }
 
 /** POST /api/erase. `plaid` is absent on a gateway that predates it. */

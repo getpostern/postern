@@ -46,6 +46,7 @@ import {
   ERASE_REMOVED_ALL,
   ERASE_REMOVED_ONE,
   ERASE_STILL_LINKED,
+  ERASE_STILL_LINKED_PAUSED,
   ERASE_STREAM_ALL,
   ERASE_STREAM_ONE,
   ERASE_TOKEN,
@@ -521,7 +522,7 @@ describe("the erase result: each bank is told whether Plaid unlinked it", () => 
   });
 
   it("no sentence of the result runs past 14 words", () => {
-    for (const t of [erasedLine(12), bankOutcomeLine(ok), bankOutcomeLine(not), ERASE_STILL_LINKED, ERASE_FINISH_LATER]) {
+    for (const t of [erasedLine(12), bankOutcomeLine(ok), bankOutcomeLine(not), ERASE_STILL_LINKED, ERASE_STILL_LINKED_PAUSED, ERASE_FINISH_LATER]) {
       for (const sentence of t.split(/(?<=\.)\s+/)) expect(sentence.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(14);
     }
   });

@@ -27,6 +27,7 @@ import {
   ERASE_FINISH_LATER,
   ERASE_SCOPES,
   ERASE_STILL_LINKED,
+  ERASE_STILL_LINKED_PAUSED,
   bankName,
   bankOutcomeLine,
   eraseBodyFrom,
@@ -130,22 +131,30 @@ function EraseSeal({
 function EraseResultPanel({
   total,
   banks,
+  paused,
   retrying,
   onRetry,
 }: {
   total: number;
   banks: PlaidUnlinkOutcome[];
+  /** The banks the person paused: one that is still linked fills again only once it is resumed. */
+  paused: ReadonlySet<string>;
   retrying: string | null;
   onRetry: (connectionId: string) => void;
 }): JSX.Element {
+  // The live regions hold text only: a region that wraps a control is read out whole each time it changes.
   return (
-    <div className={styles.result} role="status">
-      <p className={styles.resultLine}>{erasedLine(total)}</p>
+    <div className={styles.result}>
+      <p className={styles.resultLine} role="status">
+        {erasedLine(total)}
+      </p>
       <ul className={styles.bankList}>
         {banks.map((b) => (
           <li key={b.connectionId} className={styles.bankItem}>
             <div className={styles.bankRow}>
-              <span className={styles.resultLine}>{bankOutcomeLine(b)}</span>
+              <span className={styles.resultLine} role="status">
+                {bankOutcomeLine(b)}
+              </span>
               {b.unlinked ? null : (
                 <button
                   type="button"
@@ -160,7 +169,7 @@ function EraseResultPanel({
             </div>
             {b.unlinked ? null : (
               <p className={styles.bankWarn}>
-                {ERASE_STILL_LINKED}
+                {paused.has(b.connectionId) ? ERASE_STILL_LINKED_PAUSED : ERASE_STILL_LINKED}
                 <FoldedNote about="finishing later">{ERASE_FINISH_LATER}</FoldedNote>
               </p>
             )}
@@ -263,7 +272,14 @@ export function EraseConfirmPage(): JSX.Element {
       const again = r?.plaid?.find((b) => b.connectionId === id);
       invalidateData("finance");
       invalidateConnectors();
-      if (again) setResult((cur) => (cur ? { ...cur, banks: cur.banks.map((b) => (b.connectionId === id ? again : b)) } : cur));
+      // The rows are gone, so the new answer has no name for the bank: keep the one the first answer gave.
+      if (again) {
+        setResult((cur) =>
+          cur
+            ? { ...cur, banks: cur.banks.map((b) => (b.connectionId === id ? { ...again, institution: again.institution ?? b.institution } : b)) }
+            : cur,
+        );
+      }
     } catch (e) {
       toast.show({ message: `Erase failed — ${(e as Error).message}`, tone: "error" });
     } finally {
@@ -275,7 +291,13 @@ export function EraseConfirmPage(): JSX.Element {
     return (
       <div className={styles.page}>
         <Masthead kicker="Your data" verdict="Erase data" sub="Hard-delete by scope." />
-        <EraseResultPanel total={result.total} banks={result.banks} retrying={retrying} onRetry={(id) => void onRetry(id)} />
+        <EraseResultPanel
+          total={result.total}
+          banks={result.banks}
+          paused={new Set((connectors ?? []).filter((c) => c.status === "paused").map((c) => c.connectionId))}
+          retrying={retrying}
+          onRetry={(id) => void onRetry(id)}
+        />
       </div>
     );
   }

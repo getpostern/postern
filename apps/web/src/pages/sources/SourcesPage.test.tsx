@@ -170,7 +170,8 @@ describe("SourcesPage", () => {
     renderPage();
     const link = screen.getByRole("link", { name: /Reconnect/ });
     expect(link.getAttribute("href")).toBe("/sources/plaid-chase");
-    expect(screen.getByText("consent lapsed")).toBeTruthy();
+    expect(screen.getByText("needs you")).toBeTruthy();
+    expect(screen.queryByText("consent lapsed")).toBeNull();
   });
 
   it("a healthy Plaid bank's CADENCE cell holds a schedule, never 'consent ok'", () => {

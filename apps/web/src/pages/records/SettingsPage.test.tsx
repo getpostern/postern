@@ -1117,10 +1117,24 @@ describe("the Vault key row: the state in plain view, and a deliberate acknowled
     const warn = await within(row).findByText("Not acknowledged as backed up. Without this key, no stored credential opens.");
     expect(warn.closest("[hidden]")).toBeNull();
     expect(within(row).getAllByText("/app/.pci/master.key").length).toBeGreaterThan(0);
-    expect(row.textContent).toContain("docker compose exec -T app cat /app/.pci/master.key > master.key && chmod 600 master.key");
+    expect(row.textContent).toContain(
+      "docker compose exec -T app cat '/app/.pci/master.key' > master.key && chmod 600 master.key && wc -c < master.key",
+    );
+    expect(row.textContent).toContain("The last command must print 32. Anything else is not the key.");
     for (const t of [warn.textContent ?? ""]) {
       for (const sentence of t.split(/(?<=\.)\s+/)) expect(sentence.split(/\s+/).length).toBeLessThanOrEqual(14);
     }
+  });
+
+  // Review N1. MUTATION: put the path into the command unquoted → a path with a quote or `$(…)` changes the
+  // command the person runs → RED.
+  it("the copy command holds the path as one quoted word, whatever it contains", async () => {
+    const odd = "/srv/it's $(touch x)/master.key";
+    vi.mocked(api.vaultKeyStatus).mockResolvedValue({ ...KEY_FILE_UNACKNOWLEDGED, keyPath: odd });
+    renderSettings();
+    const row = await vaultRow();
+    await within(row).findByText(/Not acknowledged as backed up/);
+    expect(row.textContent).toContain(`cat '/srv/it'\\''s $(touch x)/master.key' > master.key`);
   });
 
   // MUTATION: acknowledge on the first click (no confirm), or send another path → RED.

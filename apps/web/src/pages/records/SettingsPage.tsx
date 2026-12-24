@@ -127,9 +127,16 @@ const VAULT_KEY_SELF_MANAGED =
 const VAULT_KEY_NO_FILE = "No key file at this path yet. Postern writes it when it starts.";
 const VAULT_KEY_UNREAD = "The vault key's state could not be read.";
 const VAULT_KEY_COPY = "Copy it off this machine. In Docker, from the running container:";
-/** The documented copy (docs/runbooks/backup-restore.md, step 1): from the container, never off the host disk. */
+/** The runbook's check that the copy is the key: 32 bytes. */
+const VAULT_KEY_COPY_CHECK = "The last command must print 32. Anything else is not the key.";
+/** One shell word: the path in single quotes, a quote inside it closed, escaped and reopened. */
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+/** The documented copy (docs/runbooks/backup-restore.md, step 1): from the container, never off the host disk,
+ *  then its size checked. The path is one quoted word, so no character in it can change the command. */
 function vaultKeyCopyCommand(keyPath: string): string {
-  return `docker compose exec -T app cat ${keyPath} > master.key && chmod 600 master.key`;
+  return `docker compose exec -T app cat ${shellQuote(keyPath)} > master.key && chmod 600 master.key && wc -c < master.key`;
 }
 
 function VaultKeyRow(): JSX.Element {
@@ -180,6 +187,7 @@ function VaultKeyRow(): JSX.Element {
               <>
                 <div className={styles.rowSub}>{VAULT_KEY_COPY}</div>
                 <Copyable value={vaultKeyCopyCommand(st.keyPath)} mono />
+                <div className={styles.rowSub}>{VAULT_KEY_COPY_CHECK}</div>
               </>
             ) : null}
           </>
