@@ -248,6 +248,14 @@ const GMAIL: CardDef = {
   },
 };
 
+/**
+ * SimpleFIN Bridge, where a person links their banks and requests the access URL. Stated once, so a
+ * page that names the Bridge (the connection detail links it) does not write the address a second
+ * time. The connect screen prints its host as text: a provider's console is never an anchor here.
+ */
+export const SIMPLEFIN_BRIDGE_URL = "https://bridge.simplefin.org";
+const SIMPLEFIN_BRIDGE_HOST = new URL(SIMPLEFIN_BRIDGE_URL).host;
+
 const SIMPLEFIN: CardDef = {
   slug: "simplefin",
   providerKey: "simplefin",
@@ -261,7 +269,7 @@ const SIMPLEFIN: CardDef = {
   mastheadSub: "access URL from the Bridge",
   stepsHeader: "Get your access URL",
   steps: [
-    { before: "Create an account at bridge.simplefin.org (a small monthly or yearly fee)." },
+    { before: `Create an account at ${SIMPLEFIN_BRIDGE_HOST} (a small monthly or yearly fee).` },
     { before: "Connect your banks in the Bridge, then request an access URL." },
     { before: "Copy the setup token — or the full access URL." },
   ],
@@ -269,7 +277,7 @@ const SIMPLEFIN: CardDef = {
     "Postern never sees your bank logins — SimpleFIN's Bridge holds those. Postern gets a read-only access URL, sealed in the local vault.",
   formHeader: "Paste it here",
   fields: [
-    { label: "Access URL", placeholder: "https://…@bridge.simplefin.org/…", secret: true, wire: "secret" },
+    { label: "Access URL", placeholder: `https://…@${SIMPLEFIN_BRIDGE_HOST}/…`, secret: true, wire: "secret" },
   ],
   cta: "Connect SimpleFIN",
   // Where the banks are linked is the footnote's custody sentence and step 2: said once.

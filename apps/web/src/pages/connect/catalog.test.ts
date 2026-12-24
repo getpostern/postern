@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { PROVIDERS, ADD_SOURCE_GROUPS, providerBySlug, waysIn } from "./catalog";
+import { PROVIDERS, ADD_SOURCE_GROUPS, SIMPLEFIN_BRIDGE_URL, providerBySlug, waysIn } from "./catalog";
 
 /** The exact backend provider keys (`src/connectors/*.ts`). A drift here is a dead connect flow. */
 const BACKEND_KEYS = new Set([
@@ -50,6 +50,17 @@ describe("catalog", () => {
     // Each Google path names the other, as an in-app route to that screen.
     expect(gmail.otherPath?.slug).toBe("google");
     expect(google.otherPath?.slug).toBe("gmail");
+  });
+
+  // The Bridge address is stated once and exported (the connection detail links it); the connect
+  // screen's step and ghost text are built from it, so the two cannot drift.
+  // MUTATION: type the host by hand in the step with a typo, or change the constant → RED.
+  it("the SimpleFIN Bridge address is one exported constant, and the connect screen uses it", () => {
+    expect(SIMPLEFIN_BRIDGE_URL).toBe("https://bridge.simplefin.org");
+    const sf = providerBySlug("simplefin")!;
+    const host = new URL(SIMPLEFIN_BRIDGE_URL).host;
+    expect(sf.steps[0].before).toBe(`Create an account at ${host} (a small monthly or yearly fee).`);
+    expect(sf.fields[0].placeholder).toContain(`@${host}/`);
   });
 
   it("flags confidential vs public OAuth clients correctly (drives the secret field)", () => {
