@@ -44,17 +44,14 @@ export function providerKindLine(id: ProviderAppId, plaidEnv?: PlaidEnv): string
 export const NOT_SERVED = {
   /** Apple Health ingest URL is minted PER Apple-Health connection (`mintIngestSecret`), not a gate
    *  setting — showing one here would require re-minting (rotating the secret). */
-  appleHealthIngest:
-    "Managed on the Apple Health connection — minting it here would rotate the secret.",
-  /** No REST surface reports backup age; backup is `scripts/backup.sh` on the box (ADR 0011 / 9C). */
-  backupStatus: "Backup runs on the box — its status isn’t served to the Console.",
+  appleHealthIngest: "Lives on its Apple Health connection.",
   /** TAILNET-SERVE state ONLY — and the scope of this caption shrank when `/api/exposure` landed.
    *  It used to cover "whether MCP_PUBLIC_URL is set" as well; that half is now SERVED (the public
    *  address row and the OAuth-bridge row both read `useExposure()` and state the truth). What
    *  remains genuinely unknowable is whether `tailscale serve` is armed: Postern issues no
    *  `tailscale` command and holds no tailnet identity (ADR 0035 §D9), so it cannot see that flag.
    *  Do not re-widen this caption onto a row whose state the gateway now reports. */
-  remoteAccess: "Set on the box — the Console isn’t told the live state.",
+  remoteAccess: "Set on the box — not visible here.",
   /**
    * FUNNEL REACHABILITY — the other half of the same unknowable, on the row below (#118).
    *
@@ -69,7 +66,7 @@ export const NOT_SERVED = {
    * exists to prevent.
    */
   funnelReach:
-    "Reaching that address from the internet is arranged outside Postern — Tailscale Funnel, on the box. Postern runs no Tailscale command, so it cannot tell you whether Funnel is open.",
+    "Tailscale Funnel, set up on the box, opens it to the internet. Postern runs no Tailscale command, so it can’t see whether Funnel is open.",
   // There is no `appearanceNight` key. Night is not an unserved VALUE, which is what this object is
   // for — it is an undesigned MODE (§17.0), so Settings draws no appearance control at all rather
   // than degrading one. Adding a caption here again would be the first step back to a disabled
@@ -90,8 +87,8 @@ export const NOT_SERVED = {
  * question reading a fresh deploy was *"what does the enable button do?"* — because it does nothing
  * to Tailscale. It validates a URL, records consent, writes a row and asks for a restart. Postern
  * issues no `tailscale` command and holds no tailnet identity (ADR 0035 §D9), so Funnel is a
- * prerequisite the user satisfies elsewhere — it belongs beside MagicDNS and the certificates in
- * `TAILSCALE_NOTE`, not in the title of a row that claims to control it.
+ * prerequisite the user satisfies elsewhere — it belongs beside MagicDNS and the certificates in the
+ * setup steps (`TAILSCALE_SETUP_STEPS`), not in the title of a row that claims to control it.
  *
  * What the row DOES control is where this gateway answers, and the title now says that.
  */
@@ -112,17 +109,6 @@ export const PUBLIC_ADDRESS_ROW_TITLE = "Public · the address this gate answers
 export const SET_ADDRESS_ACTION = "Set the address…";
 
 /**
- * Served, and served as an ABSENCE: this gateway is running no MCP edge, so it has no address to
- * hand an agent at all. Distinct from "not served" — the gateway answered, and the answer is none.
- *
- * **Only render this when the gateway ANSWERED.** On `isError` the answer is unknown and the
- * surface renders `EXPOSURE_UNANSWERED` instead: this sentence ends in an instruction to go change
- * the box, and issuing that because a fetch failed is spec §Decision 7's named defect.
- */
-export const NO_MCP_ENDPOINT =
-  "This gateway isn’t running an MCP edge, so it has no address to hand an agent. Set MCP_HTTP_PORT on the box and restart it.";
-
-/**
  * Why the exposure setting cannot be used right now — **the CAUSE, and nothing about what the
  * internet can currently reach.**
  *
@@ -137,18 +123,14 @@ export const NO_MCP_ENDPOINT =
  * front of it, and there are two of those because there are two states.
  */
 export const EXPOSURE_PROBLEM: Record<BridgeProblem, string> = {
-  db_unreadable:
-    "This setting can’t be changed until this gateway can read its own store again — it isn’t answering.",
-  db_invalid:
-    "The address stored for this gate isn’t one this build can use, so this setting can’t be applied. Stop publishing to clear it, then save a new one.",
-  env_invalid:
-    "MCP_PUBLIC_URL is set on the box to an address this gateway refuses, so this setting can’t be applied. Unset it there and this setting takes over.",
+  db_unreadable: "Can’t change this until the database answers again.",
+  db_invalid: "This build can’t use the saved address; stop publishing to clear it.",
+  env_invalid: "The box’s MCP_PUBLIC_URL is refused here; unset it to use this setting.",
 };
 
 /** The state half of a problem sentence when this process mounted NOTHING — then, and only then,
  *  "nothing is published" is a true statement about the internet. */
-export const EXPOSURE_PROBLEM_NOT_SERVING =
-  "Nothing of yours is on the internet — this gateway mounted no public edge when it started.";
+export const EXPOSURE_PROBLEM_NOT_SERVING = "Nothing of yours is on the internet.";
 
 /**
  * The state half when the edge IS serving. Stated FIRST, because it is the fact a reader needs
@@ -161,8 +143,7 @@ export const EXPOSURE_PROBLEM_NOT_SERVING =
  * restarts. Nothing about the danger of this state is softened — the U4 cells that pin it assert
  * this constant by reference, so its wording moves without their assertions going deaf.
  */
-export const EXPOSURE_PROBLEM_WHILE_SERVING =
-  "This gateway is still answering strangers on this address right now — it mounted it when it started, and it keeps answering until it restarts.";
+export const EXPOSURE_PROBLEM_WHILE_SERVING = "Still answering strangers on this address until the gateway restarts.";
 
 /**
  * The published state's sentence — **what this gateway KNOWS, and nothing past it** (#120).
@@ -179,9 +160,11 @@ export const EXPOSURE_PROBLEM_WHILE_SERVING =
  *   · **the internet can get to it** — asserted NOWHERE. The nearest honest thing is evidence that
  *     something already did, and that is `REACH_NOTE`, one line below, stated only as far as the
  *     evidence goes.
+ *
+ * The restart rule ("it keeps answering until it restarts") is said once, where it changes the
+ * decision: in the Stop confirm and its toast (a-console-that-says-less, cut list 4.5).
  */
-export const EXPOSURE_SERVING_HERE =
-  "This gateway is answering on this address right now — it mounted it when it started, and it keeps answering until it restarts.";
+export const EXPOSURE_SERVING_HERE = "This gateway is answering on this address.";
 
 /**
  * The gate is published by the BOX, not by this setting (spec §Decision 5).
@@ -193,8 +176,10 @@ export const EXPOSURE_SERVING_HERE =
  * with this reason, never enabled-then-failing, and the reason NAMES the variable: a control that
  * is unavailable without saying why is indistinguishable from a broken one.
  */
-export const EXPOSURE_ENV_SOURCED =
-  "The box publishes this gateway: MCP_PUBLIC_URL is set in its environment, and the box wins over anything saved here. This setting can’t change that — unset MCP_PUBLIC_URL on the box and restart it to hand control to the Console.";
+export const EXPOSURE_ENV_SOURCED = "The box’s MCP_PUBLIC_URL sets this address; unset it and restart to change it here.";
+
+/** The disabled Stop control's own short reason. The full one is the sentence beside it. */
+export const EXPOSURE_ENV_SOURCED_SHORT = "Set by MCP_PUBLIC_URL on the box.";
 
 /** The status-dot tone for the public-address row. `attention` is reserved for the one state that
  *  is neither on nor off: the gate is answering the internet and the operator has asked it to stop. */
@@ -328,8 +313,7 @@ export function publishState(s: ExposureStatus): PublishState {
           tone: "idle",
           address: configured,
           addressLabel: "Saved address",
-          sentence:
-            "Saved, and not published yet. This gateway starts serving this address the next time it restarts — until then nothing of yours is on the internet.",
+          sentence: "Saved, not live yet. Until a restart, nothing of yours is on the internet.",
           canEnable: false,
           canStop: true,
           stopBlocked: null,
@@ -342,8 +326,7 @@ export function publishState(s: ExposureStatus): PublishState {
           tone: "attention",
           address: serving,
           addressLabel: "Still serving",
-          sentence:
-            "Stopped — and not private yet. This gateway is still serving this address to the internet, and will keep answering strangers until you restart it.",
+          sentence: "Stopped, not private yet. It keeps answering strangers here until you restart the gateway.",
           // Nothing left to stop; publishing again is the only move from here.
           canEnable: true,
           canStop: false,
@@ -357,7 +340,7 @@ export function publishState(s: ExposureStatus): PublishState {
           tone: "attention",
           address: serving,
           addressLabel: "Still serving",
-          sentence: `Still serving this address. The one you saved — ${configured} — takes effect the next time this gateway restarts.`,
+          sentence: `Still serving this address. ${configured} takes over at the next restart.`,
           canEnable: false,
           canStop: true,
           stopBlocked: null,
@@ -379,7 +362,7 @@ export function publishState(s: ExposureStatus): PublishState {
     ...base,
     canEnable: false,
     canStop: false,
-    stopBlocked: EXPOSURE_ENV_SOURCED,
+    stopBlocked: EXPOSURE_ENV_SOURCED_SHORT,
     sentence: base.sentence == null ? EXPOSURE_ENV_SOURCED : `${base.sentence} ${EXPOSURE_ENV_SOURCED}`,
   };
 }
@@ -411,23 +394,30 @@ export function bridgeLine(s: ExposureStatus): string {
  */
 export const REACH_NOTE: Record<ReachEvidence, string | null> = {
   unknown: null,
-  reached_here:
-    "Traffic has reached this gateway at this address since it started, so the way in is open. This is a record of the current run — it starts empty again after a restart.",
+  reached_here: "Requests have reached this address since the gateway last started. The way in is open.",
   reached_elsewhere:
-    "This gateway has been reached since it started, but never at this address — something is arriving under a different name. Check that what is saved here is the hostname your Funnel actually publishes.",
+    "Requests have reached this gateway since it last started, but never at this address. Check that this is the hostname your Funnel publishes.",
   nothing_yet:
-    "Nothing has reached this gateway at this address since it started. If a hosted client says it cannot connect, the break is upstream of here — the Funnel, the hostname or the port — because nothing arrived for this gate to refuse. A gateway that has only just restarted has had nothing to record yet.",
+    "Nothing has reached this address since the gateway last started. If a hosted client can’t connect, check the Funnel, the hostname and the port.",
 };
+
+/**
+ * The proof behind the negative, folded under its own line: why the break is upstream of Postern, and
+ * the blind spot the diagnosis admits (a gateway that has just restarted has recorded nothing yet).
+ */
+export const REACH_NOTE_NOTHING_WHY =
+  "Nothing arrived for this gate to refuse, so the break is upstream of it. The record starts empty at each restart, so a fresh start shows this too.";
 
 // ── The setup Postern cannot perform, written so a stranger can follow it (#119) ─────────────────
 //
 // A first-time user met a text field and no path to filling it: the address they must type does not
-// exist until five things are true elsewhere, and Postern can see none of them. `TAILSCALE_NOTE`
-// (in `SettingsPage.tsx`) says WHAT Postern will not do; this says what to do instead, in order.
+// exist until five things are true elsewhere, and Postern can see none of them. This says what to do,
+// in order: the five steps and the two commands the person runs. The walkthrough behind them is the
+// remote-access field guide, linked at the top of the steps — the Console links the docs site now,
+// so the page no longer copies the runbook's prose. What Postern does NOT do (it runs no Tailscale
+// command) is said once, on the row (`NOT_SERVED.funnelReach`).
 //
-// It is reference matter beside a plain row, never a callout and never a nudge (ADR 0035 §D2) — and
-// it deliberately duplicates the runbook rather than linking to it, because the Console has no way
-// to open a repository document and a user who cannot leave this page still has to finish the job.
+// It is reference matter beside a plain row, never a callout and never a nudge (ADR 0035 §D2).
 
 /** The placeholder hostname family the plates use — a SHAPE, never anyone's real machine. */
 export const PUBLIC_HOST_PLACEHOLDER = "your-mac.tailnet.ts.net";
@@ -446,8 +436,7 @@ export const PUBLIC_URL_PLACEHOLDER = `https://${PUBLIC_HOST_PLACEHOLDER}`;
  * It names the trap rather than only the rule: "a bare origin" is not a phrase a first-time user
  * matches against the URL in their clipboard.
  */
-export const PUBLIC_URL_SHAPE_NOTE =
-  "The origin only — the scheme and the hostname, with nothing after it. Not the /mcp address you hand an agent: this gateway builds that one itself, and it refuses an address carrying a path.";
+export const PUBLIC_URL_SHAPE_NOTE = "Scheme and hostname only, no path. Not the /mcp address; the gateway adds /mcp itself.";
 
 export const SETUP_HEADING = "Before this address answers";
 
@@ -483,20 +472,17 @@ export const TAILSCALE_SETUP_STEPS: readonly SetupStep[] = [
   { text: "This machine signed into it, on the box:", code: "tailscale up", inTailscaleConsole: false },
   { text: "MagicDNS, on.", code: null, inTailscaleConsole: true },
   { text: "HTTPS certificates, on.", code: null, inTailscaleConsole: true },
-  {
-    text: "The funnel node attribute for this machine, scoped to its own tag in your tailnet policy.",
-    code: null,
-    inTailscaleConsole: false,
-  },
+  { text: "The funnel attribute in your tailnet policy, scoped to this machine’s tag.", code: null, inTailscaleConsole: false },
 ];
 
-/** Why two of the five are marked — the sentence that earns the mark rather than decorating it. */
-export const SETUP_SILENT_PAIR =
-  "The two marked switches are tailnet-wide, and Funnel does not work without both. Neither failure announces itself: the port simply never answers, and nothing in this gateway’s log will say why — which is what the mark is for. Step five is the kind one; the command below refuses out loud and hands you the link.";
+/** Why two of the five are marked — the sentence that earns the mark rather than decorating it. That
+ *  the switches are tailnet-wide, and that the funnel attribute's command refuses out loud, is the
+ *  field guide's to tell (cut list 4.5). */
+export const SETUP_SILENT_PAIR = "Marked steps fail silently: the port never answers and no log says why.";
 
 export const SETUP_HOSTNAME_LABEL = "Where the hostname comes from";
 export const SETUP_HOSTNAME_CODE = "tailscale status";
-export const SETUP_HOSTNAME = `Run that on the box, or read the name in Tailscale’s admin console. It looks like ${PUBLIC_HOST_PLACEHOLDER} — and your gate’s address is https:// and that name, with nothing after it.`;
+export const SETUP_HOSTNAME = `Run it on the box, or look in Tailscale’s admin console. Your address looks like ${PUBLIC_URL_PLACEHOLDER}, nothing after.`;
 
 export const SETUP_COMMAND_LABEL = "Then publish the port";
 
@@ -512,28 +498,36 @@ export function funnelCommand(port: string | null): string {
   return `tailscale funnel --bg --https=443 http://127.0.0.1:${port ?? "<your MCP edge’s port>"}`;
 }
 
-/** `--bg` is not decoration — the runbook's own warning, at the place the command is copied. */
-export const SETUP_COMMAND_NOTE =
-  "Run it on the box, once. Keep the --bg: without it the command holds the configuration in the foreground and never gives you a prompt back, and a Ctrl-C is then the only thing between you and a configuration you never read.";
+/** `--bg` is not decoration — the runbook's own warning, at the place the command is copied. What a
+ *  Ctrl-C does to a foreground Funnel is the field guide's. */
+export const SETUP_COMMAND_NOTE = "Run it once on the box. Keep --bg, or the command holds your terminal.";
 
 /**
  * Why 443 and not one of the other two Funnel ports — the lesson that cost this project a debugging
- * session (#47) and the only reason there is one right answer instead of three.
+ * session (#47) and the only reason there is one right answer instead of three. Folded under the
+ * command it explains, behind `SETUP_WHY_443_LABEL`.
  */
+export const SETUP_WHY_443_LABEL = "Why 443?";
 export const SETUP_WHY_443 =
-  "Why 443, and not another port: Funnel opens exactly three — 443, 8443 and 10000 — and hosted clients reach out on 443 only. One number satisfies both. A Funnel on either of the others is reset before a request ever leaves the vendor’s network, so the client reports that it could not connect and your logs show nothing at all, because nothing arrived.";
+  "Funnel can open 443, 8443 or 10000. Hosted clients connect on 443 only. On the other two they fail, and your logs show nothing.";
 
 // ── Private callback origins (design note §8, §17) ─────────────────────────────────────────────────
 
 /**
- * What the setting allows and what it never does, in one short text addressed to you. The second half is
- * the part a reader must not miss: the list widens one thing only, and the gateway refuses the never-classes
- * at every call whatever the list holds (`src/wake/address.ts`).
+ * What the setting allows and what it never does, in one short text addressed to you, shown where an
+ * origin is added. The second half is the part a reader must not miss: the list widens one thing only,
+ * and the gateway refuses the never-classes at every call whatever the list holds (`src/wake/address.ts`).
  */
 export const PRIVATE_ORIGINS_TEXT =
-  "Your gate calls only public https addresses when it wakes an agent. An origin you list here may also be on your own network, for an agent at home that has its own https name. The list never allows plain http, loopback, this gateway’s own addresses (in a container, the container’s own), or a link-local or cloud metadata address.";
+  "Let your gate wake an agent at home: list its https origin. Never allowed: plain http, loopback, this gateway’s own addresses, link-local or cloud metadata.";
+/** Folded behind "this gateway’s own addresses". */
+export const PRIVATE_ORIGINS_OWN_WHY = "In a container, that includes the container’s own addresses.";
 
-export const PRIVATE_ORIGINS_EMPTY = "No origin is listed, so your gate calls only public addresses.";
+/** The section rule's state, beside its label. Off is the default: the gate calls public addresses only. */
+export const PRIVATE_ORIGINS_OFF = "off until you list one";
+export const PRIVATE_ORIGINS_ON = "on for the origins below";
+export const PRIVATE_ORIGINS_UNREAD = "The list of origins could not be read. Reload to try again.";
+export const PRIVATE_ORIGINS_ADD = "Add an origin";
 export const PRIVATE_ORIGIN_PLACEHOLDER = "https://hooks.example.com:8443";
 export const privateOriginAdded = (origin: string): string => `Added. Your gate may now call ${origin} on your own network.`;
 export const privateOriginRemoved = (origin: string): string => `Removed. Calls to ${origin} stop from the next one.`;

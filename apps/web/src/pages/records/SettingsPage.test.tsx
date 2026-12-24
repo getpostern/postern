@@ -20,13 +20,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, RestError } from "../../api/client";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT, NO_MCP_ENDPOINT_FIX } from "../../api/exposure";
+import { REMOTE_ACCESS_GUIDE_URL } from "../connect/catalog";
 import { ToastProvider } from "../../kit";
 import type { BridgeRouteDescriptor, ExposureStatus } from "../../api/types";
 import { SettingsPage } from "./SettingsPage";
 import {
   NOT_SERVED,
-  NO_MCP_ENDPOINT,
   EXPOSURE_ENV_SOURCED,
   EXPOSURE_PROBLEM,
   EXPOSURE_PROBLEM_NOT_SERVING,
@@ -35,6 +35,7 @@ import {
   PUBLIC_ADDRESS_ROW_TITLE,
   PUBLIC_URL_SHAPE_NOTE,
   REACH_NOTE,
+  REACH_NOTE_NOTHING_WHY,
   SETUP_COMMAND_LABEL,
   SETUP_HEADING,
   SETUP_HOSTNAME,
@@ -42,6 +43,7 @@ import {
   SETUP_HOSTNAME_LABEL,
   SETUP_SILENT_PAIR,
   SETUP_WHY_443,
+  SETUP_WHY_443_LABEL,
   SET_ADDRESS_ACTION,
   TAILSCALE_CONSOLE_MARK,
   funnelCommand,
@@ -185,9 +187,22 @@ describe("the served half", () => {
     vi.mocked(api.getExposure).mockResolvedValue(exposure({ localEndpoint: null }));
     renderSettings();
     await settled();
-    expect(screen.getByText(NO_MCP_ENDPOINT)).toBeTruthy();
+    // The shared sentence and, because the person can act here, its fix (design note §2).
+    expect(screen.getByText(`${NO_MCP_ENDPOINT} ${NO_MCP_ENDPOINT_FIX}`)).toBeTruthy();
     // Nothing anywhere on the page ends in /mcp — not a fallback, not a leaked route descriptor.
     expect(document.body.textContent ?? "").not.toMatch(/\/mcp\b/);
+  });
+
+  // The bundle is the Console's only export, so its row carries the three facts about it.
+  // MUTATION: drop "served on loopback only" (or "raw included", or "There is no import") → RED.
+  it("the Export row says raw is included, it is loopback only, and there is no import", async () => {
+    renderSettings();
+    await settled();
+    const row = screen.getByText("Export everything").closest("div")!.parentElement as HTMLElement;
+    const text = row.textContent ?? "";
+    expect(text).toMatch(/raw included/);
+    expect(text).toMatch(/served on loopback only/);
+    expect(text).toMatch(/There is no import; restore uses the backup\./);
   });
 
   it("Export calls the export route", async () => {
@@ -230,7 +245,8 @@ describe("Remote access — publishing this gate to the internet", () => {
 
     expect(screen.getByText("Publish this gate to the public internet?")).toBeTruthy();
     expect(screen.getByText(/Anyone on the internet will be able to reach this address/)).toBeTruthy();
-    expect(screen.getByText(/public certificate ledger/)).toBeTruthy();
+    expect(screen.getByText(/That is the point, and the whole risk\./)).toBeTruthy();
+    expect(screen.getByText(/name in a public log\. Assume strangers find it within hours\./)).toBeTruthy();
     expect(screen.getByText(/only thing between a stranger and your data/)).toBeTruthy();
 
     // Nothing has been published yet — the bar is a gate, not a receipt.
@@ -242,17 +258,36 @@ describe("Remote access — publishing this gate to the internet", () => {
     );
   });
 
-  // MUTATION: delete the §D9 paragraph → RED. Postern runs no `tailscale` command and holds no
-  // tailnet identity; a flow that implies otherwise leaves the user stuck with a saved address and
-  // no Funnel, wondering why nothing answers.
+  // The §D9 boundary used to be said twice in this open panel: a paragraph listing the Tailscale
+  // prerequisites, then the setup steps listing the same ones. Now the steps say what the person
+  // does, the row says once that Postern runs no Tailscale command, and the field guide holds the
+  // walkthrough (a-console-that-says-less, cut list 4.5).
+  // MUTATION: drop `RemoteAccessSetup` from the open field (the `enabling` arm of `showSetup`) → RED:
+  // the person is then left with a field and no path to filling it.
   it("Postern does not claim to do the Tailscale steps for you", async () => {
     await beginPublish();
-    const note = screen.getByText(/Postern cannot do these for you/);
-    expect(note.textContent).toMatch(/Tailscale account/);
-    expect(note.textContent).toMatch(/MagicDNS/);
-    expect(note.textContent).toMatch(/admin console/);
-    expect(note.textContent).toMatch(/Funnel on 443/);
-    expect(note.textContent).toMatch(/no tailnet identity of its own/);
+    const steps = screen.getByRole("list", { name: SETUP_HEADING }).textContent ?? "";
+    expect(steps).toMatch(/Tailscale account/);
+    expect(steps).toMatch(/MagicDNS/);
+    expect(steps).toMatch(/HTTPS certificates/);
+    expect(steps).toMatch(/funnel attribute/);
+    expect(screen.getByText(funnelCommand("9191"))).toBeTruthy();
+    // …and the boundary, once: on the row, not as a second list in the panel.
+    expect(screen.getByText(NOT_SERVED.funnelReach).textContent).toMatch(/runs no Tailscale command/);
+    expect(screen.queryByText(/Postern cannot do these for you/)).toBeNull();
+  });
+
+  // MUTATION: delete the link from `RemoteAccessSetup` → RED. The settings comment once said the
+  // Console cannot open a document; it links the docs site now, so the walkthrough lives there.
+  it("the steps link the remote-access field guide, at the top", async () => {
+    await beginPublish();
+    const link = screen.getByRole("link", { name: /remote-access field guide/ }) as HTMLAnchorElement;
+    expect(link.getAttribute("href")).toBe(REMOTE_ACCESS_GUIDE_URL);
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+    // At the top of the steps — before the list — not after the last one.
+    const list = screen.getByRole("list", { name: SETUP_HEADING });
+    expect(link.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("the gateway's own refusal is shown verbatim, not paraphrased", async () => {
@@ -346,10 +381,10 @@ describe("Remote access — publishing this gate to the internet", () => {
     }
     expect(within(list).getByText(/POST \/introspect/)).toBeTruthy();
     expect(
-      screen.getByText(
-        "Your Console, your connections and your keys are on a different port and are never published.",
-      ),
+      screen.getByText("Your Console, connections and keys are on another port and never published."),
     ).toBeTruthy();
+    // Open without a click: this gateway is serving, so a stranger can reach these now.
+    expect(screen.queryByRole("button", { name: "What a stranger can reach" })).toBeNull();
   });
 
   // MUTATION: render `configured` as the live address (drop the saved/serving distinction) → RED,
@@ -361,8 +396,8 @@ describe("Remote access — publishing this gate to the internet", () => {
 
     expect(screen.getByText(SAVED_URL)).toBeTruthy();
     expect(screen.getByText("Saved address")).toBeTruthy();
-    expect(screen.getByText(/not published yet/)).toBeTruthy();
-    expect(screen.getByText(/next time it restarts/)).toBeTruthy();
+    expect(screen.getByText(/not live yet/)).toBeTruthy();
+    expect(screen.getByText(/Until a restart, nothing of yours is on the internet\./)).toBeTruthy();
 
     // No live word anywhere: not the row's label, not the bridge row's.
     expect(screen.queryByText("Published at")).toBeNull();
@@ -381,8 +416,8 @@ describe("Remote access — publishing this gate to the internet", () => {
 
     expect(screen.getByText(LIVE_URL)).toBeTruthy();
     expect(screen.getByText("Still serving")).toBeTruthy();
-    expect(screen.getByText(/still serving this address to the internet/)).toBeTruthy();
-    expect(screen.getByText(/until you restart it/)).toBeTruthy();
+    expect(screen.getByText(/Stopped, not private yet\./)).toBeTruthy();
+    expect(screen.getByText(/keeps answering strangers here until you restart the gateway/)).toBeTruthy();
     // …and the bridge row agrees that it is ON, because it is.
     expect(screen.getByText(`On — published at ${LIVE_URL}`)).toBeTruthy();
   });
@@ -515,7 +550,11 @@ describe("Remote access — publishing this gate to the internet", () => {
     vi.mocked(api.getExposure).mockRejectedValue(new Error("Failed to fetch"));
     renderSettings();
     await settled();
-    await screen.findAllByText(EXPOSURE_UNANSWERED);
+    // Once per view (design note §2): the MCP endpoint card says it, and the two Remote access slots
+    // that read the same failed query show "—".
+    // MUTATION: render `EXPOSURE_UNANSWERED` in the public row's status slot again → RED on the count.
+    expect(await screen.findAllByText(EXPOSURE_UNANSWERED)).toHaveLength(1);
+    expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(2);
 
     const body = document.body.textContent ?? "";
     // Not one word about the box: no env var to set, no restart to perform, no "off".
@@ -536,7 +575,8 @@ describe("Remote access — publishing this gate to the internet", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Stop publishing…" }));
     expect(await screen.findByText("Stop publishing this gate?")).toBeTruthy();
-    expect(screen.getByText(/stays reachable on the internet until you restart the gateway/)).toBeTruthy();
+    expect(screen.getByText(/stays reachable until you restart the gateway/)).toBeTruthy();
+    expect(screen.getByText(/every bridge path answers\s+404/)).toBeTruthy();
     expect(clear).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Stop publishing" }));
@@ -637,24 +677,23 @@ describe("Remote access — the row's subject is the address, not the mechanism 
     expect(success).toMatch(/^Saved\b/);
   });
 
-  // MUTATION: move Funnel back out of the enumeration into its own trailing sentence ("…only you
-  // can change. Then publish the port with Tailscale Funnel on 443.") → RED, because a full stop
-  // then separates it from the prerequisites it belongs with. That shape reads as a step this flow
-  // performs once the others are done, which is the misreading the whole unit exists to end.
+  // #118's misreading was Funnel arriving after the prerequisites, as a step this flow performs once
+  // the others are done. Funnel is now the person's own step in the same ordered list as MagicDNS and
+  // the certificates, and its command is one the person runs on the box.
+  // MUTATION: drop the funnel step from `TAILSCALE_SETUP_STEPS` → RED; or say Postern runs Funnel
+  // (e.g. "Postern publishes the port with Funnel") anywhere on the page → RED.
   it("Tailscale Funnel is named as a prerequisite, beside MagicDNS and certificates", async () => {
     await openAddressFlow();
-    const text = screen.getByText(/Postern cannot do these for you/).textContent ?? "";
-
-    const head = text.indexOf("cannot do these for you");
-    const funnel = text.indexOf("Funnel on 443");
-    expect(head).toBeGreaterThanOrEqual(0);
-    expect(funnel).toBeGreaterThan(head);
-
-    // One sentence, four things the user does in Tailscale's console — Funnel among them, not after.
-    const enumeration = text.slice(head, funnel);
-    expect(enumeration).toMatch(/Tailscale account/);
-    expect(enumeration).toMatch(/MagicDNS and HTTPS certificates/);
-    expect(enumeration).not.toMatch(/\./);
+    const steps = within(screen.getByRole("list", { name: SETUP_HEADING })).getAllByRole("listitem");
+    const text = steps.map((st) => st.textContent ?? "");
+    const magic = text.findIndex((t) => /MagicDNS/.test(t));
+    const funnel = text.findIndex((t) => /funnel attribute/.test(t));
+    expect(magic).toBeGreaterThanOrEqual(0);
+    expect(funnel).toBeGreaterThan(magic);
+    // The command is the person's to run.
+    expect(screen.getByText(/Run it once on the box/)).toBeTruthy();
+    // ("Postern runs no Tailscale command" is the row's caption, and true.)
+    expect(document.body.textContent ?? "").not.toMatch(/Postern (?:publishes|turns on|opens|runs (?!no ))[^.]*Funnel/);
   });
 
   // MUTATION 1: delete the caption from the row → RED (the first `getByText` throws).
@@ -790,12 +829,21 @@ describe("Remote access — what is known, what is evidenced, and what is not cl
     await settled();
 
     const note = screen.getByText(REACH_NOTE.nothing_yet!);
-    // It points UPSTREAM of Postern and names what to look at — the thing a user staring at
-    // claude.ai's "couldn't reach" cannot learn from us any other way.
-    expect(note.textContent ?? "").toMatch(/upstream/i);
+    // It names what to look at — the thing a user staring at claude.ai's "couldn't reach" cannot
+    // learn from us any other way.
     expect(note.textContent ?? "").toMatch(/Funnel/);
-    // …it admits its own blind spot rather than crying wolf at a gateway that just restarted…
-    expect(note.textContent ?? "").toMatch(/just restarted/i);
+    // The proof folds under the claim (Acceptance 2): closed on load, opened by the person. It points
+    // UPSTREAM of Postern, and it admits its own blind spot rather than crying wolf at a gateway that
+    // just restarted.
+    // MUTATION: drop the fold from the nothing_yet note → RED (the button is gone).
+    const why = within(note).getByRole("button", { name: "Why? where the break is" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(why);
+    expect(why.getAttribute("aria-expanded")).toBe("true");
+    const proof = screen.getByText(REACH_NOTE_NOTHING_WHY);
+    expect(proof.hidden).toBe(false);
+    expect(proof.textContent ?? "").toMatch(/upstream/i);
+    expect(proof.textContent ?? "").toMatch(/restart/i);
     // …it is not dressed as a failure of the gate…
     expect(note.textContent ?? "").not.toMatch(/\berror\b|\bfailed\b|\bbroken\b/i);
     // …the gate itself is still reported as working, because it is…
@@ -816,8 +864,7 @@ describe("Remote access — what is known, what is evidenced, and what is not cl
     const note = screen.getByText(REACH_NOTE.reached_here!);
     // Evidence, and dated by the process — an in-memory record that empties at every restart, said
     // out loud so nobody reads it as a standing guarantee.
-    expect(note.textContent ?? "").toMatch(/since it started/i);
-    expect(note.textContent ?? "").toMatch(/starts empty again after a restart/i);
+    expect(note.textContent ?? "").toMatch(/since the gateway last started/i);
     // It does not graduate into the unknowable claim just because something arrived once.
     expect(note.textContent ?? "").not.toMatch(/\breachable\b|\bcan reach\b/i);
 
@@ -835,7 +882,7 @@ describe("Remote access — what is known, what is evidenced, and what is not cl
     await settled();
 
     const note = screen.getByText(REACH_NOTE.reached_elsewhere!);
-    expect(note.textContent ?? "").toMatch(/different name/i);
+    expect(note.textContent ?? "").toMatch(/never at this address/i);
     expect(screen.queryByText(REACH_NOTE.nothing_yet!)).toBeNull();
     expect(screen.queryByText(REACH_NOTE.reached_here!)).toBeNull();
     // It is a hostname mismatch, so the instructions — which say where the hostname comes from —
@@ -880,7 +927,7 @@ describe("Remote access — what is known, what is evidenced, and what is not cl
     expect(text[1]).toMatch(/tailscale up/);
     expect(text[2]).toMatch(/MagicDNS/);
     expect(text[3]).toMatch(/HTTPS certificates/);
-    expect(text[4]).toMatch(/funnel node attribute/);
+    expect(text[4]).toMatch(/funnel attribute/);
 
     // Exactly two carry the mark, and they are the two tailnet-wide switches.
     const marked = steps.filter((s) => within(s).queryByText(TAILSCALE_CONSOLE_MARK) != null);
@@ -891,7 +938,7 @@ describe("Remote access — what is known, what is evidenced, and what is not cl
     // …and the mark is EARNED on the page, not just drawn: the reason those two and not all five.
     const why = screen.getByText(SETUP_SILENT_PAIR).textContent ?? "";
     expect(why).toMatch(/never answers/i);
-    expect(why).toMatch(/refuses out loud/i);
+    expect(why).toMatch(/no log says why/i);
   });
 
   // MUTATION: hardcode a port in `funnelCommand` (say `:8788`, the historical one) → RED, because
@@ -912,7 +959,13 @@ describe("Remote access — what is known, what is evidenced, and what is not cl
     expect(command).toMatch(/127\.0\.0\.1:9191/);
     expect(command).toMatch(/--bg/);
 
-    // Why 443 — BOTH halves, because either alone leaves two plausible ports on the table.
+    // Why 443 — BOTH halves, because either alone leaves two plausible ports on the table. Folded
+    // under the command it explains, closed until the person opens it.
+    const mark = screen.getByRole("button", { name: SETUP_WHY_443_LABEL });
+    expect(mark.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText(SETUP_WHY_443).hidden).toBe(true);
+    fireEvent.click(mark);
+    expect(screen.getByText(SETUP_WHY_443).hidden).toBe(false);
     const why = screen.getByText(SETUP_WHY_443).textContent ?? "";
     expect(why).toMatch(/8443/);
     expect(why).toMatch(/10000/);
@@ -971,5 +1024,58 @@ describe("the degraded half is honest (drawn shape + a reason, never fabricated 
     expect(erase.getAttribute("href")).toBe("/settings/erase");
     const edits = screen.getAllByRole("link", { name: "Edit" });
     expect((edits[0] as HTMLAnchorElement).getAttribute("href")).toBe("/connect/microsoft");
+  });
+});
+
+// ── Settings shows less until asked (a-console-that-says-less, Acceptance 8) ────────────────────
+//
+// "What a stranger can reach" was always open whenever it was drawn. It is now open WITHOUT a click
+// exactly when this gateway is serving a public address — then it is what a stranger can reach right
+// now, and hiding it is the "suppressed exactly when it was true" defect the U4 cells guard — and
+// folded behind a toggle while an address is only saved.
+describe("the reach table: open when strangers can reach the gate, folded when it is only saved", () => {
+  // MUTATION: fold it in every state (`servingNow` always false) → RED on every serving fixture.
+  it("every serving state shows the table without a click", async () => {
+    for (const fixture of [LIVE, ENV_PUBLISHED, CLEARED_STILL_LIVE, UNREADABLE_STILL_LIVE] as const) {
+      vi.mocked(api.getExposure).mockResolvedValue(fixture);
+      renderSettings();
+      await settled();
+      expect(screen.getByText("What a stranger can reach")).toBeTruthy();
+      expect(within(screen.getByRole("list")).getAllByRole("listitem")).toHaveLength(8);
+      expect(screen.queryByRole("button", { name: "What a stranger can reach" })).toBeNull();
+      cleanup();
+    }
+  });
+
+  // MUTATION: open it in every state (`servingNow` always true) → RED: the toggle is absent.
+  it("a saved address that nothing serves yet folds the table behind a toggle", async () => {
+    vi.mocked(api.getExposure).mockResolvedValue(SAVED_NOT_LIVE);
+    renderSettings();
+    await settled();
+    const toggle = screen.getByRole("button", { name: "What a stranger can reach" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("list")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(within(screen.getByRole("list")).getAllByRole("listitem")).toHaveLength(8);
+    // The toggle is the heading; the table does not say it a second time.
+    expect(screen.getAllByText("What a stranger can reach")).toHaveLength(1);
+  });
+});
+
+// False statement 6: no screen said where the vault key lives. The Back up row does now, from
+// SECURITY.md (the Docker volume, `docker compose down -v` destroys it and every sealed credential)
+// and docs/SETUP.md (the volume is `pci_master_key`).
+// MUTATION: drop the sentence from the Back up row → RED.
+describe("the Back up row says where the master key lives and what destroys it", () => {
+  it("names the volume and the command, beside what cannot be re-synced", async () => {
+    renderSettings();
+    await settled();
+    const row = screen.getByText("Back up now").closest("div")!.parentElement as HTMLElement;
+    const text = row.textContent ?? "";
+    expect(text).toContain("In Docker, the master key lives in the pci_master_key volume.");
+    expect(text).toContain("docker compose down -v destroys it, and every stored credential with it.");
+    expect(text).toMatch(/Only the key and Apple Health data cannot be re-synced\./);
   });
 });
