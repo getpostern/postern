@@ -109,9 +109,100 @@ const BACKUP_WHAT = "The master key plus a pg_dump tarball, run on the box.";
 const BACKUP_IRREPLACEABLE = "Only the key and Apple Health data cannot be re-synced.";
 /** Where the vault key lives, and what destroys it — the one screen that says it (false statement 6).
  *  SECURITY.md (the volume at /app/.pci, `docker compose down -v` destroys it and every sealed
- *  credential) and docs/SETUP.md (the `pci_master_key` volume). Two sentences: one would be 17 words. */
+ *  credential) and docs/SETUP.md (the `pci_master_key` volume). Two sentences: one would be 17 words.
+ *  Shown in the Vault key row for a key Postern keeps in a file; false for a key the person manages. */
 const VAULT_KEY_WHERE =
   "In Docker, the master key lives in the pci_master_key volume. docker compose down -v destroys it, and every stored credential with it.";
+
+// ── The vault key row (ADR 0033's Console card; after-an-erase-a-bank-is-told-truly.md, Part 2) ──
+// The boot banner says "acknowledge in the Console": this row is that place, and it uses the banner's verb.
+// It says the state, where the key lives and what destroys it, and how to take the copy. It never shows the
+// key: no route serves it. Postern cannot check the copy, and the confirm says so.
+const VAULT_KEY_UNACKNOWLEDGED = "Not acknowledged as backed up. Without this key, no stored credential opens.";
+const VAULT_KEY_ACKNOWLEDGED = "Acknowledged as backed up. Postern cannot check the copy.";
+const VAULT_KEY_SELF_MANAGED =
+  "You manage this key yourself, in PCI_MASTER_KEY. Keep that value safe; without it, no stored credential opens.";
+const VAULT_KEY_NO_FILE = "No key file at this path yet. Postern writes it when it starts.";
+const VAULT_KEY_UNREAD = "The vault key's state could not be read.";
+const VAULT_KEY_COPY = "Copy it off this machine. In Docker, from the running container:";
+/** The documented copy (docs/runbooks/backup-restore.md, step 1): from the container, never off the host disk. */
+function vaultKeyCopyCommand(keyPath: string): string {
+  return `docker compose exec -T app cat ${keyPath} > master.key && chmod 600 master.key`;
+}
+
+function VaultKeyRow(): JSX.Element {
+  const toast = useToast();
+  const qc = useQueryClient();
+  const q = useQuery({ queryKey: ["settings", "vaultKey"], queryFn: () => api.vaultKeyStatus() });
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const st = q.data;
+
+  async function onAcknowledge(keyPath: string) {
+    setBusy(true);
+    try {
+      qc.setQueryData(["settings", "vaultKey"], await api.acknowledgeVaultKey(keyPath));
+      setConfirming(false);
+      toast.show({ message: "Acknowledged. The boot warning stops.", tone: "ok" });
+    } catch (e) {
+      toast.show({ message: `Not acknowledged — ${(e as Error).message}`, tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const fileKey = st?.custody === "file" ? st : null;
+  const canAcknowledge = fileKey != null && fileKey.keyExists && !fileKey.backupAcknowledged && fileKey.keyPath != null;
+  return (
+    <div className={styles.row}>
+      <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
+        <div className={styles.rowTitle}>Vault key</div>
+        {q.isLoading ? (
+          <div className={styles.rowSub}>Reading…</div>
+        ) : !st ? (
+          <>
+            <div className={styles.rowSub}>{VAULT_KEY_UNREAD}</div>
+            <div className={styles.rowSub}>{VAULT_KEY_WHERE}</div>
+          </>
+        ) : st.custody === "env" ? (
+          <div className={styles.rowSub}>{VAULT_KEY_SELF_MANAGED}</div>
+        ) : (
+          <>
+            {/* The warning protects the person: in plain view until they acknowledge, never folded. */}
+            <div className={styles.rowSub}>
+              {!st.keyExists ? VAULT_KEY_NO_FILE : st.backupAcknowledged ? VAULT_KEY_ACKNOWLEDGED : VAULT_KEY_UNACKNOWLEDGED}
+            </div>
+            {st.keyPath ? <Copyable value={st.keyPath} label="Key file" mono /> : null}
+            <div className={styles.rowSub}>{VAULT_KEY_WHERE}</div>
+            {canAcknowledge && st.keyPath ? (
+              <>
+                <div className={styles.rowSub}>{VAULT_KEY_COPY}</div>
+                <Copyable value={vaultKeyCopyCommand(st.keyPath)} mono />
+              </>
+            ) : null}
+          </>
+        )}
+        {confirming && canAcknowledge && fileKey?.keyPath ? (
+          <div className={styles.confirmSlot}>
+            <ConfirmBar
+              verb="I have a copy"
+              consequence="Acknowledge that you hold a copy of the vault key?"
+              blastRadius="Postern cannot check your copy. The boot warning stops for this key."
+              busy={busy}
+              onConfirm={() => void onAcknowledge(fileKey.keyPath as string)}
+              onCancel={() => setConfirming(false)}
+            />
+          </div>
+        ) : null}
+      </div>
+      {canAcknowledge && !confirming ? (
+        <button type="button" className={styles.btn} onClick={() => setConfirming(true)}>
+          Acknowledge…
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 /** BYO-app configured status — served today (oauth/plaid app routes). The secret is never returned. */
 function useOAuthAppStatus(provider: OAuthProvider) {
@@ -875,13 +966,13 @@ export function SettingsPage(): JSX.Element {
               {exporting ? "Exporting…" : "Export"}
             </button>
           </div>
+          <VaultKeyRow />
           <div className={styles.row}>
             <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
               <div className={styles.rowTitle}>Back up now</div>
               <div className={styles.rowSub}>
                 {BACKUP_WHAT} {BACKUP_IRREPLACEABLE}
               </div>
-              <div className={styles.rowSub}>{VAULT_KEY_WHERE}</div>
             </div>
             <button type="button" className={styles.btn} disabled>
               Back up
