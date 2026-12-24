@@ -68,7 +68,7 @@ vi.mock("../audit/index.js", async (importOriginal) => {
   return { ...actual, audit: (e: { tool: string }) => void moduleAudits.push(e) };
 });
 
-const { startHttpEdge } = await import("./http.js");
+const { startHttpEdge, MAX_FORGIVEN_NAME_BYTES } = await import("./http.js");
 const { startStdioEdge } = await import("./stdio.js");
 const { __setStreamTimingForTests } = await import("./events.js");
 const { __resetSessionRegistryForTests } = await import("./bearer.js");
@@ -246,6 +246,118 @@ describe("the four Events methods without Mcp-Name: served as if the header carr
     expect(seen.handle).toEqual([null]);
     expect(handlerLines("events/poll")).toEqual([]);
   });
+});
+
+/** The package's refusal of a body that names something with no `Mcp-Name` header: what the base answers. */
+function expectAbsent(a: Answer, label: string): void {
+  expect(a.status, label).toBe(400);
+  expect(a.message.error?.code, label).toBe(-32020);
+  expect(a.message.error?.data?.mismatch?.header, label).toBe("(missing)");
+  expect(a.message.error?.message, label).toMatch(/but the required Mcp-Name header is absent$/);
+}
+
+describe("a name that no real Mcp-Name header could carry is left alone and refused as before", () => {
+  const poll = (name: string) => send("events/poll", { name, arguments: {}, cursor: null });
+
+  it(`the bound is ${MAX_FORGIVEN_NAME_BYTES} bytes of UTF-8: at the bound the call reaches the handler, one byte past it the header stays absent`, async () => {
+    const atBound = ["a".repeat(MAX_FORGIVEN_NAME_BYTES), "受".repeat((MAX_FORGIVEN_NAME_BYTES - 1) / 3) + "a"];
+    const pastBound = ["a".repeat(MAX_FORGIVEN_NAME_BYTES + 1), "受".repeat((MAX_FORGIVEN_NAME_BYTES - 1) / 3) + "ab", "受".repeat(342)];
+    for (const name of atBound) expect(Buffer.byteLength(name), "fixture").toBe(MAX_FORGIVEN_NAME_BYTES);
+    for (const name of pastBound) expect(Buffer.byteLength(name), "fixture").toBeGreaterThan(MAX_FORGIVEN_NAME_BYTES);
+    expect("受".repeat(342).length, "fixture: under the bound in characters").toBeLessThan(MAX_FORGIVEN_NAME_BYTES);
+    for (const name of atBound) {
+      const r = await poll(name);
+      expect(r.status).toBe(200);
+      expect(r.message.error?.code).toBe(-32023);
+    }
+    expect(seen.handle.map((v) => v && decodedAsThePackageDoes(v))).toEqual(atBound);
+    expect(handlerLines("events/poll").map((e) => (e.args as { name: string }).name)).toEqual(atBound);
+    seen.handle = [];
+    audits = [];
+    for (const name of pastBound) expectAbsent(await poll(name), `${name.length} characters`);
+    expect(seen.handle).toEqual([null, null, null]);
+    expect(handlerLines("events/poll")).toEqual([]);
+  });
+
+  it("names of 1 MB to 3.9 MB, inside the body cap, get the refusal they got before, and never a 500", async () => {
+    for (const mb of [1, 3.5, 3.9]) expectAbsent(await poll("b".repeat(Math.floor(mb * 1_000_000))), `${mb} MB`);
+    expect(seen.handle).toEqual([null, null, null]);
+  });
+
+  it("a name that begins with U+FEFF is left alone, since the package's decoder would drop that mark; one with it inside is forgiven", async () => {
+    expectAbsent(await poll(`\ufeff${CHANGES}`), "leading mark");
+    const inside = `${CHANGES}\ufeff`;
+    const r = await poll(inside);
+    expect(r.status).toBe(200);
+    expect(r.message.error?.code).toBe(-32023);
+    expect(seen.handle[0]).toBeNull();
+    expect(decodedAsThePackageDoes(seen.handle[1]!)).toBe(inside);
+    expect(handlerLines("events/poll").map((e) => (e.args as { name: string }).name)).toEqual([inside]);
+  });
+
+  it("a name that is not a string, or no name of its own (only under `__proto__`), writes nothing: the package's own refusal of the params, as before", async () => {
+    const bodies: [string, unknown][] = [
+      ...[5, null, true, false, ["x"], { a: 1 }].map((name): [string, unknown] => [JSON.stringify(name), { jsonrpc: "2.0", id: 1, method: "events/poll", params: { name, arguments: {}, cursor: null, _meta: ENVELOPE } }]),
+      ["__proto__", { jsonrpc: "2.0", id: 1, method: "events/poll", params: { ["__proto__"]: { name: CHANGES }, arguments: {}, cursor: null, _meta: ENVELOPE } }],
+    ];
+    expect(JSON.stringify(bodies[bodies.length - 1][1]), "fixture").toContain('"__proto__":{"name"');
+    for (const [label, body] of bodies) {
+      const r = await send("events/poll", {}, { body });
+      expect(r.status, label).toBe(200);
+      expect(r.message.error?.code, label).toBe(-32602);
+    }
+    expect(seen.handle).toEqual(bodies.map(() => null));
+    expect(handlerLines("events/poll")).toEqual([]);
+  });
+
+  it("1,500 random names: each one is either forgiven and reaches the handler with exactly that name, or left alone with the refusal of before; left alone exactly when it holds a lone surrogate, begins with U+FEFF or passes the bound", async () => {
+    let state = 0x2545f491;
+    const rnd = (): number => ((state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) >>> 0) / 2 ** 32);
+    const ODD = [0x09, 0x0a, 0x0d, 0x00, 0x20, 0x7f, 0x85, 0xa0, 0x300, 0x200b, 0x2028, 0x3000, 0xfeff, 0xfffd, 0xfffe];
+    const piece = (): string => {
+      const r = rnd();
+      if (r < 0.35) return String.fromCharCode(0x21 + Math.floor(rnd() * 94));
+      if (r < 0.55) return String.fromCharCode(ODD[Math.floor(rnd() * ODD.length)]);
+      if (r < 0.75) return String.fromCodePoint(0x10000 + Math.floor(rnd() * 0xfffff));
+      if (r < 0.99) return String.fromCharCode(Math.floor(rnd() * 0xd7ff));
+      return String.fromCharCode(0xd800 + Math.floor(rnd() * 0x800)); // a lone surrogate, now and then
+    };
+    const names = Array.from({ length: 1_500 }, () => {
+      let s = "";
+      for (let n = Math.floor(rnd() * 24); n > 0; n--) s += piece();
+      const r = rnd();
+      if (r < 0.08) s = `=?base64?${s}?=`;
+      else if (r < 0.16) s = `\ufeff${s}`;
+      else if (r < 0.22) s = "x".repeat(MAX_FORGIVEN_NAME_BYTES - 2 + Math.floor(rnd() * 5)) + s.slice(0, 1);
+      return s;
+    });
+    const loneSurrogate = (s: string): boolean => /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(s);
+    const leftAlone = (s: string): boolean => loneSurrogate(s) || s.startsWith("\ufeff") || Buffer.byteLength(s) > MAX_FORGIVEN_NAME_BYTES;
+    const answers: Answer[] = [];
+    for (let i = 0; i < names.length; i += 25) {
+      answers.push(...(await Promise.all(names.slice(i, i + 25).map((name, j) => send("events/poll", { name, arguments: {}, cursor: null }, { id: i + j })))));
+    }
+    const byId = new Map(handlerLines("events/poll").map((e) => [e.requestId, (e.args as { name: string }).name]));
+    const kinds = { forgiven: 0, loneSurrogate: 0, mark: 0, bound: 0 };
+    names.forEach((name, i) => {
+      const label = `${i} ${JSON.stringify(name).slice(0, 80)}`;
+      if (leftAlone(name)) {
+        if (loneSurrogate(name)) kinds.loneSurrogate++;
+        if (name.startsWith("\ufeff")) kinds.mark++;
+        if (Buffer.byteLength(name) > MAX_FORGIVEN_NAME_BYTES) kinds.bound++;
+        expectAbsent(answers[i], label);
+        expect(byId.has(String(i)), label).toBe(false);
+      } else {
+        kinds.forgiven++;
+        expect(answers[i].status, label).toBe(200);
+        expect(answers[i].message.error?.code, label).toBe(-32023);
+        expect(byId.get(String(i)), label).toBe(name);
+      }
+    });
+    // Every side is drawn often enough to mean something (the draw is seeded: forgiven 1,140 of 1,500).
+    expect(kinds.forgiven).toBeGreaterThan(1_000);
+    for (const k of ["loneSurrogate", "mark", "bound"] as const) expect(kinds[k], k).toBeGreaterThan(30);
+  }, 60_000);
 });
 
 describe("only the absent name header of these four methods is forgiven", () => {
