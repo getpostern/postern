@@ -5,6 +5,7 @@
 // burst rule, the narrowing, the baseline and the shared caps can be stepped through exactly. The end-to-end half,
 // on the real read and the real edges, is events-health.db.test.ts.
 
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ServerContext } from "@modelcontextprotocol/server";
 import { AccessDenied, type AuthContext } from "../auth/index.js";
@@ -482,5 +483,30 @@ describe("what an agent reads about connections.health", () => {
       expect(t.split(events.SILENCE_SENTENCE)).toHaveLength(2);
     }
     expect(events.SILENCE_SENTENCE).toBe("No change can mean that a source stopped delivering: ask for connections.health, or read describe_context, before you trust silence.");
+  });
+
+  // MUTATION: the rule stated on error.needs_person and action_required alone (a dead bank link is not a case of it),
+  // or stated twice → red.
+  it("describe_context states the one rule for asking the person on health_word, once, and a dead bank link is a case of it", async () => {
+    // What a client receives (the pin, which server.published.test.ts keeps equal to what is served).
+    const pinned = JSON.parse(readFileSync(new URL("./published-tools.json", import.meta.url), "utf8")) as { toolsList: { tools: { name: string; description: string }[] } };
+    const d = pinned.toolsList.tools.find((t) => t.name === "describe_context")!.description;
+    expect(d.split("THE RULE for asking the person")).toHaveLength(2);
+    expect(d).toContain("ask them to act only when health_word is 'needs_person'");
+    expect(d).toContain("whenever error.needs_person is true or health.status is 'action_required' or 'dead'");
+    expect(d).toContain("When health_word is null, error.needs_person decides");
+    expect(d).toContain("Otherwise Postern does not know that the person must act, so do not tell them they must; if alarm is true, tell them the source has not synced since that time");
+    // What the rule says the word is, the one derivation says too: a bank link that needs re-consent or is dead,
+    // and a tuple that asks the person, are `needs_person`, unless the person paused the connection.
+    const { healthWordOf, itemStanding } = await import("../core/health-word.js");
+    const facts = (o: Partial<Parameters<typeof healthWordOf>[0]>) => ({ removed: false, paused: false, tone: "calm" as const, loud: null, failureBoundMs: null, silent: false, finance: null, ...o });
+    const now = new Date();
+    for (const item of ["action_required", "dead"]) {
+      expect(healthWordOf(facts({ finance: itemStanding("plaid", item) }), now), item).toBe("needs_person");
+      expect(healthWordOf(facts({ finance: itemStanding("plaid", item), paused: true }), now), `${item}, paused`).toBe("paused");
+    }
+    expect(healthWordOf(facts({ tone: "person" }), now)).toBe("needs_person");
+    // The texts that send an agent to the rule state no second one.
+    expect(events.HEALTH_EVENT_DESCRIPTION).toContain("follow describe_context's rule for asking the person");
   });
 });
