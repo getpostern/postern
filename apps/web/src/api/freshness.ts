@@ -56,6 +56,12 @@ export interface FreshnessDisplay {
   needsPerson: boolean;
   /** An attempt failed and Postern tries again by itself (the served `error.retrying`). */
   retrying: boolean;
+  /**
+   * The source no longer holds this connection's link (the served `error.link_gone`: a bank link removed at
+   * Plaid). Nothing renews it, so a page that reads this offers to add the source again, never to reconnect.
+   * renderFreshness always sets it; a display built by hand may leave it out, which reads as false.
+   */
+  linkGone?: boolean;
 }
 
 /**
@@ -292,6 +298,7 @@ export function renderFreshness(input: FreshnessInput): FreshnessDisplay {
     // what it always had: a failure that asks for the person.
     needsPerson: f.error?.needs_person ?? f.state === "error",
     retrying: f.error?.retrying === true,
+    linkGone: f.error?.link_gone === true,
   };
 }
 
@@ -369,6 +376,7 @@ const EMPTY_ROLLUP: FreshnessDisplay = {
   unreadable: null,
   needsPerson: false,
   retrying: false,
+  linkGone: false,
 };
 
 /** Newest of a set of ISO timestamps, ignoring nulls and unparseable values. */

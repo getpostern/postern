@@ -2,7 +2,7 @@
 // lesson (right scope, right blast radius, enforced export-first, typed guard) is provable without a
 // DOM. The token is a FAT-FINGER GUARD, not auth: loopback is the only authz (build-notes §4).
 
-import type { ConnectorStatus, EraseBody, EraseScope } from "../../api/types";
+import type { ConnectorStatus, EraseBody, EraseScope, PlaidUnlinkOutcome } from "../../api/types";
 
 /** The literal token the operator types. A mismatch just disables the seal button; it is not a
  *  password (a loopback caller is already the operator). */
@@ -31,10 +31,17 @@ export function eraseTargetReady(scope: EraseScope, t: EraseTarget): boolean {
   return true;
 }
 
-/** The wire body for the chosen scope. `confirm` is always the literal token — the server re-checks
- *  it as its own fat-finger guard. Scope-irrelevant target fields are omitted, not sent null. */
+/** The server's own fat-finger token for the "all" scope (`src/rest/erase-routes.ts`). */
+export const ERASE_ALL_CONFIRM = "ERASE-ALL";
+
+/** The wire body for the chosen scope. `confirm` is the token the SERVER checks, which echoes the target:
+ *  the connection id, the sector, or ERASE-ALL (`src/rest/erase-routes.ts`). It is not the word the person
+ *  types: ERASE_TOKEN is the Console's guard, checked by ConfirmBar before this body is built. Sending
+ *  ERASE_TOKEN here was refused by the server with a 400, so no erase from the Console ever ran
+ *  (after-an-erase-a-bank-is-told-truly.design.md). Scope-irrelevant target fields are omitted, not sent null. */
 export function eraseBodyFrom(scope: EraseScope, t: EraseTarget): EraseBody {
-  const body: EraseBody = { scope, confirm: ERASE_TOKEN };
+  const confirm = scope === "connection" ? (t.connectionId ?? "") : scope === "sector" ? (t.sector ?? "") : ERASE_ALL_CONFIRM;
+  const body: EraseBody = { scope, confirm };
   if (scope === "connection" && t.connectionId) body.connectionId = t.connectionId;
   if (scope === "sector" && t.sector) body.sector = t.sector;
   return body;
@@ -47,9 +54,9 @@ export function eraseBodyFrom(scope: EraseScope, t: EraseTarget): EraseBody {
  *  · `plaid` — the scope reaches a Plaid bank. The server asks Plaid to remove every Plaid Item in
  *    scope before it deletes a row (`src/core/erase.ts` `stopPlaidItems`: the connection when it is a
  *    Plaid bank, every Plaid bank for the finance sector and for everything). A removed Item cannot
- *    sync again; the bank needs a NEW link, never the update-mode Reconnect. The step is best-effort:
- *    the server does not check that Plaid confirmed, so the copy says what Postern ASKS and how the
- *    person can tell it did not happen, never that the bank is gone.
+ *    sync again; the bank needs a NEW link, never the update-mode Reconnect. Before the act, the copy
+ *    says what Postern ASKS; after it, the server's answer says, bank by bank, whether Plaid confirmed
+ *    (`eraseOutcomeLines` below).
  *  · `pushed` — the scope reaches a source whose data only its device can send (Apple Health). Postern
  *    cannot pull it, so nothing reads it back (docs/SETUP.md §3.4: a faithful cache of a push, not a
  *    backup of the Health store).
@@ -177,3 +184,27 @@ export function eraseConsequence(
     verb: "Erase this connection",
   };
 }
+
+// ── After the act: what Plaid answered, bank by bank (after-an-erase-a-bank-is-told-truly.md, Acceptance 6) ──
+
+/** The result's first line: that the erase ran, and how many cached rows it deleted. */
+export function erasedLine(total: number): string {
+  return total === 1 ? "Erased. 1 cached row is gone." : `Erased. ${total.toLocaleString("en-US")} cached rows are gone.`;
+}
+
+/** A bank's name in the result: its served name, else the connection's short id (the picker's own form). */
+export function bankName(o: PlaidUnlinkOutcome): string {
+  return o.institution ?? `Plaid bank · ${o.connectionId.slice(0, 8)}`;
+}
+
+/** What one bank's line says. Plaid confirmed: unlinked. Not confirmed: said so, and the cost stays in view. */
+export function bankOutcomeLine(o: PlaidUnlinkOutcome): string {
+  return o.unlinked ? `${bankName(o)}: unlinked at Plaid.` : `${bankName(o)}: Plaid did not confirm the unlink.`;
+}
+
+/** Under a bank Plaid did not unlink. It protects the person (a live link is billed), so it is never folded.
+ *  True either way: the erase cleared its cursor, so a link that is still live reads it all again. */
+export const ERASE_STILL_LINKED = "It may still be linked and billed. If so, it fills again at its next sync.";
+
+/** The fold under it: the two other ways to finish later, each of which asks Plaid again. */
+export const ERASE_FINISH_LATER = "Later, erase this bank again here, or disconnect it from its page. Each asks Plaid again.";

@@ -113,3 +113,60 @@
   font-style: italic;
   line-height: 20px;
 }
+
+/* ── after the act: what Plaid answered, bank by bank ──────────────────────
+ * Every value is one this page or Settings already uses: the scope title's ink and type, the blurb's
+ * faded caption, Settings' plain bordered button. */
+.result {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.resultLine {
+  margin: 0;
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 19px;
+}
+.bankList {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.bankItem {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.bankRow {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+/* A live link is billed: this line protects the person, so it is the ink of the claim, not the faded caption. */
+.bankWarn {
+  margin: 0;
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 18px;
+}
+.btn {
+  flex-shrink: 0;
+  padding: 8px 18px;
+  background: transparent;
+  border: 1px solid var(--color-ink-a40);
+  border-radius: var(--radius-md);
+  color: var(--color-ink);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 18px;
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
