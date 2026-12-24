@@ -16,7 +16,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { api } from "../../api/client";
 import { useExposure, useInvalidateAgents } from "../../api/hooks";
-import { EXPOSURE_UNANSWERED, defaultExpiryDays } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT, defaultExpiryDays } from "../../api/exposure";
 import { SECTORS, type CreateAgentResult, type Sector } from "../../api/types";
 import { Skeleton, useToast } from "../../kit";
 import { SubHead } from "./SubHead";
@@ -114,12 +114,13 @@ export function MintKeyPage(): JSX.Element {
         {/* "Copy the key now" was never enough on its own: the hosted flow asks for this key at a
             LATER step, in another app, after the connect page's own Copy button has replaced it on
             the clipboard (witnessed 2026-08-01 — the URL got pasted into the key box, and the
-            client answered "That agent key was not accepted"). So the sentence says where to put
-            it, not just to copy it. */}
+            client answered "That agent key was not accepted"). So the sentence says to KEEP it, and
+            who will ask for it. "Shown once" is the card's own label just below; "only a hash" is the
+            agent page's key row; a lost key is a Rotate, on every row of the register. */}
         <SubHead
           kicker="The gate"
           verdict={`${minted.agentId} is ready`}
-          sub="Copy the key now and keep it somewhere safe — it is shown once, and claude.ai or ChatGPT will ask for it later, in the middle of signing in. Postern keeps only a hash of it; lose it and you simply mint another."
+          sub="Keep the key somewhere safe. claude.ai or ChatGPT asks for it later, at sign-in."
         />
 
         {/* The plaintext key — shown ONCE, poppy card. The seal-ruled `secretCard` is how this
@@ -147,7 +148,8 @@ export function MintKeyPage(): JSX.Element {
                 {openedSectors.map((s) => (
                   <GrantChip key={s} sector={s} />
                 ))}
-                <span className={styles.opensNote}>read and act, across every provider in each</span>
+                {/* "across every provider" was said on the form one step before. */}
+                <span className={styles.opensNote}>read and act</span>
               </>
             ) : (
               <span className={styles.opensNote}>no sectors — this key is denied everything</span>
@@ -183,9 +185,9 @@ export function MintKeyPage(): JSX.Element {
           ) : exposureFailed ? (
             <div className={styles.endpointNote}>{EXPOSURE_UNANSWERED}</div>
           ) : (
-            <div className={styles.endpointNote}>
-              This gateway isn’t serving MCP yet, so it has no address to pair with this key.
-            </div>
+            // The shared sentence (api/exposure.ts). No fix here: the key is the subject of this screen,
+            // and the recipes on the register carry the step.
+            <div className={styles.endpointNote}>{NO_MCP_ENDPOINT}</div>
           )}
         </div>
 
@@ -194,7 +196,9 @@ export function MintKeyPage(): JSX.Element {
             endpoint card with the warning only in the toast AFTER the copy, and a first user pasted
             it, key and all, into the chat with their agent. So the card says where it goes, where it
             never goes, and that it is one config shape (some agents read other field names or
-            another format, and there the block may not work, sometimes without a clear error). */}
+            another format, and there the block may not work, sometimes without a clear error).
+            Three short blocks of at most two sentences each (a-console-that-says-less, Acceptance 1):
+            the list of places it must never go shrank to the rule that covers them all. */}
         {connectConfig != null ? (
           <div className={styles.secretCard}>
             <div className={styles.secretHead}>
@@ -219,17 +223,16 @@ export function MintKeyPage(): JSX.Element {
                 there with a live key is how the key gets published. Claude Code's own command keeps
                 it on this machine, and the setup guide says the same. */}
             <p className={styles.secretNote}>
-              Paste the whole object into your agent's MCP config file, then restart the agent. That
-              file must stay on this machine: never one you commit or push. For Claude Code, use{" "}
-              <code>claude mcp add</code>, not a project's <code>.mcp.json</code>. Never paste it into
-              a chat, even a chat with your agent, or into a committed file, a repository, an issue, a
-              support request or a feedback report: anyone who reads it holds this key.
+              Paste it into your agent's MCP config file, then restart the agent. For Claude Code, use{" "}
+              <code>claude mcp add</code>, not a project's <code>.mcp.json</code>.
             </p>
             <p className={styles.secretNote}>
-              This is one config shape, the <code>mcpServers</code> block that Cursor reads. Some
-              agents name these fields differently or use another format. Pasted into one of those,
-              it may not work, and it may fail without a clear error. For any other agent, check its
-              MCP docs and enter the endpoint and the key above by hand.
+              Whoever reads it holds this key: never commit or push that file. Never paste it into a
+              chat or an issue, even with your agent.
+            </p>
+            <p className={styles.secretNote}>
+              Cursor reads this block; another agent may fail on it without a clear error. For any
+              other agent, enter the endpoint and key above by hand.
             </p>
           </div>
         ) : null}
@@ -253,10 +256,12 @@ export function MintKeyPage(): JSX.Element {
       <SubHead
         kicker="The gate"
         verdict={isRotate ? `Rotate ${preset?.agentId}` : "Mint a key"}
+        // The form's one rule: a sector is the whole grant (truth 24 of the cut list). The field labels
+        // say what to fill in; the rotate sub is the consequence, said where the person decides.
         sub={
           isRotate
-            ? "Minting replaces this key's secret with a fresh one — the old key (and every token derived from it) stops working at once. Its grants and name carry over. You will see the new key once."
-            : "Name a key, choose which sectors it opens, and set when it lapses. Granting a sector grants read and act across every provider in it — there is nothing narrower to grant. You will see the key once."
+            ? "The old key, and every token from it, stops working at once. Its grants and name carry over; you see the new key once."
+            : "Each sector grants read and act across all its providers, nothing narrower. You see the key once."
         }
       />
 
@@ -298,11 +303,8 @@ export function MintKeyPage(): JSX.Element {
               <SectorToggle key={s} sector={s} granted={granted.has(s)} onToggle={toggle} />
             ))}
           </div>
-          {/* #106: "Default-deny —" named the rule for us; the clause after it already states the
-              rule for the reader, so the label was doing no work on this screen. */}
-          <span className={styles.fieldHint}>
-            Nothing is granted until you pick it. Tap a sector to toggle it.
-          </span>
+          {/* No hint under the toggles: they show how they work, and the empty grant is said at the
+              submit, where it changes the decision. */}
           <ReadActNote granted={grantedList} />
         </div>
 
@@ -328,7 +330,7 @@ export function MintKeyPage(): JSX.Element {
           </div>
           {gateIsPublished ? (
             <span className={styles.fieldHint}>
-              This gate is published. A key you paste into a hosted client should expire.
+              This gate is published: give a hosted client’s key an expiry.
             </span>
           ) : null}
         </div>
@@ -339,9 +341,8 @@ export function MintKeyPage(): JSX.Element {
             {mintMut.isPending ? "Minting…" : isRotate ? "Rotate the key" : "Mint the key"}
           </button>
           <span className={styles.submitNote}>
-            {summary.kind === "none"
-              ? "No sectors granted yet — this key would be denied everything until you edit its grants."
-              : "Revoke later kills the key and every token derived from it, at once."}
+            {/* What a revoke ends is its confirm's to say, in full. */}
+            {summary.kind === "none" ? "No sectors yet: this key would be denied everything." : "You can revoke it at any time."}
           </span>
         </div>
       </form>

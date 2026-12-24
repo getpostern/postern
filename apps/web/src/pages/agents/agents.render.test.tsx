@@ -77,7 +77,7 @@ vi.mock("../../api/client", async (importOriginal) => {
 });
 
 import { NotServedError } from "../../api/client";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT } from "../../api/exposure";
 import { PASSAGE_FLOOR, PASSAGE_FLOOR_WHY, PASSAGE_NOT_REPORTED, REVOKE_BLAST_RADIUS } from "./helpers";
 import { ToastProvider } from "../../kit";
 import { AgentsPage } from "./AgentsPage";
@@ -599,9 +599,9 @@ describe("AgentDetailPage", () => {
       ["/agents/reader"],
     );
     const note = screen.getByText(
-      (_, el) => el?.tagName === "P" && /read-only today/.test(el.textContent ?? ""),
+      (_, el) => el?.tagName === "P" && /Read-only today/.test(el.textContent ?? ""),
     );
-    expect(note.textContent).toMatch(/isn.t granted here/i);
+    expect(note.textContent).toMatch(/only Home can act, and it is not granted here/);
     expect(note.textContent).not.toMatch(/can act on Home/i);
   });
 
@@ -729,7 +729,7 @@ describe("the expiry default follows whether this gate is published (ADR 0035 §
     mintForm();
     expect(pressed("90 days")).toBe("true");
     expect(pressed("Never")).toBe("false");
-    expect(screen.getByText(/This gate is published\. A key you paste into a hosted client should expire\./)).toBeTruthy();
+    expect(screen.getByText("This gate is published: give a hosted client’s key an expiry.")).toBeTruthy();
     cleanup();
 
     // Exposure off: today's default, unchanged, and no reason line claiming a gate is published.
@@ -783,10 +783,10 @@ describe("the expiry default follows whether this gate is published (ADR 0035 §
 
     expect(screen.getByText(EXPOSURE_UNANSWERED)).toBeTruthy();
     const body = document.body.textContent ?? "";
-    // Retargeted with the copy (#106: "isn't running an MCP edge" → "isn't serving MCP"). A negative
-    // assertion against a string that no longer exists anywhere would pass forever and guard nothing —
-    // and what this guards is the worst claim in the app to get wrong.
-    expect(body).not.toMatch(/isn’t serving MCP/);
+    // Retargeted with the copy (the shared NO_MCP_ENDPOINT now). A negative assertion against a string
+    // that no longer exists anywhere would pass forever and guard nothing — and what this guards is the
+    // worst claim in the app to get wrong.
+    expect(body).not.toContain(NO_MCP_ENDPOINT);
     expect(body).not.toMatch(/localhost/);
     // No endpoint Copy button either — there is no address to hand over.
     expect(screen.queryByText(SERVED_ENDPOINT)).toBeNull();
