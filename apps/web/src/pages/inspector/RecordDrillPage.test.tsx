@@ -175,7 +175,8 @@ describe("#57 — a live fetch is never presentable as a cache refetch", () => {
     await screen.findByRole("button", { name: /fetch/i });
     fireEvent.click(liveBtn());
 
-    expect(await screen.findByText(/ran a whole-sector sync instead/i)).toBeTruthy();
+    // Truth 32: when the gate falls back to a sector sync, nothing shown is live.
+    expect(await screen.findByText("The gate synced the whole sector instead. Nothing here is live.")).toBeTruthy();
     expect(container.textContent).not.toMatch(/straight from the source/i);
   });
 });
@@ -222,8 +223,36 @@ describe("#57 — every way it can fail says something true, in plain words", ()
     renderDrill();
     await screen.findByRole("button", { name: /fetch/i });
     fireEvent.click(liveBtn());
-    expect(await screen.findByText(/no longer exists/i)).toBeTruthy();
+    expect(await screen.findByText("The source no longer has this entry. The copy above is cached.")).toBeTruthy();
     // …and it still does not touch the cached copy, which is what Postern genuinely still holds.
     expect(screen.getByText(/THE CACHED SNIPPET/)).toBeTruthy();
+  });
+});
+
+// ── a-console-that-says-less: the truths the shorter drill keeps (truths 32, and the merged row) ────
+
+describe("the drill keeps its truths in fewer words", () => {
+  it("says before the press that the cached copy stays, and carries no creed", async () => {
+    // Truth 32: a live fetch never replaces the cached copy. MUTATION: delete the line beside the
+    // button (or restore "Postern stores and serves; it never derives.") → RED.
+    const { container } = renderDrill();
+    await screen.findByRole("button", { name: /fetch/i });
+    expect(screen.getByText("Asks the source for this entry now. The cached copy stays as it is.")).toBeTruthy();
+    expect(container.textContent).not.toMatch(/never derives|faithful cache/i);
+  });
+
+  it("a merged account says what it is, in the Console's one word for it", async () => {
+    // The merged row Postern serves for an account two providers report has no payload of its own.
+    // MUTATION: restore "synthetic union" in record.ts, or the old 34-word no-payload sentence → RED.
+    getRecord.mockResolvedValueOnce({
+      record: { ...CACHED, connection_id: null, source_object_id: "union:g1", raw: null },
+    });
+    const { container } = renderDrill();
+    expect(
+      await screen.findByText("No payload: this is a merged account. Its provider rows hold the payloads."),
+    ).toBeTruthy();
+    expect(screen.getByText("merged account")).toBeTruthy();
+    // (The row's own `union:` source id is a data value and is shown; the Console's words are not.)
+    expect(container.textContent).not.toMatch(/synthetic union|pristine|shadowed by/i);
   });
 });

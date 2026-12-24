@@ -129,16 +129,6 @@
   line-height: 20px;
 }
 
-.rawCaption {
-  margin: 0;
-  color: var(--color-faded);
-  font-family: var(--font-body);
-  font-size: 13px;
-  font-style: italic;
-  line-height: 19px;
-  max-width: 520px;
-}
-
 /* #57 — the per-record live drill, WIRED (`POST /api/operator/fetch_live`). It used to be drawn
  * permanently disabled: `cursor: not-allowed` + `opacity` are gone, and the ink is full ink, because a
  * disabled treatment on a working control is the same lie as an enabled one on a dead control. The

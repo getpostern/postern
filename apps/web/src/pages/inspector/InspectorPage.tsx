@@ -188,12 +188,8 @@ function SchemaPeek({ objectKey }: { objectKey: string }): JSX.Element {
       >
         {open ? "Hide the schema" : "View schema — as an agent sees it"}
       </button>
-      {/* Deliberately does NOT repeat the object's noun: the count line one row up already says
-          "2 envelopes", and two elements carrying the same word is a surface where neither a person
-          nor a test can tell which one they are reading. */}
-      <span className={styles.degradedReason}>
-        The exact field list an agent gets here, straight from the gate.
-      </span>
+      {/* No caption beside the button: "View schema — as an agent sees it" says what it does
+          (a-console-that-says-less, cut list 4.1). */}
 
       {open ? (
         <div className={styles.schemaPanel}>
@@ -202,10 +198,7 @@ function SchemaPeek({ objectKey }: { objectKey: string }): JSX.Element {
           ) : q.error instanceof NotServedError ? (
             // Plain words, not "no route for get_schema": what a person can do about it is upgrade
             // the box, and that is what the sentence says.
-            <div className={styles.schemaNote}>
-              This gate is running a build from before it could show the Console what an agent sees.
-              Nothing is wrong with your data — update the gate and this will fill in.
-            </div>
+            <div className={styles.schemaNote}>Update the gate to see the schema. Your data is unaffected.</div>
           ) : q.isError ? (
             <div className={styles.schemaNote}>
               The gate could not answer.
@@ -375,7 +368,8 @@ function ObjectTable({
       // No <code> here — this is the branch that used to render an empty one.
       <ZeroState
         headline="Nothing on this page"
-        reason={`The store holds ${fmtCount(storeTotal ?? 0)} ${object.noun}, but this page came back empty.`}
+        // The total is the zero state's own line beneath ("{n} held in total"); said once.
+        reason="This page came back empty."
         kind="filtered"
         totalHeld={storeTotal ?? null}
         freshnessLine={null}
