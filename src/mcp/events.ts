@@ -9,12 +9,12 @@
 //     each connection, its id, its sector, one word and when Postern recorded it, and the sectors it is the
 //     baseline for: exactly what the core read `readHealth` returns from the same position (src/core/health.ts,
 //     its meaning in src/wake/health-event.ts). It is offered by poll and push; not yet by webhook.
-// Every cursor here is sealed text from the core: nothing in this file reads one, builds one, compares two,
-// or keys anything on one (one position never gives the same text twice).
+// Every cursor here is sealed text from the core: nothing in this file reads one, builds one, or keys anything
+// on one (one position never gives the same text twice). Two are compared in one place only: a health stream
+// asks whether the text it keeps is the text its client was last sent.
 //
-// TWO WAYS ARE SERVED HERE: poll (`events/poll`) and push (`events/stream`). Webhook is not built yet:
-// `events/list` lists poll and push only, and `events/subscribe` / `events/unsubscribe` are not registered,
-// so they answer as any unknown method does.
+// THE WAYS: poll (`events/poll`) and push (`events/stream`) for both event types. Webhook (`events/subscribe`,
+// `events/unsubscribe`, src/wake/) for `changes.matched` only, to a caller with a key; refused for `connections.health`.
 //
 // POLL KEEPS NOTHING. Each poll is one count from the cursor the client sends (ADR 0045 decision 7), so it
 // costs what is new since the client's last poll. At most one event per answer; `nextPollMs` is the
@@ -47,12 +47,13 @@
 //
 // A HEALTH STREAM keeps one position: where its next wake-up starts. Each check is a look: the cheap question
 // (`healthChangedAfter`) hands back that position narrowed to the sectors the key follows now, and the stream
-// keeps it, also when there is nothing to tell, so a sector taken away and given back gets the baseline. Only
+// keeps it, also when there is nothing to tell, so a sector taken away and given back gets the baseline; a
+// position that moved is written to the client at once, so the client keeps it too. Only
 // when there is something to tell does it read, and a wake-up is what that read returns. The burst rule is the
 // one above, on what the read lists: told when spaced from the last wake-up, and once a look finds the same
 // list as the look before it (or it has waited the interval). A start, or a position that cannot be continued,
-// owes the baseline, which is the first wake-up after `active`. Every stream of a key, of either type, counts
-// against the same caps, and ends the same ways.
+// owes the baseline, which is the first wake-up after `active` when it lists anything. Every stream of a key,
+// of either type, counts against the same caps, and ends the same ways.
 //
 // SERVING IT TO A SESSION OF AN OLDER REVISION IS A REGISTRATION. The handlers depend on nothing but the
 // resolver and the audit that the tools use, so adding `eventsExtension(deps)` to a legacy instance is all
