@@ -24,6 +24,7 @@ import {
 } from "../connectors/plaid.js";
 import { getPlaidApp, setPlaidApp, clearPlaidApp } from "../plaid/app-config.js";
 import { auditAdmin } from "../core/lifecycle.js";
+import { ITEM_REMOVED } from "../core/freshness.js";
 import { readJson, sendJson, ValidationError, type RouteContext } from "./router.js";
 
 const exchangeBody = z.object({ public_token: z.string().min(1) });
@@ -200,7 +201,7 @@ export async function postPlaidRelink(ctx: RouteContext): Promise<void> {
   if (!parsed.success) throw new ValidationError("invalid request body: connectionId required");
 
   const res = await pool.query(
-    `select pc.secret_ref, pc.provider
+    `select pc.secret_ref, pc.provider, pc.item_status
        from connectors c
        join provider_credentials pc on pc.id = c.credential_id
       where c.id = $1 and c.user_id = $2`,
@@ -210,6 +211,10 @@ export async function postPlaidRelink(ctx: RouteContext): Promise<void> {
   if (!row) throw new ValidationError("unknown connectionId");
   if (row.provider !== "plaid") throw new ValidationError("connection is not a plaid connection");
   if (!row.secret_ref) throw new ValidationError("connection has no stored access token to re-link");
+  // A bank link Postern removed at Plaid has a void token: update mode has nothing to renew.
+  if (row.item_status === ITEM_REMOVED) {
+    throw new ValidationError("this bank link was removed at Plaid; add the bank again, as a new connection");
+  }
 
   const accessToken = (
     await open(row.secret_ref as string, { userId: LOCAL_USER_ID, provider: "plaid", purpose: "access" })

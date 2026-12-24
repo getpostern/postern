@@ -529,7 +529,7 @@ describe("what an agent reads about connections.health", () => {
     const d = pinned.toolsList.tools.find((t) => t.name === "describe_context")!.description;
     expect(d.split("THE RULE for asking the person")).toHaveLength(2);
     expect(d).toContain("ask them to act only when health_word is 'needs_person'");
-    expect(d).toContain("whenever error.needs_person is true or health.status is 'action_required' or 'dead'");
+    expect(d).toContain("whenever error.needs_person is true or health.status is 'action_required', 'dead' or 'removed'");
     expect(d).toContain("When health_word is null, error.needs_person decides");
     expect(d).toContain("Otherwise Postern does not know that the person must act, so do not tell them they must; if alarm is true, tell them the source has not synced since that time");
     // What the rule says the word is, the one derivation says too: a bank link that needs re-consent or is dead,

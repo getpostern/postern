@@ -5,9 +5,10 @@
 //
 // Flow: parse + validate the body shape → require the scope's id → check the confirmation token
 // (BEFORE any DELETE; a mismatch is a 400 with ZERO rows deleted) → eraseData (user-scoped to the
-// local operator) → 200 {scope, deleted, total}. Foreign/unknown connectionId surfaces as 404 from
-// eraseData. One async audit entry (tool 'erase') is fired off the response path — never awaited,
-// carries no secrets (args = {scope, connectionId?, sector?} only).
+// local operator) → 200 {scope, deleted, total, plaid}. `plaid` says, per Plaid bank in scope, whether
+// Plaid confirmed that its link is gone. Foreign/unknown connectionId surfaces as 404 from eraseData.
+// One async audit entry (tool 'erase') is fired off the response path — never awaited, carries no
+// secrets and no account detail (args = {scope, connectionId?, sector?, plaidUnlinked, plaidNotUnlinked}).
 
 import { z } from "zod";
 import { eraseData } from "../core/erase.js";
@@ -86,12 +87,14 @@ export async function eraseRoute(ctx: RouteContext, body: unknown, audit?: Audit
 
   try {
     const result = await eraseData(operator, { scope, connectionId, sector });
+    // How many bank links Plaid confirmed gone, and how many it did not: counts only, never which bank.
+    const plaidUnlinked = result.plaid.filter((b) => b.unlinked).length;
     fireAudit(audit, {
       userId: operator.userId,
       agentId: operator.agentId,
       tool: "erase",
       decision: "allow",
-      args: auditArgs,
+      args: { ...auditArgs, plaidUnlinked, plaidNotUnlinked: result.plaid.length - plaidUnlinked },
       resultCount: result.total,
       outcome: "ok",
     });

@@ -70,6 +70,7 @@ export function tupleOfRow(row: ConnectorWordRow, now: Date, cachedCount: number
       needsPerson: row.needs_person ?? null,
       unreadableCount: row.unreadable_count ?? null,
       activatedAt: at(row.activated_at),
+      itemStatus: row.item_status ?? null,
     },
     now,
   );

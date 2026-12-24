@@ -19,17 +19,51 @@ const ctx: AuthContext = { userId: TEST_USER, agentId: "operator", grantedSector
 const itemRemoveCalls: Array<{ accessToken: unknown }> = [];
 const realFetch = globalThis.fetch;
 
+/**
+ * How Plaid answers /item/remove for a token, when a test says (default: a 2xx). The shapes are the ones
+ * plaidPost reads (a 2xx body, or a non-2xx `{error_code}`); no recorded /item/remove answer exists in the
+ * project, so these pin what Postern does with each shape. "network": no answer at all.
+ */
+type RemoveAnswer = { status: number; body: unknown } | "network";
+const removeAnswers = new Map<string, RemoveAnswer>();
+/** What /item/get and /transactions/sync answer, for the cell that runs a sync over a removed Item. */
+let itemGetAnswer: { status: number; body: unknown } = { status: 200, body: {} };
+
 function installFetchMock() {
   itemRemoveCalls.length = 0;
+  removeAnswers.clear();
+  itemGetAnswer = { status: 200, body: {} };
   globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const u = String(url);
     const body = init?.body ? (JSON.parse(init.body as string) as Record<string, unknown>) : {};
     if (u.includes("/item/remove")) {
       itemRemoveCalls.push({ accessToken: body.access_token });
+      const a = removeAnswers.get(String(body.access_token));
+      if (a === "network") throw new Error("socket hang up");
+      if (a) return new Response(JSON.stringify(a.body), { status: a.status });
       return new Response(JSON.stringify({ request_id: "r" }), { status: 200 });
+    }
+    if (u.includes("/item/get") || u.includes("/transactions/sync")) {
+      return new Response(JSON.stringify(itemGetAnswer.body), { status: itemGetAnswer.status });
     }
     return new Response("{}", { status: 200 });
   }) as unknown as typeof globalThis.fetch;
+}
+
+/** One cached account with an institution name, so the erase can name the bank. */
+async function seedAccount(connectionId: string, institution: string): Promise<void> {
+  const { pool } = await import("../db.js");
+  await pool.query(
+    `insert into finance_accounts (connection_id, user_id, source_object_id, name, institution_name)
+     values ($1, $2, $3, 'Checking', $4)`,
+    [connectionId, TEST_USER, `acct-${connectionId}`, institution],
+  );
+}
+
+async function itemStatusOf(credentialId: string): Promise<string | null> {
+  const { pool } = await import("../db.js");
+  return ((await pool.query(`select item_status from provider_credentials where id = $1`, [credentialId])).rows[0]?.item_status ??
+    null) as string | null;
 }
 
 /** Seed one active Plaid finance connection (credential + connector + a sealed token) and a txn row. */
@@ -126,5 +160,190 @@ describe.skipIf(!HAS_DB)("Plaid health + billing-safety (DB)", () => {
     // erase KEEPS the connector/credential rows (only data is destroyed).
     const conn = await pool.query(`select count(*)::int as n from connectors where id = $1`, [connectionId]);
     expect(conn.rows[0].n).toBe(1);
+  });
+
+  // ── after-an-erase-a-bank-is-told-truly.md, Part 1 ──────────────────────────────────────────────────
+
+  // MUTATION: stopPlaidItems stamps every bank in scope (the old `set item_status = 'dead'` for all) → the bank
+  // Plaid did not unlink reads removed → red. MUTATION: the sector erase skips its wipe when a bank was not
+  // unlinked → its rows stay → red.
+  it("erase: a bank is marked removed only when Plaid confirmed; each bank's outcome is answered by name; every row goes", async () => {
+    const { eraseData } = await import("../core/erase.js");
+    const { pool } = await import("../db.js");
+    const a = await seedPlaidConnection({ itemId: "item-ok", token: "tok-ok" });
+    const b = await seedPlaidConnection({ itemId: "item-down", token: "tok-down" });
+    await seedAccount(a.connectionId, "Example Bank");
+    await seedAccount(b.connectionId, "Sample Credit Union");
+    await pool.query(`update connectors set cursor = 'c-1' where id = any($1)`, [[a.connectionId, b.connectionId]]);
+    removeAnswers.set("tok-down", { status: 500, body: { error_type: "API_ERROR", error_code: "INTERNAL_SERVER_ERROR" } });
+
+    const result = await eraseData(ctx, { scope: "sector", sector: "finance" });
+
+    expect(result.plaid).toEqual([
+      { connectionId: a.connectionId, institution: "Example Bank", unlinked: true },
+      { connectionId: b.connectionId, institution: "Sample Credit Union", unlinked: false },
+    ]);
+    expect(await itemStatusOf(a.credentialId)).toBe("removed");
+    expect(await itemStatusOf(b.credentialId)).toBe("ok"); // not marked as gone: it keeps its link
+    // Acceptance 2: the failure at Plaid stopped nothing. Every cached row of both banks is gone.
+    const left = await pool.query(`select count(*)::int as n from finance_transactions where user_id = $1`, [TEST_USER]);
+    expect(left.rows[0].n).toBe(0);
+    // The bank that kept its link reads its whole history again at its next sync: its cursor is cleared.
+    const cur = await pool.query(`select cursor from connectors where id = $1`, [b.connectionId]);
+    expect(cur.rows[0].cursor).toBeNull();
+  });
+
+  it("erase: no answer from Plaid, or a refused token, is not a confirmation; ITEM_NOT_FOUND is", async () => {
+    const { eraseData } = await import("../core/erase.js");
+    const net = await seedPlaidConnection({ itemId: "item-net", token: "tok-net" });
+    const refused = await seedPlaidConnection({ itemId: "item-ref", token: "tok-ref" });
+    const gone = await seedPlaidConnection({ itemId: "item-gone", token: "tok-gone" });
+    removeAnswers.set("tok-net", "network");
+    removeAnswers.set("tok-ref", { status: 400, body: { error_type: "INVALID_INPUT", error_code: "INVALID_ACCESS_TOKEN" } });
+    removeAnswers.set("tok-gone", { status: 400, body: { error_type: "ITEM_ERROR", error_code: "ITEM_NOT_FOUND" } });
+
+    const result = await eraseData(ctx, { scope: "all" });
+    const by = new Map(result.plaid.map((p) => [p.connectionId, p]));
+    expect(by.get(net.connectionId)).toEqual({ connectionId: net.connectionId, institution: null, unlinked: false });
+    expect(by.get(refused.connectionId)?.unlinked).toBe(false);
+    expect(by.get(gone.connectionId)?.unlinked).toBe(true);
+    expect(await itemStatusOf(net.credentialId)).toBe("ok");
+    expect(await itemStatusOf(refused.credentialId)).toBe("ok");
+    expect(await itemStatusOf(gone.credentialId)).toBe("removed");
+  });
+
+  // MUTATION: drop the `already` skip in stopPlaidItems → a second erase asks Plaid again with a void token → red.
+  it("erase again: a bank already removed is not asked again and still answers unlinked", async () => {
+    const { eraseData } = await import("../core/erase.js");
+    const { connectionId, credentialId } = await seedPlaidConnection({ itemId: "item-twice", token: "tok-twice", itemStatus: "removed" });
+    const result = await eraseData(ctx, { scope: "connection", connectionId });
+    expect(itemRemoveCalls).toHaveLength(0);
+    expect(result.plaid).toEqual([{ connectionId, institution: null, unlinked: true }]);
+    expect(await itemStatusOf(credentialId)).toBe("removed");
+  });
+
+  // MUTATION: the erase route leaves the Plaid counts out of the audit args → red.
+  it("the erase's audit line counts the links removed and not removed, and names no bank", async () => {
+    const { eraseRoute } = await import("../rest/erase-routes.js");
+    const { LOCAL_USER_ID } = await import("../auth/sectors.js");
+    const { pool } = await import("../db.js");
+    // The route acts as the local operator: seed that user's banks for this one cell, and remove them after.
+    const seedLocal = async (itemId: string, token: string) => {
+      const { seal } = await import("../secrets/index.js");
+      const ref = await seal({ userId: LOCAL_USER_ID, provider: "plaid", purpose: "access" }, token);
+      const cred = await pool.query(
+        `insert into provider_credentials (user_id, provider, custody, secret_ref, external_item_id, item_status, status)
+         values ($1, 'plaid', 'byo_app', $2, $3, 'ok', 'active') returning id`,
+        [LOCAL_USER_ID, ref, itemId],
+      );
+      const conn = await pool.query(
+        `insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, 'finance', 'plaid', 'active') returning id`,
+        [LOCAL_USER_ID, cred.rows[0].id],
+      );
+      return { connectionId: conn.rows[0].id as string, credentialId: cred.rows[0].id as string };
+    };
+    const one = await seedLocal("item-audit-1", "tok-audit-1");
+    const two = await seedLocal("item-audit-2", "tok-audit-2");
+    removeAnswers.set("tok-audit-2", "network");
+    const entries: Array<Record<string, unknown>> = [];
+    let status = 0;
+    const res = { headersSent: false, writeHead: (s: number) => ((status = s), res), setHeader() {}, end() {} };
+    try {
+      // Scoped to the first bank alone, then the second, so no other row of the local user is touched.
+      await eraseRoute({ res } as never, { scope: "connection", connectionId: one.connectionId, confirm: one.connectionId }, (e) => {
+        entries.push(e as unknown as Record<string, unknown>);
+      });
+      await eraseRoute({ res } as never, { scope: "connection", connectionId: two.connectionId, confirm: two.connectionId }, (e) => {
+        entries.push(e as unknown as Record<string, unknown>);
+      });
+      await new Promise((r) => setTimeout(r, 20)); // the audit hook fires off the response path
+      expect(status).toBe(200);
+      expect(entries.map((e) => e.args)).toEqual([
+        { scope: "connection", connectionId: one.connectionId, plaidUnlinked: 1, plaidNotUnlinked: 0 },
+        { scope: "connection", connectionId: two.connectionId, plaidUnlinked: 0, plaidNotUnlinked: 1 },
+      ]);
+    } finally {
+      await pool.query(`delete from provider_credentials where id = any($1)`, [[one.credentialId, two.credentialId]]);
+    }
+  });
+
+  // MUTATION: deriveFromRow ignores ITEM_REMOVED → describe_context reads the removed bank as ok → red.
+  // MUTATION: lifecycle toStatus stops passing itemStatus → the Console's connection detail loses link_gone → red.
+  it("a removed bank reads as a link that is gone in describe_context and in the Console's connection detail", async () => {
+    const { describeContext } = await import("../core/context.js");
+    const { getConnectionDetail } = await import("../core/lifecycle.js");
+    const { connectionId } = await seedPlaidConnection({ itemId: "item-told", token: "tok-told", itemStatus: "removed" });
+
+    const dc = (await describeContext(ctx)).connections.find((c) => c.connection_id === connectionId)!;
+    expect(dc.health).toEqual({ status: "removed", consentExpiresAt: null });
+    expect(dc.health_word).toBe("needs_person");
+    expect(dc.freshness.state).toBe("error");
+    expect(dc.freshness.error).toMatchObject({ needs_person: true, retrying: false, link_gone: true });
+
+    const detail = await getConnectionDetail(ctx, connectionId);
+    expect(detail.freshness.error).toEqual(dc.freshness.error);
+    expect(detail.health_word).toBe("needs_person");
+  });
+
+  // MUTATION: drop the `item_status is distinct from` guard in persistItemHealth → the next sync's health read
+  // turns the removed bank into action_required (an update-mode Reconnect that cannot work) → red.
+  it("the next sync's health read never turns a removed bank back into one to re-approve", async () => {
+    const { PlaidConnector } = await import("../connectors/plaid.js");
+    const { connectionId, credentialId } = await seedPlaidConnection({ itemId: "item-after", token: "tok-after", itemStatus: "removed" });
+    // Whatever Plaid says about a removed Item is not known from the code; an unknown code reads action_required.
+    itemGetAnswer = { status: 400, body: { error_type: "INVALID_INPUT", error_code: "INVALID_ACCESS_TOKEN" } };
+    const run = new PlaidConnector().sync({ connectionId, secret: "tok-after" } as never);
+    await expect(
+      (async () => {
+        for await (const _ of run) void _;
+      })(),
+    ).rejects.toThrow();
+    expect(await itemStatusOf(credentialId)).toBe("removed");
+  });
+
+  // ── Disconnect: the same rule ──
+
+  // MUTATION: disconnectConnection ignores removePlaidItem's answer (the old behaviour) → the bank and its token
+  // are deleted while the Item may still be live → red.
+  it("disconnect: when Plaid does not confirm, nothing is removed and the refusal says so (409 plaid_not_unlinked)", async () => {
+    const { disconnectConnection, ConflictError, PLAID_NOT_UNLINKED } = await import("../core/lifecycle.js");
+    const { pool } = await import("../db.js");
+    const { connectionId, credentialId } = await seedPlaidConnection({ itemId: "item-keep", token: "tok-keep" });
+    removeAnswers.set("tok-keep", { status: 500, body: { error_code: "INTERNAL_SERVER_ERROR" } });
+
+    const err = await disconnectConnection(ctx, connectionId, { confirmToken: connectionId }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConflictError);
+    expect((err as InstanceType<typeof ConflictError>).code).toBe(PLAID_NOT_UNLINKED);
+    expect((err as Error).message).not.toContain("tok-keep");
+    const conn = await pool.query(`select count(*)::int as n from connectors where id = $1`, [connectionId]);
+    const cred = await pool.query(`select secret_ref from provider_credentials where id = $1`, [credentialId]);
+    const rows = await pool.query(`select count(*)::int as n from finance_transactions where connection_id = $1`, [connectionId]);
+    expect(conn.rows[0].n).toBe(1);
+    expect(cred.rows[0].secret_ref).not.toBeNull(); // the one handle on the live Item is kept
+    expect(rows.rows[0].n).toBe(1);
+  });
+
+  // MUTATION: ignore removeEvenIfStillLinked → the person can never remove a bank Plaid will not unlink → red.
+  it("disconnect: the person can remove it anyway; the answer says Plaid did not confirm", async () => {
+    const { disconnectConnection } = await import("../core/lifecycle.js");
+    const { pool } = await import("../db.js");
+    const { connectionId } = await seedPlaidConnection({ itemId: "item-force", token: "tok-force" });
+    removeAnswers.set("tok-force", { status: 400, body: { error_code: "INVALID_ACCESS_TOKEN" } });
+    const result = await disconnectConnection(ctx, connectionId, { confirmToken: connectionId, removeEvenIfStillLinked: true }).catch(
+      (e: unknown) => ({ refused: e instanceof Error ? e.message : String(e) }),
+    );
+    expect(result).toMatchObject({ plaid: { unlinked: false }, credentialRemoved: true });
+    const conn = await pool.query(`select count(*)::int as n from connectors where id = $1`, [connectionId]);
+    expect(conn.rows[0].n).toBe(0);
+  });
+
+  it("disconnect: a confirmed unlink answers unlinked; a bank an erase already removed is not asked again", async () => {
+    const { disconnectConnection } = await import("../core/lifecycle.js");
+    const live = await seedPlaidConnection({ itemId: "item-d1", token: "tok-d1" });
+    expect((await disconnectConnection(ctx, live.connectionId, { confirmToken: live.connectionId })).plaid).toEqual({ unlinked: true });
+    expect(itemRemoveCalls).toHaveLength(1);
+    const removed = await seedPlaidConnection({ itemId: "item-d2", token: "tok-d2", itemStatus: "removed" });
+    expect((await disconnectConnection(ctx, removed.connectionId, { confirmToken: removed.connectionId })).plaid).toEqual({ unlinked: true });
+    expect(itemRemoveCalls).toHaveLength(1);
   });
 });
