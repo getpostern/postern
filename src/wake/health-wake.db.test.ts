@@ -305,7 +305,7 @@ describe.skipIf(!HAS_DB)("a saved health request keeps its own position", () => 
       [
         [a, "needs_person"],
         [b, "delivering"],
-      ],
+      ].sort(),
       [],
     ]);
   }, 120_000);

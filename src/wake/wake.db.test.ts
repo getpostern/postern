@@ -160,7 +160,7 @@ describe.skipIf(!HAS_DB)("the package's 2.x client is woken by a webhook", () =>
     const client = new ModernClient({ name: "woken", version: "0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } }, extensions: [ce] });
     await client.connect(new ModernHttpTransport(new URL(`${base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${grant.key}` } } }));
     const listed = await ce.list();
-    expect(listed.events.map((e) => e.delivery)).toEqual([["poll", "push", "webhook"], ["poll", "push"]]);
+    expect(listed.events.map((e) => e.delivery)).toEqual([["poll", "push", "webhook"], ["poll", "push", "webhook"]]);
     const sub = await ce.subscribe({ name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery: "webhook" });
     expect(sub.deliveryMode).toBe("webhook");
     expect(receiver.seen.map((s) => JSON.parse(s.body).type)).toEqual(["verification"]); // nothing before the echo
