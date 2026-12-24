@@ -3,7 +3,7 @@
 // `getRecord()`. Multi-object sectors get object tabs; single-object sectors don't. Finance
 // front-loads a SOURCE column and offers the includeShadowed reveal (#82).
 
-import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { LedgerTable, ZeroState, type LedgerColumn, type SortState } from "../../kit";
@@ -165,6 +165,7 @@ function InspectorBody({ def }: { def: SectorDef }): JSX.Element {
  */
 function SchemaPeek({ objectKey }: { objectKey: string }): JSX.Element {
   const [open, setOpen] = useState(false);
+  const panelId = useId();
   const q = useQuery({
     queryKey: ["operator-schema", objectKey],
     queryFn: () => api.getSchema(objectKey.split(".")[0]),
@@ -185,6 +186,8 @@ function SchemaPeek({ objectKey }: { objectKey: string }): JSX.Element {
         className={styles.schemaBtn}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
+        // Points at the panel only while it is drawn, so it never names a missing element.
+        aria-controls={open ? panelId : undefined}
       >
         {open ? "Hide the schema" : "View schema — as an agent sees it"}
       </button>
@@ -192,7 +195,7 @@ function SchemaPeek({ objectKey }: { objectKey: string }): JSX.Element {
           (a-console-that-says-less, cut list 4.1). */}
 
       {open ? (
-        <div className={styles.schemaPanel}>
+        <div className={styles.schemaPanel} id={panelId}>
           {q.isPending ? (
             <div className={styles.schemaNote}>Asking the gate…</div>
           ) : q.error instanceof NotServedError ? (

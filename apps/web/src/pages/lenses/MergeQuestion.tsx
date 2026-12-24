@@ -14,9 +14,14 @@
 //   · "Answer once and it stays answered." The second button only navigates away. Nothing stores a
 //     "keep them separate" answer (no route does), so the question comes back. The button is
 //     therefore "Decide later", which is what it does.
+//
+// What IS true is said where the person decides (fix round F5): the Console cannot undo a merge.
 
 import type { ReactNode } from "react";
 import styles from "./MergeQuestion.module.css";
+
+/** The consequence of "They're the same account", at the buttons: no page or call here reverses it. */
+export const MERGE_NO_UNDO = "The Console cannot undo a merge.";
 
 /** One side of the candidate pair, with only the served fields rendered. */
 export interface MergeSideVM {
@@ -77,6 +82,7 @@ export function MergeQuestion({
           Decide later
         </button>
       </div>
+      <p className={styles.explain}>{MERGE_NO_UNDO}</p>
     </div>
   );
 }

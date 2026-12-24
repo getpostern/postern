@@ -1,6 +1,7 @@
 import "../../api/test-dom";
 import { readFileSync } from "node:fs";
-import { cleanup, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { ProviderTile } from "../../marks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { AddASource } from "./AddASource";
@@ -68,9 +69,18 @@ describe("Google is one card on Add a source", () => {
     const card = googleCard();
     expect(card.getAttribute("href")).toBe("/connect/gmail");
     expect(card.textContent).toContain("one app password, or Google sign-in");
-    // The card draws the Google mark the Console already has, so its name and its mark agree.
+    // The card draws the Google mark the Console already has, so its name and its mark agree. Both
+    // glyphs are NAMED "Google" (fix round F6), so the drawing itself is compared, not its label.
+    const glyph = (p: "google" | "gmail"): string => {
+      const { container: c, unmount } = render(<ProviderTile provider={p} />);
+      const inner = c.querySelector("svg")!.innerHTML;
+      unmount();
+      return inner;
+    };
+    const drawn = card.querySelector('svg[role="img"]')!.innerHTML;
+    expect(glyph("google")).not.toBe(glyph("gmail"));
+    expect(drawn).toBe(glyph("google"));
     expect(card.querySelector('svg[aria-label="Google"]')).not.toBeNull();
-    expect(card.querySelector('svg[aria-label="Gmail"]')).toBeNull();
     const hrefs = [...container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
     expect(hrefs).not.toContain("/connect/google");
     expect(screen.queryByText("Gmail")).toBeNull();

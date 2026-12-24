@@ -128,9 +128,10 @@ export const EXPOSURE_PROBLEM: Record<BridgeProblem, string> = {
   env_invalid: "The box’s MCP_PUBLIC_URL is refused here; unset it to use this setting.",
 };
 
-/** The state half of a problem sentence when this process mounted NOTHING — then, and only then,
- *  "nothing is published" is a true statement about the internet. */
-export const EXPOSURE_PROBLEM_NOT_SERVING = "Nothing of yours is on the internet.";
+/** The state half of a problem sentence when this process mounted NOTHING. Only that is said: Postern
+ *  cannot see the tunnel, or anything else on the box, so "nothing of yours is on the internet" claims
+ *  more than the code checks (fix round S3). What it knows is its own boot. */
+export const EXPOSURE_PROBLEM_NOT_SERVING = "This gateway mounted no public edge when it started.";
 
 /**
  * The state half when the edge IS serving. Stated FIRST, because it is the fact a reader needs
@@ -313,7 +314,8 @@ export function publishState(s: ExposureStatus): PublishState {
           tone: "idle",
           address: configured,
           addressLabel: "Saved address",
-          sentence: "Saved, not live yet. Until a restart, nothing of yours is on the internet.",
+          // What the gateway knows (fix round S3): it mounted no public edge, and reads the address at boot.
+          sentence: "Saved, not live yet. This gateway serves it after its next restart.",
           canEnable: false,
           canStop: true,
           stopBlocked: null,
@@ -366,6 +368,13 @@ export function publishState(s: ExposureStatus): PublishState {
     sentence: base.sentence == null ? EXPOSURE_ENV_SOURCED : `${base.sentence} ${EXPOSURE_ENV_SOURCED}`,
   };
 }
+
+/**
+ * Stopping removes the bridge, not the agent endpoint (fix round S2: `main` said "bearer-only again").
+ * After the stop the MCP endpoint keeps answering a request that carries a live key; a person who stops
+ * publishing must not read the confirm as "nothing answers any more".
+ */
+export const STOP_KEY_STILL_ANSWERS = "The MCP endpoint still answers a request that carries a live agent key.";
 
 /** The OAuth-bridge row's line. Reads `serving` and nothing else, from the SAME status object the
  *  row above reads — the bridge is on when this process mounted it, not when a row was saved. */
@@ -531,4 +540,6 @@ export const PRIVATE_ORIGINS_ADD = "Add an origin";
 export const PRIVATE_ORIGIN_PLACEHOLDER = "https://hooks.example.com:8443";
 export const privateOriginAdded = (origin: string): string => `Added. Your gate may now call ${origin} on your own network.`;
 export const privateOriginRemoved = (origin: string): string => `Removed. Calls to ${origin} stop from the next one.`;
+/** A refused Remove: the gateway's own words follow it. The origin is still listed, so it may still be called. */
+export const privateOriginNotRemoved = (origin: string): string => `Not removed. ${origin} is still listed, and your gate may still call it.`;
 

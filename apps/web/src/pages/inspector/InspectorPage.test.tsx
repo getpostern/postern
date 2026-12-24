@@ -182,7 +182,13 @@ describe("InspectorPage", () => {
 
     // Nothing is asked for until it is opened — a schema nobody looked at is not worth a round trip.
     expect(getSchema).not.toHaveBeenCalled();
+    // Fix round F8: closed it names nothing; open it names the panel it opened.
+    // MUTATION: drop `aria-controls` from the button, or the `id` from the panel → RED.
+    expect(btn.getAttribute("aria-controls")).toBeNull();
     fireEvent.click(btn);
+    const panel = document.getElementById(screen.getByRole("button", { name: "Hide the schema" }).getAttribute("aria-controls") ?? "");
+    expect(panel).not.toBeNull();
+    expect(panel!.textContent).toMatch(/Asking the gate…|no field list/);
 
     // The served fields, on screen, for the object actually on screen (default tab = Accounts →
     // finance.account, which this fixture does not carry, so the honest "no field list" branch shows).

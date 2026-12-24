@@ -32,6 +32,7 @@ import {
   providerDisplay,
   providerTileId,
   SECTOR_LABEL,
+  SYNC_STILL_RUNNING,
 } from "./model";
 import { liveConnectors } from "./grain";
 import { useConnectorCredentials } from "./credentials";
@@ -297,7 +298,7 @@ function DetailBody({
           : r.timed_out
             ? // The gateway stops waiting after a bound and the sync goes on (core/lifecycle.ts): it has
               // not finished, so it is not "Synced — 0 updated."
-              { tone: "ok", message: "Still syncing. It finishes in the background." }
+              { tone: "ok", message: SYNC_STILL_RUNNING }
             : { tone: "ok", message: `Synced — ${r.upserted ?? 0} updated.` },
       );
     },
@@ -317,7 +318,7 @@ function DetailBody({
       // page instead, which the refreshed list now shows.
       if (e instanceof RestError && codeOf(e) === "read_by_both_paths") {
         refresh();
-        const other = c.provider === "google" ? "A Google app password" : "Google sign-in";
+        const other = providerDisplay(c.provider === "google" ? "gmail" : "google");
         toast.show({ tone: "error", message: `${other} also reads ${sectorLabel} here. Answer the question on this page first.` });
         return;
       }
@@ -501,7 +502,7 @@ function DetailBody({
             ) : c.provider === "plaid" ? null : (
               // #106: the reason survives — Postern cannot tell which sign-in this source used, so it
               // cannot start the right one — but folded, and the remedy leads. "It can't clear this by
-              // trying again" is the reason line's ("Retrying will not clear this"), said once.
+              // trying again" is the reason line's ("This does not clear until the cause is fixed"), said once.
               <>
                 Do what the message says. If the sign-in changed, re-add {providerName} from{" "}
                 <Link to="/connect">Add a source</Link>.
@@ -525,7 +526,7 @@ function DetailBody({
         <div className={styles.sharedCred}>
           <div className={styles.sharedCredBody}>
             <div className={styles.sharedCredLabel}>
-              {heldBy === "gmail" ? "Also read by an app password" : "Also read by Google sign-in"}
+              Also read by {providerDisplay(heldBy)}
             </div>
             {/* One text for both sides. "Paused" and "also reads" are the label above and the pill; that
                 nothing syncs until the answer is the pill's caption. What stays is the question, its
@@ -1065,7 +1066,7 @@ function StateControls({
           under the buttons keeps only what the buttons do. */}
       {disconnected ? null : failed && needsPerson && retrying ? (
         <div className={styles.disabledReason}>
-          Retrying will not clear this. After you fix it, Sync now tries right away.
+          This does not clear until the cause is fixed. After you fix it, Sync now tries right away.
         </div>
       ) : failed && needsPerson ? (
         // Waiting can cost a day: a refused sign-in is not polled again until then (src/sync/scheduler.ts).

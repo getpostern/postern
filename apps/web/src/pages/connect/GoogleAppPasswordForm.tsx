@@ -30,7 +30,7 @@ import type {
   GoogleOtherSignIn,
   Sector,
 } from "../../api/types";
-import { SECTOR_LABEL } from "../sources/model";
+import { SECTOR_LABEL, providerDisplay } from "../sources/model";
 import type { ConnectField, ProviderDef } from "./catalog";
 import { errorMessage, googleOnboardBody, validateShape } from "./connectApi";
 import { AlreadyNotice, CreatesFooter, FieldInput, IntentCheckbox, OtherPath } from "./parts";
@@ -129,7 +129,8 @@ export function GoogleAppPasswordForm({
       // shown as served, never folded into "connected".
       const allRunning = res.connectors.every((c) => c.status === "active");
       if (res.refused.length === 0 && res.leftOut.length === 0 && allRunning) {
-        toast.show({ message: `${def.name} connected: ${labels(res.connectors.map((c) => c.sector))}.` });
+        // The toast is read on Sources, so it names the connection as Sources does (fix round F6).
+        toast.show({ message: `${providerDisplay(def.providerKey)} connected: ${labels(res.connectors.map((c) => c.sector))}.` });
         navigate("/sources");
         return;
       }
@@ -199,10 +200,10 @@ export function GoogleAppPasswordForm({
       {offerStored ? (
         <>
           <div className={styles.formHeader}>Add {labels(missing).toLowerCase()}</div>
-          {/* "Gmail" is what Sources names that connection, so the person can find it there. */}
+          {/* Named as Sources names that connection, so the person can find it there (fix round F6). */}
           <p className={styles.secretNote}>
-            Your Gmail connection’s app password can also read {labels(missing).toLowerCase()}. No new one
-            needed.
+            Your {providerDisplay(def.providerKey)} connection can also read {labels(missing).toLowerCase()}. No
+            new password needed.
           </p>
           {question}
           {storedAdds.length === 0 ? (

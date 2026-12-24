@@ -219,6 +219,7 @@ async function requestWithHeaders<T>(
   method: Method,
   path: string,
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<{ data: T; headers: Headers }> {
   // Defense-in-depth (security review, 1c-A): the Console handles material that must never leak —
   // agent bearer keys, ingest secrets, provider client secrets, OAuth tokens. No secret is ever in a
@@ -230,6 +231,8 @@ async function requestWithHeaders<T>(
     (init.headers as Record<string, string>)["content-type"] = "application/json";
     init.body = JSON.stringify(body);
   }
+  // A caller that bounds its own wait (the erase page's export) can end the request.
+  if (signal) init.signal = signal;
   const res = await fetch(`${GATEWAY_URL}${path}`, init);
 
   // Parse a JSON body when present; tolerate empty 2xx responses.
@@ -254,8 +257,8 @@ async function requestWithHeaders<T>(
 }
 
 /** The parsed body alone — what every call site but `auditPage` wants. */
-async function request<T>(method: Method, path: string, body?: unknown): Promise<T> {
-  return (await requestWithHeaders<T>(method, path, body)).data;
+async function request<T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return (await requestWithHeaders<T>(method, path, body, signal)).data;
 }
 
 /** Encode a path segment (sector / id / provider) safely. */
@@ -460,7 +463,8 @@ export interface RestClient {
   vaultKeyStatus(): Promise<VaultKeyStatus>;
   /** The person's statement that they hold a copy; `keyPath` is the path they were shown. */
   acknowledgeVaultKey(keyPath: string): Promise<VaultKeyStatus>;
-  exportBundle(): Promise<unknown>;
+  /** The whole bundle. `signal` ends the request when the caller stops waiting for it. */
+  exportBundle(signal?: AbortSignal): Promise<unknown>;
   // audit / health
   /**
    * The append-only trail, newest first — **the rows only**. Seven filters exist and no more: `agent`,
@@ -731,8 +735,8 @@ export const api: RestClient = {
   erase(body) {
     return request<EraseResult>("POST", "/api/erase", body);
   },
-  exportBundle() {
-    return request<unknown>("GET", "/api/export");
+  exportBundle(signal) {
+    return request<unknown>("GET", "/api/export", undefined, signal);
   },
 
   // ── audit / health ──

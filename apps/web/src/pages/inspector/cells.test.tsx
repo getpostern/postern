@@ -158,7 +158,8 @@ describe("__source — the four provenance answers, none of them interchangeable
 
   it("a provider row names its provider, through the ONE shared humanisation", () => {
     const s = sourceCell(withProv({ connection_id: "c-1", provider: "google", merged: false }));
-    expect(s).toEqual({ text: "Google", kind: "provider" });
+    // Fix round F6: a Google connection is "Google" with its way, the same name Sources gives it.
+    expect(s).toEqual({ text: "Google (sign-in)", kind: "provider" });
     // `api/format`'s brand table, not a second one in this file: the slug `apple` is iCloud to a
     // person (ADR 0030) and `home_assistant` is two words. A local map would agree at first and drift.
     expect(sourceCell(withProv({ connection_id: "c", provider: "apple", merged: false })).text).toBe("iCloud");
@@ -174,7 +175,7 @@ describe("__source — the four provenance answers, none of them interchangeable
       (provider) => sourceCell(withProv({ connection_id: `c-${provider}`, provider, merged: false })).text,
     );
     expect(new Set(cells).size).toBe(3);
-    expect(cells).toEqual(["Google", "Microsoft", "iCloud"]);
+    expect(cells).toEqual(["Google (sign-in)", "Microsoft", "iCloud"]);
   });
 
   it("a merged synthetic is the union marker — it never names an anchor member", () => {

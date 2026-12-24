@@ -23,7 +23,7 @@
 // that process is PID 1 in a container. A column that offered stdio and then took it back in 62 words was a
 // control that cannot act (the plan's trap); a client that speaks only stdio is the setup guide's subject.
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { SectionRule } from "../../shell";
 import { Link } from "react-router-dom";
 import { Skeleton, useToast } from "../../kit";
@@ -81,6 +81,7 @@ export function ConnectRecipes({ endpoint }: { endpoint?: string } = {}): JSX.El
   const url = failed ? null : (endpoint ?? exposure.data?.localEndpoint ?? null);
   const toast = useToast();
   const [open, setOpen] = useState(false);
+  const pathsId = useId();
   // ONE call, rendered and copied — never a second stringify that can drift from what's on screen.
   const recipe = url != null ? remoteConfigJson(url) : null;
 
@@ -130,6 +131,8 @@ export function ConnectRecipes({ endpoint }: { endpoint?: string } = {}): JSX.El
         type="button"
         className={styles.recipesToggle}
         aria-expanded={open}
+        // Points at the recipes only while they are drawn, so it never names a missing element.
+        aria-controls={open ? pathsId : undefined}
         onClick={() => setOpen((o) => !o)}
       >
         {open ? "Hide recipes" : "Show recipes"}
@@ -138,7 +141,7 @@ export function ConnectRecipes({ endpoint }: { endpoint?: string } = {}): JSX.El
       {/* Two targets, chosen by reachability. Each is a <section> with an accessible name, which
           exposes role="region" — the handle the tests address a column by. */}
       {open ? (
-        <div className={styles.paths}>
+        <div className={styles.paths} id={pathsId}>
           <section className={styles.path} aria-label="Remote · bearer">
             <div className={styles.pathLabel}>Remote · bearer</div>
             {/* What a key opens is the register's gloss; this column says only what to do. */}

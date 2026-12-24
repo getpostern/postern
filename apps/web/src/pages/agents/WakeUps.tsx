@@ -36,6 +36,7 @@ import {
   HEALTH_ASKS,
   HEALTH_EVENT,
   HOW_WAKE_UPS_WORK,
+  PAUSE_RESUME,
   NO_WAKE_UPS,
   REMOVE_BLAST,
   STATE_WORD,
@@ -321,6 +322,7 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
         />
       )}
 
+      {rows.some((x) => x.kind === "request") ? <p className={styles.hint}>{PAUSE_RESUME}</p> : null}
       {agentId === undefined && rows.length > 0 ? (
         <p className={styles.hint}>
           {STREAMS_SCOPE}

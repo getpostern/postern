@@ -18,6 +18,7 @@ import {
 } from "./lensmeta";
 import { SECTOR_OBJECTS } from "../../api/types";
 import type { FreshnessDisplay } from "../../api/freshness";
+import { SYNC_STILL_RUNNING } from "../sources/model";
 
 function conn(over: Partial<ConnectorStatus> = {}): ConnectorStatus {
   return {
@@ -315,11 +316,29 @@ describe("summarizeSectorSync — a sector sync reports what actually happened (
     expect(s.message).not.toContain("[object Object]");
   });
 
-  it("a timed-out sync is a failure and says so", () => {
-    // `ok` is absent here: treating a missing `ok` as success is the mutation this catches.
+  // Fix round F2: one timed-out "Sync now" had two opposite verdicts — calm "Still syncing" on the
+  // connection page, "could not sync — timed out" in red on the lens. A sync the gateway stopped
+  // waiting for is still running; it is not a failure. MUTATION: put `v.timed_out === true` back in
+  // `isFailure` → RED (tone error); or return any other words for it → RED.
+  it("a timed-out sync is still running: the connection page's words, in its calm tone", () => {
     const s = summarizeSectorSync("Finance", [ok({ ran: true, ok: undefined, timed_out: true })]);
+    expect(s).toEqual({ tone: "ok", message: SYNC_STILL_RUNNING });
+    // …also when another connection finished beside it: nothing failed.
+    expect(summarizeSectorSync("Finance", [ok({ upserted: 3 }), ok({ ok: undefined, timed_out: true })])).toEqual({
+      tone: "ok",
+      message: SYNC_STILL_RUNNING,
+    });
+  });
+
+  // MUTATION: count a running sync as synced (`const synced = total - failed`) → RED.
+  it("beside a real failure, a running sync is counted apart, never as synced or failed", () => {
+    const s = summarizeSectorSync("Finance", [
+      ok({ upserted: 1 }),
+      ok({ ok: undefined, timed_out: true }),
+      ok({ ok: false, error: "item login required" }),
+    ]);
     expect(s.tone).toBe("error");
-    expect(s.message).toContain("still running");
+    expect(s.message).toBe("Synced 1 of 3, 1 still syncing — 1 failed: item login required");
   });
 
   it("a partial failure names how many of how many", () => {

@@ -259,7 +259,7 @@ describe("a revoked connection is GONE from the ledger (#96 §5)", () => {
     // A name-absence assertion ALONE passes if the whole page failed to render, so the masthead
     // count has to read the smaller number too.
     expect(screen.queryByText("Microsoft")).toBeNull();
-    expect(screen.getByText("Gmail")).toBeTruthy();
+    expect(screen.getByText("Google (app password)")).toBeTruthy();
     expect(screen.getByText(/\b1 provider · 1 connection\b/)).toBeTruthy();
   });
 
@@ -307,10 +307,10 @@ describe("landing back from an OAuth consent (#96 §1.5)", () => {
     renderPage(["/sources?credential_id=cred-none&provider=google"]);
     expect(
       await screen.findByText(
-        "Google signed in, but granted no sectors. Check the scopes on your app, then sign in again.",
+        "Google (sign-in) signed in, but granted no sectors. Check the scopes on your app, then sign in again.",
       ),
     ).toBeTruthy();
-    expect(screen.queryByText(/Google connected/)).toBeNull();
+    expect(screen.queryByText(/Google \(sign-in\) connected/)).toBeNull();
   });
 
   // ADR 0043 §4: the gateway names in `held` the sectors it started paused because a Google app
@@ -328,7 +328,7 @@ describe("landing back from an OAuth consent (#96 §1.5)", () => {
     renderPage(["/sources?credential_id=cred-x&provider=google&held=calendar,contacts"]);
     expect(
       await screen.findByText(
-        "Google connected: Contacts. Calendar paused: a Google app password already reads it. Open it to choose.",
+        "Google (sign-in) connected: Contacts. Calendar paused: Google (app password) already reads it. Open it to choose.",
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/granted no sectors/)).toBeNull();
@@ -365,12 +365,12 @@ describe("landing back from an OAuth consent (#96 §1.5)", () => {
     await waitFor(() => {
       expect(
         screen.queryByText(
-          "Google signed in, but granted no sectors. Check the scopes on your app, then sign in again.",
+          "Google (sign-in) signed in, but granted no sectors. Check the scopes on your app, then sign in again.",
         ),
       ).toBeNull();
     });
     expect(screen.queryByText(/granted no sectors/)).toBeNull();
-    expect(screen.queryByText(/Google connected/)).toBeNull();
+    expect(screen.queryByText(/Google \(sign-in\) connected/)).toBeNull();
   });
 
   it("a consent whose connections read failed and then recovered still announces the sectors it activated", async () => {
@@ -387,7 +387,7 @@ describe("landing back from an OAuth consent (#96 §1.5)", () => {
     ];
     rerender();
 
-    expect(await screen.findByText("Google connected — Mail and Calendar.")).toBeTruthy();
+    expect(await screen.findByText("Google (sign-in) connected — Mail and Calendar.")).toBeTruthy();
   });
 });
 

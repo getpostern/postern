@@ -27,6 +27,13 @@ import { providerMarkFor } from "../../marks/providerMarks";
 import type { ProviderId } from "../../marks";
 import type { ConnectorStatus, Sector } from "../../api/types";
 
+/**
+ * The ONE wording for a "Sync now" the gateway stopped waiting for (`timed_out`). The gateway stops
+ * WAITING after a bound and the sync goes on (`src/core/lifecycle.ts`): it is neither "Synced" nor a
+ * failure, so it is said calmly, in these words, on the connection page and on the sector lens.
+ */
+export const SYNC_STILL_RUNNING = "Still syncing. It finishes in the background.";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Provider vocabulary — the mock-free descriptor sub and the mark id. The display NAME is not here:
 // there is one humanisation rule (`humanize`, api/format.ts) and this file defers to it.
@@ -55,7 +62,8 @@ const PROVIDER_SUB: Record<string, string> = {
   microsoft: "own app · oauth",
   google: "own app · oauth",
   // One Google app password reads mail over IMAP and calendar + contacts over CalDAV/CardDAV (ADR 0043).
-  gmail: "app-password · imap + dav",
+  // The custody word is in the name ("Google (app password)", api/format.ts), so it is not said twice.
+  gmail: "imap + dav",
   plaid: "own app · finance",
   simplefin: "static token · finance",
   whoop: "own app · oauth · health",

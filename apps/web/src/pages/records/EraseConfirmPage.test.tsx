@@ -5,15 +5,17 @@
 // the erase unlocks only once the export request succeeded and the browser was handed the file.
 
 import "../../api/test-dom";
-import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { ToastProvider } from "../../kit";
+import { EXPORT_TOO_SLOW, EXPORT_WAIT_MS } from "../../kit/ConfirmBar";
 import type { ConnectorStatus } from "../../api/types";
 import { EraseConfirmPage } from "./EraseConfirmPage";
-import { ERASE_NO_UNDO, ERASE_PLAID_ALL, ERASE_PLAID_ONE } from "./erase";
+import { downloadExport } from "./download";
+import { ERASE_NO_UNDO, ERASE_PLAID_ALL, ERASE_PLAID_ONE, ERASE_REMOVED_ALL, ERASE_REMOVED_ONE } from "./erase";
 
 const conn: ConnectorStatus = {
   connectionId: "conn_abcdef12",
@@ -202,6 +204,45 @@ describe("the export seal unlocks only once the export has worked", () => {
     expect(screen.getByText(/^Exported\./)).toBeTruthy();
   });
 
+  // Fix round F4. MUTATION: in EraseConfirmPage.tsx call `downloadExport()` without the signal →
+  // RED on the `aborted` line: the request runs on after the bar gave up, and its file would arrive
+  // after the page said the export failed.
+  it("an export that never answers ends failed after the bound, stops the request, keeps the seal", async () => {
+    const exp = vi.spyOn(api, "exportBundle").mockReturnValue(new Promise(() => undefined));
+    const erase = vi.spyOn(api, "erase").mockResolvedValue({ scope: "all", deleted: {}, total: 0, plaid: [] });
+    const seal = await armEverything();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+      act(() => {
+        vi.advanceTimersByTime(EXPORT_WAIT_MS);
+      });
+      expect(screen.getByText(/The export failed\. Try again\./)).toBeTruthy();
+      expect(screen.getByText(EXPORT_TOO_SLOW)).toBeTruthy();
+      expect((exp.mock.calls[0][0] as AbortSignal | undefined)?.aborted).toBe(true);
+      expect(seal.disabled).toBe(true);
+      fireEvent.click(seal);
+      expect(erase).not.toHaveBeenCalled();
+      expect((screen.getByRole("button", { name: "Export first" }) as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // MUTATION: drop the `signal?.aborted` check in download.ts → RED: a bundle that lands after the
+  // bar gave up is still handed to the browser.
+  it("a bundle that lands after the wait was ended is not handed to the browser", async () => {
+    const stop = new AbortController();
+    vi.spyOn(api, "exportBundle").mockImplementation(async () => {
+      stop.abort();
+      return { ok: true };
+    });
+    const made = vi.fn(() => "blob:x");
+    Object.defineProperty(URL, "createObjectURL", { value: made, configurable: true });
+    await expect(downloadExport(stop.signal)).rejects.toThrow();
+    expect(made).not.toHaveBeenCalled();
+  });
+
   // What no code can see: whether the browser saved the file. The page says so once the bar says
   // "Exported.", and the line goes with the bar on a retarget.
   // MUTATION: render the check line unconditionally → RED on the first assertion; drop it → RED on
@@ -265,6 +306,76 @@ describe("the erase names what happens to a Plaid bank, for the scope chosen", (
     fireEvent.click(screen.getByText("Everything"));
     await screen.findByRole("button", { name: "Erase everything" });
     expect(document.body.textContent ?? "").not.toMatch(/Plaid/);
+  });
+});
+
+// ── One name per thing (fix round F6) ─────────────────────────────────────────────────────────────
+// The picker said "Gmail" while the connect screens said "Google". It names each connection as Sources
+// does, and the two Google ways stay apart. MUTATION: put `gmail: "Gmail"` back in api/format.ts → RED.
+describe("the erase picker names a Google connection as Sources does", () => {
+  it("Google (app password) and Google (sign-in), never Gmail", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([
+      { ...conn, connectionId: "conn_gmail001", provider: "gmail", sector: "calendar" },
+      { ...conn, connectionId: "conn_google01", provider: "google", sector: "calendar" },
+    ]);
+    renderErase();
+    const picker = (await screen.findByLabelText("Which connection to erase")) as HTMLSelectElement;
+    const labels = [...picker.options].map((o) => o.textContent);
+    expect(labels).toContain("Google (app password) — Calendar · conn_gma");
+    expect(labels).toContain("Google (sign-in) — Calendar · conn_goo");
+    expect(picker.textContent).not.toMatch(/Gmail/);
+  });
+});
+
+// ── A removed connection (fix round F1) ──────────────────────────────────────────────────────────
+//
+// The picker lists revoked connections (their rows stay until erased). A revoke nulls the
+// credential's secrets, so nothing syncs it again and the server has no token to send Plaid. The
+// page used to tell such a bank that Postern asks Plaid to unlink it, and any other removed source
+// that it stays connected and its next sync reads it again.
+describe("the erase tells a removed connection only what is true for it", () => {
+  const goneBank: ConnectorStatus = { ...conn, connectionId: "conn_gone0001", provider: "plaid", status: "revoked" };
+
+  // MUTATION: in erase.ts drop the `isRemoved` line from `kindOf` → RED: the removed bank is told
+  // Postern asks Plaid to unlink it.
+  it("one removed bank: nothing reads it again, and Plaid is not asked", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, goneBank]);
+    renderErase();
+    fireEvent.change(await screen.findByLabelText("Which connection to erase"), {
+      target: { value: "conn_gone0001" },
+    });
+    await screen.findByRole("button", { name: "Erase this connection" });
+    const body = document.body.textContent ?? "";
+    expect(body).toContain(ERASE_REMOVED_ONE);
+    expect(body).not.toMatch(/asks Plaid|stays connected|next sync/);
+  });
+
+  // after-an-erase-a-bank-is-told-truly.md: a bank whose link is already gone is not asked again.
+  // MUTATION: drop the `link_gone` half of `isRemoved` → RED: the page promises an unlink it will not ask for.
+  it("one bank whose link is already gone: Plaid is not promised to be asked", async () => {
+    const linkGone: ConnectorStatus = {
+      ...conn, connectionId: "conn_lgone001", provider: "plaid", status: "active",
+      freshness: { state: "error", last_heard_at: null, next_expected_at: null, stream_state: null, alarm: true,
+        error: { message: "gone", since: null, retrying: false, needs_person: true, link_gone: true } },
+    };
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, linkGone]);
+    renderErase();
+    fireEvent.change(await screen.findByLabelText("Which connection to erase"), { target: { value: "conn_lgone001" } });
+    await screen.findByRole("button", { name: "Erase this connection" });
+    const body = document.body.textContent ?? "";
+    expect(body).toContain(ERASE_REMOVED_ONE);
+    expect(body).not.toMatch(/asks Plaid/);
+  });
+
+  it("everything, with only a removed bank: no Plaid sentence, and the removed one is named", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, goneBank]);
+    renderErase();
+    await screen.findByLabelText("Which connection to erase");
+    fireEvent.click(screen.getByText("Everything"));
+    await screen.findByRole("button", { name: "Erase everything" });
+    const body = document.body.textContent ?? "";
+    expect(body).not.toContain(ERASE_PLAID_ALL);
+    expect(body).toContain(ERASE_REMOVED_ALL);
   });
 });
 

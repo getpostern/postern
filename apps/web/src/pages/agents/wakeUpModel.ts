@@ -96,6 +96,14 @@ export const REMOVE_BLAST =
 export function removedToast(agentId: string): string {
   return `Removed. ${agentId} gets no more wake-ups from this request.`;
 }
+/**
+ * What Pause and Resume do, said under the list where the person decides (fix round F3), not only in the
+ * toast after the act. Pause keeps the request: its position and its lifetime stay (src/wake/console.ts
+ * `pauseWakeUp`). Resume tells what matched meanwhile; a source-health request is told each connection
+ * whose word changed meanwhile (src/wake/matcher.ts). The toasts below say the same once it is done.
+ */
+export const PAUSE_RESUME = "Pause keeps the request. Resume tells the agent what matched meanwhile, or the health changes it missed.";
+
 /** A resume says what happens next: a suspended request stays suspended until its agent renews it. */
 export function resumedToast(r: Pick<WakeUpRequest, "agentId" | "suspended" | "name">): string {
   if (r.suspended) return `Resumed. It stays suspended until ${r.agentId} renews it.`;

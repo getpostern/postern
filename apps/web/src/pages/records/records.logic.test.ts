@@ -43,14 +43,20 @@ import {
   ERASE_PLAID_ONE,
   ERASE_PUSHED_ALL,
   ERASE_PUSHED_ONE,
+  ERASE_REMOVED_ALL,
+  ERASE_REMOVED_ONE,
   ERASE_STILL_LINKED,
+  ERASE_STREAM_ALL,
+  ERASE_STREAM_ONE,
   ERASE_TOKEN,
+  ERASE_UNSEEN_ONE,
   bankOutcomeLine,
   eraseBodyFrom,
   eraseConsequence,
   eraseReach,
   eraseTargetReady,
   erasedLine,
+  type EraseReach,
 } from "./erase";
 import { providerKindLine } from "./settings";
 
@@ -538,52 +544,86 @@ describe("#74 — a scope is not ready until its target is chosen", () => {
 // scope (the bank, the finance sector, everything), and a removed Item needs a NEW link. The removal is
 // best-effort and unchecked, so the copy may say what Postern ASKS and how to tell it did not happen,
 // never that the bank is gone. The same promise was false for a device-pushed source (Apple Health):
-// Postern cannot pull it back.
+// Postern cannot pull it back. And (fix round F1) it was false for a REMOVED connection, whose revoke
+// nulled the secrets, so nothing syncs it and Plaid is never asked; and for a push stream (Home
+// Assistant), which has no sync and reads its source again over the stream.
 const plaidBank = conn({ connectionId: "c-plaid", provider: "plaid", sector: "finance" });
 const simplefin = conn({ connectionId: "c-sfin", provider: "simplefin", sector: "finance" });
 const health = conn({ connectionId: "c-ah", provider: "apple_health", sector: "health", push_kind: "webhook" });
 const mail = conn({ connectionId: "c-mail", provider: "gmail", sector: "mail" });
+const home = conn({ connectionId: "c-ha", provider: "home_assistant", sector: "home", policy_mode: "push", push_kind: "stream" });
+const goneBank = conn({ connectionId: "c-plaid-gone", provider: "plaid", sector: "finance", status: "revoked" });
+const goneMail = conn({ connectionId: "c-mail-gone", provider: "gmail", sector: "mail", status: "revoked" });
 const ALL = [plaidBank, simplefin, health, mail];
+
+/** A reach with only the named kinds on. */
+const reach = (...on: (keyof EraseReach)[]): EraseReach => ({
+  plaid: on.includes("plaid"),
+  pushed: on.includes("pushed"),
+  stream: on.includes("stream"),
+  removed: on.includes("removed"),
+  polled: on.includes("polled"),
+});
 
 /** Sentences of a text, split the way the measuring rule splits them. */
 const sentencesOf = (t: string) => t.split(/(?<=[.!?])\s+/).filter(Boolean);
 const wordsOf = (t: string) => t.split(/\s+/).filter((w) => /[\p{L}\p{N}{}]/u.test(w)).length;
 
-describe("eraseReach — which exception the chosen scope reaches", () => {
-  it("one connection: a Plaid bank, a pushed source, or neither", () => {
-    expect(eraseReach("connection", { connectionId: "c-plaid" }, ALL)).toEqual({ plaid: true, pushed: false });
-    expect(eraseReach("connection", { connectionId: "c-sfin" }, ALL)).toEqual({ plaid: false, pushed: false });
-    expect(eraseReach("connection", { connectionId: "c-ah" }, ALL)).toEqual({ plaid: false, pushed: true });
+describe("eraseReach — which kinds of connection the chosen scope reaches", () => {
+  it("one connection: a Plaid bank, a pushed source, a stream, a removed one, or a polled one", () => {
+    expect(eraseReach("connection", { connectionId: "c-plaid" }, ALL)).toEqual(reach("plaid"));
+    expect(eraseReach("connection", { connectionId: "c-sfin" }, ALL)).toEqual(reach("polled"));
+    expect(eraseReach("connection", { connectionId: "c-ah" }, ALL)).toEqual(reach("pushed"));
+    expect(eraseReach("connection", { connectionId: "c-ha" }, [home])).toEqual(reach("stream"));
+  });
+
+  // MUTATION: drop the `isRemoved` line from `kindOf` → RED: a revoked bank reads as a live one, and
+  // the page then says Postern asks Plaid, which it cannot (the revoke nulled the token).
+  it("a revoked connection is removed, whatever its provider: never a Plaid bank, never polled", () => {
+    expect(eraseReach("connection", { connectionId: "c-plaid-gone" }, [goneBank])).toEqual(reach("removed"));
+    expect(eraseReach("connection", { connectionId: "c-mail-gone" }, [goneMail])).toEqual(reach("removed"));
+    // Finance or everything, with only a revoked bank left: no Plaid sentence, a removed one.
+    expect(eraseReach("sector", { sector: "finance" }, [goneBank, simplefin])).toEqual(reach("removed", "polled"));
+    expect(eraseReach("all", {}, [goneBank, mail])).toEqual(reach("removed", "polled"));
   });
 
   // MUTATION: drop the `finance` test in the sector branch → RED on the mail line. The server stops
   // Plaid Items on a sector erase only for finance; telling a mail erase it unlinks banks is false.
-  it("a sector reaches Plaid only when it is finance and a Plaid bank exists", () => {
+  it("a sector reaches Plaid only when it is finance and a live Plaid bank exists", () => {
     expect(eraseReach("sector", { sector: "finance" }, ALL).plaid).toBe(true);
     expect(eraseReach("sector", { sector: "finance" }, [simplefin]).plaid).toBe(false);
     expect(eraseReach("sector", { sector: "mail" }, ALL).plaid).toBe(false);
     expect(eraseReach("sector", { sector: "health" }, ALL).pushed).toBe(true);
     expect(eraseReach("sector", { sector: "mail" }, ALL).pushed).toBe(false);
+    expect(eraseReach("sector", { sector: "home" }, [...ALL, home])).toEqual(reach("stream"));
   });
 
   it("everything reaches whatever the list holds", () => {
-    expect(eraseReach("all", {}, ALL)).toEqual({ plaid: true, pushed: true });
-    expect(eraseReach("all", {}, [mail, simplefin])).toEqual({ plaid: false, pushed: false });
+    expect(eraseReach("all", {}, ALL)).toEqual(reach("plaid", "pushed", "polled"));
+    expect(eraseReach("all", {}, [mail, simplefin])).toEqual(reach("polled"));
   });
 
-  // MUTATION: resolve an unknown list to `{ plaid: false, pushed: false }` → RED. Leaving the Plaid
-  // sentence out when the page cannot see the banks is the false direction; adding it is vacuous at worst.
+  // MUTATION: resolve an unknown list to no reach → RED. Leaving the Plaid sentence out when the page
+  // cannot see the banks is the false direction; adding it is vacuous at worst.
   it("with the list not in hand, a flag is on wherever the server could act", () => {
-    expect(eraseReach("all", {}, undefined)).toEqual({ plaid: true, pushed: true });
+    expect(eraseReach("all", {}, undefined)).toEqual(reach("plaid", "pushed", "stream", "removed", "polled"));
     expect(eraseReach("sector", { sector: "finance" }, undefined).plaid).toBe(true);
-    expect(eraseReach("sector", { sector: "mail" }, undefined).plaid).toBe(false);
+    expect(eraseReach("sector", { sector: "mail" }, undefined)).toEqual(reach("pushed", "stream", "removed", "polled"));
+  });
+
+  // MUTATION: return the old "no reach" for a connection id the list does not hold → RED. The server
+  // could still act on it (it may be a Plaid bank), so the page must not promise a refill.
+  it("a connection the list does not hold fails to the cautious side", () => {
+    const r = eraseReach("connection", { connectionId: "c-not-listed" }, ALL);
+    expect(r).toEqual(reach("plaid", "pushed", "stream", "removed", "polled"));
+    expect(eraseReach("connection", { connectionId: "c-plaid" }, undefined)).toEqual(r);
   });
 });
 
 describe("erase consequence copy states the real blast radius and that erase ≠ disconnect", () => {
   // MUTATION: restore "This erases every sector and every connection." → RED.
   it("everything: the title names rows, never a disconnect of every source", () => {
-    const c = eraseConsequence("all", {}, { plaid: false, pushed: false });
+    const c = eraseConsequence("all", {}, reach("polled"));
     expect(c.verb).toBe("Erase everything");
     expect(c.title).toMatch(/cached rows/);
     expect(c.title).not.toMatch(/connection/i);
@@ -594,26 +634,68 @@ describe("erase consequence copy states the real blast radius and that erase ≠
   // MUTATION: give a Plaid bank the ordinary middle sentence ("It stays connected, and its next sync
   // reads the source again.") → RED. That is false statement 13 itself.
   it("a Plaid bank is never told it stays connected or that a sync reads it again", () => {
-    const c = eraseConsequence("connection", { connectionLabel: "Plaid — Finance · c-plaid" }, { plaid: true, pushed: false });
+    const c = eraseConsequence("connection", { connectionLabel: "Plaid — Finance · c-plaid" }, reach("plaid"));
     expect(c.blast).toContain(ERASE_PLAID_ONE);
     expect(c.blast).not.toMatch(/stays connected|reads the source again/);
     // …and the ordinary connection keeps exactly that promise, which is true for it.
-    const plain = eraseConsequence("connection", { connectionLabel: "Simplefin" }, { plaid: false, pushed: false });
+    const plain = eraseConsequence("connection", { connectionLabel: "Simplefin" }, reach("polled"));
     expect(plain.blast).toMatch(/stays connected, and its next sync reads the source again/);
     expect(plain.blast).not.toMatch(/Plaid/);
   });
 
-  // MUTATION: drop `reach.plaid && ERASE_PLAID_ALL` from the sector or the all branch → RED.
+  // MUTATION: map the `removed` kind to the polled line, or to ERASE_PLAID_ONE, in `eraseConsequence`
+  // → RED. A revoked connection never syncs again, and its bank is never asked at Plaid.
+  it("a removed connection is told nothing reads it again: no sync, no Plaid, no 'stays connected'", () => {
+    for (const label of ["Gmail — Mail", "Plaid — Finance"]) {
+      const c = eraseConsequence("connection", { connectionLabel: label }, reach("removed"));
+      expect(c.blast).toContain(ERASE_REMOVED_ONE);
+      expect(c.blast).not.toMatch(/next sync|asks Plaid|unlink|stays connected|pushes arrive/);
+    }
+  });
+
+  // MUTATION: map the `stream` kind to the polled line → RED. A push stream has no sync.
+  it("a push stream is told it is read again over its stream, never at a sync", () => {
+    const c = eraseConsequence("connection", { connectionLabel: "Home Assistant — Home" }, reach("stream"));
+    expect(c.blast).toContain(ERASE_STREAM_ONE);
+    expect(c.blast).not.toMatch(/sync/);
+    const s = eraseConsequence("sector", { sectorLabel: "Home" }, reach("stream"));
+    expect(s.blast).toContain(ERASE_STREAM_ALL);
+    expect(s.blast).not.toMatch(/sync/);
+  });
+
+  // MUTATION: give an unseen connection (every flag on) the Plaid line, or the polled line → RED.
+  it("a connection the page cannot see gets only what is true of any connection", () => {
+    const c = eraseConsequence("connection", {}, eraseReach("connection", { connectionId: "x" }, ALL));
+    expect(c.blast).toContain(ERASE_UNSEEN_ONE);
+    expect(c.blast).not.toMatch(/stays connected|next sync|asks Plaid/);
+  });
+
+  // MUTATION: drop `reach.plaid && ERASE_PLAID_ALL` from the kinds → RED.
   it("finance and everything say Postern asks Plaid to unlink every bank, and the rest read again", () => {
     for (const c of [
-      eraseConsequence("sector", { sectorLabel: "Finance" }, { plaid: true, pushed: false }),
-      eraseConsequence("all", {}, { plaid: true, pushed: false }),
+      eraseConsequence("sector", { sectorLabel: "Finance" }, reach("plaid", "polled")),
+      eraseConsequence("all", {}, reach("plaid", "polled")),
     ]) {
       expect(c.blast).toContain(ERASE_PLAID_ALL);
       expect(c.blast).toMatch(/The rest read their source again/);
     }
     // A sector with no Plaid bank says nothing about Plaid.
-    expect(eraseConsequence("sector", { sectorLabel: "Mail" }, { plaid: false, pushed: false }).blast).not.toMatch(/Plaid/);
+    expect(eraseConsequence("sector", { sectorLabel: "Mail" }, reach("polled")).blast).not.toMatch(/Plaid/);
+  });
+
+  // MUTATION: drop `reach.removed && ERASE_REMOVED_ALL`, or say the "next sync" line without
+  // `reach.polled` → RED. With only removed connections left, no sync will run.
+  it("a wide scope names removed connections, and says 'next sync' only when a polled one is there", () => {
+    for (const c of [
+      eraseConsequence("all", {}, reach("removed")),
+      eraseConsequence("sector", { sectorLabel: "Finance" }, reach("removed")),
+    ]) {
+      expect(c.blast).toContain(ERASE_REMOVED_ALL);
+      expect(c.blast).not.toMatch(/sync|Plaid/);
+    }
+    const mixed = eraseConsequence("all", {}, reach("removed", "polled"));
+    expect(mixed.blast).toContain(ERASE_REMOVED_ALL);
+    expect(mixed.blast).toMatch(/The rest read their source again at their next sync\./);
   });
 
   // Before the act nothing is known of Plaid's answer. So no sentence may state the removal as done; each
@@ -631,23 +713,23 @@ describe("erase consequence copy states the real blast radius and that erase ≠
   // MUTATION: give a pushed source the ordinary "reads the source again" → RED (truth 14: Apple Health
   // data cannot be re-synced).
   it("a device-pushed source is never promised a refill", () => {
-    const one = eraseConsequence("connection", { connectionLabel: "Apple Health" }, { plaid: false, pushed: true });
+    const one = eraseConsequence("connection", { connectionLabel: "Apple Health" }, reach("pushed"));
     expect(one.blast).toContain(ERASE_PUSHED_ONE);
     expect(one.blast).not.toMatch(/reads the source again/);
-    const sector = eraseConsequence("sector", { sectorLabel: "Health" }, { plaid: false, pushed: true });
+    const sector = eraseConsequence("sector", { sectorLabel: "Health" }, reach("pushed"));
     expect(sector.blast).toContain(ERASE_PUSHED_ALL);
     expect(sector.blast).not.toMatch(/their next sync reads each source again/);
   });
 
   it("every variant says 'no undo' once, and no sentence runs past 14 words", () => {
+    const kinds: (keyof EraseReach)[] = ["plaid", "pushed", "stream", "removed", "polled"];
     const variants = [];
-    for (const plaid of [false, true])
-      for (const pushed of [false, true]) {
-        const reach = { plaid, pushed };
-        variants.push(eraseConsequence("all", {}, reach));
-        variants.push(eraseConsequence("sector", { sectorLabel: "Finance" }, reach));
-        variants.push(eraseConsequence("connection", { connectionLabel: "Chase" }, reach));
-      }
+    for (let mask = 0; mask < 1 << kinds.length; mask++) {
+      const r = reach(...kinds.filter((_, i) => mask & (1 << i)));
+      variants.push(eraseConsequence("all", {}, r));
+      variants.push(eraseConsequence("sector", { sectorLabel: "Finance" }, r));
+      variants.push(eraseConsequence("connection", { connectionLabel: "Chase" }, r));
+    }
     for (const v of variants) {
       expect(v.blast.split(ERASE_NO_UNDO)).toHaveLength(2);
       for (const sentence of [...sentencesOf(v.title), ...sentencesOf(v.blast)]) {

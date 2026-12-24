@@ -5,7 +5,7 @@
 import "../../api/test-dom";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { MergeQuestion } from "./MergeQuestion";
+import { MERGE_NO_UNDO, MergeQuestion } from "./MergeQuestion";
 
 afterEach(cleanup);
 
@@ -60,10 +60,25 @@ describe("MergeQuestion — it promises nothing the code does not do", () => {
       <MergeQuestion sides={[sides[0], sides[1]]} onConfirm={vi.fn()} onKeepSeparate={vi.fn()} />,
     );
     const text = container.textContent ?? "";
-    expect(text).not.toMatch(/reversible|undo/i);
+    expect(text).not.toMatch(/reversible|can be undone|own page/i);
     expect(text).not.toMatch(/stays answered|answer once/i);
     expect(screen.queryByRole("button", { name: /keep them separate/i })).toBeNull();
     expect(screen.getByRole("button", { name: "Decide later" })).toBeTruthy();
+  });
+
+  // Fix round F5: the question confirmed with no consequence line, and nothing in the Console reverses
+  // a merge. MUTATION: drop the MERGE_NO_UNDO line from MergeQuestion.tsx → RED; or say it can be
+  // undone → RED on the words.
+  it("says, at the buttons, that the Console cannot undo a merge", () => {
+    const { container } = render(
+      <MergeQuestion sides={[sides[0], sides[1]]} onConfirm={vi.fn()} onKeepSeparate={vi.fn()} />,
+    );
+    const line = screen.getByText(MERGE_NO_UNDO);
+    expect(MERGE_NO_UNDO).toBe("The Console cannot undo a merge.");
+    // It follows the answer row, so it is read at the point of decision.
+    const answer = screen.getByRole("button", { name: "Decide later" }).parentElement as HTMLElement;
+    expect(answer.nextElementSibling).toBe(line);
+    expect(container.textContent).toContain(MERGE_NO_UNDO);
   });
 
   it("keeps the one rule that protects the person: Postern will not merge on its own (truth 33)", () => {
