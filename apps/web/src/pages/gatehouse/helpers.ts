@@ -20,7 +20,7 @@ import { count, humanize } from "../../api/format";
 // The two grains and the one speller live in ONE module, which both this page and Sources read
 // (#91). It sits in `pages/sources/` for now and belongs in `api/` — see the header of grain.ts.
 import { cap, numberWord, spelled, type GrainCounts } from "../sources/grain";
-import type { ConnectorStatus, Sector } from "../../api/types";
+import { SECTORS, type ConnectorStatus, type Sector } from "../../api/types";
 import type { ProviderId } from "../../marks";
 
 /** Per-sector card metadata — the botanical latin subtitle (a fixed editorial identity label, like
@@ -163,6 +163,19 @@ export function composeHeadline(attentionCount: number): Verdict {
     headlineTop: "Your gate is open,",
     headlineBottom: `but ${numberWord(attentionCount)} need your attention.`,
   };
+}
+
+/**
+ * The register's small-caps gloss — "four of six connected". A count of sectors, and nothing else.
+ *
+ * It said "nothing stale" or "{n} need you", and both were false (a-console-that-says-less, false
+ * statements 3 and 4). The attention count it summarised leaves a CALM `stale` connection out (a
+ * silent phone, a merely late poll: tone idle), so "nothing stale" printed beside one; and it counts
+ * every LOUD connection, while the grammar allows "needs you" only when the server says the person
+ * must act (`needs_person`). The headline and the band already carry the attention count.
+ */
+export function registerGloss(connectedSectors: number): string {
+  return `${numberWord(connectedSectors)} of ${numberWord(SECTORS.length)} connected`;
 }
 
 /** The agents clause's word ("three agents hold keys" / "one agent holds keys" / "no agents hold

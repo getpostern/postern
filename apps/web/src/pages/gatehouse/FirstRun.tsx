@@ -40,11 +40,9 @@ export function FirstRun(): JSX.Element {
       <section className={styles.hero}>
         <PosternMark size={57} />
         <h1 className={styles.headline}>Your gate is new.</h1>
-        <p className={styles.sub}>
-          Nothing has passed through yet. Connect the first sector of your life — money, mail,
-          calendar, contacts, health, home — and Postern begins keeping it, ready for any agent you
-          allow.
-        </p>
+        {/* The rest of this sentence was the page below it: the six sectors are the "Waiting" strip,
+            and keeping and reading are steps 2 and 3 (a-console-that-says-less, cut list 4.1). */}
+        <p className={styles.sub}>Nothing has passed through yet.</p>
         <Link to="/connect" className={styles.cta}>
           Add your first source
         </Link>

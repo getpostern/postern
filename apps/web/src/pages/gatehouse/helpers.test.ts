@@ -8,6 +8,7 @@ import {
   needsAttention,
   bySeverity,
   providerMark,
+  registerGloss,
   sectorAgentsClause,
   verdictLead,
   SECTOR_CARD_MAX_SOURCES,
@@ -363,5 +364,14 @@ describe("providerMark", () => {
   });
   it("returns null for an unknown provider rather than guessing a mark", () => {
     expect(providerMark("notion")).toBeNull();
+  });
+});
+
+describe("registerGloss — a count of sectors and nothing else (a-console-that-says-less)", () => {
+  it("names how many of the six sectors are connected", () => {
+    // MUTATION: append " · nothing stale" (the old healthy form) → RED.
+    expect(registerGloss(4)).toBe("four of six connected");
+    expect(registerGloss(6)).toBe("six of six connected");
+    expect(registerGloss(1)).toBe("one of six connected");
   });
 });
