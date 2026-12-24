@@ -694,16 +694,17 @@ describe("ConnectRecipes — one endpoint, any harness (#71)", () => {
 
 describe("ConnectHostedPage — the bridge walkthrough (#53)", () => {
   it("ships the load-bearing :443 caveat and reads the bridge status instead of guessing it", () => {
+    ui(<ConnectHostedPage endpoint="https://gate.example.ts.net:10000/mcp" />);
+    // #47: the port-443 caveat is load-bearing — say it or users hit a silent TCP reset. It is said where it
+    // changes something: the wrong-port reason.
+    expect(screen.getByText(/Hosted clients connect on 443 only; other ports fail silently\./)).toBeTruthy();
+    cleanup();
     ui(<ConnectHostedPage />);
-    // #47: the port-443 caveat is load-bearing — say it or users hit a silent TCP reset.
-    expect(screen.getByText(/publicly served \(port 443\)/)).toBeTruthy();
     // The state is SERVED now, so the page states the fact. The old condition-shaped line and its
     // "the Console can't read that flag" admission are gone, and must not come back.
     // #106: "this edge is bearer-only" was two of ours in five words. Same state, same specificity —
     // what a person can still do (paste a key) rather than what the edge is.
-    expect(
-      screen.getByText("Bridge is off — agents can only reach this gate with a pasted key"),
-    ).toBeTruthy();
+    expect(screen.getByText("Bridge is off — nothing is published")).toBeTruthy();
     expect(screen.queryByText(/can't read that flag/)).toBeNull();
     expect(screen.queryByText("Bridge is on when MCP_PUBLIC_URL is set")).toBeNull();
   });
