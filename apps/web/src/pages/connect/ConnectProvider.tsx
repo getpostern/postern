@@ -8,17 +8,19 @@
 //   • theirs    — the provider's RestError string, rendered VERBATIM in mono, never paraphrased.
 //   • nobody's  — already-connected; no seal, no red, states what will happen + requires intent (#55).
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { Copyable, FieldError, ZeroState, useToast } from "../../kit";
+import { Copyable, FieldError, FoldedNote, ZeroState, useToast } from "../../kit";
 import { useConnectors } from "../../api/hooks";
+import { ago } from "../../api/format";
+import { freshnessDisplay } from "../../api/freshness";
 import { RestError, api } from "../../api/client";
 import type { PlaidAppStatus, PlaidConnectedItem } from "../../api/client";
 import { sectorsReadBy } from "../../api/googleAccounts";
 import type { ConnectorStatus, Sector } from "../../api/types";
 import { SECTOR_LABEL } from "../sources/model";
-import { providerBySlug, type ProviderDef } from "./catalog";
+import { REMOTE_ACCESS_GUIDE_URL, providerBySlug, type ProviderDef } from "./catalog";
 import { HEALTH_PUSH_TEMPLATE } from "./ingestPayload";
 import { GoogleAppPasswordForm } from "./GoogleAppPasswordForm";
 import {
@@ -63,9 +65,9 @@ export function ConnectProvider(): JSX.Element {
         <ZeroState
           headline="No such source"
           reason={
+            // "Back to Add a source" is the button below: the reason says only what is true here.
             <>
-              Postern doesn’t have a connector called <code>{provider}</code>. Pick one from Add a
-              source.
+              Postern has no connector called <code>{provider}</code>.
             </>
           }
           kind="unconnected"
@@ -360,11 +362,21 @@ function useSignInWouldHold(def: ProviderDef): string[] {
   );
 }
 
-function heldText(held: string[]): string {
+/** The sign-in side of the same-account question: what starts paused, and what to do after. Why it
+ *  starts paused is its proof, so it folds (the Gmail screen's question says it in full). */
+function heldText(held: string[]): ReactNode {
   const names = held.map((s) => SECTOR_LABEL[s as Sector] ?? s);
   const list = names.length === 2 ? `${names[0]} and ${names[1]}` : names.join(", ");
   const them = held.length === 1 ? "it" : "them";
-  return `A Google app password already reads ${list} here. Signing in starts ${list} paused, so an agent does not get every item twice. Afterwards, resume ${them} if this sign-in is another Google account; if it is the same account, disconnect one of the two.`;
+  return (
+    <>
+      An app password already reads {list} here, so sign-in starts {them} paused.
+      <FoldedNote about="sign-in starts paused">
+        The same Google account by both ways gives an agent every item twice.
+      </FoldedNote>{" "}
+      Resume {them} for another account; for the same account, disconnect one.
+    </>
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -453,9 +465,10 @@ function PlaidForm({ def, existing }: { def: ProviderDef; existing: ConnectorSta
     return (
       <div className={styles.form}>
         <div className={styles.formHeader}>Link your banks</div>
+        {/* Each bank is its own connection: the creates line. Postern never sees the bank login: the
+            footnote, still on screen in this state. */}
         <p className={styles.formLead}>
-          Plaid Link opened in a new tab — choose your bank(s) and authorise there. Each bank appears
-          here as its own connection when you finish; Postern never sees your bank login.
+          Plaid Link opened in a new tab. Choose your banks there; each appears below when done.
         </p>
         {banks.length === 0 ? (
           <div className={styles.waiting}>
@@ -534,6 +547,12 @@ function PlaidForm({ def, existing }: { def: ProviderDef; existing: ConnectorSta
 
 function DeviceForm({ def, existing }: { def: ProviderDef; existing: ConnectorStatus[] }): JSX.Element {
   const [minted, setMinted] = useState<DeviceResult | null>(null);
+  // The minted connection as the gateway serves it, from the list this screen already polls. "Waiting
+  // for the first push" is a claim, so the code checks it: once the served clock is set, the phone
+  // has pushed, and the line says when instead.
+  const { data: connectors } = useConnectors();
+  const served = minted ? (connectors ?? []).find((c) => c.connectionId === minted.connectionId) : undefined;
+  const lastPush = served ? freshnessDisplay(served).lastHeardAt : null;
   const [their, setTheir] = useState<{ our: string; their: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [intent, setIntent] = useState(false);
@@ -570,45 +589,45 @@ function DeviceForm({ def, existing }: { def: ProviderDef; existing: ConnectorSt
               `localhost:8787` as the endpoint (#27, degradation contract). The artboard's own
               `your-mac.tailnet.ts.net:8443` is exactly this placeholder host. */}
           <Copyable label="Ingest path" value={minted.ingestPath} mono />
+          {/* A localhost endpoint fails silently from the phone, so the host is said here, with the
+              guide that sets it up (our own site, the one other anchor these screens draw). */}
           <p className={styles.disabledReason}>
-            This is the path your gateway serves. Point your device at it on your gateway’s{" "}
-            <strong>remote-access host</strong> — the tailnet or public address you configured, e.g.{" "}
-            <code>https://your-mac.tailnet.ts.net:8443{minted.ingestPath}</code>. That host isn’t the
-            Console’s <code>localhost</code>, and Postern isn’t told it, so you have to add it yourself.
+            Put your <strong>remote-access host</strong> in front of it, e.g.{" "}
+            <code>https://your-mac.tailnet.ts.net:8443{minted.ingestPath}</code>. Not{" "}
+            <code>localhost</code>: your phone cannot reach that.
           </p>
+          <a className={styles.guideLink} href={REMOTE_ACCESS_GUIDE_URL} target="_blank" rel="noopener noreferrer">
+            The remote-access guide, at docs.getpostern.com →
+          </a>
           {/* The value being copied is the SECRET, so that is what the label names. The header it goes
               in is a wire literal the person has to type, so it stays — in the sentence that tells them
               where to put it, not as the label of the thing itself (#106). */}
           <Copyable label="Device secret — shown once" value={minted.secret} mono />
           <p className={styles.secretNote}>
-            One secret for this device — treat it like a key. Send it on every push as the{" "}
-            <code>X-PCI-Webhook-Secret</code> header. You can rotate it any time from the connection.
+            Send it on every push as the <code>X-PCI-Webhook-Secret</code> header. Treat it like a key;
+            rotate it from the connection.
           </p>
 
           {/* THE QR AND THE DEAD BUTTON ARE GONE (#106 §2b/§3). There is no Postern-published shortcut
               and no endpoint that serves one, so the screen drew three empty squares labelled "not
               served" (9px small-caps) beside a disabled button offering to install it — a dead control
-              plus a build-status caption, which is the one outcome the issue rules out. Nothing is
-              hidden: the instruction that was buried under the button is now the instruction, and the
-              payload template below it is what makes it followable. Re-add an affordance here when
-              something actually serves a shortcut. */}
-          <p className={styles.secretNote}>
-            To build it by hand: in the iPhone Shortcuts app, add a “Get Contents of URL” step that
-            POSTs the body below to the endpoint above, with that header. Or use Health Auto Export,
-            described under the template.
-          </p>
+              plus a build-status caption, which is the one outcome the issue rules out. The hand-built
+              route is said once, inside "Build the request yourself" below. Re-add an affordance here
+              when something actually serves a shortcut. */}
 
-          <div className={styles.waiting}>
-            <span className={styles.waitingDot} aria-hidden="true" />
-            waiting for the first push
-          </div>
+          {lastPush === null ? (
+            <div className={styles.waiting}>
+              <span className={styles.waitingDot} aria-hidden="true" />
+              waiting for the first push
+            </div>
+          ) : (
+            // A healthy thing shows its last time, not a word (freshness grammar, rule 1).
+            <div className={styles.secretNote}>Last synced {ago(lastPush)}</div>
+          )}
         </>
       ) : (
         <>
-          <p className={styles.secretNote}>
-            Postern mints a private ingest endpoint and a one-time secret for this device. Nothing is
-            created until you ask.
-          </p>
+          {/* What the button makes is step 1 and the button's own words. */}
           {gate ? <IntentCheckbox label={intentLabel(def)} checked={intent} onChange={setIntent} /> : null}
           <button
             className={styles.submit}
@@ -625,7 +644,8 @@ function DeviceForm({ def, existing }: { def: ProviderDef; existing: ConnectorSt
           Rendered in BOTH states on purpose — it is a static fact about our own ingest contract, not
           a property of a minted endpoint, and the operator who comes back to this screen after the
           first setup lands in the pre-mint branch. Gating it behind a fresh mint would put the one
-          thing the issue asks for behind the one action a returning user will not take. */}
+          thing the issue asks for behind the one action a returning user will not take. It sits
+          behind its own section toggle: the lead path, Health Auto Export, never needs it. */}
       <PayloadTemplate />
 
       {their ? <FieldError kind="provider" ourSentence={their.our} theirString={their.their} /> : null}
@@ -642,9 +662,11 @@ function DeviceForm({ def, existing }: { def: ProviderDef; existing: ConnectorSt
  * automation meant reading `decodePush` in `src/connectors/apple-health.ts`.
  *
  * The issue names the app: **Health Auto Export**, whose REST-API automation already emits exactly
- * this shape. The Shortcuts route stays beside it — the hand-built option is spelled out above, and
- * nothing here replaces it. (What was removed above is the disabled *install* button and its fake QR,
- * not the route: #27 asked for the payload and the automation, never for a shortcut we do not publish.)
+ * this shape. The Shortcuts route stays beside it, said once inside this section, and nothing here
+ * replaces it. (What was removed above is the disabled *install* button and its fake QR, not the
+ * route: #27 asked for the payload and the automation, never for a shortcut we do not publish.)
+ * Health Auto Export is the lead path and never needs this block, so it opens on the person's click
+ * ("Build the request yourself"); the date rule stays in view inside it, the key rules fold.
  *
  * Deliberately absent: any reachable URL. The ingest HOST is genuinely not derivable from this origin
  * and the MCP public URL is a different edge with no fixed offset, so the body is all this block
@@ -653,6 +675,10 @@ function DeviceForm({ def, existing }: { def: ProviderDef; existing: ConnectorSt
  */
 function PayloadTemplate(): JSX.Element {
   const toast = useToast();
+  // A section toggle, not a FoldedNote: it opens block content (a template, a button, two lines).
+  // Closed on load; the section stays in the DOM, `hidden`, so `aria-controls` never dangles.
+  const [open, setOpen] = useState(false);
+  const sectionId = useId();
   const copy = () => {
     void navigator?.clipboard?.writeText?.(HEALTH_PUSH_TEMPLATE).then(
       () => toast.show({ message: "Payload template copied" }),
@@ -662,51 +688,62 @@ function PayloadTemplate(): JSX.Element {
 
   return (
     <div className={styles.payload}>
-      <div className={styles.payloadLabel}>The JSON body Postern expects</div>
-      <p className={styles.secretNote}>
-        Two ways to send it. Postern’s connector is written for the REST export of the{" "}
-        <strong>Health Auto Export</strong> iOS app, so that app already produces this shape — point its
-        REST API automation at your ingest endpoint and add the <code>X-PCI-Webhook-Secret</code>{" "}
-        header. Or build the request yourself in Shortcuts.
-      </p>
-      <pre className={styles.payloadBlock}>
-        <code>{HEALTH_PUSH_TEMPLATE}</code>
-      </pre>
-      <button type="button" className={styles.payloadCopy} onClick={copy}>
-        Copy the template
+      <button
+        type="button"
+        className={styles.sectionToggle}
+        aria-expanded={open}
+        aria-controls={sectionId}
+        onClick={() => setOpen((o) => !o)}
+      >
+        Build the request yourself
       </button>
-      <p className={styles.secretNote}>
-        The keys are what matter, not the values. Each <code>metrics[].name</code> becomes a metric
-        type; the metric named <code>sleep_analysis</code> becomes a sleep session; every{" "}
-        <code>workouts[]</code> entry needs its own <code>id</code>. Dates are{" "}
-        <code>yyyy-MM-dd HH:mm:ss ±hhmm</code>, not ISO — a point Postern can’t date is skipped rather
-        than stored wrong. Send <code>Min</code>/<code>Avg</code>/<code>Max</code> instead of{" "}
-        <code>qty</code> and you get three daily statistics. Re-posting an overlapping window updates
-        the same rows; it never duplicates them.
-      </p>
+      <div id={sectionId} className={styles.payloadSection} hidden={!open}>
+        <div className={styles.payloadLabel}>The JSON body Postern expects</div>
+        <p className={styles.secretNote}>
+          Health Auto Export already sends this shape. In Shortcuts, POST it with “Get Contents of URL”
+          and the <code>X-PCI-Webhook-Secret</code> header.
+        </p>
+        <pre className={styles.payloadBlock}>
+          <code>{HEALTH_PUSH_TEMPLATE}</code>
+        </pre>
+        <button type="button" className={styles.payloadCopy} onClick={copy}>
+          Copy the template
+        </button>
+        {/* The date rule stays in view: a point Postern cannot date is skipped in silence. */}
+        <p className={styles.secretNote}>
+          Dates are <code>yyyy-MM-dd HH:mm:ss ±hhmm</code>, not ISO. Postern skips a point it cannot date.
+        </p>
+        <p className={styles.secretNote}>
+          The keys matter, not the values.
+          <FoldedNote label="How Postern reads this body">
+            Each <code>metrics[].name</code> becomes a metric type. The metric <code>sleep_analysis</code>{" "}
+            becomes a sleep session. Each <code>workouts[]</code> entry needs its own <code>id</code>. Send{" "}
+            <code>Min</code>/<code>Avg</code>/<code>Max</code> instead of <code>qty</code> for three daily
+            statistics. Re-posting an overlapping window updates the same rows and never duplicates them.
+          </FoldedNote>
+        </p>
+      </div>
     </div>
   );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Connection-awareness copy (#55) — what re-connecting does, and the intent it requires
+// Connection-awareness copy (#55) — the state, and the intent a reconnect requires
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** The state only. What connecting again does is the intent box under it (a consequence is said where
+ *  the person confirms it), and that each bank is its own connection is Plaid's creates line. */
 function alreadyText(def: ProviderDef, existing: ConnectorStatus[]): ReactNode {
-  if (def.providerKey === "apple") {
-    return "iCloud is already connected — Mail, Calendar and Contacts run from one credential. Connecting again replaces the stored app-specific password; it won’t create a second copy.";
-  }
-  if (def.custody === "oauth") {
-    return `${def.name} is already connected. Signing in again replaces the stored app and re-runs consent — it won’t create a second connection.`;
-  }
   if (def.custody === "plaid") {
     const n = existing.length;
-    return `You already have ${n} ${n === 1 ? "bank" : "banks"} connected through Plaid. Adding another links a new bank as its own connection — it won’t touch the ones you have.`;
+    return `${n} ${n === 1 ? "bank" : "banks"} already connected through Plaid.`;
   }
   if (def.custody === "device") {
-    return "A device is already pushing Health data here. Create another endpoint only if you’re adding a second device.";
+    // "A device is already pushing Health data here" was false: `useExisting` checks only that a live
+    // connection exists, and one that has never received a push meets it too.
+    return "Apple Health already has an endpoint here. Create another only for a second device.";
   }
-  return `${def.name} is already connected. Connecting again replaces the stored credential — it won’t create a second copy.`;
+  return `${def.name} is already connected.`;
 }
 
 function intentLabel(def: ProviderDef): string {

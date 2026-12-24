@@ -78,7 +78,7 @@ export function provenanceEntries(
     providerLabel != null
       ? providerLabel
       : cid == null
-        ? "synthetic union"
+        ? "merged account"
         : connectorsLoading
           ? "…"
           : String(cid);
@@ -95,13 +95,14 @@ export function provenanceEntries(
   ];
 }
 
-/** Dedup linkage, finance-aware. Non-finance tables carry no shadow columns at all. */
+/** Dedup linkage, finance-aware. Non-finance tables carry no shadow columns at all. One word for
+ *  the finance merge, "merged", as everywhere else in the Console (a-console-that-says-less). */
 export function dedupLabel(record: Row): string {
   const hasShadowCol = "shadowed_by_id" in record;
-  if (!hasShadowCol) return "not deduped";
-  if (record.shadowed_by_id != null) return "shadowed by a merge";
-  if (record.dedup_group_id != null) return "merged (winner)";
-  return "not shadowed";
+  if (!hasShadowCol) return "not merged";
+  if (record.shadowed_by_id != null) return "behind a merge";
+  if (record.dedup_group_id != null) return "merged (served)";
+  return "not merged";
 }
 
 // ── headline + subtitle ─────────────────────────────────────────────────────────

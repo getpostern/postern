@@ -52,7 +52,7 @@ vi.mock("../../api/client", async (importOriginal) => {
 });
 
 import { NotServedError } from "../../api/client";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT } from "../../api/exposure";
 import { ToastProvider } from "../../kit";
 import { MintKeyPage } from "./MintKeyPage";
 import { AGENT_KEY_PLACEHOLDER, remoteConfigJson } from "./ConnectRecipes";
@@ -226,7 +226,7 @@ describe("MintKeyPage reveal-once — the complete connect config (#139)", () =>
     expect(body).not.toMatch(/Connect an agent, on the register, has the config to paste/);
     expect(body).not.toMatch(/Add this URL and this key to your agent/);
     // What it says instead is where to put the block, not where to go find one.
-    expect(body).toMatch(/Paste the whole object into your agent's MCP config/);
+    expect(body).toMatch(/Paste it into your agent's MCP config file/);
   });
 
   /** A gateway with no MCP edge offers no block rather than a guessed one: a pasteable config with
@@ -236,7 +236,7 @@ describe("MintKeyPage reveal-once — the complete connect config (#139)", () =>
     H.exposure = exposure({ localEndpoint: null });
     await mintAndReveal();
 
-    expect(screen.getByText(/isn’t serving MCP yet/)).toBeTruthy();
+    expect(screen.getByText(NO_MCP_ENDPOINT)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Copy config/i })).toBeNull();
     expect(renderedConfig()).toBeNull();
     // The key is still shown — the mint succeeded; only the address is missing.
@@ -256,7 +256,7 @@ describe("MintKeyPage reveal-once — the complete connect config (#139)", () =>
 
     expect(screen.getByText(EXPOSURE_UNANSWERED)).toBeTruthy();
     const body = document.body.textContent ?? "";
-    expect(body).not.toMatch(/isn’t serving MCP/);
+    expect(body).not.toContain(NO_MCP_ENDPOINT);
     expect(body).not.toMatch(/MCP_HTTP_PORT/);
     expect(screen.queryByRole("button", { name: /Copy config/i })).toBeNull();
     expect(renderedConfig()).toBeNull();
@@ -269,8 +269,8 @@ describe("MintKeyPage reveal-once — the complete connect config (#139)", () =>
     await mintAndReveal();
 
     const body = document.body.textContent ?? "";
-    expect(body).not.toMatch(/isn’t serving MCP/);
-    expect(body).not.toMatch(EXPOSURE_UNANSWERED);
+    expect(body).not.toContain(NO_MCP_ENDPOINT);
+    expect(body).not.toContain(EXPOSURE_UNANSWERED);
     expect(renderedConfig()).toBeNull();
     expect(screen.queryByRole("button", { name: /Copy config/i })).toBeNull();
   });
@@ -285,19 +285,19 @@ describe("the shown-once key has to survive the trip to a hosted client", () => 
    * operator hit exactly that on 2026-08-01, pasted the URL into the key box, and was told "That
    * agent key was not accepted". The key cannot be re-shown, so the fix is a sentence, here.
    *
-   * MUTATION: revert the sub to "Copy the key now — it is shown once. Postern keeps only a hash of
-   * it; …" → RED on all three assertions below.
+   * MUTATION: revert the sub to "Copy the key now." alone → RED on the first two assertions; drop the
+   * card's "shown once" label → RED on the third.
    */
   it("says to KEEP the key, not just to copy it, and says who will ask for it", async () => {
     await mintAndReveal();
     const body = document.body.textContent ?? "";
 
     // Somewhere to put it, not just an action to take…
-    expect(body).toMatch(/keep it somewhere safe/);
+    expect(body).toMatch(/Keep the key somewhere safe\./);
     // …the reason, so it is followable rather than superstition…
-    expect(body).toMatch(/will ask for it later/);
-    // …and the screen's existing shown-once register is intact, not replaced.
-    expect(body).toMatch(/it is shown once/);
+    expect(body).toMatch(/claude\.ai or ChatGPT asks for it later, at sign-in\./);
+    // …and the screen's shown-once register is the key card's own label.
+    expect(within(screen.getByText(MINTED_KEY).parentElement!).getByText("Agent key — shown once")).toBeTruthy();
   });
 
   /**
@@ -375,38 +375,30 @@ describe("the connect config is marked as carrying the key before anyone copies 
   });
 
   // MUTATION (each → RED): drop the "Never paste it…" sentence or any one place in it; drop the
-  // stay-on-this-machine sentence; name a project's `.mcp.json` as where the block goes.
+  // never-commit sentence or the rule that whoever reads it holds the key; name a project's `.mcp.json`
+  // as where the block goes.
   it("says, beside the control, where the block goes and the places it must never go", async () => {
     await mintAndReveal();
     expect(writeText).not.toHaveBeenCalled();
 
     const card = secretCardOf(screen.getByRole("button", { name: /Copy config/i }))!;
     const text = (card.textContent ?? "").replace(/\s+/g, " ");
-    // Where it goes — the agent's own config file, and that file stays on this machine.
-    expect(text).toMatch(/Paste the whole object into your agent's MCP config file/);
-    expect(text).toMatch(/That file must stay on this machine: never one you commit or push\./);
+    // Where it goes — the agent's own config file — and that the file is never committed or pushed.
+    expect(text).toMatch(/Paste it into your agent's MCP config file, then restart the agent\./);
+    expect(text).toMatch(/Whoever reads it holds this key: never commit or push that file\./);
     // No project-scoped file is offered as the destination: Claude Code's `.mcp.json` is made to be
     // committed, so every mention of it must be the "not" one, beside the command that keeps the key
     // on this machine.
     const mentions = text.split(".mcp.json").length - 1;
     expect(mentions).toBe(text.split("not a project's .mcp.json").length - 1);
     expect(text).toMatch(/For Claude Code, use claude mcp add, not a project's \.mcp\.json\./);
-    // Where it never goes — named one by one, including the chat with the agent itself, which is
-    // exactly where the first user pasted it, and a committed file or a repository, which is how a
-    // config file publishes a key.
-    const never = /Never paste it into ([^:]*):/.exec(text)?.[1] ?? "";
-    for (const place of [
-      "a chat",
-      "a chat with your agent",
-      "a committed file",
-      "a repository",
-      "an issue",
-      "a support request",
-      "a feedback report",
-    ]) {
+    // Where it never goes: the chat with the agent itself, which is exactly where the first user pasted
+    // it, and an issue. The rest of the old list (a repository, a support request, a feedback report) is
+    // covered by the rule before it: whoever reads it holds this key.
+    const never = /Never paste it into ([^.]*)\./.exec(text)?.[1] ?? "";
+    for (const place of ["a chat", "an issue", "even with your agent"]) {
       expect(never).toContain(place);
     }
-    expect(text).toMatch(/anyone who reads it holds this key/);
   });
 
   // MUTATION: drop the one-shape sentence, or harden it back to a promise → RED.
@@ -415,14 +407,12 @@ describe("the connect config is marked as carrying the key before anyone copies 
 
     const card = secretCardOf(screen.getByRole("button", { name: /Copy config/i }))!;
     const text = (card.textContent ?? "").replace(/\s+/g, " ");
-    expect(text).toMatch(/This is one config shape, the mcpServers block that Cursor reads\./);
-    expect(text).toMatch(/Some agents name these fields differently or use another format\./);
-    expect(text).toMatch(/Pasted into one of those, it may not work, and it may fail without a clear error\./);
+    expect(text).toMatch(/Cursor reads this block; another agent may fail on it without a clear error\./);
     // Hedged on purpose: nobody has checked how every agent fails (one with a TOML config gives a
     // parse error), so the card claims no single way it always fails.
     expect(text).not.toMatch(/fails without an error|fails silently/);
     // …and what to do instead, using what is already on this screen.
-    expect(text).toMatch(/enter the endpoint and the key above by hand/);
+    expect(text).toMatch(/For any other agent, enter the endpoint and key above by hand\./);
   });
 
   /**
@@ -505,5 +495,58 @@ describe("the connect config is marked as carrying the key before anyone copies 
     } finally {
       for (const name of Object.keys(storages)) delete (globalThis as Record<string, unknown>)[name];
     }
+  });
+});
+
+// ── a-console-that-says-less, Acceptance 1: the first view says the state and the next step ─────────────────
+//
+// Both states of this route — the form and the reveal — were measured as screens of their own. On the reveal
+// the config card held one paragraph of five sentences and 73 words; a warning that long is skimmed, and this
+// one is about a key that cannot be shown again.
+describe("every block on the mint form and the reveal is short enough to be read", () => {
+  /** Every block of prose the screen shows: its paragraphs and its one-line notes. */
+  function blocks(): string[] {
+    const els = document.querySelectorAll("p, [class*='fieldHint'], [class*='submitNote'], [class*='opensNote'], [class*='endpointNote']");
+    return Array.from(els)
+      .map((el) => (el.textContent ?? "").replace(/\s+/g, " ").trim())
+      .filter((t) => t.length > 0);
+  }
+  const words = (s: string) => s.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+
+  function check(): void {
+    const seen = blocks();
+    expect(seen.length).toBeGreaterThan(2); // vacuity guard: the selector found the screen's prose
+    for (const b of seen) {
+      const sentences = b.split(/(?<=[.!?])\s+/);
+      expect(sentences.length, b).toBeLessThanOrEqual(2);
+      for (const s of sentences) expect(words(s), s).toBeLessThanOrEqual(14);
+    }
+  }
+
+  // MUTATION: restore the five-sentence "Paste the whole object…" paragraph, or the 37-word form sub → RED.
+  it("the form, a published gate's form, a rotate, and the reveal: at most two sentences a block, 14 words a sentence", async () => {
+    H.exposure = exposure({ configured: { publicUrl: "https://gate.example.ts.net", source: "db", consentedAt: null } });
+    ui(<MintKeyPage />);
+    check();
+    cleanup();
+    // A rotate arrives with its preset in router state, never in the URL.
+    const preset = { agentId: "postern-qm", sectors: ["finance"], expiresInDays: null, lock: true, rotate: true };
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={[{ pathname: "/agents/new", state: { preset } }]}>
+            <Routes>
+              <Route path="/agents/new" element={<MintKeyPage />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText("Rotate postern-qm")).toBeTruthy();
+    check();
+    cleanup();
+    H.exposure = exposure();
+    await mintAndReveal();
+    check();
   });
 });

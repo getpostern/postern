@@ -1,0 +1,38 @@
+/* FoldedNote — the mark on a claim's line and the note it opens under that line. No value here is
+ * new: the mark is the Console's text-button voice (InspectorPage `.schemaBtn`, ZeroState `.action`),
+ * set in the font of the line it sits on; the note is the inspector's schema caption (`.schemaNote`)
+ * with the Settings step mark's 1px left rule (`SettingsPage.module.css .stepMark`). */
+
+.mark {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-seal);
+  font: inherit;
+  cursor: pointer;
+}
+.mark:hover {
+  text-decoration: underline;
+}
+
+/* An author `display` beats the user agent's `[hidden] { display: none }`, so the closed state is
+ * restated here. Without it the note would show on load. */
+.note[hidden] {
+  display: none;
+}
+
+.note {
+  display: block;
+  max-width: 520px;
+  margin-top: 4px;
+  padding-left: 9px;
+  border-left: 1px solid var(--color-ink-a25);
+  color: var(--color-faded);
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-style: normal;
+  font-weight: var(--weight-regular);
+  letter-spacing: normal;
+  line-height: 19px;
+  text-transform: none;
+}

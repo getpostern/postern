@@ -18,11 +18,11 @@ import { fileURLToPath } from "node:url";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "../../api/client";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT } from "../../api/exposure";
 import type { ExposureStatus } from "../../api/types";
 import { ToastProvider } from "../../kit";
 import { ConnectHostedPage, classifyCloudTarget } from "./ConnectHostedPage";
@@ -119,7 +119,7 @@ describe("classifyCloudTarget — a fact about the string, not a claim about the
   it("degrades a malformed endpoint instead of throwing — the Console has no ErrorBoundary", () => {
     expect(classifyCloudTarget("not a url").kind).toBe("unreadable");
     expect(() => ui(<ConnectHostedPage endpoint="not a url" />)).not.toThrow();
-    expect(screen.getByText(/isn't an address it can read/)).toBeTruthy();
+    expect(screen.getByText("Postern cannot read not a url as an address, so it cannot judge it.")).toBeTruthy();
   });
 });
 
@@ -149,12 +149,22 @@ describe("ConnectHostedPage — Copy only for an address the cloud can reach (#1
     expect(writeText).toHaveBeenCalledWith(USABLE);
   });
 
-  // EX-H7 — a branch that drops the load-bearing 443 caveat, which is also a direct break of
-  // agents.render.test.tsx (a file this unit also owns, but which must keep its own anchor).
-  it("keeps the 443 caveat in every branch", () => {
+  // EX-H7 — #47: hosted clients connect on 443 only, and another port fails with nothing in the logs. Since
+  // a-console-that-says-less it is said where it changes what the person does: the wrong-port reason, and the
+  // usable address's fold, not as a caveat under every branch.
+  // MUTATION (each → RED): drop "443 only" or "fail silently" from the wrong-port reason; drop 443 from the fold;
+  // drop the private-paths line from any branch.
+  it("says 443 where it decides something, and the private-paths line in every branch", () => {
+    ui(<ConnectHostedPage endpoint={UNREACHABLE["wrong-port"]} />);
+    expect(screen.getByText(`${UNREACHABLE["wrong-port"]} uses port 10000. Hosted clients connect on 443 only; other ports fail silently.`)).toBeTruthy();
+    cleanup();
+    ui(<ConnectHostedPage endpoint={USABLE} />);
+    const why = screen.getByRole("button", { name: "Why? the five-minute wait" });
+    expect(document.getElementById(why.getAttribute("aria-controls") ?? "")?.textContent).toMatch(/on https and port 443/);
+    cleanup();
     for (const endpoint of [...Object.values(UNREACHABLE), USABLE]) {
       ui(<ConnectHostedPage endpoint={endpoint} />);
-      expect(screen.getAllByText(/publicly served \(port 443\)/), endpoint).toHaveLength(1);
+      expect(screen.getAllByText("Your tailnet and stdio paths stay private."), endpoint).toHaveLength(1);
       cleanup();
     }
   });
@@ -189,11 +199,10 @@ describe("the address and the bridge state come from the gateway (ADR 0035 §D1)
     ui(<ConnectHostedPage />);
     // #106 dropped the word "loopback" — it was glossed by its own next four words. The REFUSAL is
     // what this pins, so it is pinned on the gloss and on the two facts around it, not on the noun.
-    const refusal = await screen.findByText(/an address only this machine can use/);
+    const refusal = await screen.findByText(/works only on this machine/);
     // The refusal names the CLASS, not one vendor: ChatGPT connects from OpenAI's cloud, not
     // Anthropic's, and the pre-2026-08-01 sentence was false for half the clients it refused.
-    expect(refusal.textContent).toMatch(/A hosted client connects from its own cloud and can never reach it/);
-    expect(refusal.textContent).toMatch(/can't fill it in for you/);
+    expect(refusal.textContent).toBe(`${LOOPBACK} works only on this machine. A hosted client can never reach it.`);
     expect(screen.queryByRole("button", { name: /copy/i })).toBeNull();
     expect(screen.getByText(PATTERN)).toBeTruthy();
   });
@@ -235,9 +244,8 @@ describe("the address and the bridge state come from the gateway (ADR 0035 §D1)
       exposure({ configured: { publicUrl: ORIGIN, source: "db", consentedAt: null }, serving: null }),
     );
     ui(<ConnectHostedPage />);
-    expect(
-      await screen.findByText("Bridge is off — an address is saved but not published yet"),
-    ).toBeTruthy();
+    expect(await screen.findByText("Bridge is off — saved, not published yet")).toBeTruthy();
+    expect(screen.getByText("Restart the gateway to publish it.")).toBeTruthy();
     cleanup();
 
     vi.mocked(api.getExposure).mockResolvedValue(
@@ -245,7 +253,7 @@ describe("the address and the bridge state come from the gateway (ADR 0035 §D1)
     );
     ui(<ConnectHostedPage />);
     expect(await screen.findByText(`Bridge is on — published at ${ORIGIN}`)).toBeTruthy();
-    expect(screen.getByText(/keeps serving that address until it restarts/)).toBeTruthy();
+    expect(screen.getByText("Publishing stopped. The address stays served until the gateway restarts.")).toBeTruthy();
   });
 
   // MUTATION: route this state through `classifyCloudTarget("")` instead (delete the `noAddress`
@@ -254,8 +262,9 @@ describe("the address and the bridge state come from the gateway (ADR 0035 §D1)
   it("a gateway with no address at all says so, instead of blaming a malformed one", async () => {
     vi.mocked(api.getExposure).mockResolvedValue(exposure({ localEndpoint: null }));
     ui(<ConnectHostedPage />);
-    expect(await screen.findByText(/has published nothing, so it has no address at all yet/)).toBeTruthy();
-    expect(screen.queryByText(/isn't an address it can read/)).toBeNull();
+    expect(await screen.findByText(NO_MCP_ENDPOINT)).toBeTruthy();
+    expect(screen.getByText("Bridge is off — nothing is published")).toBeTruthy();
+    expect(screen.queryByText(/cannot read .* as an address/)).toBeNull();
     expect(screen.queryByRole("button", { name: /copy/i })).toBeNull();
     // The operator-supplied pattern still shows — a shape to fill in, never a value we invented.
     expect(screen.getByText(PATTERN)).toBeTruthy();
@@ -277,9 +286,9 @@ describe("the address and the bridge state come from the gateway (ADR 0035 §D1)
     expect(await screen.findByText(`Bridge is on — published at ${ORIGIN}`)).toBeTruthy();
     const body = document.body.textContent ?? "";
     expect(body).not.toMatch(/Bridge is off/);
-    expect(body).not.toMatch(/Nothing is published/);
+    expect(body).not.toMatch(/nothing is published/i);
     // The problem is reported as *the setting is stuck*, and the served address is still handed over.
-    expect(screen.getByText(/can't be changed right now/)).toBeTruthy();
+    expect(screen.getByText("The exposure setting is unreadable, so it cannot change now. The address above is still served.")).toBeTruthy();
     expect(screen.getByText(PASTE_LABEL)).toBeTruthy();
     expect(screen.getByText(USABLE)).toBeTruthy();
   });
@@ -294,16 +303,18 @@ describe("the address and the bridge state come from the gateway (ADR 0035 §D1)
     vi.mocked(api.getExposure).mockRejectedValue(new Error("Failed to fetch"));
     ui(<ConnectHostedPage />);
 
-    // Twice: the bridge-status hint and the address block. Both are the SAME sentence, on purpose.
-    expect(await screen.findAllByText(EXPOSURE_UNANSWERED)).toHaveLength(2);
+    // ONCE for the view, as the status hint; the address block shows a dash (a-console-that-says-less design
+    // note §2). MUTATION: render the sentence in the address block too → RED.
+    expect(await screen.findAllByText(EXPOSURE_UNANSWERED)).toHaveLength(1);
+    expect(screen.getByText("Bridge status unknown")).toBeTruthy();
+    expect(screen.getByText("—")).toBeTruthy();
     const body = document.body.textContent ?? "";
     // Not stuck on the pending sentence…
     expect(body).not.toMatch(/Reading this gate's bridge status/);
-    // …and no claim about the box: nothing about an MCP edge, nothing about what is published.
-    expect(body).not.toMatch(/has published nothing/);
-    // Retargeted with the copy (#106: "isn't running an MCP edge" → "isn't serving MCP"). A negative
-    // assertion against a phrase no longer in the app passes forever and guards nothing.
-    expect(body).not.toMatch(/isn’t serving MCP/);
+    // …and no claim about the box: nothing about an MCP edge, nothing about what is published. Retargeted
+    // with the copy: a negative assertion against a phrase no longer in the app guards nothing.
+    expect(body).not.toContain(NO_MCP_ENDPOINT);
+    expect(body).not.toMatch(/nothing is published/i);
     expect(body).not.toMatch(/Bridge is off/);
     // No address of any kind, and not even the pattern — showing a shape to fill in implies the box
     // needs changing, and nothing about the box is known here.
@@ -361,8 +372,8 @@ describe("this page is for BOTH hosted clients, not just claude.ai", () => {
 
     expect(steps).toMatch(/Settings → Plugins → Developer mode/);
     expect(steps).toMatch(/“\+” on the Plugins page/);
-    // The naming drift is admitted rather than resolved: ChatGPT calls one page three things.
-    expect(steps).toMatch(/also calls these Apps/);
+    // ChatGPT's three names for one page (Plugins, Apps, Connectors) are its field guide's to keep up
+    // with (docs.getpostern.com/connect/chatgpt); the step names the page you click.
   });
 
   /** claude.ai's step is settled copy. MUTATION: rewrite it into a shared "add a custom server"
@@ -387,22 +398,25 @@ describe("this page is for BOTH hosted clients, not just claude.ai", () => {
     ui(<ConnectHostedPage endpoint={USABLE} />);
     const steps = document.querySelector("ol")?.textContent ?? "";
 
-    // It says to save the key…
-    expect(steps).toMatch(/Save that key somewhere safe before you copy the endpoint/);
+    // It says to save the key first…
+    expect(steps).toMatch(/Save the key first/);
     // …names the mechanism, so the instruction is followable rather than superstition…
-    expect(steps).toMatch(/replaces it on your clipboard/);
-    // …and stays in the screen's existing shown-once register.
-    expect(steps).toMatch(/shown only once/);
+    expect(steps).toMatch(/Copy overwrites your clipboard/);
+    // …and why it cannot be fetched again.
+    expect(steps).toMatch(/it is shown once/);
   });
 
-  /** The five-minute failure cache stays, and its subject generalised with the page.
-   *  MUTATION: drop the sentence → RED. A user who fixes the address and retries immediately gets
-   *  the cached failure and concludes the fix did not work. */
+  /** The five-minute failure cache stays, and its subject generalised with the page: the advice is on the
+   *  line, its reason in the fold.
+   *  MUTATION: drop the advice, or its reason → RED. A user who fixes the address and retries immediately
+   *  gets the cached failure and concludes the fix did not work. */
   it("keeps the five-minute failure-cache warning, for either client", () => {
     ui(<ConnectHostedPage endpoint={USABLE} />);
-    const note = screen.getByText(/remembers a failed check for a few minutes/);
-    expect(note.textContent).toMatch(/wait five minutes/);
-    expect(note.textContent).toMatch(/claude\.ai or ChatGPT/);
+    const note = screen.getByText(/If a client cannot connect, fix the address, wait five minutes, and try once\./);
+    expect(note.textContent).toMatch(/^Postern cannot confirm this is served publicly\./);
+    const why = within(note).getByRole("button", { name: "Why? the five-minute wait" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+    expect(document.getElementById(why.getAttribute("aria-controls") ?? "")?.textContent).toMatch(/remembers a failed check for a few minutes/);
   });
 });
 
@@ -436,7 +450,6 @@ describe("step 1 POINTS at remote access — the switch and the guide", () => {
     ui(<ConnectHostedPage endpoint={USABLE} />);
     const { external } = anchors();
     expect(external.map((a) => a.getAttribute("href"))).toEqual([REMOTE_ACCESS_GUIDE]);
-    expect(external[0].textContent).toMatch(/full/i);
     expect(external[0].textContent).toMatch(/guide/i);
     expect(external[0].textContent).toContain("docs.getpostern.com");
   });
@@ -479,6 +492,45 @@ describe("step 1 POINTS at remote access — the switch and the guide", () => {
     // convention — a link says out loud that it leaves), and banning the host would ban that too.
     for (const [name, text] of Object.entries(shipped)) {
       expect(text, `${name} writes its own guide URL`).not.toContain("https://docs.getpostern.com");
+    }
+  });
+});
+
+// ── a-console-that-says-less, Acceptance 1 ────────────────────────────────────────────────────────────────
+describe("the first view says the state and the next step, in short blocks", () => {
+  /** A block's prose: its text without its links, its buttons and its closed folds. */
+  function proseOf(el: Element): string {
+    const c = el.cloneNode(true) as Element;
+    for (const x of Array.from(c.querySelectorAll("a, button, [hidden], [aria-hidden='true']"))) x.remove();
+    return (c.textContent ?? "").replace(/\s+/g, " ").trim();
+  }
+  const words = (t: string) => t.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+
+  // MUTATION: restore the 61-word step 3, the 63-word note under the address, or any of the old reasons
+  // with their "Postern isn't told that address" tail → RED.
+  it("in every state of the card: at most two sentences a block, and no sentence over 14 words", async () => {
+    const states: ExposureStatus[] = [
+      exposure({ configured: { publicUrl: ORIGIN, source: "db", consentedAt: null }, serving: { publicUrl: ORIGIN } }),
+      exposure({ configured: null, serving: { publicUrl: ORIGIN }, problem: "db_unreadable" }),
+      exposure({ configured: { publicUrl: ORIGIN, source: "db", consentedAt: null }, serving: null }),
+      exposure(),
+      exposure({ localEndpoint: null }),
+      exposure({ configured: { publicUrl: "https://gate.example.ts.net:10000", source: "db", consentedAt: null }, serving: { publicUrl: "https://gate.example.ts.net:10000" } }),
+    ];
+    for (const st of states) {
+      vi.mocked(api.getExposure).mockResolvedValue(st);
+      ui(<ConnectHostedPage />);
+      await screen.findByText(/^Bridge is/);
+      const blocks = Array.from(document.querySelectorAll("p, [class*='stepBody'], li[class*='note'], [class*='statusText'], [class*='statusHint']"))
+        .map(proseOf)
+        .filter((t) => t.length > 0);
+      expect(blocks.length).toBeGreaterThan(5); // vacuity guard
+      for (const b of blocks) {
+        const sentences = b.split(/(?<=[.!?])\s+/);
+        expect(sentences.length, b).toBeLessThanOrEqual(2);
+        for (const x of sentences) expect(words(x), x).toBeLessThanOrEqual(14);
+      }
+      cleanup();
     }
   });
 });

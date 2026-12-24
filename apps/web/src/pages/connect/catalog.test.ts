@@ -3,7 +3,7 @@
 
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { PROVIDERS, ADD_SOURCE_GROUPS, providerBySlug } from "./catalog";
+import { PROVIDERS, ADD_SOURCE_GROUPS, SIMPLEFIN_BRIDGE_URL, providerBySlug, waysIn } from "./catalog";
 
 /** The exact backend provider keys (`src/connectors/*.ts`). A drift here is a dead connect flow. */
 const BACKEND_KEYS = new Set([
@@ -47,9 +47,20 @@ describe("catalog", () => {
     expect(google.sectors).not.toContain("mail");
     // ONE app password reads all three (ADR 0043): mail over IMAP, calendar and contacts over DAV.
     expect(gmail.sectors).toEqual(["mail", "calendar", "contacts"]);
-    // Each Google path names the other, as an in-app route to that card.
+    // Each Google path names the other, as an in-app route to that screen.
     expect(gmail.otherPath?.slug).toBe("google");
     expect(google.otherPath?.slug).toBe("gmail");
+  });
+
+  // The Bridge address is stated once and exported (the connection detail links it); the connect
+  // screen's step and ghost text are built from it, so the two cannot drift.
+  // MUTATION: type the host by hand in the step with a typo, or change the constant → RED.
+  it("the SimpleFIN Bridge address is one exported constant, and the connect screen uses it", () => {
+    expect(SIMPLEFIN_BRIDGE_URL).toBe("https://bridge.simplefin.org");
+    const sf = providerBySlug("simplefin")!;
+    const host = new URL(SIMPLEFIN_BRIDGE_URL).host;
+    expect(sf.steps[0].before).toBe(`Create an account at ${host} (a small monthly or yearly fee).`);
+    expect(sf.fields[0].placeholder).toContain(`@${host}/`);
   });
 
   it("flags confidential vs public OAuth clients correctly (drives the secret field)", () => {
@@ -72,12 +83,14 @@ describe("catalog", () => {
   // The exact pin stays exact. Its string moved with docs/specs/console-first-user-dead-ends.md §3
   // (the hint now also says where Home Assistant lists the address and which one to take); the
   // sentence this cell exists for is pinned on its own as well, so the rewrite cannot drop it.
+  // Cut with a Console that says less (4.3): "usually 8123" is the ghost text, and the container
+  // condition stays (outside Docker a .local name does resolve, so the hint names the container).
   it("the Home Assistant instance-URL field explains why mDNS won't resolve", () => {
     const field = providerBySlug("home-assistant")!.fields.find((f) => f.wire === "instanceUrl")!;
     expect(field.hint).toBe(
-      "Home Assistant lists several addresses under Settings → System → Network. Use the IPv4 address of the connected adapter, with its port (usually 8123). A .local (mDNS) address won't resolve from inside Postern's container.",
+      "Use the connected adapter’s IPv4 address and port, from Settings → System → Network. A .local name does not resolve inside the container.",
     );
-    expect(field.hint).toContain("A .local (mDNS) address won't resolve from inside Postern's container.");
+    expect(field.hint).toContain("A .local name does not resolve inside the container.");
   });
 
   /**
@@ -94,9 +107,28 @@ describe("catalog", () => {
     const ah = providerBySlug("apple-health")!;
     const steps = ah.steps.map((s) => `${s.before} ${s.warn ?? ""}`).join(" ");
     expect(steps).not.toMatch(/scan the code|open the link|Postern Health shortcut/i);
-    // What survives is what a person can actually do, and it points at the two things on the screen.
-    expect(steps).toMatch(/POST/);
+    // What survives is what a person can actually do, and it points at what is on the screen: the
+    // endpoint they create, and the app that sends to it.
     expect(steps).toMatch(/ingest endpoint/i);
+    expect(steps).toMatch(/REST API automation to that endpoint/);
+  });
+
+  /**
+   * a Console that says less, false statement 10: "samples stream in" and "state changes stream in
+   * live" broke the grammar. A webhook is "Device controlled" and a stream is "Instant — connected",
+   * served only while it is connected; neither streams in a caption that is always shown.
+   *
+   * MUTATION: put "samples stream in from then on" back in an Apple Health step, or "state changes
+   * stream in live" back in the Home Assistant footnote → RED.
+   */
+  it("no connect copy says data streams in, or is live", () => {
+    for (const p of PROVIDERS) {
+      const text = [p.footnote, p.createsLine, ...p.steps.flatMap((s) => [s.before, s.warn ?? ""])].join(" ");
+      expect(text, p.slug).not.toMatch(/stream(s|ing)? in|\blive\b/i);
+    }
+    // The statements that were there are gone, and what replaced them is on the screen.
+    expect(providerBySlug("home-assistant")!.footnote).toMatch(/only what your Home Assistant user can do/);
+    expect(providerBySlug("apple-health")!.steps.at(-1)!.before).toBe("Pick your metrics and schedule, then run it once.");
   });
 
   /**
@@ -128,15 +160,78 @@ describe("catalog", () => {
       // "HA" is this repo's shorthand for Home Assistant; the reader has never met it (#106).
       expect(p.footnote).not.toMatch(/\bHA\b/);
     }
-    expect(providerBySlug("apple-health")!.footnote).toMatch(/read Apple Health from off your phone/);
+    // The reason the connector is push-only survives, as the folded proof of the footnote's claim.
+    expect(providerBySlug("apple-health")!.footnoteWhy?.note).toMatch(/read Apple Health from off your phone/);
     expect(providerBySlug("home-assistant")!.footnote).toMatch(/your Home Assistant user/);
   });
 
-  it("lays the Add-a-source grid out in four groups, covering every source once", () => {
+  /**
+   * a Console that says less, false statement 10: the footnote said "the shortcut posts straight to
+   * your own gateway" while the steps lead with Health Auto Export. What posts is the phone, whatever
+   * app does it.
+   *
+   * MUTATION: restore "the shortcut posts straight to your own gateway" → RED.
+   */
+  it("the Apple Health footnote names what posts as the phone, not the shortcut the steps no longer lead with", () => {
+    const f = providerBySlug("apple-health")!.footnote;
+    expect(f).toMatch(/^Your phone posts straight to your own gateway/);
+    expect(f).toMatch(/no third party/);
+    expect(f).not.toMatch(/shortcut/i);
+  });
+
+  it("lays the Add-a-source grid out in four groups, one card per account", () => {
     const headers = ADD_SOURCE_GROUPS.map((g) => g.header);
     expect(headers).toEqual(["Paste a token", "Sign in with the provider", "Hosted link", "On your device"]);
-    const gridSlugs = ADD_SOURCE_GROUPS.flatMap((g) => g.providers.map((p) => p.slug)).sort();
-    expect(gridSlugs).toEqual(PROVIDERS.map((p) => p.slug).sort());
+    const gridSlugs = ADD_SOURCE_GROUPS.flatMap((g) => g.providers.map((p) => p.slug));
+    expect(new Set(gridSlugs).size).toBe(gridSlugs.length);
+    // Eight cards: Google sign-in is the second way into the Google card, not a card of its own.
+    expect(gridSlugs.sort()).toEqual(PROVIDERS.map((p) => p.slug).filter((s) => s !== "google").sort());
+  });
+
+  /**
+   * a Console that says less, Acceptance 8: "Add a source" showed Google twice. Now one card, with the
+   * app password as the first way; Google sign-in keeps its screen and its route, reached from it.
+   *
+   * MUTATION: put GOOGLE back into the "Sign in with the provider" group → RED (two Google cards).
+   * MUTATION: drop `otherPath` from the Gmail def → RED (Google sign-in unreachable from any card).
+   */
+  it("Google is one card, in the app-password group, and every screen is reachable from a card", () => {
+    const cards = ADD_SOURCE_GROUPS.flatMap((g) => g.providers);
+    const googleCards = cards.filter((c) => c.tile === "google" || c.name === "Google" || c.providerKey === "google");
+    expect(googleCards.map((c) => c.slug)).toEqual(["gmail"]);
+    const paste = ADD_SOURCE_GROUPS.find((g) => g.header === "Paste a token")!;
+    expect(paste.providers.map((p) => p.slug)).toContain("gmail");
+    // The card names both ways, so a person whose account cannot make an app password knows it is theirs.
+    expect(providerBySlug("gmail")!.cardSub).toMatch(/app password, or Google sign-in/);
+    // Every connect screen is a card, or the other way of one.
+    const reachable = new Set(cards.flatMap((c) => [c.slug, ...(c.otherPath ? [c.otherPath.slug] : [])]));
+    for (const p of PROVIDERS) expect(reachable, p.slug).toContain(p.slug);
+  });
+
+  /**
+   * The Google card is connected for either way (Unit 2 design note §1): an account connected by
+   * Google sign-in only is still a connected Google account. Every other card has one way.
+   *
+   * MUTATION: make `waysIn` return `[def.providerKey]` → RED.
+   */
+  it("a card's ways in are its own provider key and its other way's, and only Google has two", () => {
+    expect(waysIn(providerBySlug("gmail")!).sort()).toEqual(["gmail", "google"]);
+    for (const c of ADD_SOURCE_GROUPS.flatMap((g) => g.providers)) {
+      if (c.slug === "gmail") continue;
+      expect(waysIn(c), c.slug).toEqual([c.providerKey]);
+    }
+  });
+
+  // A card's copy is a string something draws. Google sign-in has no card, so it carries none: a dead
+  // string in the catalog would have no render site to falsify it.
+  it("only a source with a card carries card copy", () => {
+    const google = providerBySlug("google")!;
+    expect(google.cardSub).toBeUndefined();
+    expect(google.cardSectorRun).toBeUndefined();
+    for (const c of ADD_SOURCE_GROUPS.flatMap((g) => g.providers)) {
+      expect(c.cardSub.trim().length, c.slug).toBeGreaterThan(0);
+      expect(c.cardSectorRun.trim().length, c.slug).toBeGreaterThan(0);
+    }
   });
 });
 
@@ -161,32 +256,35 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     const p = providerBySlug(slug)!;
     return [
       p.name,
-      p.cardSub,
-      p.cardSectorRun,
+      p.cardSub ?? "",
+      p.cardSectorRun ?? "",
       p.mastheadSub,
       p.stepsHeader,
       p.formHeader,
       p.cta,
       p.createsLine,
       p.footnote,
+      p.footnoteWhy?.note ?? "",
       ...p.steps.flatMap((s) => [s.before, s.warn ?? ""]),
       ...p.fields.flatMap((f) => [f.label, f.placeholder, f.hint ?? ""]),
       p.formLead ?? "",
       p.otherPath?.when ?? "",
+      p.otherPath?.why?.note ?? "",
       p.otherPath?.label ?? "",
     ].join(" ");
   }
 
+  // The 403-after-consent diagnosis and "enabling it does nothing" moved to the field guide, linked at
+  // the top of these steps (cut list 4.3; the guide's own troubleshooting table carries both). The
+  // decoy itself is still named at the step where it is clicked.
   it("Google: both APIs by name, the legacy-Contacts decoy warned off, in the SAME project", () => {
     const steps = stepText("google");
     expect(steps).toContain('"Google Calendar API"');
     expect(steps).toContain('"People API"');
     // The decoy that caused the live 403 twice: searching "contacts" finds the dead API first.
-    expect(steps).toMatch(/legacy Contacts API/);
-    expect(steps).toMatch(/enabling it does nothing/i);
-    expect(steps).toMatch(/same project/i);
-    // …and the 403-after-consent is pre-explained where the person is standing.
-    expect(steps).toMatch(/403/);
+    expect(steps).toMatch(/Not the legacy "Contacts API"/);
+    expect(steps).toMatch(/contacts come through the People API/);
+    expect(steps).toMatch(/one project for every step/i);
   });
 
   it("Google: the consent screen + Test users step exists — External, add your own address", () => {
@@ -197,11 +295,13 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     expect(steps).toMatch(/add your own address/i);
   });
 
+  // What each wrong click costs (the prominent button ends the sign-in; a consent with no box ticked
+  // grants nothing) is the field guide's; the step keeps the right click.
   it("Google: both consent screens are forewarned — Continue is the small link; the checkboxes start empty", () => {
     const steps = stepText("google");
-    expect(steps).toMatch(/hasn't verified this app/);
-    expect(steps).toMatch(/Continue is the small link/);
-    expect(steps).toMatch(/checkboxes start EMPTY/);
+    expect(steps).toMatch(/hasn’t verified this app/);
+    expect(steps).toMatch(/click the small Continue link/);
+    expect(steps).toMatch(/tick every box: they start empty/);
   });
 
   it("Google: the 7-day Testing expiry is stated, with the In-production way out", () => {
@@ -233,30 +333,31 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     expect(steps).toMatch(/Single-page application|SPA/);
     expect(steps).toMatch(/24 hours/);
     expect(steps).toMatch(/Skip API permissions/i);
-    expect(steps).toMatch(/no API-enabling step/i);
-    // No-secret stays loud on the card (public client, PKCE).
-    expect(providerBySlug("microsoft")!.footnote).toMatch(/no secret is stored/);
+    // No-secret stays on the card and on the screen: the card's sub-line, and the disabled secret
+    // field's ghost text (said once per screen, so no longer in the footnote too).
+    const ms = providerBySlug("microsoft")!;
+    expect(ms.cardSub).toMatch(/no secret/);
+    expect(ms.fields.find((f) => f.wire === "clientSecret")!.placeholder).toMatch(/not required — public client \(PKCE\)/);
   });
 
   // The plan's first-time-user defect (docs/specs/google-by-one-app-password.md): a stranger believed
   // Google makes the app password once 2-Step Verification is on. The steps say the person makes it.
-  it("Gmail: 2SV only makes the page appear, the person makes the password, at the direct URL", () => {
+  it("Gmail: 2SV only unlocks the page, the person makes the password, at the direct URL", () => {
     const steps = providerBySlug("gmail")!.steps.map((s) => s.before);
-    expect(steps[0]).toMatch(/2-Step Verification/);
-    // Where it is turned on, in the words the walkthrough recorded (Google Account), with its address.
-    expect(steps[0]).toMatch(/in your Google Account, at myaccount\.google\.com/);
-    expect(steps[0]).toMatch(/only makes the app-passwords page appear/);
-    expect(steps[0]).toMatch(/does not make a password/);
+    expect(steps[0]).toMatch(/2-Step Verification at myaccount\.google\.com/);
+    // 2SV makes no password: it only makes the page exist. The person makes it, in step 2.
+    expect(steps[0]).toMatch(/only unlocks the app-passwords page/);
     expect(steps[1]).toContain("myaccount.google.com/apppasswords");
     expect(steps[1]).toMatch(/make an app password yourself/);
-    expect(steps[1]).toMatch(/shows the password once/);
+    expect(steps[1]).toMatch(/Google shows it once/);
     expect(steps[2]).toMatch(/Paste your Google address and that app password here/);
     const text = stepText("gmail");
-    // A work or school account may forbid app passwords: the way round it is named.
-    expect(text).toMatch(/work or school account may not allow app passwords/);
-    expect(text).toMatch(/Google sign-in/);
     // The path proven invisible pre-2SV is gone.
     expect(text).not.toMatch(/Security → App passwords/);
+    // A work or school account may forbid app passwords: said once, at the other-way line where it
+    // decides the path (its fold), not in the steps too.
+    expect(text).not.toMatch(/work or school/);
+    expect(providerBySlug("gmail")!.otherPath!.why!.note).toMatch(/work or school administrator can turn app passwords off/);
   });
 
   // The rest of that defect: the form read as a Google sign-in. The label says it is not the Google
@@ -267,25 +368,29 @@ describe("the connect cards state the live-caught traps (#121)", () => {
     expect(pw.label).toBe("App password (not your Google password)");
     expect(pw.secret).toBe(true);
     expect(gmail.formLead).toMatch(/^This is not a Google sign-in\./);
-    expect(gmail.formLead).toMatch(/Never enter your normal Google password/);
+    expect(gmail.formLead).toMatch(/Never enter your Google password/);
   });
 
   // ADR 0043: an app password has no scopes and can do more than read. "Scoped" was false.
-  it("Gmail: the footnote says what one app password opens and that Postern only reads, and never 'scoped'", () => {
-    const f = providerBySlug("gmail")!.footnote;
-    expect(f).toMatch(/opens your mail, calendar and contacts/);
+  // What one app password opens is the creates footer (its three sector chips, "from one app
+  // password"); the footnote says what it can do and what Postern does with it.
+  it("Gmail: the footnote says the app password can do more than read and that Postern only reads, and never 'scoped'", () => {
+    const gmail = providerBySlug("gmail")!;
+    const f = gmail.footnote;
     expect(f).toMatch(/can do more than read/);
     expect(f).toMatch(/Postern only reads/);
-    expect(f).toMatch(/does not promise/);
+    expect(f).toMatch(/sealed|seals it in the local vault/);
     expect(f).not.toMatch(/scoped/i);
+    expect(gmail.createsLine).toBe("— from one app password.");
+    expect(gmail.sectors).toEqual(["mail", "calendar", "contacts"]);
   });
 
-  // The plan: the app-password path reads every calendar; sign-in reads the main one. Both cards say it.
-  it("both Google cards say which calendars each path reads", () => {
-    expect(providerBySlug("gmail")!.footnote).toMatch(/every calendar the account lists/);
-    expect(providerBySlug("gmail")!.otherPath!.when).toMatch(/only your main calendar/);
-    expect(providerBySlug("google")!.otherPath!.when).toMatch(/every calendar the account lists/);
-    expect(providerBySlug("google")!.otherPath!.when).toMatch(/only your main calendar/);
+  // The plan: the app-password path reads every calendar; sign-in reads the main one. Each Google
+  // screen says it once (truth 10 of the cut list).
+  it("both Google screens say which calendars each path reads", () => {
+    expect(providerBySlug("gmail")!.footnote).toMatch(/every calendar included/);
+    expect(providerBySlug("google")!.createsLine).toMatch(/main calendar only/);
+    expect(providerBySlug("google")!.otherPath!.when).toMatch(/every calendar/);
   });
 
   // The coordinator's copy rules for this unit: no em-dash in the short copy, no "real-time", no "all",
@@ -294,8 +399,8 @@ describe("the connect cards state the live-caught traps (#121)", () => {
   it("the Google copy written for ADR 0043 has no em-dash, no 'real-time', no unmeasured claim and never says 'all'", () => {
     const gmail = providerBySlug("gmail")!;
     const google = providerBySlug("google")!;
-    const lanes = [
-      gmail.cardSub,
+    const lanes: string[] = [
+      gmail.cardSub ?? "",
       gmail.mastheadSub,
       gmail.stepsHeader,
       ...gmail.steps.flatMap((s) => [s.before, s.warn ?? ""]),
@@ -304,7 +409,9 @@ describe("the connect cards state the live-caught traps (#121)", () => {
       ...gmail.fields.flatMap((f) => [f.label, f.hint ?? ""]),
       gmail.cta,
       gmail.otherPath!.when,
+      gmail.otherPath!.why!.note,
       gmail.otherPath!.label,
+      google.mastheadSub,
       google.otherPath!.when,
       google.otherPath!.label,
     ];
@@ -320,15 +427,20 @@ describe("the connect cards state the live-caught traps (#121)", () => {
   // The plan's "The texts agree": every text says the app-password path for calendar and contacts
   // depends on something Google does not promise, and that Google sign-in is the way when it stops.
   // The trial proved one personal account on one day, so no text claims more than that.
-  it("both Google cards say Google does not promise the app password for calendar and contacts, and what was seen", () => {
+  // The history ("on a personal Google account when this was written") leaves the Console: README,
+  // SETUP and setup-with-your-agent.md keep it (the block below pins them). The caveat that decides the
+  // path stays, once per screen, on the other-way line.
+  //
+  // MUTATION: drop "Google does not promise" from either other-way line → RED.
+  it("both Google screens say Google does not promise the app password for calendar and contacts, and when to take sign-in", () => {
     const gmail = providerBySlug("gmail")!;
     const google = providerBySlug("google")!;
-    for (const t of [gmail.footnote, google.otherPath!.when]) {
-      expect(t).toMatch(/does not promise/);
-      expect(t).toMatch(/personal Google account when this was written/);
-    }
-    expect(gmail.otherPath!.when).toMatch(/if Google stops accepting the app password/);
-    expect(gmail.otherPath!.when).toMatch(/second Google account/);
+    expect(gmail.otherPath!.when).toMatch(/^Google does not promise app passwords for calendar and contacts\./);
+    expect(google.otherPath!.when).toMatch(/Google does not promise it for calendar and contacts\./);
+    expect(gmail.otherPath!.when).toMatch(/If it stops working there, or your account cannot make one, use Google sign-in\./);
+    // Said once per screen: not in the footnote as well.
+    expect(gmail.footnote).not.toMatch(/promise/);
+    // A second Google account is the already-connected notice's case (GoogleAppPasswordForm.test).
   });
   it("Apple Health: Health Auto Export leads, with the exact settings that run in production", () => {
     const steps = stepText("apple-health");
@@ -369,12 +481,14 @@ describe("the Home Assistant card gets a first user to the token and to a reacha
   });
 
   // MUTATION: restore the old hint ("Use your Home Assistant machine's LAN IP. …") → RED.
+  // "several addresses" and "usually 8123" were cut (4.3): the hint names the one to take, and the
+  // ghost text carries the port.
   it("the instance-URL hint says where Home Assistant lists the address, and which of several to take", () => {
-    const hint = providerBySlug("home-assistant")!.fields.find((f) => f.wire === "instanceUrl")!.hint ?? "";
+    const field = providerBySlug("home-assistant")!.fields.find((f) => f.wire === "instanceUrl")!;
+    const hint = field.hint ?? "";
     expect(hint).toMatch(/Settings → System → Network/);
-    expect(hint).toMatch(/several addresses/);
-    expect(hint).toMatch(/IPv4 address of the connected adapter/);
-    expect(hint).toMatch(/\b8123\b/);
+    expect(hint).toMatch(/connected adapter’s IPv4 address and port/);
+    expect(field.placeholder).toMatch(/:8123$/);
   });
 });
 

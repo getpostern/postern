@@ -30,7 +30,7 @@ import type {
   GoogleOtherSignIn,
   Sector,
 } from "../../api/types";
-import { SECTOR_LABEL } from "../sources/model";
+import { SECTOR_LABEL, providerDisplay } from "../sources/model";
 import type { ConnectField, ProviderDef } from "./catalog";
 import { errorMessage, googleOnboardBody, validateShape } from "./connectApi";
 import { AlreadyNotice, CreatesFooter, FieldInput, IntentCheckbox, OtherPath } from "./parts";
@@ -129,7 +129,8 @@ export function GoogleAppPasswordForm({
       // shown as served, never folded into "connected".
       const allRunning = res.connectors.every((c) => c.status === "active");
       if (res.refused.length === 0 && res.leftOut.length === 0 && allRunning) {
-        toast.show({ message: `${def.name} connected: ${labels(res.connectors.map((c) => c.sector))}.` });
+        // The toast is read on Sources, so it names the connection as Sources does (fix round F6).
+        toast.show({ message: `${providerDisplay(def.providerKey)} connected: ${labels(res.connectors.map((c) => c.sector))}.` });
         navigate("/sources");
         return;
       }
@@ -199,27 +200,31 @@ export function GoogleAppPasswordForm({
       {offerStored ? (
         <>
           <div className={styles.formHeader}>Add {labels(missing).toLowerCase()}</div>
+          {/* Named as Sources names that connection, so the person can find it there (fix round F6). */}
           <p className={styles.secretNote}>
-            Postern already holds the app password of your Gmail connection. It can read{" "}
-            {labels(missing).toLowerCase()} with the same password, so you do not need a new one.
+            Your {providerDisplay(def.providerKey)} connection can also read {labels(missing).toLowerCase()}. No
+            new password needed.
           </p>
           {question}
-          <button
-            type="button"
-            className={styles.submit}
-            onClick={onStored}
-            disabled={busy !== null || mustAnswer || storedAdds.length === 0}
-          >
-            {busy === "stored"
-              ? "Checking with Google…"
-              : `Add ${labels(storedAdds.length > 0 ? storedAdds : missing).toLowerCase()}`}
-          </button>
-          {answerFirst ??
-            (storedAdds.length === 0 ? (
-              <div className={styles.disabledReason}>
-                Google sign-in already reads {labels(missing).toLowerCase()}, so there is nothing to add.
-              </div>
-            ) : null)}
+          {storedAdds.length === 0 ? (
+            // Nothing this action could add: the state, and no button that cannot act (a Console that
+            // says less, Acceptance 8). Another answer above brings the button back.
+            <div className={styles.disabledReason}>
+              Google sign-in already reads {labels(missing).toLowerCase()}, so there is nothing to add.
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={styles.submit}
+                onClick={onStored}
+                disabled={busy !== null || mustAnswer}
+              >
+                {busy === "stored" ? "Checking with Google…" : `Add ${labels(storedAdds).toLowerCase()}`}
+              </button>
+              {answerFirst}
+            </>
+          )}
           {failure?.action === "stored" ? (
             <FieldError kind="provider" ourSentence={failure.f.our} theirString={failure.f.their} />
           ) : null}
@@ -232,8 +237,9 @@ export function GoogleAppPasswordForm({
       {hasStored ? (
         // One Google account by app password at a time (ADR 0043): said HERE, where a person with one
         // connected would otherwise paste a second account's password and expect two.
+        // That a new password for the same account replaces the stored one is the intent box below.
         <AlreadyNotice
-          message="Postern holds an app password for one Google account, and connects one Google account by app password at a time. A new app password for the same account replaces the stored one. For another Google account, disconnect this one first, or connect the other account with Google sign-in."
+          message="One Google account at a time connects by app password. For another account, disconnect this one first, or use Google sign-in."
           connectionId={existing[0]?.connectionId}
         />
       ) : null}
@@ -303,8 +309,8 @@ function SameAccountQuestion({
         Google sign-in already reads {list} here
       </div>
       <p className={styles.formLead}>
-        Is this app password for the same Google account? If it is, and both read {list}, an agent gets
-        every item in {list} twice.
+        Is this app password for the same Google account? If both read {list}, an agent gets every item
+        twice.
       </p>
       <label className={styles.intentRow}>
         <input

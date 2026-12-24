@@ -12,12 +12,14 @@
 //
 // Two load-bearing truths the copy must carry (build-notes §3.2):
 //   - The bridge is ON exactly when this gate is published — no separate flag. Unpublished = the
-//     edge is byte-identical to static-bearer-only (ADR 0035 §D2). Step 1 says exactly that, and it
-//     points at Settings → Remote access, because needing to edit a file on the box IS the gap this
-//     page was written around.
+//     edge is byte-identical to static-bearer-only (ADR 0035 §D2). Step 1 points at Settings → Remote
+//     access, because needing to edit a file on the box IS the gap this page was written around.
 //   - The :443 reachability caveat: hosted clients (claude.ai/ChatGPT) egress on port 443 ONLY (#47),
-//     so the public URL must be Funnel-served on 443 — or the client hits a silent TCP reset. That
-//     sentence stays, verbatim.
+//     so the public URL must be Funnel-served on 443 — or the client hits a silent TCP reset. It is
+//     said where it changes something: the wrong-port reason, and the usable address's fold.
+//
+// a-console-that-says-less (cut list 4.4): each mechanism folds under its claim, the gateway's failed read
+// is said once per view ("—" in the other slot), and ChatGPT's naming drift is the ChatGPT field guide's.
 //
 // The bridge status is now READ, not guessed. It used to be genuinely unserved — there was no
 // bridge-status route — so this card stated the CONDITION with an idle dot and admitted the gap.
@@ -29,9 +31,9 @@
 // the "well-formed but wrong" failure. So the endpoint is CLASSIFIED first, and Copy is offered only
 // for the one shape a hosted client can actually use (https, port 443). Every other shape follows the
 // #27 degradation pattern the Apple Health ingest flow already uses (pages/connect/ConnectProvider):
-// show the operator-supplied PATTERN, non-copyable, and say why Postern cannot fill it in.
-// `classifyCloudTarget` and `reasonFor` below are #101's mutation-proved logic and are UNCHANGED;
-// only the SOURCE of the string they judge has moved from a build-time constant to the served value.
+// show the operator-supplied PATTERN, non-copyable, and say why a hosted client cannot reach the address.
+// `classifyCloudTarget` is #101's mutation-proved logic and is UNCHANGED; `reasonFor` keeps its branches
+// and says each reason in fewer words. Only the SOURCE of the string they judge moved, to the served value.
 //
 // #131: the value this card hands out is the MCP ENDPOINT — the published origin plus `/mcp` — never
 // the bare origin. The gate's saved address and the address you hand an agent differ by exactly that
@@ -42,9 +44,9 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useExposure } from "../../api/hooks";
-import { EXPOSURE_UNANSWERED, displayEndpoint, restartCell } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT, displayEndpoint, restartCell } from "../../api/exposure";
 import type { ExposureStatus } from "../../api/types";
-import { Skeleton, useToast } from "../../kit";
+import { FoldedNote, Skeleton, useToast } from "../../kit";
 import { SubHead } from "./SubHead";
 import styles from "./ConnectHostedPage.module.css";
 // The row title is imported, never retyped: this step is a NAVIGATION POINTER, and a pointer that
@@ -71,7 +73,7 @@ import { REMOTE_ACCESS_GUIDE_URL } from "../connect/catalog";
 // goes, and the public site is the one destination this repo can keep in step.
 const STEPS: ReactNode[] = [
   <>
-    {`Publish your gate — Settings → Remote access → ${PUBLIC_ADDRESS_ROW_TITLE}. Off by default; stdio and pasted keys need no exposure at all.`}
+    {`Publish your gate: Settings → Remote access → ${PUBLIC_ADDRESS_ROW_TITLE}.`}
     <span className={styles.stepLinks}>
       <Link className={styles.stepLink} to="/settings">
         Open Remote access →
@@ -84,12 +86,14 @@ const STEPS: ReactNode[] = [
         target="_blank"
         rel="noopener noreferrer"
       >
-        The full remote-access field guide, at docs.getpostern.com →
+        Remote-access guide, at docs.getpostern.com →
       </a>
     </span>
   </>,
-  "In claude.ai, open Settings → Connectors → Add custom connector. In ChatGPT, turn on Settings → Plugins → Developer mode, then use “+” on the Plugins page → New Plugin (ChatGPT also calls these Apps, and its URL still says Connectors — same place).",
-  "Paste the endpoint shown here — your public address plus /mcp — pick OAuth if the client asks how to authenticate, then sign in and paste an agent key once. The client holds a rotating token from then on. Save that key somewhere safe before you copy the endpoint: copying here replaces it on your clipboard, and a key is shown only once.",
+  // ChatGPT's three names for one page (Plugins, Apps, Connectors) are the ChatGPT field guide's to keep up
+  // with: it can change when ChatGPT does, and this step names the page you click.
+  "In claude.ai, open Settings → Connectors → Add custom connector. In ChatGPT, turn on Settings → Plugins → Developer mode, then use “+” on the Plugins page.",
+  "Paste the endpoint, pick OAuth if asked, then sign in with your agent key. Save the key first: it is shown once, and Copy overwrites your clipboard.",
 ];
 
 /** Can a hosted (cloud) MCP client reach this endpoint? A fact about the string, never a claim about
@@ -134,26 +138,29 @@ export function classifyCloudTarget(endpoint: string): CloudTarget {
  *  no port suffix, because 443 is the whole subject of this page. */
 const PUBLIC_URL_PATTERN = "https://your-mac.tailnet.ts.net/mcp";
 
-/** Appended to every unreachable reason: the #27 sentence, in this page's terms. */
-const NOT_FILLED_IN = "Postern isn't told that address, so it can't fill it in for you.";
-
+/** What the card says under the one address a hosted client can use. Postern cannot see Funnel, so it cannot
+ *  vouch for the address (truth 17); the one-retry advice is what a person needs when a connect fails. */
 const USABLE_NOTE =
-  "Your gate's public address plus /mcp — the endpoint a hosted client actually connects to. It's an https address on 443, so a hosted client can reach it — Postern can't confirm it is actually served publicly. If claude.ai or ChatGPT says it can't connect, fix the address, wait five minutes, and try once: a hosted client remembers a failed check for a few minutes.";
+  "Postern cannot confirm this is served publicly. If a client cannot connect, fix the address, wait five minutes, and try once.";
+
+/** What the address is, and why one retry: folded under the note. */
+const USABLE_WHY =
+  "This is your public address plus /mcp, on https and port 443. A hosted client remembers a failed check for a few minutes.";
 
 /** The reason line for a target a hosted client cannot reach. Typed to EXCLUDE `usable`, so the
- *  compiler — not a comment — guarantees the reachable branch never renders a refusal. */
+ *  compiler — not a comment — guarantees the reachable branch never renders a refusal. The pattern above
+ *  each reason shows what to supply, so the reasons no longer end in "Postern can't fill it in". */
 function reasonFor(target: Exclude<CloudTarget, { kind: "usable" }>): string {
   switch (target.kind) {
     case "loopback":
-      // "a loopback address" was immediately followed by its own gloss, so the word was carrying
-      // nothing the next four words did not (#106). The classification is unchanged — only the noun.
-      return `Postern is configured with ${target.url} — an address only this machine can use. A hosted client connects from its own cloud and can never reach it. ${NOT_FILLED_IN}`;
+      return `${target.url} works only on this machine. A hosted client can never reach it.`;
     case "insecure":
-      return `Postern is configured with ${target.url} — plain http. Hosted clients require https. ${NOT_FILLED_IN}`;
+      return `${target.url} is plain http. Hosted clients require https.`;
     case "wrong-port":
-      return `Postern is configured with ${target.url} — port ${target.port}. Hosted clients egress on port 443 only; on any other port the connection is reset with nothing you'll see. ${NOT_FILLED_IN}`;
+      // #47, the one place 443 changes what the person does: any other port fails with nothing in the logs.
+      return `${target.url} uses port ${target.port}. Hosted clients connect on 443 only; other ports fail silently.`;
     case "unreadable":
-      return `Postern is configured with ${target.url}, which isn't an address it can read — so it can't tell whether a hosted client could reach it. ${NOT_FILLED_IN}`;
+      return `Postern cannot read ${target.url} as an address, so it cannot judge it.`;
   }
 }
 
@@ -184,11 +191,9 @@ function bridgeStatus(
   hint: string | null;
 } {
   if (failed) {
-    return {
-      tone: "idle",
-      text: "This gateway didn’t answer with its bridge status",
-      hint: EXPOSURE_UNANSWERED,
-    };
+    // The read failed. The status says only that, and the one shared sentence is said here, once for the
+    // view; the address block shows a dash.
+    return { tone: "idle", text: "Bridge status unknown", hint: EXPOSURE_UNANSWERED };
   }
   if (s == null) {
     return { tone: "idle", text: "Reading this gate's bridge status…", hint: null };
@@ -200,11 +205,11 @@ function bridgeStatus(
       text: `Bridge is on — published at ${s.serving.publicUrl}`,
       hint:
         s.problem != null
-          ? "This gateway can't read its own exposure setting, so it can't be changed right now — the address above is still being served."
+          ? "The exposure setting is unreadable, so it cannot change now. The address above is still served."
           : cell === "cleared_still_live"
-            ? "You've stopped publishing, and this gateway keeps serving that address until it restarts."
+            ? "Publishing stopped. The address stays served until the gateway restarts."
             : cell === "changed_not_live"
-              ? "A different address is saved; it takes effect the next time this gateway restarts."
+              ? "A new address is saved; it applies after a restart."
               : null,
     };
   }
@@ -212,22 +217,19 @@ function bridgeStatus(
   if (s.problem != null) {
     return {
       tone: "idle",
-      text: "Bridge is off — this gateway couldn't read its own exposure setting",
-      hint: "Nothing is published. Settings → Remote access says why.",
+      text: "Bridge is off — the exposure setting is unreadable",
+      hint: "Settings → Remote access says why.",
     };
   }
   if (s.configured != null) {
     return {
       tone: "idle",
-      text: "Bridge is off — an address is saved but not published yet",
-      hint: "Restart the gateway to start publishing at that address.",
+      text: "Bridge is off — saved, not published yet",
+      hint: "Restart the gateway to publish it.",
     };
   }
-  return {
-    tone: "idle",
-    text: "Bridge is off — agents can only reach this gate with a pasted key",
-    hint: "Publish your gate in Settings → Remote access to turn it on.",
-  };
+  // A pasted key still works without the bridge: that is the register's Remote · bearer recipe.
+  return { tone: "idle", text: "Bridge is off — nothing is published", hint: "Step 1 turns it on." };
 }
 
 export function ConnectHostedPage({ endpoint }: { endpoint?: string } = {}): JSX.Element {
@@ -264,9 +266,9 @@ export function ConnectHostedPage({ endpoint }: { endpoint?: string } = {}): JSX
   return (
     <div className={styles.page}>
       <SubHead
-        kicker="Connect a hosted agent"
+        kicker="The gate"
         verdict="Connect claude.ai or ChatGPT"
-        sub="Strict hosted clients sign in through the built-in OAuth bridge instead of holding a pasted key. Three steps."
+        sub="Both sign in through the built-in OAuth bridge, with your agent key."
       />
 
       <div className={styles.body}>
@@ -279,10 +281,13 @@ export function ConnectHostedPage({ endpoint }: { endpoint?: string } = {}): JSX
               <span className={styles.stepBody}>{step}</span>
             </li>
           ))}
+          {/* How to cut a hosted client off, said where it is connected; the mechanism folds. Stopping
+              publishing is Settings' to explain: until a restart the address is still served. */}
           <li className={styles.note}>
-            The bridge mints short-lived tokens that open the same grants as the key you pasted. Revoke
-            the key and every one of them dies at once. Stop publishing and the sign-in disappears —
-            nothing else about this gate changes.
+            Revoking the key ends every token the client holds.
+            <FoldedNote about="the client's tokens">
+              The bridge gives the client short-lived tokens with the same grants as your key.
+            </FoldedNote>
           </li>
         </ol>
 
@@ -309,16 +314,15 @@ export function ConnectHostedPage({ endpoint }: { endpoint?: string } = {}): JSX
             // nothing here is known about the box.
             <div className={styles.pasteBlock}>
               <div className={styles.pasteLabel}>Your gateway's public URL</div>
-              <p className={styles.targetNote}>{EXPOSURE_UNANSWERED}</p>
+              {/* The status above said why, once for the view. */}
+              <p className={styles.targetNote}>—</p>
             </div>
           ) : noAddress ? (
+            // Nothing published (the status says so) and no MCP edge either: the shared sentence.
             <div className={styles.pasteBlock}>
               <div className={styles.pasteLabel}>Your gateway's public URL</div>
               <code className={styles.pattern}>{PUBLIC_URL_PATTERN}</code>
-              <p className={styles.targetNote}>
-                This gateway isn’t serving MCP and has published nothing, so it has no address at
-                all yet. {NOT_FILLED_IN}
-              </p>
+              <p className={styles.targetNote}>{NO_MCP_ENDPOINT}</p>
             </div>
           ) : target.kind === "usable" ? (
             <div className={styles.pasteBlock}>
@@ -329,7 +333,10 @@ export function ConnectHostedPage({ endpoint }: { endpoint?: string } = {}): JSX
                   Copy
                 </button>
               </div>
-              <p className={styles.targetNote}>{USABLE_NOTE}</p>
+              <p className={styles.targetNote}>
+                {USABLE_NOTE}
+                <FoldedNote about="the five-minute wait">{USABLE_WHY}</FoldedNote>
+              </p>
             </div>
           ) : (
             // Unreachable from the cloud: NO copy button and NO "paste this" label anywhere — the
@@ -341,10 +348,8 @@ export function ConnectHostedPage({ endpoint }: { endpoint?: string } = {}): JSX
             </div>
           )}
 
-          <p className={styles.caveat}>
-            Hosted clients reach this from their own cloud, so it must be publicly served (port 443).
-            Your tailnet and stdio paths stay private.
-          </p>
+          {/* 443 is said where it changes something (the wrong-port reason, the usable fold). */}
+          <p className={styles.caveat}>Your tailnet and stdio paths stay private.</p>
         </aside>
       </div>
     </div>

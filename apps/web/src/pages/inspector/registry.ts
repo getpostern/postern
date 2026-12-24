@@ -67,7 +67,10 @@ export interface SectorDef {
   sector: Sector;
   /** Display title ("Finance") — the back-link + masthead. */
   title: string;
-  /** The masthead subtitle, verbatim from Paper. */
+  /** The masthead subtitle. It was Paper's, verbatim, and opened with "The raw cache — for
+   *  verification, not analysis." on five of six sectors: a creed said six times across the lens and
+   *  the inspector, cut (a-console-that-says-less, cut list 4.1). The mail one is the inspector's ONE
+   *  statement that bodies stay at the source (truth 31); its columns show what is cached. */
   subtitle: string;
   objects: ObjectDef[];
 }
@@ -297,7 +300,7 @@ export const SECTORS: Record<Sector, SectorDef> = {
     sector: "finance",
     title: "Finance",
     subtitle:
-      "The raw cache — for verification, not analysis. Every row carries its source; a deduped union drills to both pristine provider rows.",
+      "Each row names its source.",
     objects: [financeAccount, financeTransaction, financeHolding],
   },
   mail: {
@@ -316,35 +319,35 @@ export const SECTORS: Record<Sector, SectorDef> = {
     // and this Console's rule is that a promise is made where it can be kept. The offer lives on the
     // drill, next to the button that keeps it.
     subtitle:
-      "The raw cache — envelopes only. Sender, subject and snippet are cached; bodies and attachments stay at the source.",
+      "Envelopes only. Bodies and attachments stay at the source.",
     objects: [mailObject],
   },
   calendar: {
     sector: "calendar",
     title: "Calendar",
     subtitle:
-      "The raw cache — for verification, not analysis. Each event carries its source calendar; the same meeting from two providers shows as two tagged rows.",
+      "Each event names its calendar. A meeting from two providers shows twice.",
     objects: [calendarObject],
   },
   contacts: {
     sector: "contacts",
     title: "Contacts",
     subtitle:
-      "The raw cache — for verification, not analysis. Each contact carries its source book; the same person from two providers shows as two tagged rows.",
+      "Each contact names its address book. A person from two providers shows twice.",
     objects: [contactsObject],
   },
   health: {
     sector: "health",
     title: "Health",
     subtitle:
-      "The raw cache — for verification, not analysis. Every sample carries its source connection and exact timestamp.",
+      "Each sample names its source and exact time.",
     objects: [healthSample, healthWorkout, healthSleep],
   },
   home: {
     sector: "home",
     title: "Home",
     subtitle:
-      "The raw cache — for verification, not analysis. Live state per entity; reachable devices show their value, only genuinely-unavailable ones read as error.",
+      "Live state per entity. Only an unavailable device shows as error.",
     objects: [homeObject],
   },
 };

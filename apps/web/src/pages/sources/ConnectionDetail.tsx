@@ -1,7 +1,7 @@
 // Connection detail — ONE template, a mode-adaptive middle (build-notes §1). The middle is switched
 // on the SERVED sync mode + transport, never on custody (which is not on the wire): poll+unbounded →
-// cadence + recency window; poll+Plaid → read-only group cadence + consent; push+stream → live-stream
-// controls (no cadence); push+webhook → ingest endpoint + Rotate (no Sync now). Freshness is rendered
+// cadence + recency window; poll+Plaid → read-only cadence + consent; push+stream → stream controls
+// (no cadence, no Sync now); push+webhook → ingest endpoint + Rotate (no Sync now). Freshness is rendered
 // from `freshnessDisplay`, never recomputed. The broken state (§1.5) raises the kit AttentionBanner
 // and suppresses the section's own reconnect affordance.
 
@@ -9,7 +9,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation } from "@tanstack/react-query";
 import { Masthead, SectionRule } from "../../shell";
-import { AttentionBanner, ConfirmBar, CoverageStrip, Copyable, Skeleton, useToast } from "../../kit";
+import { AttentionBanner, ConfirmBar, CoverageStrip, Copyable, FoldedNote, Skeleton, useToast } from "../../kit";
 import { InstitutionMark, ProviderTile } from "../../marks";
 import {
   useConnector,
@@ -32,9 +32,13 @@ import {
   providerDisplay,
   providerTileId,
   SECTOR_LABEL,
+  SYNC_STILL_RUNNING,
 } from "./model";
 import { liveConnectors } from "./grain";
 import { useConnectorCredentials } from "./credentials";
+// The ONE source of guide URLs (the connect catalog derives every field-guide address from its slug and
+// says so); this page reads it rather than typing an address of its own.
+import { PROVIDERS, REMOTE_ACCESS_GUIDE_URL, guideUrl } from "../connect/catalog";
 import styles from "./ConnectionDetail.module.css";
 
 /** The reachable ingest host (#27). The Console runs on loopback :8787 and does NOT know the
@@ -54,6 +58,15 @@ export const HOME_ASSISTANT_PROVIDER = "home_assistant";
  *  same alias `sources/model.ts` already carries — so no surface can go dark on a near-miss again. */
 function isHomeAssistant(provider: string): boolean {
   return provider === HOME_ASSISTANT_PROVIDER || provider === "homeassistant";
+}
+
+/** The provider's field guide, from the connect catalog's one derivation (`guideUrl`), keyed on the
+ *  SERVED provider value the catalog's `providerKey` names. Null for a provider the catalog does not
+ *  carry: no link rather than a guessed one. */
+function fieldGuideUrl(provider: string): string | null {
+  const key = isHomeAssistant(provider) ? HOME_ASSISTANT_PROVIDER : provider;
+  const def = PROVIDERS.find((p) => p.providerKey === key);
+  return def ? guideUrl(def) : null;
 }
 
 type MiddleMode = "poll" | "plaid" | "stream" | "webhook";
@@ -84,7 +97,8 @@ function StatusPill({ d }: { d: FreshnessDisplay }): JSX.Element {
       <div className={styles.statusLine}>
         <span className={`${styles.statusDot} ${TONE_CLASS[d.tone]}`} aria-hidden="true" />
         <span className={`${styles.statusWord} ${alarm ? styles.statusWordAlarm : ""}`}>
-          {d.label ?? d.caption ?? "Idle"}
+          {/* `caption` is "" and never null, so a third fallback ("Idle") could never render. */}
+          {d.label ?? d.caption}
         </span>
       </div>
       {d.label && d.caption ? (
@@ -276,7 +290,11 @@ function DetailBody({
       toast.show(
         r.ok === false || r.error
           ? { tone: "error", message: r.error ?? "Sync could not complete." }
-          : { tone: "ok", message: `Synced — ${r.upserted ?? 0} updated.` },
+          : r.timed_out
+            ? // The gateway stops waiting after a bound and the sync goes on (core/lifecycle.ts): it has
+              // not finished, so it is not "Synced — 0 updated."
+              { tone: "ok", message: SYNC_STILL_RUNNING }
+            : { tone: "ok", message: `Synced — ${r.upserted ?? 0} updated.` },
       );
     },
     onError: (e) => toast.show({ tone: "error", message: e instanceof Error ? e.message : "Sync failed." }),
@@ -295,7 +313,7 @@ function DetailBody({
       // page instead, which the refreshed list now shows.
       if (e instanceof RestError && codeOf(e) === "read_by_both_paths") {
         refresh();
-        const other = c.provider === "google" ? "A Google app password" : "Google sign-in";
+        const other = providerDisplay(c.provider === "google" ? "gmail" : "google");
         toast.show({ tone: "error", message: `${other} also reads ${sectorLabel} here. Answer the question on this page first.` });
         return;
       }
@@ -384,6 +402,7 @@ function DetailBody({
   // Never for an ALREADY-revoked credential: offering "Revoke" for a credential that is gone is the
   // same no-op-that-looks-like-a-failure as painting the row healthy (#96 §5/§6).
   const showRevokeRow = !disconnected && (shared || isHomeAssistant(c.provider));
+  const guide = fieldGuideUrl(c.provider);
 
   return (
     <div className={styles.page}>
@@ -413,7 +432,20 @@ function DetailBody({
             <span className={styles.title}>{title}</span>
           </span>
         }
-        sub={detailSub(c, mask)}
+        sub={
+          <>
+            {detailSub(c, mask)}
+            {/* The provider's field guide, where the help that left this page lives (cut list 6.8). */}
+            {guide ? (
+              <>
+                {" · "}
+                <a className={styles.crumbLink} href={guide} target="_blank" rel="noopener noreferrer">
+                  Field guide →
+                </a>
+              </>
+            ) : null}
+          </>
+        }
         right={<StatusPill d={d} />}
       />
 
@@ -431,21 +463,30 @@ function DetailBody({
               : null
           }
           note={
-            disconnected
-              ? `Nothing will sync here again. Re-add ${providerName} from Add a source to start a new connection.`
-              : !needsPerson
-                ? // when-a-source-goes-quiet.md, review B2: Postern does not know that the person must act,
-                  // and never claims there is nothing for them to do. What is true: it is not syncing, since
-                  // when, Postern does not know why and tries again, and a sign-in changed at the source is
-                  // a possible cause, for which connecting again is offered as an option.
-                  <NotTheirsNote c={c} d={d} providerName={providerName} />
-                : c.provider === "plaid"
-                  ? null
-                  : // #106: "isn't served to the Console yet" is a fact about our wire, told to someone
-                    // who only wants their source working again. The reason survives — Postern cannot
-                    // tell which sign-in this source used, so it cannot start the right one — but in
-                    // words about the source, and the remedy leads.
-                    `Postern can’t clear this by trying again. Do what the message above says, or re-add ${providerName} from Add a source if its sign-in changed: Postern can’t tell which sign-in this source used, so it can’t reconnect it for you.`
+            disconnected ? (
+              // "Nothing will sync here again" is what "gone" already says.
+              <>
+                Its credential is gone. Re-add {providerName} from <Link to="/connect">Add a source</Link> to
+                start a new connection.
+              </>
+            ) : !needsPerson ? (
+              // when-a-source-goes-quiet.md, review B2: Postern does not know that the person must act,
+              // and never claims there is nothing for them to do. What is true: it is not syncing, since
+              // when, Postern does not know why and tries again, and a sign-in changed at the source is
+              // a possible cause, for which connecting again is offered as an option.
+              <NotTheirsNote d={d} providerName={providerName} plaid={c.provider === "plaid"} />
+            ) : c.provider === "plaid" ? null : (
+              // #106: the reason survives — Postern cannot tell which sign-in this source used, so it
+              // cannot start the right one — but folded, and the remedy leads. "It can't clear this by
+              // trying again" is the reason line's ("This does not clear until the cause is fixed"), said once.
+              <>
+                Do what the message says. If the sign-in changed, re-add {providerName} from{" "}
+                <Link to="/connect">Add a source</Link>.
+                <FoldedNote about="why Postern cannot reconnect it">
+                  Postern cannot tell which sign-in this source used, so it cannot start one.
+                </FoldedNote>
+              </>
+            )
           }
         />
       ) : shared ? (
@@ -461,14 +502,14 @@ function DetailBody({
         <div className={styles.sharedCred}>
           <div className={styles.sharedCredBody}>
             <div className={styles.sharedCredLabel}>
-              {heldBy === "gmail" ? "Also read by an app password" : "Also read by Google sign-in"}
+              Also read by {providerDisplay(heldBy)}
             </div>
+            {/* One text for both sides. "Paused" and "also reads" are the label above and the pill; that
+                nothing syncs until the answer is the pill's caption. What stays is the question, its
+                two answers, and the cost of the wrong one (ADR 0043 §4). */}
             <div className={styles.sharedCredText}>
-              {heldBy === "gmail"
-                ? `This sign-in connection is paused, and a Google app password also reads ${sectorLabel} here. If this sign-in is another Google account, press Resume as another account.`
-                : `This app-password connection is paused, and Google sign-in also reads ${sectorLabel} here. If the app password is for another Google account, press Resume as another account.`}{" "}
-              If it is the same account, disconnect one of the two, or an agent gets every item in{" "}
-              {sectorLabel} twice. Nothing syncs here until you answer.
+              Another Google account: press Resume as another account. Same account: disconnect one, or
+              an agent sees each item twice.
             </div>
           </div>
         </div>
@@ -505,13 +546,7 @@ function DetailBody({
           busy={syncMutation.isPending || pauseMutation.isPending}
         />
       ) : mode === "stream" ? (
-        <StreamMiddle
-          c={c}
-          d={d}
-          onResync={() => syncMutation.mutate()}
-          onPause={() => pauseMutation.mutate()}
-          busy={syncMutation.isPending || pauseMutation.isPending}
-        />
+        <StreamMiddle c={c} d={d} onPause={() => pauseMutation.mutate()} busy={pauseMutation.isPending} />
       ) : (
         <DeliveryMiddle
           c={c}
@@ -529,25 +564,9 @@ function DetailBody({
       <div>
         <SectionRule label="Lifecycle" />
         <div className={styles.lifecycle}>
-          <div className={styles.lifeRow}>
-            <div className={styles.lifeText}>
-              <div className={styles.lifeTitle}>Export this connection</div>
-              {/* #106: the facts are unchanged — whole-gateway, includes raw, only reachable from
-                  this machine — said in the reader's terms rather than as three wire notes. */}
-              <div className={styles.lifeDesc}>
-                One JSON file of everything Postern has cached, raw records included. It covers your
-                whole gate, not just this connection, and only this machine can download it.
-              </div>
-            </div>
-            <button
-              type="button"
-              className={styles.btnOutline}
-              onClick={() => void exportBundle(toast)}
-            >
-              Export
-            </button>
-          </div>
-          <div className={styles.lifeDivider} aria-hidden="true" />
+          {/* No "Export this connection": it exported the whole gate, so its title was false and its
+              body corrected it. Settings → "Export everything" is the one place for that act, with its
+              raw and loopback facts. */}
           <div className={styles.lifeRow}>
             <div className={styles.lifeText}>
               <div className={styles.lifeTitle}>Disconnect {sectorLabel}</div>
@@ -564,12 +583,6 @@ function DetailBody({
                 <div className={styles.lifeText}>
                   <div className={styles.lifeTitle}>{revokeTitle(c, shared)}</div>
                   <div className={styles.lifeDesc}>{revokeDesc(c, siblings)}</div>
-                  {!siblingsResolved ? (
-                    <div className={styles.disabledReason}>
-                      Checking which other connections share this credential before naming what a
-                      revoke removes…
-                    </div>
-                  ) : null}
                 </div>
                 <button
                   type="button"
@@ -583,9 +596,6 @@ function DetailBody({
               </div>
             </>
           ) : null}
-          <div className={styles.lifeFooter}>
-            Every destructive action confirms with a typed, styled step — never a browser popup.
-          </div>
         </div>
       </div>
 
@@ -653,14 +663,15 @@ function PollMiddle({
 }): JSX.Element {
   const eff = effectiveIntervalSec(c);
   const presets = cadencePresets(c);
-  const floorLabel = formatInterval(c.min_interval_sec) ?? null;
   const isMail = c.sector === "mail";
   return (
     <div>
       <SectionRule label="Controls" />
       <div className={styles.middle}>
         <div className={styles.field}>
-          <div className={styles.fieldLabel}>Poll cadence</div>
+          {/* The label says how often; the first chip is the floor (`cadencePresets` never offers less),
+              so the gloss that said both is gone. */}
+          <div className={styles.fieldLabel}>Sync every</div>
           <div className={styles.chips}>
             {presets.map((p) => (
               <Chip
@@ -670,10 +681,6 @@ function PollMiddle({
                 onSelect={() => onInterval(p.sec)}
               />
             ))}
-          </div>
-          <div className={styles.gloss}>
-            How often Postern re-syncs this connection.
-            {floorLabel ? ` Minimum ${floorLabel} — a faster override is clamped to that floor.` : ""}
           </div>
         </div>
 
@@ -690,8 +697,9 @@ function PollMiddle({
                 />
               ))}
             </div>
+            {/* The two clocks of mail: what the cache holds, and what is fetched live (truth 31). */}
             <div className={styles.gloss}>
-              Envelopes newer than this stay cached; older mail is fetched live on demand.
+              Envelopes newer than this are cached. Older mail is fetched live.
             </div>
           </div>
         ) : null}
@@ -742,37 +750,34 @@ function PlaidMiddle({
     <div>
       <SectionRule label="Controls" />
       <div className={styles.middle}>
+        {/* The bank's own served cadence, read-only. "Set once, for all Plaid banks" and "Change it on
+            the Plaid group →" are gone: the server keeps a cadence per connection, nothing sets one for
+            all banks, and the Plaid group has no cadence control (the link led to a dead end). "{k}
+            cadences" on the group header is the same fact. */}
         <div className={styles.field}>
-          <div className={styles.fieldLabel}>Poll cadence</div>
+          <div className={styles.fieldLabel}>Sync every</div>
           <div className={styles.readonlyCadence}>
-            <span className={styles.readonlyValue}>{iv ? `Every ${iv}` : "Shared cadence"}</span>
-            <span className={styles.readonlyNote}>— set once, for all Plaid banks</span>
-            <Link to="/sources" className={styles.readonlyLink}>
-              Change it on the Plaid group →
-            </Link>
-          </div>
-          <div className={styles.gloss}>
-            This bank is one of several behind a single Plaid app, and they share one cadence — so a
-            bank you add tomorrow can&rsquo;t quietly drift onto a different schedule. Finance is
-            read-only: Postern never writes to your bank.
+            <span className={styles.readonlyValue}>{iv ?? "—"}</span>
           </div>
         </div>
 
         <div className={styles.field}>
           <div className={styles.fieldLabel}>Consent</div>
           <div className={styles.gloss}>
-            Linked through Plaid Link. Plaid consent renews about once a year — if it lapses,
-            Reconnect runs Plaid&rsquo;s hosted update flow. No re-paste, no re-link from scratch.
+            Renews about once a year. If it lapses, Reconnect at Plaid renews it in place.
           </div>
-          {/* §1.5 rule 1: when the banner is showing the action it OWNS it, so it is suppressed here; a
-              removed bank has no credential left for the hosted flow to update. */}
-          {disconnected || (broken && needsPerson) ? null : (
+          {/* Never on a healthy bank: only the served word asks the person to re-approve, and then the
+              banner owns the action (§1.5 rule 1). A loud bank that does not need the person keeps it
+              HERE, as the option the banner's sentence names ("Reconnect at Plaid below"): connecting
+              again is a sentence, never the banner's action (freshness-grammar.md). A removed bank has
+              no credential left for the hosted flow to update. */}
+          {broken && !needsPerson && !disconnected ? (
             <div className={styles.buttons}>
               <button type="button" className={styles.btnSecondary} onClick={onReconnect}>
                 Reconnect at Plaid
               </button>
             </div>
-          )}
+          ) : null}
         </div>
 
         <StateControls
@@ -794,59 +799,52 @@ function PlaidMiddle({
 function StreamMiddle({
   c,
   d,
-  onResync,
   onPause,
   busy,
 }: {
   c: ConnectorDetail;
   d: FreshnessDisplay;
-  onResync: () => void;
   onPause: () => void;
   busy: boolean;
 }): JSX.Element {
-  const connected = (c.freshness?.stream_state ?? null) === "connected" && d.state === "ok";
+  // "Stream down" is the SERVED stream_state, word for word: retrying or down. Never a clock comparison,
+  // and never inferred from the state word (a stream not yet stamped is not "down").
+  const streamState = c.freshness?.stream_state ?? null;
+  const down = streamState === "retrying" || streamState === "down";
+  // The clock line shows only where the header does not already say it: the pill's caption is "Last
+  // synced {t}" for a healthy stream, so this field draws nothing then (no healthy word, grammar ban 2).
+  const clock = d.lastHeardAt ? `Last synced ${ago(d.lastHeardAt)}` : "no events yet";
+  const showClock = down || !d.lastHeardAt;
   return (
     <div>
-      <SectionRule label="Live stream" />
+      {/* "Stream", not "Live stream": "live" is the healthy word that printed over a dead socket (#39/#40,
+          grammar hard ban 2), and this label shows in every state. */}
+      <SectionRule label="Stream" />
       <div className={styles.middle}>
         <div className={styles.field}>
-          <div className={styles.bigState}>
-            {/* No healthy word-badge (ADR 0023, and this file's own StatusPill rule). A live stream
-                already says so twice in the header — the wordless dot and the "Last synced" caption
-                — and "Streaming · live" made it three. `Stream down` stays: an exception earns a
-                word. The value is still derived from the SERVED `stream_state`, never from a clock
-                comparison. (Operator ruling 2026-07-25.) */}
-            {connected ? null : <span className={styles.bigStateWord}>Stream down</span>}
-            <span className={`${styles.bigStateSub} ${isUnhealthy(d) ? styles.bigStateSubAlarm : ""}`}>
-              {d.lastHeardAt ? `last event ${ago(d.lastHeardAt)}` : "no events yet"}
-            </span>
-          </div>
-          <div className={styles.gloss}>
-            Postern holds an open connection to your Home Assistant instance — state changes arrive
-            the instant they happen. There is no cadence to tune, and no polling.
-          </div>
+          {showClock ? (
+            <div className={styles.bigState}>
+              {down ? <span className={styles.bigStateWord}>Stream down</span> : null}
+              <span className={`${styles.bigStateSub} ${isUnhealthy(d) ? styles.bigStateSubAlarm : ""}`}>
+                {clock}
+              </span>
+            </div>
+          ) : null}
+          {/* True in every state, so it can show in every state: while the stream is down nothing arrives. */}
+          <div className={styles.gloss}>While connected, each change arrives the moment it happens.</div>
         </div>
 
         <div className={styles.field}>
           <div className={styles.fieldLabel}>State</div>
           <div className={styles.buttons}>
-            {/* Reconnect depends on custody, which isn't served (#89) — drawn, disabled with reason. */}
-            <button type="button" className={styles.btnSecondary} disabled aria-disabled="true">
-              Reconnect
-            </button>
-            <button type="button" className={styles.btnPrimary} onClick={onResync} disabled={busy}>
-              Re-sync snapshot
-            </button>
+            {/* No Reconnect: it was drawn disabled with an excuse, because which sign-in this source
+                used is not served (#89); when the stream is down the banner already says to connect
+                Home Assistant again from Add a source. No "Re-sync snapshot" either: the gateway runs
+                no pull for a push connection (core/lifecycle.ts syncNowConnection, `ran: false`), so
+                the button synced nothing and its toast said "Synced". Show a control when it can act. */}
             <button type="button" className={styles.btnSecondary} onClick={onPause} disabled={busy}>
               {c.status === "paused" ? "Resume" : "Pause"}
             </button>
-          </div>
-          {/* #106: same fact, no wire vocabulary. The control stays drawn-and-disabled with its
-              reason (that part of the degradation contract is unchanged) — what changed is that the
-              reason is now about the source rather than about what our routes serve. */}
-          <div className={styles.disabledReason}>
-            Postern can’t tell which sign-in this source used, so it can’t reconnect the stream for
-            you. Re-add it from Add a source if the stream stays down.
           </div>
         </div>
       </div>
@@ -879,10 +877,10 @@ function DeliveryMiddle({
           {/* "the Shortcut" used to be the pusher named here; the connect card now leads with the
               Health Auto Export automation (#121), so the sentence names the device's automation —
               whichever app runs it. */}
+          {/* Device controlled: no promise of a time. "Postern can't pull" is what the missing Sync now
+              shows; the rest is the Apple Health field guide's (the masthead link). */}
           <div className={styles.gloss}>
-            Delivery is on your device&rsquo;s schedule — its automation posts when it runs, or when
-            you run it by hand. Postern can&rsquo;t pull; if the data looks stale, run the automation
-            on your phone.
+            Your phone&rsquo;s automation sends data when it runs. To send now, run it on your phone.
           </div>
         </div>
 
@@ -896,11 +894,15 @@ function DeliveryMiddle({
                  box's ports, not anyone else's. Same sentence the connect screen uses for the same
                  fact, with the plate's placeholder host — so the two ingest surfaces agree. */
               <div className={styles.ingestHostNote}>
-                This is the path your gateway serves. Put your remote-access address in front of it —
-                the tailnet or public one you set up, e.g.{" "}
-                <code>https://your-mac.tailnet.ts.net:8443{ingestUrl}</code>. That
-                isn&rsquo;t the Console&rsquo;s own address, and Postern isn&rsquo;t told it, so you
-                have to add it yourself.
+                Add your remote-access address in front, e.g.{" "}
+                <code>https://your-mac.tailnet.ts.net:8443{ingestUrl}</code>.
+                <FoldedNote about="why Postern does not fill in the address">
+                  Postern is not told your remote-access address. The Console&rsquo;s own address does
+                  not work from your phone.
+                </FoldedNote>{" "}
+                <a className={styles.crumbLink} href={REMOTE_ACCESS_GUIDE_URL} target="_blank" rel="noopener noreferrer">
+                  Remote access guide →
+                </a>
               </div>
             ) : null}
           </div>
@@ -1004,36 +1006,24 @@ function StateControls({
           {paused ? (held ? "Resume as another account" : "Resume") : "Pause syncing"}
         </button>
       </div>
-      {disconnected ? (
+      {/* A removed connection says nothing here: the banner says it was removed and how to start again.
+          A loud one is said once: "tries again" and "late" are the banner's and the caption's, so the line
+          under the buttons keeps only what the buttons do. */}
+      {disconnected ? null : failed && needsPerson && retrying ? (
         <div className={styles.disabledReason}>
-          This connection was removed — its credential is gone from the vault. Syncing will not
-          resume on its own; re-add the source to start a new connection.
-        </div>
-      ) : failed && needsPerson && retrying ? (
-        <div className={styles.disabledReason}>
-          Postern tries again at the next sync, but this does not clear until it is fixed as the message
-          above says. Then Sync now tries once, right away.
+          This does not clear until the cause is fixed. After you fix it, Sync now tries right away.
         </div>
       ) : failed && needsPerson ? (
+        // Waiting can cost a day: a refused sign-in is not polled again until then (src/sync/scheduler.ts).
         <div className={styles.disabledReason}>
-          If the source refused the sign-in, Postern tries again on its own only once a day. Once it is
-          fixed at the source, Sync now tries once, right away.
+          A refused sign-in is retried once a day. After you fix it, Sync now tries right away.
         </div>
-      ) : failed || (broken && retrying) ? (
-        <div className={styles.disabledReason}>
-          Postern tries again at the next sync, on its own. Sync now tries once, right away.
-        </div>
-      ) : broken ? (
-        <div className={styles.disabledReason}>
-          Its scheduled syncs are late. Postern runs it again on its own schedule; Sync now tries once,
-          right away.
-        </div>
+      ) : failed || broken ? (
+        <div className={styles.disabledReason}>Sync now tries once, right away.</div>
       ) : paused && heldUnknown ? (
         <div className={styles.disabledReason}>Checking which Google connections read this sector.</div>
       ) : held ? (
-        <div className={styles.disabledReason}>
-          Sync now waits for your answer above: resume as another account, or disconnect one of the two.
-        </div>
+        <div className={styles.disabledReason}>Sync now waits for your answer above.</div>
       ) : null}
     </div>
   );
@@ -1057,56 +1047,47 @@ function ProviderMark({ provider }: { provider: string }): JSX.Element | null {
 function detailSub(c: ConnectorDetail, mask: string | null): string {
   if (c.policy_mode === "push") {
     // "WebSocket" is the transport's name, not the reader's — the sub-line's job is to say how this
-    // connection behaves, and "live stream" is what the section beneath it is called anyway (#106).
-    return c.push_kind === "webhook" ? "Device push · on-device" : "Live stream";
+    // connection behaves (#106). "Push stream", not "Live stream": this line shows on a dead socket too,
+    // and "live" there is the healthy word grammar hard ban 2 forbids. "on-device" repeated "Device".
+    return c.push_kind === "webhook" ? "Device push" : "Push stream";
   }
-  if (c.provider === "plaid") return mask ? `via Plaid · ••••${mask}` : "via Plaid";
+  // "read-only" is the one fact the deleted cadence gloss kept; "Postern never writes to your bank" is
+  // the Plaid field guide's, linked beside this line.
+  if (c.provider === "plaid") return mask ? `via Plaid · ••••${mask} · read-only` : "via Plaid · read-only";
   if (c.sector === "mail") return "IMAP envelope sync";
   return `${SECTOR_LABEL[c.sector as Sector] ?? c.sector} sync`;
 }
 
 /**
- * The banner's note for a loud connection that Postern does not know to be the person's (review B2). The
- * time is the earliest the served tuple gives: when Postern last heard from the source, or when the run of
- * failures began. The way to connect again is an option, in a sentence, never the banner's action.
+ * The banner's note for a loud connection that Postern does not know to be the person's (review B2): the
+ * grammar's four facts (freshness-grammar.md, when `needs_person` is false), in short sentences — the one
+ * banner where "one sentence" bends. The cause line says it is not syncing; this says since when (the one
+ * clock, "Last synced {t}"), that Postern does not know why and (when served `retrying`) tries again, and
+ * what can cause it, with connecting again as an option in a sentence, never the banner's action.
  */
 function NotTheirsNote({
-  c,
   d,
   providerName,
+  plaid,
 }: {
-  c: ConnectorDetail;
   d: FreshnessDisplay;
   providerName: string;
+  plaid: boolean;
 }): JSX.Element {
-  const since = earliestIso(d.lastHeardAt, c.freshness?.error?.since ?? null);
-  const notSince = since ? `It has not synced since ${ago(since)}.` : "It has not synced yet.";
-  const cause = "A password changed or a consent withdrawn at the source can cause this; if so,";
-  const option =
-    c.provider === "plaid" ? (
-      <> re-approve the bank with Reconnect at Plaid below.</>
-    ) : (
-      <>
-        {" "}
-        connect {providerName} again from <Link to="/connect">Add a source</Link>.
-      </>
-    );
+  const clock = d.lastHeardAt ? `Last synced ${ago(d.lastHeardAt)}.` : "It has not synced yet.";
+  const why = d.retrying ? "Postern does not know why and tries again." : "Postern does not know why.";
   return (
     <>
-      {d.retrying
-        ? `The last sync failed, and Postern does not know why. It tries again on its own. ${notSince} `
-        : `Postern does not know why. ${notSince} `}
-      {cause}
-      {option}
+      {clock} {why} A changed password or withdrawn consent can cause this.{" "}
+      {plaid ? (
+        <>If so, re-approve the bank with Reconnect at Plaid below.</>
+      ) : (
+        <>
+          If so, connect {providerName} again from <Link to="/connect">Add a source</Link>.
+        </>
+      )}
     </>
   );
-}
-
-/** The earlier of two served ISO times, ignoring a missing one. */
-function earliestIso(a: string | null, b: string | null): string | null {
-  if (!a) return b;
-  if (!b) return a;
-  return Date.parse(a) <= Date.parse(b) ? a : b;
 }
 
 function brokenCause(
@@ -1119,20 +1100,24 @@ function brokenCause(
   // Checked BEFORE the plaid branch: a removed Plaid item is removed, not lapsed — "needs
   // re-approving" would point at a flow whose credential no longer exists.
   if (disconnected) {
-    return `${providerName} · ${sectorLabel} was removed — its credential is gone from the vault.`;
+    // That the credential is gone is the note's first sentence.
+    return `${providerName} · ${sectorLabel} was removed.`;
   }
   // Re-approving is the person's act, so it is named only when the served health says it is theirs; a
   // connection that Postern does not know to be theirs is said to be what it is, not to need them.
   if (c.provider === "plaid" && needsPerson) return "This bank needs re-approving.";
   if (!needsPerson) return `${providerName} · ${sectorLabel} is not syncing.`;
-  return `${providerName} · ${sectorLabel} needs your attention.`;
+  // "needs you", the Sources page's word for the same served state.
+  return `${providerName} · ${sectorLabel} needs you.`;
 }
 
 function sharedCredText(c: ConnectorDetail, siblings: ConnectorStatus[]): string {
   const others = siblings.map((s) => SECTOR_LABEL[s.sector as Sector] ?? s.sector);
   const provider = providerDisplay(c.provider);
   const list = joinList(others);
-  return `This ${provider} credential also feeds ${list}. Revoking the credential disconnects all of them; disconnecting just ${SECTOR_LABEL[c.sector as Sector] ?? c.sector} leaves the others flowing.`;
+  // The two consequences are said at the buttons, once each: the Disconnect row ("{others} keep flowing")
+  // and the Revoke row ("Disconnects {all} …").
+  return `This ${provider} credential also feeds ${list}.`;
 }
 
 function disconnectDesc(
@@ -1144,12 +1129,14 @@ function disconnectDesc(
   // The row STAYS enabled for a removed connection — purging the cached rows and the connector row
   // is still a real effect. Only the promise about the credential changes.
   if (disconnected) {
-    return `Removes ${sectorLabel}'s cached data and this connection row. The credential is already gone.`;
+    // "The credential is already gone": the banner says it.
+    return `Removes ${sectorLabel}'s cached data and this connection row.`;
   }
   if (c.provider === "plaid") {
     // `/item/remove` is Plaid's route name, which nobody managing their own bank link recognises —
     // the fact that matters is that the link is revoked AT Plaid, not just forgotten here (#106).
-    return `Removes ${sectorLabel}'s accounts and this connection, and tells Plaid to revoke the bank link at its end. Your other Plaid banks are untouched.`;
+    // "this bank's", not "{sector}'s": the sector label rendered "Finance's accounts".
+    return "Removes this bank’s accounts and asks Plaid to revoke the link. Other Plaid banks stay connected.";
   }
   if (siblings.length > 0) {
     const others = joinList(siblings.map((s) => SECTOR_LABEL[s.sector as Sector] ?? s.sector));
@@ -1199,10 +1186,9 @@ function coverageItems(
   const primary = c.cached_count;
   const nounLabel = coverageNoun(c.sector, primary).replace(/^[\d,]+\s/, "");
   if (c.policy_mode === "push" && c.push_kind === "stream") {
-    return [
-      { label: `${cap(nounLabel)} cached`, value: primary },
-      { label: "Stream", value: "live" },
-    ];
+    // No "Stream · live": it printed for every stream, a down one too (#39/#40, grammar hard ban 2). The
+    // pill, the "Stream down" word and the caption carry the stream's state from the served tuple.
+    return [{ label: `${cap(nounLabel)} cached`, value: primary }];
   }
   if (c.policy_mode === "push" && c.push_kind === "webhook") {
     return [
@@ -1219,26 +1205,11 @@ function coverageItems(
   return [
     { label: `${cap(nounLabel)} cached`, value: primary },
     { label: "Last synced", value: ago(d.lastHeardAt) },
-    { label: "Next poll", value: nextText },
+    // The grammar's word for the poll's next line ("Next check ~{t}").
+    { label: "Next check", value: nextText },
   ];
 }
 
 function cap(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
-}
-
-async function exportBundle(toast: ReturnType<typeof useToast>): Promise<void> {
-  try {
-    const bundle = await api.exportBundle();
-    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "postern-export.json";
-    a.click();
-    URL.revokeObjectURL(url);
-    toast.show({ tone: "ok", message: "Export downloaded." });
-  } catch (e) {
-    toast.show({ tone: "error", message: e instanceof Error ? e.message : "Export failed." });
-  }
 }

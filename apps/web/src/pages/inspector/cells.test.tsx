@@ -158,7 +158,8 @@ describe("__source — the four provenance answers, none of them interchangeable
 
   it("a provider row names its provider, through the ONE shared humanisation", () => {
     const s = sourceCell(withProv({ connection_id: "c-1", provider: "google", merged: false }));
-    expect(s).toEqual({ text: "Google", kind: "provider" });
+    // Fix round F6: a Google connection is "Google" with its way, the same name Sources gives it.
+    expect(s).toEqual({ text: "Google (sign-in)", kind: "provider" });
     // `api/format`'s brand table, not a second one in this file: the slug `apple` is iCloud to a
     // person (ADR 0030) and `home_assistant` is two words. A local map would agree at first and drift.
     expect(sourceCell(withProv({ connection_id: "c", provider: "apple", merged: false })).text).toBe("iCloud");
@@ -174,14 +175,15 @@ describe("__source — the four provenance answers, none of them interchangeable
       (provider) => sourceCell(withProv({ connection_id: `c-${provider}`, provider, merged: false })).text,
     );
     expect(new Set(cells).size).toBe(3);
-    expect(cells).toEqual(["Google", "Microsoft", "iCloud"]);
+    expect(cells).toEqual(["Google (sign-in)", "Microsoft", "iCloud"]);
   });
 
   it("a merged synthetic is the union marker — it never names an anchor member", () => {
     // connection_id and provider are BOTH null ON PURPOSE: the row stands for more than one
     // connection, so naming one of them would be a half-truth.
     const s = sourceCell(withProv({ connection_id: null, provider: null, merged: true }));
-    expect(s).toEqual({ text: "union", kind: "union" });
+    // The cell says "merged", the Console's one word for it; the KIND keeps its code name.
+    expect(s).toEqual({ text: "merged", kind: "union" });
   });
 
   it("an unresolvable connection reads 'unknown source' — never a provider guessed from the row", () => {
@@ -196,19 +198,22 @@ describe("__source — the four provenance answers, none of them interchangeable
   });
 
   it("`__provenance` ABSENT is a fact about the wire, and never means 'unknown'", () => {
-    // A gateway older than #65/#122 sends no such key. "not served" and "unknown source" are different
-    // claims and this Console may not resolve one into the other (api/notserved.test.ts).
+    // A gateway older than #65/#122 sends no such key. "unknown source" is an answer the gateway gave,
+    // and this Console may not resolve an absence into it (api/notserved.test.ts). The cell shows a
+    // dash, which claims nothing: "not served" was our word for our wire (a-console-that-says-less,
+    // cut list 4.1; #106 §2a). The KIND still records the absence.
+    // MUTATION: return "unknown source" (or kind "unknown") for a row with no provenance → RED.
     const s = sourceCell({ id: "r1", subject: "hello" });
-    expect(s).toEqual({ text: "not served", kind: "unserved" });
+    expect(s).toEqual({ text: "—", kind: "unserved" });
     expect(s.text).not.toContain("unknown");
   });
 
   it("on an older gateway finance keeps the reserved-namespace union derivation it always had", () => {
     // No capability is lost by the upgrade: `union:%` is a reserved `source_object_id` namespace
     // (CLAUDE.md / ADR 0021), so the pre-provenance derivation is still honest when nothing is served.
-    expect(sourceCell({ source_object_id: "union:abc" })).toEqual({ text: "union", kind: "union" });
+    expect(sourceCell({ source_object_id: "union:abc" })).toEqual({ text: "merged", kind: "union" });
     expect(sourceCell({ source_object_id: "plaid_1", shadowed_by_id: "win-1" })).toEqual({
-      text: "shadowed",
+      text: "behind a merge",
       kind: "provider",
     });
   });
@@ -219,8 +224,7 @@ describe("__source — the four provenance answers, none of them interchangeable
     const s = sourceCell(
       withProv({ connection_id: "c-1", provider: "plaid", merged: false }, { shadowed_by_id: "win-1" }),
     );
-    expect(s.text).toContain("Plaid");
-    expect(s.text).toContain("shadowed");
+    expect(s.text).toBe("Plaid · behind a merge");
   });
 
   it("provenance WINS over the soid derivation — the served fact beats the inferred one", () => {
@@ -245,7 +249,7 @@ describe("__source — the four provenance answers, none of them interchangeable
   it("the cell renders the answer AND tags its kind, so a surface cannot repaint one as another", () => {
     const col: ColumnDef = { field: "__source", header: "Source", kind: "source" };
     render(<>{renderCell(col, { __provenance: { connection_id: null, provider: null, merged: true } })}</>);
-    expect(screen.getByText("union").getAttribute("data-source-kind")).toBe("union");
+    expect(screen.getByText("merged").getAttribute("data-source-kind")).toBe("union");
     cleanup();
     render(<>{renderCell(col, { __provenance: { connection_id: "c", provider: "whoop", merged: false } })}</>);
     expect(screen.getByText("WHOOP").getAttribute("data-source-kind")).toBe("provider");

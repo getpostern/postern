@@ -55,7 +55,8 @@ import styles from "./lens.module.css";
 
 /** The non-finance footprint caption under THE SOURCES (structural facts, never a fetch_live promise). */
 const SOURCES_NOTE: Partial<Record<Sector, string>> = {
-  mail: "Envelopes only — sender, subject and snippet are cached; bodies and attachments stay at the source.",
+  // The ONE place the mail lens says it (truth 31). The inspector's columns show what IS cached.
+  mail: "Envelopes only. Bodies and attachments stay at the source.",
 };
 
 export function SectorLens({
@@ -150,7 +151,7 @@ export function SectorLens({
   // already reads for one connection. The invalidations stay UNCONDITIONAL — a partial success
   // still moved data.
   async function onSyncNow(): Promise<void> {
-    // Belt-and-braces: the masthead's button is drawn disabled when there is nothing to sync.
+    // Belt-and-braces: the masthead draws no button when there is nothing to sync.
     if (sectorConnectors.length === 0) return;
     setSyncing(true);
     try {
@@ -179,9 +180,11 @@ export function SectorLens({
   if (connectorsQ.isError) {
     return (
       <div className={styles.lens}>
+        {/* Not "The gate isn't answering": any failed read lands here (a 403, a 500). The list
+            polls, so it does retry on its own; the button retries now. */}
         <ZeroState
-          headline="The gate isn’t answering"
-          reason="The Console couldn’t read your connections just now. It will retry on its own."
+          headline="Could not read your connections"
+          reason="Retrying on its own."
           kind="unconnected"
           action={{ label: "Retry", onAct: () => void connectorsQ.refetch() }}
         />
@@ -203,13 +206,13 @@ export function SectorLens({
           })}
           lastSyncedLabel="never"
           transportCaption=""
-          onSyncNow={onSyncNow}
-          syncing={syncing}
-          syncDisabledReason="Nothing to sync — no source is connected here yet."
+          syncing={false}
         />
+        {/* No Sync now here: a control that cannot act is not drawn, and its excuse goes with it
+            (a-console-that-says-less, cut list §6.6). "Connect a source" is the one next step. */}
         <ZeroState
           headline={`No ${SECTOR_NAME[sector]} source connected`}
-          reason={`Nothing arrives in ${SECTOR_NAME[sector]} until you connect a source. Your agents see an empty domain until then.`}
+          reason={`Agents see nothing in ${SECTOR_NAME[sector]} until you connect one.`}
           kind="unconnected"
           action={{ label: "Connect a source", onAct: () => navigate("/connect") }}
         />
@@ -347,9 +350,8 @@ export function buildGenericSources(connectors: ConnectorStatus[]): {
       manageTo: `/sources/${encodeURIComponent(c.connectionId)}`,
     };
   });
-  const providerNames = [...new Set(connectors.map((c) => humanize(c.provider)))];
-  const glossLabel = `${count(connectors.length)} connected · ${providerNames.join(" + ")}`;
-  return { rows, glossLabel, finance: undefined };
+  // No gloss: the verdict gives the count and the rows name the providers (cut list 4.1).
+  return { rows, glossLabel: "", finance: undefined };
 }
 
 /** The finance sources view-model: two provider-aggregate rows + institution run + dedup note/flags. */
@@ -371,14 +373,15 @@ export function buildFinanceSources(
     const n = group.length;
     let sub: string;
     let countLabel: string;
+    // The number lives in the count cell; the sub says only what the number cannot.
     if (provider === "plaid") {
-      sub = `${count(n)} bank${n === 1 ? "" : "s"}, each its own connection`;
+      sub = "each bank its own connection";
       countLabel = `${count(n)} bank${n === 1 ? "" : "s"}`;
     } else if (provider === "simplefin") {
-      sub = "one link · banks chosen at SimpleFIN Bridge";
+      sub = "banks chosen at SimpleFIN Bridge";
       countLabel = n === 1 ? "one link" : `${count(n)} links`;
     } else {
-      sub = `${count(n)} connection${n === 1 ? "" : "s"}`;
+      sub = "";
       countLabel = `${count(n)} connection${n === 1 ? "" : "s"}`;
     }
     return {
@@ -434,11 +437,12 @@ export function buildFinanceSources(
   const moreTo = moreFrom ? sourceGroupHref(moreFrom) : "/sources";
 
   const merged = mergedBanks(banks);
+  // "merged": the one word finance uses for it — the merge question and its toast already do.
   const mergedNote =
     merged.length > 0
-      ? `${count(merged.length)} account${merged.length === 1 ? "" : "s"} deduped — ${merged
+      ? `${count(merged.length)} account${merged.length === 1 ? "" : "s"} merged: ${merged
           .map((b) => b.institution)
-          .join(", ")}, served as one.`
+          .join(", ")}.`
       : null;
 
   const trustFlags: TrustFlag[] = [
@@ -465,12 +469,13 @@ export function buildFinanceSources(
       })),
   ];
 
+  // Providers and connections are the verdict's; the gloss carries only what it adds.
   const accounts = counts?.["finance.account"];
-  const pCount = distinctProviders(connectors);
+  const institutionsLabel = `${count(run.length)} institution${run.length === 1 ? "" : "s"}`;
   const glossLabel =
-    `${count(pCount)} provider${pCount === 1 ? "" : "s"} · ${count(connectors.length)} connection${connectors.length === 1 ? "" : "s"}` +
-    (accounts != null ? ` · ${count(accounts)} account${accounts === 1 ? "" : "s"}` : "") +
-    ` across ${count(run.length)} institution${run.length === 1 ? "" : "s"}`;
+    accounts != null
+      ? `${count(accounts)} account${accounts === 1 ? "" : "s"} across ${institutionsLabel}`
+      : institutionsLabel;
 
   return { rows, glossLabel, finance: { institutions, moreCount, moreTo, mergedNote, trustFlags } };
 }

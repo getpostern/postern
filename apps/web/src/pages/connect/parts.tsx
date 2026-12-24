@@ -7,7 +7,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { Sector } from "../../marks";
 import { ProviderTile, SectorChip } from "../../marks";
-import { Copyable, FieldError } from "../../kit";
+import { Copyable, FieldError, FoldedNote } from "../../kit";
 import { guideUrl, type ConnectField, type ProviderDef } from "./catalog";
 import type { RedirectUri } from "./connectApi";
 import styles from "./connect.module.css";
@@ -31,9 +31,10 @@ export function ProviderTileBox({
   );
 }
 
-/** The left column: the section header, the numbered steps, and the reassurance footnote. The OAuth
- *  redirect URI is spliced in where a step declares it — the value the GATEWAY reports about itself,
- *  passed in as a prop so this stays purely presentational and computes no address of its own. */
+/** The left column: the section header, the field guide, the numbered steps, and the reassurance
+ *  footnote. The OAuth redirect URI is spliced in where a step declares it — the value the GATEWAY
+ *  reports about itself, passed in as a prop so this stays purely presentational and computes no
+ *  address of its own. */
 export function StepsColumn({
   def,
   redirectUri,
@@ -44,6 +45,26 @@ export function StepsColumn({
   return (
     <div className={styles.steps}>
       <div className={styles.stepsHeader}>{def.stepsHeader}</div>
+      {/* The provider's field guide on the public site (#136), AT THE TOP of the steps (a Console that
+          says less, Acceptance 8): the person stuck on step 2 is who it is for, and at the foot it sat
+          past the step where they got stuck. The steps below are the short path; the guide is every
+          console screen, the traps, and what each wrong turn costs — which is why the steps can keep
+          one line per wrong turn. Rendered here, in the shared column, so it exists on ALL nine
+          screens — including Apple Health, whose right card is an ingest flow rather than a form.
+
+          THE FIRST LIVE EXTERNAL ANCHOR IN THE CONNECT FLOW. Every other address on these screens
+          (appleid.apple.com, entra.microsoft.com, myaccount.google.com/apppasswords…) stays TEXT:
+          those are the providers' own consoles, and a link is a promise about where it goes that only
+          our own site lets us keep. (The one other anchor is our own remote-access guide, on the
+          minted Apple Health card.)
+
+          `_blank` because the reader is mid-connect — following this in place throws away a
+          half-filled form and, for a paste screen, a token they cannot get back. `noopener
+          noreferrer` because a `_blank` tab is handed `window.opener` and a Referer otherwise; the
+          URL itself carries no parameters (guideUrl). */}
+      <a className={styles.guideLink} href={guideUrl(def)} target="_blank" rel="noopener noreferrer">
+        The full {def.name} field guide, at docs.getpostern.com →
+      </a>
       {def.steps.map((step, i) => (
         <div key={i} className={styles.step}>
           <div className={styles.stepNum} aria-hidden="true">
@@ -74,25 +95,11 @@ export function StepsColumn({
           </div>
         </div>
       ))}
-      {/* The provider's field guide on the public site (#136). The steps above are the short path;
-          the guide is every console screen, the traps, and what to do when it goes wrong — which is
-          what the person stuck on step 2 came for, and until now the Console pointed nowhere.
-          Rendered here, in the shared column, so it exists on ALL nine screens — including Apple
-          Health, whose right card is an ingest flow rather than a credential form.
-
-          THE FIRST LIVE EXTERNAL ANCHOR IN THE CONNECT FLOW, and deliberately the only one. Every
-          other address on these screens (appleid.apple.com, entra.microsoft.com,
-          myaccount.google.com/apppasswords…) stays TEXT: those are the providers' own consoles, and
-          a link is a promise about where it goes that only our own site lets us keep.
-
-          `_blank` because the reader is mid-connect — following this in place throws away a
-          half-filled form and, for a paste screen, a token they cannot get back. `noopener
-          noreferrer` because a `_blank` tab is handed `window.opener` and a Referer otherwise; the
-          URL itself carries no parameters (guideUrl). */}
-      <a className={styles.guideLink} href={guideUrl(def)} target="_blank" rel="noopener noreferrer">
-        The full {def.name} field guide, at docs.getpostern.com →
-      </a>
-      <p className={styles.footnote}>{def.footnote}</p>
+      {/* The provider's custody sentence, once per screen. A proof that would make it long folds. */}
+      <p className={styles.footnote}>
+        {def.footnote}
+        {def.footnoteWhy ? <FoldedNote about={def.footnoteWhy.about}>{def.footnoteWhy.note}</FoldedNote> : null}
+      </p>
     </div>
   );
 }
@@ -208,15 +215,20 @@ export function IntentCheckbox({
 /**
  * The other way to connect the same account, with WHEN to take it (`ProviderDef.otherPath`). A Google
  * account connects by one app password first and by Google sign-in second (ADR 0043), and each of the
- * two screens names the other. An in-app route, never an external link.
+ * two screens names the other: one block and a link (rule 7, "an alternative is one line and a link").
+ * The proof of the block's claim folds at its end. An in-app route, never an external link.
  */
 export function OtherPath({ def }: { def: ProviderDef }): JSX.Element | null {
   if (!def.otherPath) return null;
+  const { when, why, label, slug } = def.otherPath;
   return (
     <>
-      <p className={styles.secretNote}>{def.otherPath.when}</p>
-      <Link className={styles.manageLink} to={`/connect/${encodeURIComponent(def.otherPath.slug)}`}>
-        {def.otherPath.label}
+      <p className={styles.secretNote}>
+        {when}
+        {why ? <FoldedNote about={why.about}>{why.note}</FoldedNote> : null}
+      </p>
+      <Link className={styles.manageLink} to={`/connect/${encodeURIComponent(slug)}`}>
+        {label}
       </Link>
     </>
   );

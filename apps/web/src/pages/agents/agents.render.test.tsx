@@ -77,8 +77,8 @@ vi.mock("../../api/client", async (importOriginal) => {
 });
 
 import { NotServedError } from "../../api/client";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
-import { PASSAGE_LOWER_BOUND_NOTE, PASSAGE_NOT_REPORTED } from "./helpers";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT } from "../../api/exposure";
+import { PASSAGE_FLOOR, PASSAGE_FLOOR_WHY, PASSAGE_NOT_REPORTED, REVOKE_BLAST_RADIUS } from "./helpers";
 import { ToastProvider } from "../../kit";
 import { AgentsPage } from "./AgentsPage";
 import { MintKeyPage } from "./MintKeyPage";
@@ -215,18 +215,20 @@ describe("AgentsPage register", () => {
 
   /** The times are a LOWER BOUND, and the column says which way it can be wrong. Without this the
    *  Console shows a revoke-grade number and implies certainty the invariant denies it.
-   *  MUTATION: delete the footnote → RED. */
-  it("prints the lower-bound caveat once under the column, not in every cell", () => {
+   *  MUTATION: delete the footnote, or its fold → RED. */
+  it("prints the lower-bound caveat once under the column, not in every cell, with its cause folded", () => {
     H.agents = [agent({ agentId: "busy", last_seen_at: new Date().toISOString() })];
     ui(<AgentsPage />);
-    const note = screen.getByText(/Passage is what the ledger wrote down/);
-    expect(note.textContent).toMatch(/quieter here than it really was, never busier/);
+    const note = screen.getByText(PASSAGE_FLOOR);
+    const why = within(note).getByRole("button", { name: "Why? passage is a floor" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+    expect(document.getElementById(why.getAttribute("aria-controls") ?? "")?.textContent).toBe(PASSAGE_FLOOR_WHY);
   });
 
   it("does not qualify a column that isn't there — no caveat on the empty register", () => {
     H.agents = [];
     ui(<AgentsPage />);
-    expect(screen.queryByText(/Passage is what the ledger wrote down/)).toBeNull();
+    expect(screen.queryByText(/Passage is a floor/)).toBeNull();
     expect(screen.getByText("No keys issued yet")).toBeTruthy();
   });
 
@@ -241,6 +243,53 @@ describe("AgentsPage register", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByRole("button", { name: "Revoke the key" })).toBeTruthy();
     expect(confirmSpy).not.toHaveBeenCalled();
+  });
+
+  /**
+   * What Revoke ends is said ONCE, in full, in its confirm (a-console-that-says-less, Acceptance 3). It used to
+   * be said in the masthead, the Mint form, the hosted recipe and both toasts as well — and none of those could
+   * carry every clause, so each was a weaker copy of the one that matters.
+   *
+   * MUTATION (each → RED): restore the masthead's "Revoke kills a key…", the toast's "every token derived from
+   * it died too", or the recipe's "Revoke kills the derived tokens too".
+   */
+  it("says what Revoke ends in its confirm, and nowhere else on the page", async () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    M.revokeAgent.mockResolvedValue({ agentId: "myclaw" });
+    ui(<AgentsPage />, ["/agents"]);
+    fireEvent.click(screen.getByRole("button", { name: "Show recipes" }));
+    const before = document.body.textContent ?? "";
+    expect(before).not.toMatch(/Revoke kills|derived|dies with it|died too|tokens? .*(stop|die)/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(within(screen.getByRole("dialog")).getByText(REVOKE_BLAST_RADIUS)).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke the key" }));
+    expect(await screen.findByText("myclaw revoked.")).toBeTruthy();
+  });
+
+  /**
+   * /agents does one job first: the register, then the wake-ups list, then the endpoint — and the recipes stay
+   * folded until asked for (a-console-that-says-less, Acceptance 8).
+   *
+   * MUTATION (each → RED): move ConnectRecipes above the register; start the recipes open; make the toggle a
+   * button without `aria-expanded`.
+   */
+  it("puts the register first, then the wake-ups, then the endpoint with its recipes closed", () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    ui(<AgentsPage />, ["/agents"]);
+    const order = ["The register", "Wake-ups", "Connect an agent"].map((name) => screen.getByRole("region", { name }));
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    const toggle = screen.getByRole("button", { name: "Show recipes" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("region", { name: "Remote · bearer" })).toBeNull();
+    // The endpoint and its Copy are on the first view.
+    expect(within(order[2]).getByText(SERVED_ENDPOINT)).toBeTruthy();
+    expect(within(order[2]).getByRole("button", { name: "Copy" })).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Hide recipes" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("region", { name: "Remote · bearer" })).toBeTruthy();
   });
 });
 
@@ -294,7 +343,7 @@ describe("the Wake-ups section on both agent pages (design note §17)", () => {
     expect(H.wakeUpsAsked).toEqual(expect.arrayContaining(["myclaw"]));
     expect(H.wakeUpsAsked).not.toContain(undefined);
     expect(within(section).getByText("https://hooks.example.com")).toBeTruthy();
-    expect(within(section).getByRole("link", { name: /every agent asked/ }).getAttribute("href")).toBe("/agents#wake-ups");
+    expect(within(section).getByRole("link", { name: "All wake-ups →" }).getAttribute("href")).toBe("/agents#wake-ups");
   });
 });
 
@@ -410,39 +459,52 @@ describe("AgentDetailPage", () => {
    * AN EXPIRY EDIT MUST NEVER RESURRECT A DEAD KEY. The gateway refuses it outright (verified in
    * `src/rest/admin.ts` `patchAgent` — the liveness clause is inside the UPDATE's own WHERE, for both
    * revoked and past-deadline), because moving the deadline would hand the ORIGINAL secret its access
-   * back. So the Console must not draw a control that looks like it would work.
+   * back. So the Console draws no control that cannot act (a-console-that-says-less, Acceptance 8): no
+   * expiry chips on a dead key, no toggles on a revoked key's grants, and no sentence excusing either.
+   * The old text told a revoked key to "Rotate", on a page whose only button for it is Re-mint.
    *
-   * MUTATION: gate on `revoked` instead of `status === "active"` → RED on the expired cell (a lapsed
-   * key offers four live chips whose every click the gateway answers 400).
+   * MUTATION (each → RED): draw the chips on a dead key (disabled or not); draw the grant toggles on a
+   * revoked key; restore "Rotate to mint a fresh key" on a revoked key; gate the chips on `revoked`
+   * instead of `status === "active"` (a lapsed key would offer four chips the gateway answers 400).
    */
-  it("refuses to look clickable on a key revoke or expiry already killed", () => {
+  it("draws no control that cannot act on a key revoke or expiry already killed", () => {
     H.agents = [
-      agent({ agentId: "gone", revoked_at: "2026-05-01T00:00:00Z" }),
+      agent({ agentId: "gone", sectors: ["mail", "finance"], revoked_at: "2026-05-01T00:00:00Z" }),
       agent({ agentId: "lapsed", expires_at: new Date(Date.now() - 86_400_000).toISOString() }),
     ];
     detail("gone");
-    expect(chip("Never").disabled).toBe(true);
-    expect(chip("90 days").disabled).toBe(true);
-    const reason = screen.getByText(/revoked, so its deadline is fixed where it stopped/);
-    expect(reason.textContent).toMatch(/Rotate to mint a fresh key with a new deadline/);
-    // The reason travels WITH the control: a disabled button cannot take focus, so an AT user who
-    // never lands on a chip has to hear it from the group's description instead.
-    // MUTATION: drop `aria-describedby` from the group → RED.
-    const group = screen.getByRole("group", { name: "Expiry" });
-    expect(group.getAttribute("aria-describedby")).toBe(reason.id);
-    expect(reason.id).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Expiry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Never" })).toBeNull();
+    // Its grants are a recap, in canonical order, and nothing on the page offers to change them.
+    const grants = screen.getByRole("group", { name: "Granted sectors" });
+    expect(within(grants).queryAllByRole("button")).toHaveLength(0);
+    expect(grants.textContent).toBe("financemail");
+    expect(document.body.textContent ?? "").not.toMatch(/Rotate to mint|can no longer change|Tap to toggle/);
+    // The one button for it is Re-mint, and no sentence names another.
+    expect(screen.getByRole("button", { name: "Re-mint" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Rotate" })).toBeNull();
+    // Fix round F9: what a grant can read and act on is a fact about a key that can still come through;
+    // a revoked key cannot. MUTATION (the reviewer's S11): render `<ReadActNote>` whatever `revoked` says
+    // → RED here. The lapsed key below still draws the note, so this absence is not an empty page.
+    const readAct = /Read-only today|This grant can act|Only Home can act/;
+    expect(document.body.textContent ?? "").not.toMatch(readAct);
     cleanup();
 
     detail("lapsed");
-    expect(chip("Never").disabled).toBe(true);
-    expect(chip("30 days").disabled).toBe(true);
-    expect(screen.getByText(/already lapsed/)).toBeTruthy();
-    // And the grants hint does not promise a session a lapsed key cannot open. Its sectors CAN still be
-    // patched (the gateway allows that on a dead grant), so the affordance stays — only the promise goes.
-    // MUTATION: collapse the hint back to `revoked ? … : "applies from the agent's next call"` → RED.
-    expect(screen.getByText(/this key has lapsed, so nothing reaches your gate/)).toBeTruthy();
-    expect(screen.queryByText(/applies from the agent's next call/)).toBeNull();
+    expect(document.body.textContent ?? "").toMatch(readAct);
+    expect(screen.queryByRole("group", { name: "Expiry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "30 days" })).toBeNull();
+    // The grants line says the lapsed key's state and its next step, with why it is not "extend" folded.
+    // Its sectors CAN still be patched (the gateway allows that on a dead grant), so the toggles stay —
+    // only the promise of a next call goes.
+    const line = screen.getByText(/Lapsed: nothing gets through with this key until you rotate it\./);
+    const why = within(line).getByRole("button", { name: "Why? why rotate, not extend" });
+    expect(document.getElementById(why.getAttribute("aria-controls") ?? "")?.textContent).toMatch(
+      /Moving a lapsed or revoked key’s deadline would let the old key back in\. So Postern refuses it\./,
+    );
+    expect(screen.queryByText(/apply from the agent's next call/)).toBeNull();
     expect((screen.getByRole("button", { name: "Finance" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Rotate" })).toBeTruthy();
   });
 
   /**
@@ -478,7 +540,7 @@ describe("AgentDetailPage", () => {
     for (const name of ["Never", "30 days", "60 days", "90 days"]) {
       expect(chip(name).getAttribute("aria-pressed")).toBe("false");
     }
-    expect(screen.getByText(/lapses in 200 days, which isn’t one of the presets/)).toBeTruthy();
+    expect(screen.getByText("200 days left, not a preset; picking one replaces it. Same key, nothing to re-paste; a change ends the agent's open sessions.")).toBeTruthy();
     // And the page never says the opposite of its own sub-line.
     expect(screen.queryByText(/never expires/)).toBeNull();
   });
@@ -512,10 +574,10 @@ describe("AgentDetailPage", () => {
   it("qualifies the detail readout in the same words as the register", () => {
     H.agents = [agent({ agentId: "myclaw", last_seen_at: new Date().toISOString() })];
     detail("myclaw");
-    expect(screen.getByText(PASSAGE_LOWER_BOUND_NOTE)).toBeTruthy();
+    expect(screen.getByText(PASSAGE_FLOOR)).toBeTruthy();
     cleanup();
     ui(<AgentsPage />);
-    expect(screen.getByText(PASSAGE_LOWER_BOUND_NOTE)).toBeTruthy();
+    expect(screen.getByText(PASSAGE_FLOOR)).toBeTruthy();
   });
 
   /** The chips are a single-select CONTROL now, so the state they carry is `aria-pressed` — the same
@@ -550,10 +612,55 @@ describe("AgentDetailPage", () => {
       ["/agents/reader"],
     );
     const note = screen.getByText(
-      (_, el) => el?.tagName === "P" && /read-only today/.test(el.textContent ?? ""),
+      (_, el) => el?.tagName === "P" && /Read-only today/.test(el.textContent ?? ""),
     );
-    expect(note.textContent).toMatch(/isn.t granted here/i);
+    expect(note.textContent).toMatch(/only Home can act, and it is not granted here/);
     expect(note.textContent).not.toMatch(/can act on Home/i);
+  });
+
+  // Truth 21: the key is shown once, and only its hash is kept. MUTATION: drop the key row's words → RED.
+  it("the key row says only its hash is kept and the key cannot be shown again", () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    detail("myclaw");
+    expect(screen.getByText("hash only · cannot be shown again")).toBeTruthy();
+  });
+
+  /**
+   * a-console-that-says-less, Acceptance 1 and 8: one agent's page says the state and the next step in short
+   * blocks, and does not draw the wake-up help a second time (it used to be 38% of this page's first load).
+   *
+   * MUTATION (each → RED): restore the three-sentence custom-deadline note; restore the 36-word passage note;
+   * render the old wake-up help paragraphs on this page.
+   */
+  it("says each state in short blocks, and draws the wake-up list with its one fold only", () => {
+    const proseOf = (el: Element): string => {
+      const c = el.cloneNode(true) as Element;
+      for (const x of Array.from(c.querySelectorAll("a, button, [hidden], [aria-hidden='true']"))) x.remove();
+      return (c.textContent ?? "").replace(/\s+/g, " ").trim();
+    };
+    const words = (t: string) => t.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+    const day = 86_400_000;
+    H.agents = [
+      agent({ agentId: "preset", sectors: ["finance", "mail"], expires_at: new Date(Date.now() + 60 * day).toISOString(), last_seen_at: new Date().toISOString() }),
+      agent({ agentId: "custom", sectors: ["home"], expires_at: new Date(Date.now() + 200 * day).toISOString() }),
+      agent({ agentId: "lapsed", expires_at: new Date(Date.now() - day).toISOString() }),
+      agent({ agentId: "gone", revoked_at: "2026-05-01T00:00:00Z" }),
+    ];
+    H.wakeUps = { requests: [wakeUp({ agentId: "preset" })], streams: [] };
+    for (const id of ["preset", "custom", "lapsed", "gone"]) {
+      detail(id);
+      const blocks = Array.from(document.querySelectorAll("p")).map(proseOf).filter((t) => t.length > 0);
+      expect(blocks.length, id).toBeGreaterThanOrEqual(2); // vacuity guard: the passage floor and the recent-passage line at least
+      for (const b of blocks) {
+        const sentences = b.split(/(?<=[.!?])\s+/);
+        expect(sentences.length, b).toBeLessThanOrEqual(2);
+        for (const x of sentences) expect(words(x), x).toBeLessThanOrEqual(14);
+      }
+      const section = screen.getByRole("region", { name: "Wake-ups" });
+      expect(section.textContent ?? "").not.toMatch(/An agent can ask your gate|Pause stops the calls|Open streams are shown/);
+      expect(within(section).getAllByRole("button", { name: /How wake-ups work/ })).toHaveLength(1);
+      cleanup();
+    }
   });
 
   it("a revoked agent offers Remove (revoked-only), not Revoke", () => {
@@ -634,6 +741,7 @@ describe("ReadActNote — the action count, and what truncation does to it", () 
 describe("ConnectRecipes — one endpoint, any harness (#71)", () => {
   it("the remote recipe is DECOUPLED from any secret (a placeholder key) and copy is marked keyless", () => {
     ui(<ConnectRecipes />);
+    fireEvent.click(screen.getByRole("button", { name: "Show recipes" }));
     // A real streamable-http config a reader can copy WITHOUT minting — the bearer is a placeholder.
     expect(screen.getByText(/Bearer <your-agent-key>/)).toBeTruthy();
     expect(screen.getByRole("button", { name: /keyless/i })).toBeTruthy();
@@ -644,16 +752,17 @@ describe("ConnectRecipes — one endpoint, any harness (#71)", () => {
 
 describe("ConnectHostedPage — the bridge walkthrough (#53)", () => {
   it("ships the load-bearing :443 caveat and reads the bridge status instead of guessing it", () => {
+    ui(<ConnectHostedPage endpoint="https://gate.example.ts.net:10000/mcp" />);
+    // #47: the port-443 caveat is load-bearing — say it or users hit a silent TCP reset. It is said where it
+    // changes something: the wrong-port reason.
+    expect(screen.getByText(/Hosted clients connect on 443 only; other ports fail silently\./)).toBeTruthy();
+    cleanup();
     ui(<ConnectHostedPage />);
-    // #47: the port-443 caveat is load-bearing — say it or users hit a silent TCP reset.
-    expect(screen.getByText(/publicly served \(port 443\)/)).toBeTruthy();
     // The state is SERVED now, so the page states the fact. The old condition-shaped line and its
     // "the Console can't read that flag" admission are gone, and must not come back.
     // #106: "this edge is bearer-only" was two of ours in five words. Same state, same specificity —
     // what a person can still do (paste a key) rather than what the edge is.
-    expect(
-      screen.getByText("Bridge is off — agents can only reach this gate with a pasted key"),
-    ).toBeTruthy();
+    expect(screen.getByText("Bridge is off — nothing is published")).toBeTruthy();
     expect(screen.queryByText(/can't read that flag/)).toBeNull();
     expect(screen.queryByText("Bridge is on when MCP_PUBLIC_URL is set")).toBeNull();
   });
@@ -679,7 +788,7 @@ describe("the expiry default follows whether this gate is published (ADR 0035 §
     mintForm();
     expect(pressed("90 days")).toBe("true");
     expect(pressed("Never")).toBe("false");
-    expect(screen.getByText(/This gate is published\. A key you paste into a hosted client should expire\./)).toBeTruthy();
+    expect(screen.getByText("This gate is published: give a hosted client’s key an expiry.")).toBeTruthy();
     cleanup();
 
     // Exposure off: today's default, unchanged, and no reason line claiming a gate is published.
@@ -733,10 +842,10 @@ describe("the expiry default follows whether this gate is published (ADR 0035 §
 
     expect(screen.getByText(EXPOSURE_UNANSWERED)).toBeTruthy();
     const body = document.body.textContent ?? "";
-    // Retargeted with the copy (#106: "isn't running an MCP edge" → "isn't serving MCP"). A negative
-    // assertion against a string that no longer exists anywhere would pass forever and guard nothing —
-    // and what this guards is the worst claim in the app to get wrong.
-    expect(body).not.toMatch(/isn’t serving MCP/);
+    // Retargeted with the copy (the shared NO_MCP_ENDPOINT now). A negative assertion against a string
+    // that no longer exists anywhere would pass forever and guard nothing — and what this guards is the
+    // worst claim in the app to get wrong.
+    expect(body).not.toContain(NO_MCP_ENDPOINT);
     expect(body).not.toMatch(/localhost/);
     // No endpoint Copy button either — there is no address to hand over.
     expect(screen.queryByText(SERVED_ENDPOINT)).toBeNull();

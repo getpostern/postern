@@ -1,6 +1,7 @@
 // Settings → Private callback origins (design note §8, §17), rendered on the real Settings page with the REST
 // client stubbed at its edge. One property per block, with the mutation that turns it red beside it. The
-// origins are invented.
+// origins are invented. The section shows less until asked (a-console-that-says-less, Acceptance 8): a rule
+// with its state, a listed origin with Remove, and an "Add an origin" toggle that holds the text and the field.
 
 import "../../api/test-dom";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -11,7 +12,17 @@ import { api, RestError } from "../../api/client";
 import { ToastProvider } from "../../kit";
 import type { ExposureStatus } from "../../api/types";
 import { SettingsPage } from "./SettingsPage";
-import { PRIVATE_ORIGINS_EMPTY, PRIVATE_ORIGINS_TEXT, privateOriginAdded, privateOriginRemoved } from "./settings";
+import {
+  PRIVATE_ORIGINS_ADD,
+  PRIVATE_ORIGINS_OFF,
+  PRIVATE_ORIGINS_ON,
+  PRIVATE_ORIGINS_OWN_WHY,
+  PRIVATE_ORIGINS_TEXT,
+  PRIVATE_ORIGINS_UNREAD,
+  privateOriginAdded,
+  privateOriginNotRemoved,
+  privateOriginRemoved,
+} from "./settings";
 
 const OFF: ExposureStatus = { configured: null, serving: null, restartRequired: false, localEndpoint: "http://localhost:9191/mcp", publishedRoutes: [], problem: null };
 
@@ -34,7 +45,13 @@ function section(): HTMLElement {
   return label.closest("div")!.parentElement as HTMLElement;
 }
 
-const input = () => screen.getByLabelText("Add an origin") as HTMLInputElement;
+const input = () => screen.getByLabelText("Origin") as HTMLInputElement;
+const toggle = () => screen.getByRole("button", { name: PRIVATE_ORIGINS_ADD });
+
+/** Open the Add an origin section, once the list has been read. */
+async function openAdd() {
+  fireEvent.click(await screen.findByRole("button", { name: PRIVATE_ORIGINS_ADD }));
+}
 
 beforeEach(() => {
   vi.spyOn(api, "oauthAppStatus").mockResolvedValue({ configured: false, clientId: null, confidential: true });
@@ -47,15 +64,42 @@ afterEach(() => {
 });
 
 describe("Settings — private callback origins", () => {
-  // Mutation: drop the text, or say it allows more than one thing.
-  it("off by default: the sentence of what it allows and never does, and that nothing is listed", async () => {
+  // Mutation: open the section on load (`useState(true)` for `adding`) → RED on the closed-state lines; drop
+  // the text, or say it allows more than one thing → RED on the opened half.
+  it("off by default: the rule says so, and what it allows and never does waits behind Add an origin", async () => {
     vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: [] });
     renderSettings();
-    expect(await screen.findByText(PRIVATE_ORIGINS_EMPTY)).toBeTruthy();
+    expect(await screen.findByText(PRIVATE_ORIGINS_OFF)).toBeTruthy();
+    // Closed on load: a toggle, no text, no field.
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(toggle().getAttribute("aria-controls")).toBeNull();
+    expect(screen.queryByText(PRIVATE_ORIGINS_TEXT)).toBeNull();
+    expect(screen.queryByLabelText("Origin")).toBeNull();
+
+    await openAdd();
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText(PRIVATE_ORIGINS_TEXT)).toBeTruthy();
-    expect(PRIVATE_ORIGINS_TEXT).toMatch(/never allows plain http, loopback, this gateway’s own addresses \(in a container, the container’s own\), or a link-local or cloud metadata address/);
+    // Fix round F8: open, the toggle names the section it opened; closed, it named nothing (above).
+    // MUTATION: drop `aria-controls` or the section's `id` → RED.
+    expect(document.getElementById(toggle().getAttribute("aria-controls") ?? "")?.contains(input())).toBe(true);
+    expect(PRIVATE_ORIGINS_TEXT).toMatch(/Never allowed: plain http, loopback, this gateway’s own addresses, link-local or cloud metadata\./);
     expect(PRIVATE_ORIGINS_TEXT).not.toMatch(/\b(simply|just|seamless)\b/i);
-    expect(screen.getByText("off until you list one")).toBeTruthy();
+    // The container case is the proof of "this gateway’s own addresses", folded under it.
+    const why = screen.getByRole("button", { name: "Why? this gateway’s own addresses" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText(PRIVATE_ORIGINS_OWN_WHY).hidden).toBe(true);
+    expect(input()).toBeTruthy();
+  });
+
+  // Mutation: hide listed origins behind the toggle too, or keep the "off" gloss when one is listed.
+  it("a listed origin shows on first view with Remove, and the rule says it is on", async () => {
+    vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com"] });
+    renderSettings();
+    const row = (await screen.findByText("https://a.hooks.example.com")).closest("div")!.parentElement as HTMLElement;
+    expect(within(row).getByRole("button", { name: "Remove" })).toBeTruthy();
+    expect(screen.getByText(PRIVATE_ORIGINS_ON)).toBeTruthy();
+    expect(screen.queryByText(PRIVATE_ORIGINS_OFF)).toBeNull();
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
   });
 
   // Mutation: send only the new entry (replacing the list), or forget to show the saved list.
@@ -64,6 +108,7 @@ describe("Settings — private callback origins", () => {
     const set = vi.spyOn(api, "setPrivateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com", "https://nas.hooks.example.com:8443"] });
     renderSettings();
     expect(await screen.findByText("https://a.hooks.example.com")).toBeTruthy();
+    await openAdd();
     fireEvent.change(input(), { target: { value: "  https://NAS.hooks.example.com:8443/ " } });
     fireEvent.click(within(section()).getByRole("button", { name: "Add" }));
     await waitFor(() => expect(set).toHaveBeenCalledWith(["https://a.hooks.example.com", "https://NAS.hooks.example.com:8443/"]));
@@ -78,11 +123,14 @@ describe("Settings — private callback origins", () => {
     const words = "https://127.0.0.1:8443 is this machine (loopback). Postern never calls one, listed or not.";
     vi.spyOn(api, "setPrivateOrigins").mockRejectedValue(new RestError(400, words, { error: words }));
     renderSettings();
-    await screen.findByText(PRIVATE_ORIGINS_EMPTY);
+    await screen.findByText(PRIVATE_ORIGINS_OFF);
+    await openAdd();
     fireEvent.change(input(), { target: { value: "https://127.0.0.1:8443" } });
     fireEvent.click(within(section()).getByRole("button", { name: "Add" }));
     expect(await screen.findByText(words)).toBeTruthy();
-    expect(screen.getByText(PRIVATE_ORIGINS_EMPTY)).toBeTruthy();
+    // Nothing was listed: the rule still says off, and the field keeps what was typed.
+    expect(screen.getByText(PRIVATE_ORIGINS_OFF)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
     expect(input().value).toBe("https://127.0.0.1:8443");
   });
 
@@ -91,7 +139,8 @@ describe("Settings — private callback origins", () => {
     vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: [] });
     const set = vi.spyOn(api, "setPrivateOrigins");
     renderSettings();
-    await screen.findByText(PRIVATE_ORIGINS_EMPTY);
+    await screen.findByText(PRIVATE_ORIGINS_OFF);
+    await openAdd();
     fireEvent.click(within(section()).getByRole("button", { name: "Add" }));
     expect(await screen.findByText("Enter an origin, such as https://hooks.example.com:8443.")).toBeTruthy();
     expect(set).not.toHaveBeenCalled();
@@ -110,12 +159,34 @@ describe("Settings — private callback origins", () => {
     expect(screen.getByText("https://a.hooks.example.com")).toBeTruthy();
   });
 
-  // Mutation: draw the empty sentence when the read failed (that would claim the list is empty).
-  it("a list the gateway did not answer with is said, and nothing can be added blind", async () => {
+  // Fix round S1: a refused Remove put its error where only the open Add section draws it, so with the
+  // section closed the person was told nothing, while the origin stayed listed and callable.
+  // MUTATION: route the Remove's failure back to the Add section's field error → RED.
+  it("a Remove the gateway refuses says so with the Add section closed: still listed, may still be called", async () => {
+    vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com"] });
+    const set = vi.spyOn(api, "setPrivateOrigins").mockRejectedValue(new RestError(500, "the store did not answer", null));
+    renderSettings();
+    const remove = await screen.findByRole("button", { name: "Remove" });
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(remove);
+    await waitFor(() => expect(set).toHaveBeenCalledWith([]));
+    const said = await screen.findByText((_, el) => el?.textContent === `${privateOriginNotRemoved("https://a.hooks.example.com")} the store did not answer`);
+    expect(said).toBeTruthy();
+    expect(screen.getByText("https://a.hooks.example.com")).toBeTruthy();
+    expect(screen.getByText(PRIVATE_ORIGINS_ON)).toBeTruthy();
+    // The Add section stays closed, and no success toast was shown.
+    expect(screen.queryByLabelText("Origin")).toBeNull();
+    expect(screen.queryByText(privateOriginRemoved("https://a.hooks.example.com"))).toBeNull();
+  });
+
+  // Mutation: draw the "off" gloss when the read failed (that would claim the list is empty), or draw the
+  // toggle (that would let an origin be added blind).
+  it("a list that could not be read is said, and nothing can be added blind", async () => {
     vi.spyOn(api, "privateOrigins").mockRejectedValue(new Error("Failed to fetch"));
     renderSettings();
-    expect(await screen.findByText("The gateway did not answer with its list of origins.")).toBeTruthy();
-    expect(screen.queryByText(PRIVATE_ORIGINS_EMPTY)).toBeNull();
-    expect(screen.queryByLabelText("Add an origin")).toBeNull();
+    expect(await screen.findByText(PRIVATE_ORIGINS_UNREAD)).toBeTruthy();
+    expect(screen.queryByText(PRIVATE_ORIGINS_OFF)).toBeNull();
+    expect(screen.queryByRole("button", { name: PRIVATE_ORIGINS_ADD })).toBeNull();
+    expect(screen.queryByLabelText("Origin")).toBeNull();
   });
 });

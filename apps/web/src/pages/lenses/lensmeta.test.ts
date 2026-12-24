@@ -18,6 +18,7 @@ import {
 } from "./lensmeta";
 import { SECTOR_OBJECTS } from "../../api/types";
 import type { FreshnessDisplay } from "../../api/freshness";
+import { SYNC_STILL_RUNNING } from "../sources/model";
 
 function conn(over: Partial<ConnectorStatus> = {}): ConnectorStatus {
   return {
@@ -53,8 +54,10 @@ describe("composeVerdict — exceptions-first (build-notes §14.4)", () => {
       unhealthy: [],
       rollupState: "ok",
     });
-    expect(s).toContain("all flowing");
-    expect(s).toContain("nothing needs you");
+    // "all flowing" says it once; "— nothing needs you" was its second copy (cut list 4.1).
+    // MUTATION: restore ", all flowing … — nothing needs you." → RED on the exact sentence.
+    expect(s).toBe("3 connections behind 2 providers · read by 3 agents · all flowing.");
+    expect(s).not.toContain("nothing needs you");
     expect(s).toContain("behind 2 providers");
     expect(s).toContain("read by 3 agents");
     // Healthy must NOT open with an exception clause.
@@ -98,7 +101,9 @@ describe("composeVerdict — exceptions-first (build-notes §14.4)", () => {
       unhealthy: [],
       rollupState: "never_synced",
     });
-    expect(s).toBe("Nothing is connected here yet.");
+    // No sentence at all: the zero state beneath the masthead says the sector is empty, and a
+    // second copy was the cut list's P2. Above all, never an all-clear.
+    expect(s).toBe("");
   });
 });
 
@@ -214,9 +219,11 @@ describe("static config integrity", () => {
     }
   });
 
-  it("mail's footprint gloss names the metadata window; bounded sectors say cached in full", () => {
-    expect(footprintGloss("mail")).toContain("metadata");
-    expect(footprintGloss("finance")).toContain("cached in full");
+  it("mail's footprint gloss says it holds recent envelopes only; the others say cached in full", () => {
+    // "a recency window" / "a bounded source" were our design words (cut list 4.1).
+    expect(footprintGloss("mail")).toBe("recent envelopes only");
+    expect(footprintGloss("finance")).toBe("cached in full");
+    expect(footprintGloss("mail")).not.toMatch(/window|bounded/);
   });
 
   // #106 §1 — a coverage sub speaks to the person reading the lens. Two spoke to us instead: the
@@ -225,18 +232,16 @@ describe("static config integrity", () => {
   // store does carry `market_value`; declining to *show* a balance here is a display choice).
   //
   // MUTATION 1: restore either sub → RED (the first three expectations).
-  // MUTATION 2: blanket-delete the two that survive → RED (the last). The finding was "drop the notes
-  // to ourselves", never "drop every sub" — mail's is a privacy fact about the reader's own mail.
-  it("no coverage sub is a note to ourselves, and the two that speak to the reader survive", () => {
+  // MUTATION 2: blanket-delete the one that survives → RED (the last). The finding was "drop the notes
+  // to ourselves", never "drop every sub". Mail's privacy fact ("bodies stay at the source") is no
+  // longer a coverage sub: it is said ONCE on the lens, under THE SOURCES (a-console-that-says-less).
+  it("no coverage sub is a note to ourselves, and the one that speaks to the reader survives", () => {
     const subs = Object.values(SECTOR_COVERAGE).flat().map((o) => o.sub);
     expect(subs).not.toContain("signed — negative is money out");
     expect(subs).not.toContain("cost basis and quantity, never a price feed");
     for (const s of subs) expect(s).not.toMatch(/signed|price feed|cost basis/i);
     expect(SECTOR_COVERAGE.finance.map((o) => o.sub)).toEqual(["", "", ""]);
-    expect(subs.filter((s) => s !== "")).toEqual([
-      "sender · subject · snippet — bodies stay at the source",
-      "the live state of every device",
-    ]);
+    expect(subs.filter((s) => s !== "")).toEqual(["live state"]);
   });
 });
 
@@ -311,11 +316,29 @@ describe("summarizeSectorSync — a sector sync reports what actually happened (
     expect(s.message).not.toContain("[object Object]");
   });
 
-  it("a timed-out sync is a failure and says so", () => {
-    // `ok` is absent here: treating a missing `ok` as success is the mutation this catches.
+  // Fix round F2: one timed-out "Sync now" had two opposite verdicts — calm "Still syncing" on the
+  // connection page, "could not sync — timed out" in red on the lens. A sync the gateway stopped
+  // waiting for is still running; it is not a failure. MUTATION: put `v.timed_out === true` back in
+  // `isFailure` → RED (tone error); or return any other words for it → RED.
+  it("a timed-out sync is still running: the connection page's words, in its calm tone", () => {
     const s = summarizeSectorSync("Finance", [ok({ ran: true, ok: undefined, timed_out: true })]);
+    expect(s).toEqual({ tone: "ok", message: SYNC_STILL_RUNNING });
+    // …also when another connection finished beside it: nothing failed.
+    expect(summarizeSectorSync("Finance", [ok({ upserted: 3 }), ok({ ok: undefined, timed_out: true })])).toEqual({
+      tone: "ok",
+      message: SYNC_STILL_RUNNING,
+    });
+  });
+
+  // MUTATION: count a running sync as synced (`const synced = total - failed`) → RED.
+  it("beside a real failure, a running sync is counted apart, never as synced or failed", () => {
+    const s = summarizeSectorSync("Finance", [
+      ok({ upserted: 1 }),
+      ok({ ok: undefined, timed_out: true }),
+      ok({ ok: false, error: "item login required" }),
+    ]);
     expect(s.tone).toBe("error");
-    expect(s.message).toContain("still running");
+    expect(s.message).toBe("Synced 1 of 3, 1 still syncing — 1 failed: item login required");
   });
 
   it("a partial failure names how many of how many", () => {
@@ -352,7 +375,10 @@ describe("summarizeSectorSync — a sector sync reports what actually happened (
     ]);
     expect(s.tone).toBe("ok");
     expect(s.message).not.toContain("failed");
-    expect(s.message).toContain("event-driven");
+    // The grammar's push verb ends "— nothing to pull", and it claims no stream health: a
+    // `ran: false` answer does not say whether the stream is up.
+    expect(s.message).toBe("Home sources push to Postern — nothing to pull.");
+    expect(s.message).not.toMatch(/stream|live|event-driven/i);
   });
 
   it("nothing to sync is total, not a crash", () => {

@@ -26,11 +26,12 @@ import {
   needsAttention,
   composeHeadline,
   agentsClause,
+  registerGloss,
   verdictLead,
   wakeUpsClause,
 } from "./helpers";
 // The two grains, the ONE tally, and the ONE revoked filter both this page and Sources read (#91).
-import { liveConnectors, numberWord, sourceCounts, type GrainCounts } from "../sources/grain";
+import { liveConnectors, sourceCounts, type GrainCounts } from "../sources/grain";
 import { GateAddress } from "./GateAddress";
 import { AttentionBand } from "./AttentionBand";
 import { SectorCard } from "./SectorCard";
@@ -50,13 +51,15 @@ function nowLabel(): string {
 }
 
 /**
- * The exceptions-first sub sentence (build-notes §14.4). The healthy summary is demoted to the last
- * clause when something is wrong, never deleted. The agents clause is the ONE grants surface.
+ * The sub sentence under the verdict. The agents clause is the ONE grants surface.
  *
  * The lead names BOTH grains (`verdictLead`, off the shared tally) — the port rendered a connection
- * count under the word "source" and then subtracted the attention count from it (#91). The attention
- * clause stays deliberately NOUN-LESS: it follows "connections", so it inherits that noun, and its
- * number is the one the band beneath prints in its own header.
+ * count under the word "source" and then subtracted the attention count from it (#91).
+ *
+ * It carries NO attention count and no "nothing needs your attention" (a-console-that-says-less,
+ * cut list 4.1): the headline says either one ("and everything is flowing" / "but two need your
+ * attention") and the band beneath prints the count in its own header, so the sentence was the third
+ * and fourth copy of one number. The clock is "last synced", the grammar's one phrase for it.
  */
 function VerdictSub({
   counts,
@@ -93,29 +96,18 @@ function VerdictSub({
     return (
       <>
         {verdictLead(counts)}
-        {lastHeard ? ` · last heard ${ago(lastHeard)}` : ""} · {agents}
-        {wakeUps} · nothing needs your attention.
+        {lastHeard ? ` · last synced ${ago(lastHeard)}` : ""} · {agents}
+        {wakeUps}.
       </>
     );
   }
 
   return (
     <>
-      {verdictLead(counts)} · {numberWord(attentionCount)} need{attentionCount === 1 ? "s" : ""} your
-      attention · {agents}
+      {verdictLead(counts)} · {agents}
       {wakeUps}.
     </>
   );
-}
-
-/** The register's small-caps gloss — "six connected · nothing stale", exceptions-first. */
-function registerGloss(connectedSectors: number, attentionCount: number): string {
-  const left = `${numberWord(connectedSectors)} connected`;
-  const right =
-    attentionCount === 0
-      ? "nothing stale"
-      : `${numberWord(attentionCount)} need${attentionCount === 1 ? "s" : ""} you`;
-  return `${left} · ${right}`;
 }
 
 export function Gatehouse(): JSX.Element {
@@ -132,6 +124,26 @@ export function Gatehouse(): JSX.Element {
   // counting one here claimed a reader the gate would turn away.
   const agentCount = agents ? agents.filter((a) => isKeyHolder(a)).length : 0;
 
+  // ── error ──
+  // Before the loading branch, on purpose: a FIRST read that fails has no data, and below the
+  // `cs === undefined` test it showed the loading skeleton for ever while the list kept polling.
+  if (connectorsQ.isError) {
+    return (
+      <div className={styles.page}>
+        <Masthead
+          kicker="The Gatehouse"
+          meta={nowLabel()}
+          // Not "The gate is unreachable.": any failed read lands here — a 403 from the Host guard, a
+          // 500 — while the footer's separate health read can say the gate is open. The list polls
+          // (`useConnectors`' refetchInterval), so "retrying on its own" is what it does.
+          verdict={<>The connections could not be read.</>}
+          sub={<>Retrying on its own.</>}
+          right={<GateAddress />}
+        />
+      </div>
+    );
+  }
+
   // ── loading (connectors not yet in) ──
   if (connectorsQ.isLoading || cs === undefined) {
     return (
@@ -141,21 +153,6 @@ export function Gatehouse(): JSX.Element {
           meta={nowLabel()}
           verdict={<Skeleton width="460px" height={92} />}
           sub={<Skeleton width="360px" height={20} />}
-          right={<GateAddress />}
-        />
-      </div>
-    );
-  }
-
-  // ── error ──
-  if (connectorsQ.isError) {
-    return (
-      <div className={styles.page}>
-        <Masthead
-          kicker="The Gatehouse"
-          meta={nowLabel()}
-          verdict={<>The gate is unreachable.</>}
-          sub={<>Could not read the connections. The gateway may be down — check the footer status.</>}
           right={<GateAddress />}
         />
       </div>
@@ -221,7 +218,7 @@ export function Gatehouse(): JSX.Element {
       <AttentionBand connectors={attention} />
 
       <section className={styles.register} aria-label="The sectors">
-        <SectionRule label="The Sectors" gloss={registerGloss(connectedSectors, attention.length)} />
+        <SectionRule label="The Sectors" gloss={registerGloss(connectedSectors)} />
         <div className={styles.cards}>
           {SECTORS.map((sector) => (
             <SectorCard

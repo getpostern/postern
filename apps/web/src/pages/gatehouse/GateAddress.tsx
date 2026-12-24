@@ -31,12 +31,11 @@
 import { Link } from "react-router-dom";
 import { Copyable, Skeleton } from "../../kit";
 import { useExposure } from "../../api/hooks";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
+// The two shared sentences (a-console-that-says-less.design.md §2). `NO_MCP_ENDPOINT` is a verdict
+// about the GATE, so it may only be rendered when the gateway actually answered. Its next step
+// (`NO_MCP_ENDPOINT_FIX`) is not drawn here: Home is a verdict and configures nothing.
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT } from "../../api/exposure";
 import styles from "./GateAddress.module.css";
-
-/** Served, and served as an absence — this gateway runs no MCP edge, so it has no address at all.
- *  A verdict about the GATE, so it may only be rendered when the gateway actually answered. */
-const NO_ENDPOINT = "This gate isn’t serving an MCP endpoint — there is no address to hand an agent.";
 
 export function GateAddress(): JSX.Element {
   const exposure = useExposure();
@@ -63,18 +62,19 @@ export function GateAddress(): JSX.Element {
               no "here" to point an agent at and no recipe to fetch either (Connect-an-agent renders
               the same absence), so the two negative branches above end at their own sentence rather
               than trailing a claim about a string that is not on screen. */}
+          {/* "only" carries the limit that protects the person: a loopback address pasted into
+              claude.ai reaches nothing. The slogan that used to open this caption is cut (one wink
+              per surface, and a creed is not a caption). */}
           <p className={styles.caption}>
-            For an agent running on the same machine as this gate — swap the harness, keep the
-            context. An agent anywhere else, including claude.ai and ChatGPT, can’t reach this
-            address;{" "}
+            For an agent on this machine only. For claude.ai, ChatGPT or another machine, see{" "}
             <Link to="/agents" className={styles.link}>
               Agents &amp; keys
-            </Link>{" "}
-            has the recipe for each.
+            </Link>
+            .
           </p>
         </>
       ) : (
-        <p className={styles.caption}>{NO_ENDPOINT}</p>
+        <p className={styles.caption}>{NO_MCP_ENDPOINT}</p>
       )}
     </div>
   );

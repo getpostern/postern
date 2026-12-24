@@ -29,10 +29,9 @@ export function InspectorError(p: {
   return (
     <div className={styles.box} role="alert">
       <div className={styles.headline}>The records could not be read</div>
-      <p className={styles.reason}>
-        Postern could not reach the gateway for this read. This is a failed read, not an empty store
-        — nothing has been removed from your cache.
-      </p>
+      {/* Truth 20: a failed read is not data loss. "Postern could not reach the gateway" was odd
+          (Postern is the gateway) and a mechanism the reader does not need. */}
+      <p className={styles.reason}>The read failed. Nothing was removed from your cache.</p>
       {/* The SERVED failure text, verbatim, and only when the client actually produced one. A
           fabricated reason would be the same class of lie as the empty store this replaces. */}
       {p.message != null ? <p className={styles.detail}>{p.message}</p> : null}

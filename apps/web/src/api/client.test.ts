@@ -112,3 +112,21 @@ describe("api.resume", () => {
     expect(plain.body).toBeUndefined();
   });
 });
+
+// Fix round F4: the erase page bounds its wait for the export and must be able to END the request,
+// or a file would still arrive after the page said the export failed.
+describe("api.exportBundle", () => {
+  // MUTATION: drop `if (signal) init.signal = signal;` in `requestWithHeaders` → RED.
+  it("hands the caller's signal to the request, and sends none when there is none", async () => {
+    const fetchFn = stubFetch(200, { manifest: {}, data: {} });
+    const stop = new AbortController();
+    await api.exportBundle(stop.signal);
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/export");
+    expect(init.signal).toBe(stop.signal);
+
+    await api.exportBundle();
+    const [, plain] = fetchFn.mock.calls[1] as unknown as [string, RequestInit];
+    expect(plain.signal).toBeUndefined();
+  });
+});

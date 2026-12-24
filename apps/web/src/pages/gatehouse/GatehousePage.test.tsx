@@ -14,7 +14,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT } from "../../api/exposure";
 import { Gatehouse } from "./GatehousePage";
 import { AddASource } from "../connect/AddASource";
 import homeStyles from "./GatehousePage.module.css";
@@ -216,6 +216,92 @@ describe("healthy glance", () => {
   });
 });
 
+// ── a-console-that-says-less: the gloss, the sub and the error state say only what is true ──────────
+
+describe("the sectors gloss is a count, never a state rollup (false statements 3 and 4)", () => {
+  /** The small-caps gloss beside "The Sectors": the rule's last span, after the label and hairline. */
+  async function gloss(): Promise<string> {
+    const region = await screen.findByRole("region", { name: "The sectors" });
+    const label = within(region).getByText("The Sectors");
+    const spans = label.parentElement?.querySelectorAll(":scope > span") ?? [];
+    expect(spans).toHaveLength(3);
+    return spans[2]!.textContent ?? "";
+  }
+
+  it("a calm stale connection on the page: no 'nothing stale' beside it", async () => {
+    // A phone that has not pushed (webhook stale, no complaint) is calm: the attention band leaves it
+    // out, so the old gloss printed "nothing stale" with a Stale badge on the same page.
+    // MUTATION: restore the old `registerGloss` ("… · nothing stale" when no attention) → RED.
+    mockApi({
+      connectors: [
+        conn({ connectionId: "f", sector: "finance" }),
+        conn({
+          connectionId: "h",
+          provider: "apple_health",
+          sector: "health",
+          policy_mode: "push",
+          push_kind: "webhook",
+          freshness: fresh("stale", { alarm: false }),
+        }),
+      ],
+    });
+    renderGatehouse();
+    await screen.findByText(/everything is flowing/i);
+    expect(await screen.findAllByText("Stale")).not.toHaveLength(0);
+    const text = await gloss();
+    expect(text).toBe("two of six connected");
+  });
+
+  it("a loud connection Postern retries: the gloss does not say it needs you", async () => {
+    // "needs you" is said only when the server says the person must act (needs_person). A failing
+    // source that Postern tries again is loud, and it is not that.
+    // MUTATION: restore the old `registerGloss` ("… · {n} need you" when loud) → RED.
+    mockApi({
+      connectors: [
+        conn({
+          connectionId: "f",
+          freshness: fresh("error", { error: { message: "x", since: null, retrying: true, needs_person: false } }),
+        }),
+      ],
+    });
+    renderGatehouse();
+    await screen.findByText(/but one needs your attention/i);
+    const text = await gloss();
+    expect(text).toBe("one of six connected");
+  });
+});
+
+describe("the verdict sub says each fact once, in the grammar's words", () => {
+  it("healthy: 'last synced', and no second 'nothing needs your attention'", async () => {
+    // MUTATION: put back " · last heard {t}" or " · nothing needs your attention." → RED.
+    mockApi({ connectors: [conn({})], agents: [agent({})] });
+    renderGatehouse();
+    await screen.findByText(/everything is flowing/i);
+    const body = document.body.textContent ?? "";
+    expect(body).toMatch(/One source · one connection · last synced .+ · one agent holds keys\./);
+    expect(body).not.toMatch(/last heard/i);
+    expect(body).not.toMatch(/nothing needs your attention/i);
+  });
+});
+
+describe("a failed connections read is not a verdict on the gate", () => {
+  it("says the read failed and that it retries, never that the gate is unreachable", async () => {
+    // Any failed read reached this state — a 403 from the Host guard, a 500 — and it printed "The
+    // gate is unreachable." while the footer's own health read could say the gate is open.
+    // A FIRST read that fails reaches it too: the page used to test `cs === undefined` before
+    // `isError`, so it showed the loading skeleton for ever and the error text only after a success.
+    // MUTATION: restore "The gate is unreachable." / "…may be down — check the footer status." → RED.
+    // Second mutation: put the loading branch back above the error branch → RED (skeleton for ever).
+    mockApi({});
+    vi.mocked(api.listConnectors).mockRejectedValue(new Error("Forbidden"));
+    renderGatehouse();
+    expect(await screen.findByText("The connections could not be read.")).toBeTruthy();
+    expect(screen.getByText("Retrying on its own.")).toBeTruthy();
+    const body = document.body.textContent ?? "";
+    expect(body).not.toMatch(/unreachable|may be down/i);
+  });
+});
+
 // The wake-up clause (design note §17): a count of what agents asked to be told, linked to the list where
 // each can be paused or removed — config said once, like the agents clause, never a table.
 describe("the wake-up clause", () => {
@@ -385,7 +471,9 @@ describe("the verdict sub-line names both grains (#91)", () => {
     await screen.findByText(/but four need your attention/i);
 
     const body = document.body.textContent ?? "";
-    expect(body).toContain("Three sources · seven connections · four need your attention");
+    // The count is the headline's and the band's; the sub no longer says it a third time.
+    expect(body).toContain("Three sources · seven connections · one agent holds keys.");
+    expect(body).not.toMatch(/four need your attention ·/);
     expect(body).not.toMatch(/flowing ·/);
     expect(body).not.toMatch(/ of (three|seven|four) /);
     // and no negative number reached the page
@@ -795,7 +883,8 @@ describe("the gate's address on home (ADR 0035 §D2 — home is a verdict, not a
   // three addresses as the universal one.
   //
   // MUTATION: restore "Point any agent here — swap the harness, keep the context." as the caption →
-  // RED (the universal-claim assertion, and every named case below).
+  // RED (the universal-claim assertion, and every named case below). Drop "only" from the first
+  // sentence → RED: it is the word that carries the limit (a-console-that-says-less, cut list 4.1).
   it("the address is captioned with the one agent it serves, never as universal (#125)", async () => {
     mockApi({ connectors: [conn({})] });
     renderGatehouse();
@@ -804,11 +893,12 @@ describe("the gate's address on home (ADR 0035 §D2 — home is a verdict, not a
     const body = document.body.textContent ?? "";
     // Nothing on home offers this address to agents in general.
     expect(body).not.toMatch(/\b(any|every)\s+agent\b/i);
-    // It names the case it does serve …
-    expect(body).toMatch(/on the same machine as this gate/);
-    // … and says plainly that the other two cannot use it, naming the hosted clients by name.
-    expect(body).toMatch(/can’t reach this address/);
-    expect(body).toMatch(/claude\.ai and ChatGPT/);
+    // It names the case it does serve, and that it is the ONLY one …
+    expect(body).toMatch(/For an agent on this machine only\./);
+    // … and sends the other two elsewhere, naming the hosted clients by name.
+    expect(body).toMatch(/For claude\.ai, ChatGPT or another machine, see Agents & keys\./);
+    // The slogan is not a caption (one wink per surface).
+    expect(body).not.toMatch(/swap the harness/);
   });
 
   // The second half of the fix: the other two paths have to be REACHABLE from here. Connect-an-agent
@@ -884,9 +974,9 @@ describe("the gate's address on home (ADR 0035 §D2 — home is a verdict, not a
   it("a gate serving no endpoint makes no claim about an address it does not have (#125)", async () => {
     mockApi({ connectors: [conn({})], exposure: exposureStatus({ localEndpoint: null }) });
     renderGatehouse();
-    await screen.findByText(/no address to hand an agent/);
+    await screen.findByText(NO_MCP_ENDPOINT);
 
-    expect(document.body.textContent ?? "").not.toMatch(/this address|same machine as this gate/);
+    expect(document.body.textContent ?? "").not.toMatch(/this machine only/);
     expect(screen.queryByRole("link", { name: /agents & keys/i })).toBeNull();
   });
 
@@ -896,7 +986,7 @@ describe("the gate's address on home (ADR 0035 §D2 — home is a verdict, not a
     renderGatehouse();
     await screen.findByText(EXPOSURE_UNANSWERED);
 
-    expect(document.body.textContent ?? "").not.toMatch(/this address|same machine as this gate/);
+    expect(document.body.textContent ?? "").not.toMatch(/this machine only/);
     expect(screen.queryByRole("link", { name: /agents & keys/i })).toBeNull();
   });
 
@@ -927,7 +1017,7 @@ describe("the gate's address on home (ADR 0035 §D2 — home is a verdict, not a
   it("a gateway with no MCP edge shows no address rather than a plausible one", async () => {
     mockApi({ connectors: [conn({})], exposure: exposureStatus({ localEndpoint: null }) });
     renderGatehouse();
-    expect(await screen.findByText(/no address to hand an agent/)).toBeTruthy();
+    expect(await screen.findByText(NO_MCP_ENDPOINT)).toBeTruthy();
     expect(document.body.textContent ?? "").not.toMatch(/\/mcp\b/);
   });
 
@@ -943,8 +1033,8 @@ describe("the gate's address on home (ADR 0035 §D2 — home is a verdict, not a
 
     expect(await screen.findByText(EXPOSURE_UNANSWERED)).toBeTruthy();
     const body = document.body.textContent ?? "";
-    expect(body).not.toMatch(/isn’t serving an MCP endpoint/);
-    expect(body).not.toMatch(/no address to hand an agent/);
+    expect(body).not.toContain(NO_MCP_ENDPOINT);
+    expect(body).not.toMatch(/isn’t serving an MCP endpoint|serves no MCP endpoint/);
     expect(body).not.toMatch(/\/mcp\b/);
   });
 });

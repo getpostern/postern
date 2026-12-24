@@ -160,6 +160,10 @@ describe("#78 — the three decision states reach the screen", () => {
     const detail = screen.getByRole("region", { name: "Ledger entry" });
     expect(detail.textContent).toContain("error");
     expect(detail.textContent).toContain("Request id");
+    // The drill names the caller with the table's own header word (#106): the person's own calls
+    // carry no agent. MUTATION: label it "Agent" again → RED.
+    expect(within(detail).getByText("Who")).toBeTruthy();
+    expect(within(detail).queryByText("Agent")).toBeNull();
   });
 
   it("the denied row's drill surfaces the deny reason", async () => {
@@ -244,10 +248,10 @@ describe("#61 part 1 — the sector filter is drawn and reaches the wire", () =>
     only([row({})]);
     renderLedger();
     await within(await screen.findByRole("table")).findByText("query");
-    expect(screen.queryByText(/belonged to no sector/i)).toBeNull();
+    expect(screen.queryByText(/calls outside any sector/i)).toBeNull();
 
     fireEvent.change(screen.getByLabelText("Filter by sector"), { target: { value: "home" } });
-    expect(await screen.findByText(/belonged to no sector/i)).toBeTruthy();
+    expect(await screen.findByText(/calls outside any sector/i)).toBeTruthy();
   });
 });
 
@@ -341,7 +345,7 @@ describe("#61 part 2 — the pager walks the served cursor", () => {
     );
     expect(screen.getByText(/the end of the trail/)).toBeTruthy();
     const note = document.getElementById("ledger-export-note");
-    expect(note?.textContent).toContain("every one these filters match");
+    expect(note?.textContent).toContain("every match");
   });
 
   it("changing a filter restarts the walk from the newest page", async () => {
@@ -383,13 +387,13 @@ describe("#61 part 2 — the pager walks the served cursor", () => {
     const btn = (await screen.findByRole("button", { name: "Load more ↓" })) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     const reason = document.getElementById(btn.getAttribute("aria-describedby") as string);
-    expect(reason?.textContent).toMatch(/not the same as having reached the end/i);
+    expect(reason?.textContent).toMatch(/does not say if any exist/i);
     // and the page must NOT print the served end anywhere
     expect(screen.queryByText(/the end of the trail/)).toBeNull();
     // …nor let the file claim completeness
     const note = document.getElementById("ledger-export-note");
-    expect(note?.textContent).toMatch(/did not say whether anything older exists/);
-    expect(note?.textContent).not.toContain("every one these filters match");
+    expect(note?.textContent).toContain("this view");
+    expect(note?.textContent).not.toContain("every match");
   });
 
   it("the pager asks for one page at a time, at the server's own default", async () => {
@@ -506,8 +510,9 @@ describe("#78 — the export is of the FILTERED view", () => {
     const noteId = btn.getAttribute("aria-describedby");
     expect(noteId).toBeTruthy();
     const note = document.getElementById(noteId as string);
-    expect(note?.textContent).toContain("The file is this view exactly");
-    expect(note?.textContent).toContain("2 entries");
+    expect(note?.textContent).toContain("Exports");
+    // The count is the count line's ("showing 2"), said once on the screen.
+    expect(screen.getByText(/showing 2/)).toBeTruthy();
   });
 
   it("mid-walk the note says the file stops where the view stops, and the export stays reachable", async () => {
@@ -523,8 +528,9 @@ describe("#78 — the export is of the FILTERED view", () => {
 
     const btn = (await screen.findByRole("button", { name: /Export CSV/ })) as HTMLButtonElement;
     const note = document.getElementById(btn.getAttribute("aria-describedby") as string);
-    expect(note?.textContent).toContain("nothing beyond what is loaded");
-    expect(note?.textContent).not.toContain("every one these filters match");
+    expect(note?.textContent).toContain("Exports this view");
+    expect(note?.textContent).toContain("Load more");
+    expect(note?.textContent).not.toContain("every match");
     expect(btn.disabled).toBe(false);
   });
 
@@ -558,6 +564,43 @@ describe("#78 — the export is of the FILTERED view", () => {
     renderLedger();
     await screen.findByText(/Nothing has come through the gate yet/);
     expect(screen.queryByRole("button", { name: /Export CSV/ })).toBeNull();
+  });
+});
+
+// An empty FILTERED view used to add "The trail has no total to quote — say what you searched, not
+// what you assume.", a note to the author. It says the fact and offers the way back instead.
+describe("an empty filtered view offers the way back", () => {
+  // MUTATION: drop `clearFilters`' reset of any one filter (say the sector) → RED: the walk after the
+  // click still carries it.
+  it("Clear filters resets every filter and starts a fresh walk", async () => {
+    const spy = vi.spyOn(api, "auditPage").mockImplementation((f?: AuditFilters) =>
+      Promise.resolve(f?.sector || f?.decision ? page([], false) : page([row({})], false)),
+    );
+    renderLedger();
+    await within(await screen.findByRole("table")).findByText("query");
+
+    fireEvent.change(screen.getByLabelText("Filter by sector"), { target: { value: "home" } });
+    const group = screen.getByRole("group", { name: "Filter by decision" });
+    fireEvent.click(within(group).getByRole("button", { name: "Denied" }));
+    expect(await screen.findByText(/No entries match these filters\./)).toBeTruthy();
+    expect(screen.queryByText(/no total to quote/)).toBeNull();
+
+    spy.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => expect(spy).toHaveBeenCalled());
+    for (const call of spy.mock.calls) {
+      expect(call[0]?.sector).toBeUndefined();
+      expect(call[0]?.decision).toBeUndefined();
+    }
+    expect(await within(screen.getByRole("table")).findByText("query")).toBeTruthy();
+    expect((screen.getByLabelText("Filter by sector") as HTMLSelectElement).value).toBe("");
+  });
+
+  it("an unfiltered empty ledger offers no Clear filters, because there is nothing to clear", async () => {
+    only([]);
+    renderLedger();
+    await screen.findByText("Nothing has come through the gate yet.");
+    expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
   });
 });
 

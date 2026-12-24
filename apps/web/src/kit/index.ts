@@ -9,4 +9,5 @@ export { FieldError, type FieldErrorKind } from "./FieldError";
 export { ConfirmBar } from "./ConfirmBar";
 export { Skeleton } from "./Skeleton";
 export { Copyable } from "./Copyable";
+export { FoldedNote, type FoldedNoteProps } from "./FoldedNote";
 export { ToastProvider, useToast, type ToastInput } from "./Toast";

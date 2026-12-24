@@ -127,8 +127,9 @@ describe("InspectorPage", () => {
     expect(screen.getByRole("tab", { name: "Transactions" })).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Holdings" })).toBeTruthy();
 
-    // the served union marker on the synthetic winner row
-    expect(await screen.findByText("union")).toBeTruthy();
+    // the served merge marker on the merged row, in the Console's one word for it
+    expect(await screen.findByText("merged")).toBeTruthy();
+    expect(screen.queryByText("union")).toBeNull();
 
     // #82 — finance-only reveal of the provider rows behind a merge
     expect(screen.getByText("Show provider rows behind merges")).toBeTruthy();
@@ -152,9 +153,10 @@ describe("InspectorPage", () => {
     }
   });
 
-  it("a row whose provenance the wire did not carry says 'not served', never 'unknown'", async () => {
-    // A gateway older than #65/#122. "Not served" is a fact about the wire; "unknown source" is an
-    // answer the gateway gave. Neither may be rendered as the other (api/notserved.test.ts).
+  it("a row whose provenance the wire did not carry shows a dash, never 'unknown'", async () => {
+    // A gateway older than #65/#122. "unknown source" is an answer the gateway gave, and an absence on
+    // the wire may not be rendered as it (api/notserved.test.ts). The cell shows a dash, which claims
+    // nothing; "not served" was our word for our wire (a-console-that-says-less, cut list 4.1).
     queryData.mockImplementationOnce(async (object: string) => ({
       sector: object,
       object,
@@ -162,8 +164,11 @@ describe("InspectorPage", () => {
       rows: [{ id: "r1", display_name: "Priya", primary_email: "p@example.com" }],
     }));
     renderAt("/sectors/contacts/inspect");
-    expect(await screen.findByText("not served")).toBeTruthy();
+    await screen.findByText("Priya");
+    const cell = document.querySelector('[data-source-kind="unserved"]');
+    expect(cell?.textContent).toBe("—");
     expect(screen.queryByText("unknown source")).toBeNull();
+    expect(screen.queryByText("not served")).toBeNull();
   });
 
   it("the schema peek is a control that WORKS — pressed, it shows the served field list", async () => {
@@ -177,7 +182,13 @@ describe("InspectorPage", () => {
 
     // Nothing is asked for until it is opened — a schema nobody looked at is not worth a round trip.
     expect(getSchema).not.toHaveBeenCalled();
+    // Fix round F8: closed it names nothing; open it names the panel it opened.
+    // MUTATION: drop `aria-controls` from the button, or the `id` from the panel → RED.
+    expect(btn.getAttribute("aria-controls")).toBeNull();
     fireEvent.click(btn);
+    const panel = document.getElementById(screen.getByRole("button", { name: "Hide the schema" }).getAttribute("aria-controls") ?? "");
+    expect(panel).not.toBeNull();
+    expect(panel!.textContent).toMatch(/Asking the gate…|no field list/);
 
     // The served fields, on screen, for the object actually on screen (default tab = Accounts →
     // finance.account, which this fixture does not carry, so the honest "no field list" branch shows).
@@ -199,7 +210,9 @@ describe("InspectorPage", () => {
     schemaMode = "no-route";
     renderAt("/sectors/finance/inspect");
     fireEvent.click(schemaBtn());
-    expect(await screen.findByText(/from before it could show the Console what an agent sees/i)).toBeTruthy();
+    // The next step, not an apology for the build (cut list 4.1). MUTATION: restore the old
+    // "This gate is running a build from before…" sentence → RED on the exact text.
+    expect(await screen.findByText("Update the gate to see the schema. Your data is unaffected.")).toBeTruthy();
     // #106's anti-pattern, by name: no repo vocabulary in a sentence written for a person.
     const panel = screen.getByText(/update the gate/i).textContent ?? "";
     for (const jargon of ["bearer", "mirror", "route", "get_schema", "endpoint", "loopback"]) {
@@ -322,6 +335,9 @@ describe("#100 item 1 — a failed read is an outage, not an empty store", () =>
     mode = "throw";
     renderAt("/sectors/mail/inspect");
     expect(await screen.findByText(ERROR_HEADLINE)).toBeTruthy();
+    // Truth 20: a failed read is not data loss, said in nine words. MUTATION: delete the reason line
+    // in InspectorError.tsx → RED.
+    expect(screen.getByText("The read failed. Nothing was removed from your cache.")).toBeTruthy();
     // All three at once: an implementation that pushes the error node into LedgerTable's `empty`
     // slot while leaving the ZeroState fallback reachable passes the first assertion and fails these.
     expect(screen.queryByText("Nothing matches that filter")).toBeNull();
@@ -512,5 +528,22 @@ describe("#100 item 2 — no subtitle promises a fetch the Console cannot perfor
 
     renderAt("/sectors/mail/inspect");
     expect(screen.getByText(/bodies and attachments stay at the source/i)).toBeTruthy();
+  });
+});
+
+// ── a-console-that-says-less: the masthead subtitles ─────────────────────────────────────────────
+describe("the inspector subtitles carry no creed, and mail keeps its one privacy fact", () => {
+  it("no subtitle opens with 'The raw cache — for verification, not analysis.'", async () => {
+    // A creed said six times across the lens and the inspector (cut list 4.1). Truth 31: the
+    // inspector says ONCE that mail bodies stay at the source.
+    // MUTATION: restore the creed on any one subtitle, or drop the mail sentence → RED.
+    const { SECTORS } = await import("./registry");
+    for (const def of Object.values(SECTORS)) {
+      expect(def.subtitle, def.sector).not.toMatch(/raw cache|for verification|not analysis/i);
+      for (const sentence of def.subtitle.split(/(?<=\.)\s+/)) {
+        expect(sentence.split(/\s+/).length, `${def.sector}: ${sentence}`).toBeLessThanOrEqual(14);
+      }
+    }
+    expect(SECTORS.mail.subtitle).toBe("Envelopes only. Bodies and attachments stay at the source.");
   });
 });

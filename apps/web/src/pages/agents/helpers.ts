@@ -175,7 +175,7 @@ export function sectorReads(a: Agent): { read: { sector: Sector; iso: string }[]
 }
 
 /**
- * The one sentence that qualifies every passage figure the Console prints — the register's column and
+ * The one claim that qualifies every passage figure the Console prints — the register's column and
  * the detail page's readout both show it, and they show the SAME words on purpose.
  *
  * It exists because the number is honest only with it. `last_seen_at` / `last_read_at` are aggregates
@@ -184,10 +184,14 @@ export function sectorReads(a: Agent): { read: { sector: Sector; iso: string }[]
  * them safe to act on: a lost line can only make a key look quieter, never busier, so revoking on a
  * quiet reading is never a decision made on an overstatement.
  *
- * Written for the person, not for this repo (#106): no "served", no "audit_log", no invariant names.
+ * The claim stays on its line; its cause folds under it (`PASSAGE_FLOOR_WHY`, a-console-that-says-less
+ * cut list 4.4). Written for the person, not for this repo (#106): no "served", no "audit_log".
  */
-export const PASSAGE_LOWER_BOUND_NOTE =
-  "Passage is what the ledger wrote down. Entries are written after the answer has already gone out, so a busy moment can lose one — a key can read quieter here than it really was, never busier.";
+export const PASSAGE_FLOOR = "Passage is a floor: a busy moment can drop an entry, never add one.";
+
+/** Why passage is a floor, in the fold beside the claim: the cause, and which way it can be wrong. */
+export const PASSAGE_FLOOR_WHY =
+  "The ledger writes an entry after the answer has gone out. So a key can read quieter here than it was, never busier.";
 
 /**
  * What the register and the detail page BOTH say when the gateway did not report passage at all.
@@ -217,16 +221,21 @@ export const PASSAGE_NOT_REPORTED = "not reported by this gateway";
  *     act on. UNDERSTATING this is the danger, so the hosted client is named outright.
  *   - "Its audit history is kept" → "Its entries in the ledger are kept". The Console's own name for
  *     that trail is the Ledger, and it is a page the reader can open.
- *   - "An in-flight session already resolved its grants and may finish" survives in full, because it is
- *     the honest limit on how instant a revoke is (grants resolve once per session). Softening it to
+ *   - "An in-flight session already resolved its grants and may finish" survives, because it is the
+ *     honest limit on how instant a revoke is (grants resolve once per session). Softening it to
  *     "takes effect immediately" would be the overclaim this sentence exists to refuse.
+ *
+ * This confirm is the ONE place the Console says what Revoke ends, in full (a-console-that-says-less,
+ * Acceptance 3): the register's sub, the Mint form, the recipes and both toasts used to say it again.
+ * So it names the wake-ups too. A revoke ends the key's saved requests (the sender's last look before
+ * any call re-reads the grant, src/wake/queue.ts) and its open streams, whose key is checked every 5 s
+ * (src/mcp/events.ts) — including a stream another process holds, which no screen can list.
  */
 export const REVOKE_BLAST_RADIUS =
-  "The key stops working immediately, and every token a hosted client (claude.ai, ChatGPT) holds through it dies with it. Its entries in the ledger are kept. A session already under way has resolved its grants and may finish; the next one is denied.";
+  "The key and every token claude.ai or ChatGPT holds through it stop now. A session under way may finish; the next is denied. Its wake-ups stop, and its open streams end within 5 s. Its ledger entries stay.";
 
 /** The revoked-agent delete. "No access changes" is the whole point — it is already dead. */
-export const REMOVE_BLAST_RADIUS =
-  "This deletes the grant row. It is already revoked, so no access changes — its entries in the ledger survive the delete.";
+export const REMOVE_BLAST_RADIUS = "It is already revoked, so no access changes. Its ledger entries stay.";
 
 /** Any Error → a renderable sentence. */
 export function errMsg(e: unknown): string {

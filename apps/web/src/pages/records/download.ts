@@ -24,8 +24,10 @@ export function downloadTextFile(filename: string, mime: string, text: string): 
   URL.revokeObjectURL(url);
 }
 
-export async function downloadExport(): Promise<void> {
-  const bundle = await api.exportBundle();
+/** `signal` ends the request; once it has fired, no file is handed to the browser. */
+export async function downloadExport(signal?: AbortSignal): Promise<void> {
+  const bundle = await api.exportBundle(signal);
+  if (signal?.aborted) throw new Error("The export was stopped before the file was handed over.");
   downloadTextFile(
     `postern-export-${new Date().toISOString().slice(0, 10)}.json`,
     "application/json",

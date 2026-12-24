@@ -34,7 +34,6 @@ export function LensMasthead({
   transportCaption,
   onSyncNow,
   syncing,
-  syncDisabledReason,
 }: {
   sector: Sector;
   verdict: string;
@@ -42,17 +41,15 @@ export function LensMasthead({
   lastSyncedLabel: string;
   /** The served transport descriptor ("polls every 2h" / "push stream"); read/act is NOT served. */
   transportCaption: string;
-  onSyncNow: () => void;
+  /** Absent = nothing here can sync, and NO button is drawn. */
+  onSyncNow?: () => void;
   syncing: boolean;
-  /** Set = the button is drawn DISABLED with this sentence beside it (degradation contract §2).
-   *  Absent/undefined = a live button. */
-  syncDisabledReason?: string;
 }): JSX.Element {
   // #100 item 5 — an empty sector's "Sync now" was fully enabled and silently did nothing (the
   // page's own guard returns immediately with no connections), sitting beside a working "Connect a
-  // source" CTA, so the likeliest first click was the dead one. The degradation contract's answer is
-  // the same one the inspector's schema preview already ships: DRAW it, disable it, say why.
-  const disabledByReason = syncDisabledReason != null;
+  // source" CTA, so the likeliest first click was the dead one. It was then drawn disabled with a
+  // sentence to excuse it; a-console-that-says-less (cut list §6.6) removes both: a control that
+  // cannot act is not drawn, and "Connect a source" is the one next step on that page.
   return (
     <Masthead
       kicker="Sector"
@@ -67,23 +64,18 @@ export function LensMasthead({
           </span>
         </span>
       }
-      sub={verdict}
+      // An empty sector has no sentence; the zero state beneath it says so.
+      sub={verdict === "" ? undefined : verdict}
       right={
         <div className={styles.right}>
           <div className={styles.clock}>
             <div className={styles.clockLabel}>Last synced</div>
             <div className={styles.clockValue}>{lastSyncedLabel}</div>
           </div>
-          <button
-            type="button"
-            className={disabledByReason ? `${styles.syncBtn} ${styles.syncBtnDead}` : styles.syncBtn}
-            onClick={onSyncNow}
-            disabled={syncing || disabledByReason}
-          >
-            {syncing ? "Syncing…" : "Sync now"}
-          </button>
-          {syncDisabledReason ? (
-            <div className={styles.syncDisabledReason}>{syncDisabledReason}</div>
+          {onSyncNow ? (
+            <button type="button" className={styles.syncBtn} onClick={onSyncNow} disabled={syncing}>
+              {syncing ? "Syncing…" : "Sync now"}
+            </button>
           ) : null}
           {transportCaption ? <div className={styles.caption}>{transportCaption}</div> : null}
         </div>
