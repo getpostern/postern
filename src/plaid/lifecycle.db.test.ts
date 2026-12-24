@@ -180,8 +180,8 @@ describe.skipIf(!HAS_DB)("Plaid health + billing-safety (DB)", () => {
     const result = await eraseData(ctx, { scope: "sector", sector: "finance" });
 
     expect(result.plaid).toEqual([
-      { connectionId: a.connectionId, institution: "Example Bank", unlinked: true },
-      { connectionId: b.connectionId, institution: "Sample Credit Union", unlinked: false },
+      { connectionId: a.connectionId, institution: "Example Bank", unlinked: true, alreadyUnlinked: false },
+      { connectionId: b.connectionId, institution: "Sample Credit Union", unlinked: false, alreadyUnlinked: false },
     ]);
     expect(await itemStatusOf(a.credentialId)).toBe("removed");
     expect(await itemStatusOf(b.credentialId)).toBe("ok"); // not marked as gone: it keeps its link
@@ -204,7 +204,7 @@ describe.skipIf(!HAS_DB)("Plaid health + billing-safety (DB)", () => {
 
     const result = await eraseData(ctx, { scope: "all" });
     const by = new Map(result.plaid.map((p) => [p.connectionId, p]));
-    expect(by.get(net.connectionId)).toEqual({ connectionId: net.connectionId, institution: null, unlinked: false });
+    expect(by.get(net.connectionId)).toEqual({ connectionId: net.connectionId, institution: null, unlinked: false, alreadyUnlinked: false });
     expect(by.get(refused.connectionId)?.unlinked).toBe(false);
     expect(by.get(gone.connectionId)?.unlinked).toBe(true);
     expect(await itemStatusOf(net.credentialId)).toBe("ok");
@@ -218,23 +218,24 @@ describe.skipIf(!HAS_DB)("Plaid health + billing-safety (DB)", () => {
     const { connectionId, credentialId } = await seedPlaidConnection({ itemId: "item-twice", token: "tok-twice", itemStatus: "removed" });
     const result = await eraseData(ctx, { scope: "connection", connectionId });
     expect(itemRemoveCalls).toHaveLength(0);
-    expect(result.plaid).toEqual([{ connectionId, institution: null, unlinked: true }]);
+    expect(result.plaid).toEqual([{ connectionId, institution: null, unlinked: true, alreadyUnlinked: true }]);
     expect(await itemStatusOf(credentialId)).toBe("removed");
   });
 
   // MUTATION: the erase route leaves the Plaid counts out of the audit args → red.
-  it("the erase's audit line counts the links removed and not removed, and names no bank", async () => {
+  // MUTATION: count a bank that was already removed as unlinked by this erase (review N2) → red.
+  it("the erase's audit line counts the links removed now, already gone and not removed, and names no bank", async () => {
     const { eraseRoute } = await import("../rest/erase-routes.js");
     const { LOCAL_USER_ID } = await import("../auth/sectors.js");
     const { pool } = await import("../db.js");
     // The route acts as the local operator: seed that user's banks for this one cell, and remove them after.
-    const seedLocal = async (itemId: string, token: string) => {
+    const seedLocal = async (itemId: string, token: string, itemStatus = "ok") => {
       const { seal } = await import("../secrets/index.js");
       const ref = await seal({ userId: LOCAL_USER_ID, provider: "plaid", purpose: "access" }, token);
       const cred = await pool.query(
         `insert into provider_credentials (user_id, provider, custody, secret_ref, external_item_id, item_status, status)
-         values ($1, 'plaid', 'byo_app', $2, $3, 'ok', 'active') returning id`,
-        [LOCAL_USER_ID, ref, itemId],
+         values ($1, 'plaid', 'byo_app', $2, $3, $4, 'active') returning id`,
+        [LOCAL_USER_ID, ref, itemId, itemStatus],
       );
       const conn = await pool.query(
         `insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, 'finance', 'plaid', 'active') returning id`,
@@ -244,6 +245,7 @@ describe.skipIf(!HAS_DB)("Plaid health + billing-safety (DB)", () => {
     };
     const one = await seedLocal("item-audit-1", "tok-audit-1");
     const two = await seedLocal("item-audit-2", "tok-audit-2");
+    const three = await seedLocal("item-audit-3", "tok-audit-3", "removed");
     removeAnswers.set("tok-audit-2", "network");
     const entries: Array<Record<string, unknown>> = [];
     let status = 0;
@@ -256,14 +258,18 @@ describe.skipIf(!HAS_DB)("Plaid health + billing-safety (DB)", () => {
       await eraseRoute({ res } as never, { scope: "connection", connectionId: two.connectionId, confirm: two.connectionId }, (e) => {
         entries.push(e as unknown as Record<string, unknown>);
       });
+      await eraseRoute({ res } as never, { scope: "connection", connectionId: three.connectionId, confirm: three.connectionId }, (e) => {
+        entries.push(e as unknown as Record<string, unknown>);
+      });
       await new Promise((r) => setTimeout(r, 20)); // the audit hook fires off the response path
       expect(status).toBe(200);
       expect(entries.map((e) => e.args)).toEqual([
-        { scope: "connection", connectionId: one.connectionId, plaidUnlinked: 1, plaidNotUnlinked: 0 },
-        { scope: "connection", connectionId: two.connectionId, plaidUnlinked: 0, plaidNotUnlinked: 1 },
+        { scope: "connection", connectionId: one.connectionId, plaidUnlinked: 1, plaidAlreadyUnlinked: 0, plaidNotUnlinked: 0 },
+        { scope: "connection", connectionId: two.connectionId, plaidUnlinked: 0, plaidAlreadyUnlinked: 0, plaidNotUnlinked: 1 },
+        { scope: "connection", connectionId: three.connectionId, plaidUnlinked: 0, plaidAlreadyUnlinked: 1, plaidNotUnlinked: 0 },
       ]);
     } finally {
-      await pool.query(`delete from provider_credentials where id = any($1)`, [[one.credentialId, two.credentialId]]);
+      await pool.query(`delete from provider_credentials where id = any($1)`, [[one.credentialId, two.credentialId, three.credentialId]]);
     }
   });
 
@@ -299,6 +305,39 @@ describe.skipIf(!HAS_DB)("Plaid health + billing-safety (DB)", () => {
       })(),
     ).rejects.toThrow();
     expect(await itemStatusOf(credentialId)).toBe("removed");
+  });
+
+  // Review N6: an erase that does not delete all of a bank's rows must not unlink it. The route takes a sector
+  // name as given; the core accepts only a WHOLE sector, so a dotted name is refused before Plaid is asked.
+  // MUTATION: accept the part before the dot as the sector (`tablesForSector(sector.split(".")[0])`) → the erase
+  // runs and unlinks every bank → red.
+  it("an erase of part of the finance sector is refused before any bank is unlinked or any row goes", async () => {
+    const { eraseData } = await import("../core/erase.js");
+    const { pool } = await import("../db.js");
+    const { connectionId, credentialId } = await seedPlaidConnection({ itemId: "item-part", token: "tok-part" });
+    for (const sector of ["finance.transactions", "finance.accounts", "finance.holdings"]) {
+      const refused = await eraseData(ctx, { scope: "sector", sector }).then(
+        () => null,
+        (e: unknown) => (e instanceof Error ? e.message : String(e)),
+      );
+      expect(refused).toEqual(expect.stringMatching(/unknown sector/));
+    }
+    expect(itemRemoveCalls).toHaveLength(0);
+    expect(await itemStatusOf(credentialId)).toBe("ok");
+    const rows = await pool.query(`select count(*)::int as n from finance_transactions where connection_id = $1`, [connectionId]);
+    expect(rows.rows[0].n).toBe(1);
+  });
+
+  // Review S5. MUTATION: fetch_live's post-sync read drops the credential's item_status → the removed bank reads
+  // as whatever its failed run left, never as a link that is gone → red.
+  it("fetch_live tells a removed bank as a link that is gone, as describe_context does", async () => {
+    const { fetchLive } = await import("../core/context.js");
+    const { connectionId } = await seedPlaidConnection({ itemId: "item-live", token: "tok-live", itemStatus: "removed" });
+    const r = await fetchLive(ctx, "finance");
+    const mine = (r as { connections: Array<{ connection_id: string; freshness: { error: unknown } }> }).connections.find(
+      (c) => c.connection_id === connectionId,
+    );
+    expect(mine?.freshness.error).toMatchObject({ link_gone: true, needs_person: true, retrying: false });
   });
 
   // ── Disconnect: the same rule ──

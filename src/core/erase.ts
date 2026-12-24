@@ -55,6 +55,8 @@ export interface PlaidUnlinkOutcome {
    * so the link may still be live and billed; the bank keeps its link and fills again at its next sync.
    */
   unlinked: boolean;
+  /** True when the link was already gone before this erase (ITEM_REMOVED): Plaid was not asked again. */
+  alreadyUnlinked: boolean;
 }
 
 /**
@@ -97,7 +99,7 @@ async function stopPlaidItems(where: string, values: unknown[], userId: string):
         [ITEM_REMOVED, r.credential_id, userId],
       );
     }
-    out.push({ connectionId: r.id as string, institution, unlinked });
+    out.push({ connectionId: r.id as string, institution, unlinked, alreadyUnlinked: already });
   }
   return out;
 }
@@ -194,13 +196,15 @@ export async function eraseData(
       }
       let tables: DomainTableRef[];
       try {
-        tables = tablesForSector(sector); // prefix-match; throws on an unknown sector
+        tables = tablesForSector(sector); // a WHOLE sector name only; throws on anything else ("finance.transactions" too)
       } catch {
         throw new QueryValidationError(`unknown sector: ${sector}`);
       }
       forget = { kind: "sector", sector: tables[0].sector };
-      // Plaid billing safety: when erasing the finance sector, stop every Plaid Item upstream first.
-      if (sector.split(".")[0] === "finance") {
+      // Plaid billing safety: when erasing the WHOLE finance sector, stop every Plaid Item upstream first. Only a
+      // whole sector reaches here (tablesForSector refuses a dotted name), so an erase never unlinks a bank whose
+      // rows it does not all delete.
+      if (tables[0].sector === "finance") {
         touchedFinance = true;
         plaid = await stopPlaidItems("c.user_id = $1", [ctx.userId], ctx.userId);
       }

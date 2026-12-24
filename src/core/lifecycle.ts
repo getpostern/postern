@@ -836,6 +836,8 @@ export async function disconnectConnection(
   // the token deleted below is the only handle on a live Item. An Item an erase already removed is not
   // asked again; a credential with no token cannot be asked, so nothing waits on it. NOT an agent action.
   let plaid: DisconnectResult["plaid"] = null;
+  // The link was gone before this disconnect (an erase removed it): the audit line says so, not "unlinked now".
+  let plaidAlready = false;
   if (provider === "plaid") {
     const credForRemove = await pool.query(
       `select secret_ref, item_status from provider_credentials where id = $1 and user_id = $2`,
@@ -843,7 +845,8 @@ export async function disconnectConnection(
     );
     const cred = credForRemove.rows[0] as { secret_ref: string | null; item_status: string | null } | undefined;
     const ref = cred?.secret_ref ?? null;
-    const unlinked = cred?.item_status === ITEM_REMOVED || (ref != null && (await removePlaidItem(ref, ctx.userId)));
+    plaidAlready = cred?.item_status === ITEM_REMOVED;
+    const unlinked = plaidAlready || (ref != null && (await removePlaidItem(ref, ctx.userId)));
     if (!unlinked && ref != null && opts.removeEvenIfStillLinked !== true) {
       auditAdmin(ctx.userId, "disconnect", { connectionId, sector, plaidUnlinked: false }, "error");
       throw new ConflictError(
@@ -930,7 +933,12 @@ export async function disconnectConnection(
     }
   }
 
-  auditAdmin(ctx.userId, "disconnect", { connectionId, sector, ...(plaid ? { plaidUnlinked: plaid.unlinked } : {}) }, "ok");
+  auditAdmin(
+    ctx.userId,
+    "disconnect",
+    { connectionId, sector, ...(plaid ? { plaidUnlinked: plaid.unlinked && !plaidAlready, plaidAlreadyUnlinked: plaidAlready } : {}) },
+    "ok",
+  );
   return { connectionId, deleted, credentialRemoved, plaid };
 }
 

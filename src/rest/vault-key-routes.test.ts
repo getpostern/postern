@@ -158,7 +158,10 @@ describe("the routes are registered as admin routes", () => {
   });
 
   // MUTATION: register GET /api/vault-key without localOnly → a rebound name reads the key's path → red.
-  it("a request whose Host is not loopback is refused before the handler runs, as on every admin route", async () => {
+  // MUTATION: register POST /api/vault-key/acknowledge without localOnly → a rebinding page acknowledges → red.
+  // A rebinding page is same-origin with the name it rebound (its Origin and the Host agree), so it passes the
+  // cross-site guard of ADR 0044: for these routes the loopback Host allowlist is the one defence (review S3).
+  it("a request whose Host is not loopback is refused before the handler runs, the acknowledgement too", async () => {
     process.env.PCI_MASTER_KEY_PATH = keyPath;
     writeFileSync(keyPath, keyBytes, { mode: 0o600 });
     vi.resetModules();
@@ -166,23 +169,43 @@ describe("the routes are registered as admin routes", () => {
     const server = createServer(createRestApp({ staticDir: tmp }));
     await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
     const port = (server.address() as AddressInfo).port;
-    const get = (host: string) =>
+    const send = (method: "GET" | "POST", path: string, headers: Record<string, string>, body?: string) =>
       new Promise<{ status: number; body: string }>((ok, fail) => {
-        const req = httpRequest({ host: "127.0.0.1", port, path: "/api/vault-key", headers: { host } }, (res) => {
-          let body = "";
-          res.on("data", (c: Buffer) => (body += c.toString("utf8")));
-          res.on("end", () => ok({ status: res.statusCode ?? 0, body }));
+        const req = httpRequest({ host: "127.0.0.1", port, method, path, headers }, (res) => {
+          let text = "";
+          res.on("data", (c: Buffer) => (text += c.toString("utf8")));
+          res.on("end", () => ok({ status: res.statusCode ?? 0, body: text }));
         });
         req.on("error", fail);
-        req.end();
+        req.end(body);
       });
+    const ack = JSON.stringify({ confirm: keyPath });
+    /** What a page on a rebound name sends: its own origin, the same as the Host it rebound. */
+    const rebinding = { host: `evil.example:${port}`, origin: `http://evil.example:${port}`, "sec-fetch-site": "same-origin" };
     try {
-      const rebound = await get("evil.example");
+      const rebound = await send("GET", "/api/vault-key", { host: "evil.example" });
       expect(rebound.status).toBe(403);
       expect(rebound.body).not.toContain(keyPath);
-      const local = await get(`127.0.0.1:${port}`);
+      const reboundAck = await send(
+        "POST",
+        "/api/vault-key/acknowledge",
+        { ...rebinding, "content-type": "application/json", "content-length": String(Buffer.byteLength(ack)) },
+        ack,
+      );
+      expect(reboundAck.status).toBe(403);
+      expect(existsSync(`${keyPath}.backed-up`)).toBe(false);
+      const local = await send("GET", "/api/vault-key", { host: `127.0.0.1:${port}` });
       expect(local.status).toBe(200);
       expect(leaks(local.body)).toEqual([]);
+      // The control: the same acknowledgement from loopback is accepted, so the 403 above is the guard's.
+      const localAck = await send(
+        "POST",
+        "/api/vault-key/acknowledge",
+        { host: `127.0.0.1:${port}`, "content-type": "application/json", "content-length": String(Buffer.byteLength(ack)) },
+        ack,
+      );
+      expect(localAck.status).toBe(200);
+      expect(existsSync(`${keyPath}.backed-up`)).toBe(true);
     } finally {
       await new Promise<void>((ok) => server.close(() => ok()));
     }
