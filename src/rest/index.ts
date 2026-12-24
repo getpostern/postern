@@ -61,6 +61,7 @@ import {
   setSyncIntervalRoute,
 } from "./lifecycle-routes.js";
 import { eraseRoute } from "./erase-routes.js";
+import { acknowledgeVaultKeyRoute, getVaultKeyRoute } from "./vault-key-routes.js";
 import { exportRoute } from "./export-routes.js";
 import { dataQueryRoute, dataRecordRoute } from "./data-routes.js";
 import {
@@ -282,6 +283,10 @@ function buildRouter(deps: RestDeps): Router {
   router.post("/api/credentials/:credentialId/revoke", localOnly(revokeCredentialRoute));
   router.post("/api/erase", localOnly((ctx) => withBody(ctx, (c, b) => eraseRoute(c, b, audit))));
   router.get("/api/export", exportRoute); // exportRoute is ALREADY localOnly-wrapped — register directly
+  // The vault key's backup state (ADR 0033's Console card): its path and state, and the person's statement that
+  // they hold a copy. Neither route reads the key; the acknowledgement's one body is read only when declared JSON.
+  router.get("/api/vault-key", localOnly(getVaultKeyRoute));
+  router.post("/api/vault-key/acknowledge", localOnly((ctx) => withBody(ctx, acknowledgeVaultKeyRoute)));
 
   // ── Operator data read (the Console inspector; operator-loopback, all-sectors, no grant filter) ──
   //    Reuses core query()/getRecord() as the operator. Register the localOnly-WRAPPED versions
