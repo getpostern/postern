@@ -6,16 +6,24 @@
 // Safety default: the LEAST-destructive scope (one connection) is selected first; the operator
 // escalates to "all" deliberately. The artboard depicts the erase-everything scenario to show the
 // scariest copy — it is not a mandate to default there.
+//
+// THE EXPORT SEAL (a-console-that-says-less, false statement 12). The page hands ConfirmBar the
+// download's PROMISE, so the seal unlocks only once the export request succeeded and the browser was
+// handed the file; a failed export says so in the bar and leaves the seal locked. The two toasts that
+// used to report the export are gone: the bar says both outcomes, once. What no code can see is
+// whether the person kept the file (a cancelled Save dialog still "exported"), so once the bar says
+// "Exported." the page asks the person to check — it does not pretend to know, and it does not
+// weaken the gate either.
 
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Masthead } from "../../shell";
-import { ConfirmBar, useToast } from "../../kit";
+import { ConfirmBar, FoldedNote, useToast } from "../../kit";
 import { SECTORS, type EraseScope } from "../../api/types";
 import { useConnectors, useInvalidateConnectors, useInvalidateData } from "../../api/hooks";
 import { api } from "../../api/client";
 import { humanize } from "../../api/format";
-import { ERASE_SCOPES, eraseBodyFrom, eraseConsequence, eraseTargetReady } from "./erase";
+import { ERASE_SCOPES, eraseBodyFrom, eraseConsequence, eraseReach, eraseTargetReady } from "./erase";
 import { downloadExport } from "./download";
 import styles from "./EraseConfirmPage.module.css";
 
@@ -52,6 +60,57 @@ function TargetSelect({
   );
 }
 
+/**
+ * The seal for ONE erase target. Keyed by that target in the page (the #134/F5 rule), so a retarget
+ * remounts it: the typed box clears, the export gate closes again, and the check line below goes with
+ * them — it can never say "the file arrived" for an export taken for another target.
+ */
+function EraseSeal({
+  verb,
+  title,
+  blast,
+  onConfirm,
+  onCancel,
+  busy,
+}: {
+  verb: string;
+  title: string;
+  blast: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+  busy: boolean;
+}): JSX.Element {
+  // Set by the same resolution that unlocks the bar's seal, so the two can never disagree.
+  const [handedOver, setHandedOver] = useState(false);
+  return (
+    <>
+      <ConfirmBar
+        verb={verb}
+        consequence={title}
+        blastRadius={blast}
+        requireTyped="ERASE"
+        exportFirst={{
+          label: "Export first",
+          // The promise IS the seal: ConfirmBar keeps the erase locked until it resolves and says
+          // "The export failed." when it rejects. Returning nothing here would unlock it at once.
+          onExport: () => downloadExport().then(() => setHandedOver(true)),
+        }}
+        onConfirm={onConfirm}
+        onCancel={onCancel}
+        busy={busy}
+      />
+      {handedOver ? (
+        <p className={styles.pending}>
+          Check that the file arrived before you erase.
+          <FoldedNote about="checking the file">
+            Your browser was handed the file. This page cannot see whether it was saved.
+          </FoldedNote>
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 export function EraseConfirmPage(): JSX.Element {
   const navigate = useNavigate();
   const toast = useToast();
@@ -82,7 +141,8 @@ export function EraseConfirmPage(): JSX.Element {
   const sectorLabel = sector ? humanize(sector) : undefined;
 
   const ready = eraseTargetReady(scope, { connectionId, sector });
-  const { title, blast, verb } = eraseConsequence(scope, { sectorLabel, connectionLabel });
+  const reach = eraseReach(scope, { connectionId, sector }, connectors);
+  const { title, blast, verb } = eraseConsequence(scope, { sectorLabel, connectionLabel }, reach);
 
   function pickScope(next: EraseScope) {
     setScope(next);
@@ -114,7 +174,7 @@ export function EraseConfirmPage(): JSX.Element {
       await api.erase(eraseBodyFrom(scope, { connectionId, sector }));
       invalidateData(scope === "sector" ? sector : undefined);
       invalidateConnectors();
-      toast.show({ message: "Erased. The data is gone; there is no undo.", tone: "ok" });
+      toast.show({ message: "Erased.", tone: "ok" });
       navigate("/settings");
     } catch (e) {
       toast.show({ message: `Erase failed — ${(e as Error).message}`, tone: "error" });
@@ -131,7 +191,7 @@ export function EraseConfirmPage(): JSX.Element {
       <Masthead
         kicker="Your data"
         verdict="Erase data"
-        sub="Hard-delete by scope. Export a bundle first — there is no undo and no import."
+        sub="Hard-delete by scope."
       />
 
       <div className={styles.scopeBlock}>
@@ -196,22 +256,12 @@ export function EraseConfirmPage(): JSX.Element {
         // connection/sector) a REMOUNT: typed box cleared, export gate re-closed, scrolled into
         // view again. Re-taking the export on escalation is deliberate, not incidental — the
         // scarier target re-earns both guards.
-        <ConfirmBar
+        <EraseSeal
           key={`${scope}:${connectionId}:${sector}`}
           verb={verb}
-          consequence={title}
-          blastRadius={blast}
-          requireTyped="ERASE"
-          exportFirst={{
-            label: "Export first",
-            onExport: () => {
-              void downloadExport().then(
-                () => toast.show({ message: "Export downloaded.", tone: "ok" }),
-                (e) => toast.show({ message: `Export failed — ${(e as Error).message}`, tone: "error" }),
-              );
-            },
-          }}
-          onConfirm={onConfirm}
+          title={title}
+          blast={blast}
+          onConfirm={() => void onConfirm()}
           onCancel={() => navigate("/settings")}
           busy={busy}
         />

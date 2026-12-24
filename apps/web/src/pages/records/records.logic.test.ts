@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
-import { AUDIT_LIMIT_DEFAULT, AUDIT_LIMIT_MAX, SECTORS, type AuditRow } from "../../api/types";
+import { AUDIT_LIMIT_DEFAULT, AUDIT_LIMIT_MAX, SECTORS, type AuditRow, type ConnectorStatus } from "../../api/types";
 import {
   AUDIT_TOOLS,
   DECISION_FILTERS,
@@ -36,8 +36,43 @@ import {
   sectorFilterCaveat,
   sinceParam,
 } from "./ledger";
-import { ERASE_TOKEN, eraseBodyFrom, eraseConsequence, eraseTargetReady } from "./erase";
+import {
+  ERASE_NO_UNDO,
+  ERASE_PLAID_ALL,
+  ERASE_PLAID_ONE,
+  ERASE_PUSHED_ALL,
+  ERASE_PUSHED_ONE,
+  ERASE_TOKEN,
+  eraseBodyFrom,
+  eraseConsequence,
+  eraseReach,
+  eraseTargetReady,
+} from "./erase";
 import { providerKindLine } from "./settings";
+
+function conn(over: Partial<ConnectorStatus>): ConnectorStatus {
+  return {
+    connectionId: "c",
+    provider: "simplefin",
+    sector: "finance",
+    status: "active",
+    last_synced_at: null,
+    last_error: null,
+    last_error_at: null,
+    policy_mode: "poll",
+    next_sync_at: null,
+    scopes: [],
+    credential: { status: "active", expires_at: null },
+    credentialId: "cred_fixture",
+    webhook_secret_set_at: null,
+    sync_window_days: null,
+    sync_interval_sec: null,
+    min_interval_sec: null,
+    default_interval_sec: null,
+    cached_count: 0,
+    ...over,
+  };
+}
 
 function row(over: Partial<AuditRow>): AuditRow {
   return {
@@ -126,8 +161,10 @@ describe("#61 — `hasMore: undefined` is NOT `false` (the trap that would misre
   it("the reason is written for the person and says what it does NOT mean", () => {
     // #106: "the published read schema is on the bearer-gated agent mirror" is the anti-pattern. No
     // header name, no route, no version talk — and, load-bearing, it refuses the end-of-history reading
-    // out loud rather than leaving the reader to assume it.
-    expect(LEDGER_NO_PAGING_REASON).toMatch(/not the same as having reached the end/i);
+    // out loud ("does not say if any exist") rather than leaving the reader to assume it.
+    // MUTATION: "Older entries can’t be loaded here." alone, or "There are no older entries." → RED.
+    expect(LEDGER_NO_PAGING_REASON).toMatch(/does not say if any exist/i);
+    expect(LEDGER_NO_PAGING_REASON).not.toMatch(/\bno older entries\b|\bthe end\b/i);
     expect(LEDGER_NO_PAGING_REASON).not.toMatch(/x-postern|header|\/api\/|cursor|keyset|gateway/i);
   });
 });
@@ -191,7 +228,7 @@ describe("#61 part 1 — the sector filter offers the contract, and admits what 
     // guessable from the control — so the one oversight surface says it rather than implying it is
     // showing everything.
     const note = sectorFilterCaveat("finance");
-    expect(note).toMatch(/belonged to no sector/i);
+    expect(note).toMatch(/calls outside any sector/i);
     expect(note).toMatch(/still recorded/i);
   });
 
@@ -382,48 +419,39 @@ describe("#78 — the ledger export is a CSV of exactly the rows it is given", (
 describe("#78/#61 — the export note derives from the served reach and promises nothing else", () => {
   it("reach 'end' is the STRONGEST honest claim — the caveat shrinks to the truth", () => {
     // This is the shrink the pager earns: the walk has been served an end, so the file really is every
-    // matching entry. "as of this read" stays, because the audit writer is async by invariant and a call
-    // in flight is legitimately not in the file yet.
-    const note = ledgerExportNote({ shown: 1043, reach: "end" });
-    expect(note).toContain("1,043 entries"); // through `count`, so never "1043"
-    expect(note).toContain("every one these filters match");
-    expect(note).toContain("as of this read");
+    // matching entry. "as of now" stays, because the audit writer is async by invariant and a call in
+    // flight is legitimately not in the file yet.
+    const note = ledgerExportNote({ reach: "end" });
+    expect(note).toContain("every match");
+    expect(note).toContain("as of now");
     // The retired dead-end sentence must not come back: older entries CAN be reached now.
     expect(note).not.toMatch(/cannot be reached/);
     expect(note).not.toContain("Load more");
   });
 
   it("reach 'more' points at the pager and claims nothing beyond what is loaded", () => {
-    const note = ledgerExportNote({ shown: 100, reach: "more" });
-    expect(note).toContain("100 entries");
-    expect(note).toContain("nothing beyond what is loaded");
+    const note = ledgerExportNote({ reach: "more" });
+    expect(note).toContain("this view");
     expect(note).toContain("Load more");
     // It must NOT claim the filters' whole match — older matching rows exist and are not in the file.
-    expect(note).not.toContain("every one these filters match");
+    expect(note).not.toContain("every match");
   });
 
   it("reach 'unknown' claims NEITHER completeness nor more — the gate did not say", () => {
-    // The `undefined` half of the trap, at the export seam: a file that claimed to be "every one these
-    // filters match" here would be an audit artefact asserting something no one knows.
-    const note = ledgerExportNote({ shown: 100, reach: "unknown" });
-    expect(note).toContain("100 entries");
-    expect(note).toMatch(/did not say whether anything older exists/);
-    expect(note).toMatch(/cannot claim to be all of them/);
-    expect(note).not.toContain("every one these filters match");
+    // The `undefined` half of the trap, at the export seam: a file that claimed to be "every match"
+    // here would be an audit artefact asserting something no one knows. The reason line above the
+    // note already says the gate did not tell.
+    const note = ledgerExportNote({ reach: "unknown" });
+    expect(note).toContain("this view");
+    expect(note).not.toContain("every match");
     expect(note).not.toContain("Load more");
   });
 
-  it("an exactly-full page that is the END no longer tells you to load more", () => {
-    // The old note was computed from `shown === limit`, so 100-of-100-and-done printed "Load more first
-    // to take more of the trail with you" — advice for a button that would return nothing.
-    const note = ledgerExportNote({ shown: AUDIT_LIMIT_DEFAULT, reach: "end" });
-    expect(note).not.toContain("Load more");
-    expect(note).toContain("every one these filters match");
-  });
-
-  it("one entry is one entry (#92 — the 'feeds 1 banks' rule)", () => {
-    expect(ledgerExportNote({ shown: 1, reach: "end" })).toContain("1 entry,");
-    expect(ledgerExportNote({ shown: 2, reach: "end" })).toContain("2 entries,");
+  it("the note never repeats the count: the count line beside the button says it", () => {
+    // MUTATION: put "{n} entries" back into any branch → RED (cut list 4.5: said once per screen).
+    for (const reach of ["end", "more", "unknown"] as const) {
+      expect(ledgerExportNote({ reach }), reach).not.toMatch(/\d/);
+    }
   });
 });
 
@@ -466,18 +494,129 @@ describe("#74 — a scope is not ready until its target is chosen", () => {
   });
 });
 
-describe("erase consequence copy states the real blast radius and that erase ≠ disconnect", () => {
-  it("all names identity+keys survive but data is gone", () => {
-    const c = eraseConsequence("all");
-    expect(c.verb).toBe("Erase everything");
-    expect(c.title).toContain("every sector and every connection");
-    expect(c.blast).toMatch(/keeps its identity and your agent keys/);
-    expect(c.blast).toMatch(/no undo/);
+// ── Erase: what it says about connections, banks and pushed data ──────────────────────────────────
+//
+// False statement 13 (a-console-that-says-less): the blast lines said a Plaid bank "stays connected"
+// and "a re-sync repopulates it", but `src/core/erase.ts` asks Plaid to remove every Plaid Item in
+// scope (the bank, the finance sector, everything), and a removed Item needs a NEW link. The removal is
+// best-effort and unchecked, so the copy may say what Postern ASKS and how to tell it did not happen,
+// never that the bank is gone. The same promise was false for a device-pushed source (Apple Health):
+// Postern cannot pull it back.
+const plaidBank = conn({ connectionId: "c-plaid", provider: "plaid", sector: "finance" });
+const simplefin = conn({ connectionId: "c-sfin", provider: "simplefin", sector: "finance" });
+const health = conn({ connectionId: "c-ah", provider: "apple_health", sector: "health", push_kind: "webhook" });
+const mail = conn({ connectionId: "c-mail", provider: "gmail", sector: "mail" });
+const ALL = [plaidBank, simplefin, health, mail];
+
+/** Sentences of a text, split the way the measuring rule splits them. */
+const sentencesOf = (t: string) => t.split(/(?<=[.!?])\s+/).filter(Boolean);
+const wordsOf = (t: string) => t.split(/\s+/).filter((w) => /[\p{L}\p{N}{}]/u.test(w)).length;
+
+describe("eraseReach — which exception the chosen scope reaches", () => {
+  it("one connection: a Plaid bank, a pushed source, or neither", () => {
+    expect(eraseReach("connection", { connectionId: "c-plaid" }, ALL)).toEqual({ plaid: true, pushed: false });
+    expect(eraseReach("connection", { connectionId: "c-sfin" }, ALL)).toEqual({ plaid: false, pushed: false });
+    expect(eraseReach("connection", { connectionId: "c-ah" }, ALL)).toEqual({ plaid: false, pushed: true });
   });
 
-  it("sector/connection say the connection stays connected and re-sync repopulates", () => {
-    expect(eraseConsequence("sector", { sectorLabel: "Finance" }).blast).toMatch(/stay connected/);
-    expect(eraseConsequence("connection", { connectionLabel: "Chase" }).blast).toMatch(/stays connected/);
+  // MUTATION: drop the `finance` test in the sector branch → RED on the mail line. The server stops
+  // Plaid Items on a sector erase only for finance; telling a mail erase it unlinks banks is false.
+  it("a sector reaches Plaid only when it is finance and a Plaid bank exists", () => {
+    expect(eraseReach("sector", { sector: "finance" }, ALL).plaid).toBe(true);
+    expect(eraseReach("sector", { sector: "finance" }, [simplefin]).plaid).toBe(false);
+    expect(eraseReach("sector", { sector: "mail" }, ALL).plaid).toBe(false);
+    expect(eraseReach("sector", { sector: "health" }, ALL).pushed).toBe(true);
+    expect(eraseReach("sector", { sector: "mail" }, ALL).pushed).toBe(false);
+  });
+
+  it("everything reaches whatever the list holds", () => {
+    expect(eraseReach("all", {}, ALL)).toEqual({ plaid: true, pushed: true });
+    expect(eraseReach("all", {}, [mail, simplefin])).toEqual({ plaid: false, pushed: false });
+  });
+
+  // MUTATION: resolve an unknown list to `{ plaid: false, pushed: false }` → RED. Leaving the Plaid
+  // sentence out when the page cannot see the banks is the false direction; adding it is vacuous at worst.
+  it("with the list not in hand, a flag is on wherever the server could act", () => {
+    expect(eraseReach("all", {}, undefined)).toEqual({ plaid: true, pushed: true });
+    expect(eraseReach("sector", { sector: "finance" }, undefined).plaid).toBe(true);
+    expect(eraseReach("sector", { sector: "mail" }, undefined).plaid).toBe(false);
+  });
+});
+
+describe("erase consequence copy states the real blast radius and that erase ≠ disconnect", () => {
+  // MUTATION: restore "This erases every sector and every connection." → RED.
+  it("everything: the title names rows, never a disconnect of every source", () => {
+    const c = eraseConsequence("all", {}, { plaid: false, pushed: false });
+    expect(c.verb).toBe("Erase everything");
+    expect(c.title).toMatch(/cached rows/);
+    expect(c.title).not.toMatch(/connection/i);
+    expect(c.blast).toContain("Connections, agent keys and the gate’s identity stay.");
+    expect(c.blast).toContain(ERASE_NO_UNDO);
+  });
+
+  // MUTATION: give a Plaid bank the ordinary middle sentence ("It stays connected, and its next sync
+  // reads the source again.") → RED. That is false statement 13 itself.
+  it("a Plaid bank is never told it stays connected or that a sync reads it again", () => {
+    const c = eraseConsequence("connection", { connectionLabel: "Plaid — Finance · c-plaid" }, { plaid: true, pushed: false });
+    expect(c.blast).toContain(ERASE_PLAID_ONE);
+    expect(c.blast).not.toMatch(/stays connected|reads the source again/);
+    // …and the ordinary connection keeps exactly that promise, which is true for it.
+    const plain = eraseConsequence("connection", { connectionLabel: "Simplefin" }, { plaid: false, pushed: false });
+    expect(plain.blast).toMatch(/stays connected, and its next sync reads the source again/);
+    expect(plain.blast).not.toMatch(/Plaid/);
+  });
+
+  // MUTATION: drop `reach.plaid && ERASE_PLAID_ALL` from the sector or the all branch → RED.
+  it("finance and everything say Postern asks Plaid to unlink every bank, and the rest read again", () => {
+    for (const c of [
+      eraseConsequence("sector", { sectorLabel: "Finance" }, { plaid: true, pushed: false }),
+      eraseConsequence("all", {}, { plaid: true, pushed: false }),
+    ]) {
+      expect(c.blast).toContain(ERASE_PLAID_ALL);
+      expect(c.blast).toMatch(/The rest read their source again/);
+    }
+    // A sector with no Plaid bank says nothing about Plaid.
+    expect(eraseConsequence("sector", { sectorLabel: "Mail" }, { plaid: false, pushed: false }).blast).not.toMatch(/Plaid/);
+  });
+
+  // The server does not check that Plaid confirmed the removal (N4). So no sentence may state the
+  // removal as done; each says what Postern asks, what follows IF it happened, and how to tell.
+  // MUTATION: "Plaid unlinks this bank." or "Plaid banks are unlinked at Plaid." → RED.
+  it("the Plaid sentences are true whether or not Plaid confirmed", () => {
+    for (const t of [ERASE_PLAID_ONE, ERASE_PLAID_ALL]) {
+      expect(t).toMatch(/asks Plaid/);
+      expect(t).not.toMatch(/\b(is|are) unlinked\b|\bPlaid unlinks\b|\bremoves\b|\bis gone\b/);
+      expect(t).toMatch(/still syncs/);
+      expect(t).toMatch(/Add a source/);
+    }
+  });
+
+  // MUTATION: give a pushed source the ordinary "reads the source again" → RED (truth 14: Apple Health
+  // data cannot be re-synced).
+  it("a device-pushed source is never promised a refill", () => {
+    const one = eraseConsequence("connection", { connectionLabel: "Apple Health" }, { plaid: false, pushed: true });
+    expect(one.blast).toContain(ERASE_PUSHED_ONE);
+    expect(one.blast).not.toMatch(/reads the source again/);
+    const sector = eraseConsequence("sector", { sectorLabel: "Health" }, { plaid: false, pushed: true });
+    expect(sector.blast).toContain(ERASE_PUSHED_ALL);
+    expect(sector.blast).not.toMatch(/their next sync reads each source again/);
+  });
+
+  it("every variant says 'no undo' once, and no sentence runs past 14 words", () => {
+    const variants = [];
+    for (const plaid of [false, true])
+      for (const pushed of [false, true]) {
+        const reach = { plaid, pushed };
+        variants.push(eraseConsequence("all", {}, reach));
+        variants.push(eraseConsequence("sector", { sectorLabel: "Finance" }, reach));
+        variants.push(eraseConsequence("connection", { connectionLabel: "Chase" }, reach));
+      }
+    for (const v of variants) {
+      expect(v.blast.split(ERASE_NO_UNDO)).toHaveLength(2);
+      for (const sentence of [...sentencesOf(v.title), ...sentencesOf(v.blast)]) {
+        expect(wordsOf(sentence), sentence).toBeLessThanOrEqual(14);
+      }
+    }
     expect(eraseConsequence("sector", { sectorLabel: "Finance" }).title).toContain("Finance");
   });
 });

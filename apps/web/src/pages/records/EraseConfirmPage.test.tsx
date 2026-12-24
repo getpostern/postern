@@ -1,7 +1,8 @@
 // Erase confirm, rendered (#74 + the #17 data-loss lesson). Proves: destruction goes through the
 // typed ConfirmBar (never a browser dialog); the seal button is inert until "ERASE" is typed; a
 // scope with a target cannot be confirmed until the target is chosen; and the wire body carries the
-// right scope + the fat-finger token. Export-first is a real call.
+// right scope + the fat-finger token. Export-first is a real call, and the seal waits for it to WORK:
+// the erase unlocks only once the export request succeeded and the browser was handed the file.
 
 import "../../api/test-dom";
 import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
@@ -9,8 +10,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
+import { ToastProvider } from "../../kit";
 import type { ConnectorStatus } from "../../api/types";
 import { EraseConfirmPage } from "./EraseConfirmPage";
+import { ERASE_NO_UNDO, ERASE_PLAID_ALL, ERASE_PLAID_ONE } from "./erase";
 
 const conn: ConnectorStatus = {
   connectionId: "conn_abcdef12",
@@ -37,9 +40,11 @@ function renderErase() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={["/settings/erase"]}>
-        <EraseConfirmPage />
-      </MemoryRouter>
+      <ToastProvider>
+        <MemoryRouter initialEntries={["/settings/erase"]}>
+          <EraseConfirmPage />
+        </MemoryRouter>
+      </ToastProvider>
     </QueryClientProvider>,
   );
 }
@@ -70,6 +75,7 @@ describe("#74 — scope selection and the typed guard", () => {
 
   it("erase-everything: the seal is inert until export IS taken AND ERASE is typed, then sends the right body", async () => {
     const erase = vi.spyOn(api, "erase").mockResolvedValue({});
+    vi.spyOn(api, "exportBundle").mockResolvedValue({ ok: true });
     renderErase();
 
     fireEvent.click(await screen.findByText("Everything"));
@@ -80,9 +86,9 @@ describe("#74 — scope selection and the typed guard", () => {
     fireEvent.change(screen.getByLabelText("Type ERASE to confirm"), { target: { value: "ERASE" } });
     expect(btn.disabled).toBe(true);
 
-    // Take the export → the last guard clears.
+    // Take the export → the last guard clears, once the export has worked.
     fireEvent.click(screen.getByRole("button", { name: /Export/ }));
-    expect(btn.disabled).toBe(false);
+    await waitFor(() => expect(btn.disabled).toBe(false));
 
     fireEvent.click(btn);
     await waitFor(() =>
@@ -120,7 +126,7 @@ describe("retargeting the erase disarms the seal (#134/F5)", () => {
     const sealA = (await screen.findByRole("button", { name: "Erase this connection" })) as HTMLButtonElement;
     fireEvent.click(screen.getByRole("button", { name: "Export first" }));
     fireEvent.change(screen.getByLabelText("Type ERASE to confirm"), { target: { value: "ERASE" } });
-    expect(sealA.disabled).toBe(false); // fully armed
+    await waitFor(() => expect(sealA.disabled).toBe(false)); // fully armed
 
     // Retarget to Everything — the scariest scope must re-earn BOTH guards.
     fireEvent.click(screen.getByText("Everything"));
@@ -134,13 +140,129 @@ describe("retargeting the erase disarms the seal (#134/F5)", () => {
 });
 
 describe("the #17 lesson is unmissable, and export-first is a real call", () => {
-  it("shows 'no undo and no import' and offers export-first, which calls the export route", async () => {
+  it("says 'no undo' once in the consequence, 'no import' at the export, and the export calls the route", async () => {
     const exp = vi.spyOn(api, "exportBundle").mockResolvedValue({ ok: true });
     renderErase();
     fireEvent.click(await screen.findByText("Everything"));
-    // The no-undo/no-import truth appears in the masthead AND ConfirmBar's export lead — both, plainly.
-    expect((await screen.findAllByText(/no undo and no import/i)).length).toBeGreaterThan(0);
+    // Each fact once on the screen, where it changes the decision: the consequence carries "no undo",
+    // the export gate carries "no import".
+    expect(document.body.textContent?.split(ERASE_NO_UNDO)).toHaveLength(2);
+    expect(screen.getByText(/There is no import\./)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Export first" }));
     await waitFor(() => expect(exp).toHaveBeenCalled());
+  });
+});
+
+// ── The export seal (a-console-that-says-less, false statement 12) ───────────────────────────────
+//
+// The bar used to unlock the erase the moment Export was clicked, before the download had done
+// anything; a failed export showed only a passing toast beside an armed seal. The page now hands the
+// bar the download's promise.
+// MUTATION (the first two cells): restore the old caller — `onExport: () => { void
+// downloadExport().then(…) }`, which returns nothing — and the bar falls back to unlocking at once:
+// both go RED. The last two cells name their own mutations.
+describe("the export seal unlocks only once the export has worked", () => {
+  async function armEverything() {
+    renderErase();
+    fireEvent.click(await screen.findByText("Everything"));
+    const seal = (await screen.findByRole("button", { name: "Erase everything" })) as HTMLButtonElement;
+    fireEvent.change(screen.getByLabelText("Type ERASE to confirm"), { target: { value: "ERASE" } });
+    return seal;
+  }
+
+  it("a failing export says so in the bar and leaves the seal locked", async () => {
+    vi.spyOn(api, "exportBundle").mockRejectedValue(new Error("The gate answered 500."));
+    const erase = vi.spyOn(api, "erase").mockResolvedValue({});
+    const seal = await armEverything();
+
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    expect(await screen.findByText(/The export failed\. Try again\./)).toBeTruthy();
+    // The failure's own words, in the bar — not a toast that fades.
+    expect(screen.getByText("The gate answered 500.")).toBeTruthy();
+    expect(seal.disabled).toBe(true);
+    fireEvent.click(seal);
+    expect(erase).not.toHaveBeenCalled();
+    // No "Exported." and no check line: nothing was handed over.
+    expect(screen.queryByText(/^Exported\./)).toBeNull();
+    expect(screen.queryByText(/Check that the file arrived/)).toBeNull();
+  });
+
+  it("while the export runs the seal stays locked; it unlocks when the file is handed over", async () => {
+    let finish: (v: unknown) => void = () => undefined;
+    vi.spyOn(api, "exportBundle").mockReturnValue(new Promise((r) => (finish = r)));
+    const seal = await armEverything();
+
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    expect(await screen.findByRole("button", { name: "Exporting…" })).toBeTruthy();
+    expect(seal.disabled).toBe(true);
+
+    finish({ ok: true });
+    await waitFor(() => expect(seal.disabled).toBe(false));
+    expect(screen.getByText(/^Exported\./)).toBeTruthy();
+  });
+
+  // What no code can see: whether the browser saved the file. The page says so once the bar says
+  // "Exported.", and the line goes with the bar on a retarget.
+  // MUTATION: render the check line unconditionally → RED on the first assertion; drop it → RED on
+  // the second.
+  it("after the export the page asks the person to check the file arrived, and a retarget clears it", async () => {
+    vi.spyOn(api, "exportBundle").mockResolvedValue({ ok: true });
+    const seal = await armEverything();
+    expect(screen.queryByText(/Check that the file arrived/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    await waitFor(() => expect(seal.disabled).toBe(false));
+    expect(screen.getByText(/Check that the file arrived before you erase\./)).toBeTruthy();
+    // The reason folds under the line, closed until the person opens it.
+    const why = screen.getByRole("button", { name: "Why? checking the file" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(screen.getByText("A sector"));
+    expect(screen.queryByText(/Check that the file arrived/)).toBeNull();
+  });
+
+  // MUTATION: put `toast.show({ message: "Export downloaded." … })` back in the page → RED.
+  it("the bar reports the export; no toast says it a second time", async () => {
+    vi.spyOn(api, "exportBundle").mockResolvedValue({ ok: true });
+    const seal = await armEverything();
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    await waitFor(() => expect(seal.disabled).toBe(false));
+    expect(screen.queryByText(/Export downloaded/)).toBeNull();
+  });
+});
+
+// ── What an erase says about a Plaid bank (false statement 13) ───────────────────────────────────
+describe("the erase names what happens to a Plaid bank, for the scope chosen", () => {
+  const bank: ConnectorStatus = { ...conn, connectionId: "conn_plaid0001", provider: "plaid" };
+
+  // MUTATION: call `eraseConsequence(scope, labels)` without the reach in the page → RED: the bank is
+  // then told it stays connected and its next sync reads it again.
+  it("a Plaid bank is told Postern asks Plaid to unlink it, never that it stays connected", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, bank]);
+    renderErase();
+    fireEvent.change(await screen.findByLabelText("Which connection to erase"), {
+      target: { value: "conn_plaid0001" },
+    });
+    await screen.findByRole("button", { name: "Erase this connection" });
+    const body = document.body.textContent ?? "";
+    expect(body).toContain(ERASE_PLAID_ONE);
+    expect(body).not.toMatch(/stays connected/);
+  });
+
+  it("everything, with a bank on the gate, says every Plaid bank is asked; without one, nothing", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, bank]);
+    renderErase();
+    await screen.findByLabelText("Which connection to erase");
+    fireEvent.click(screen.getByText("Everything"));
+    await screen.findByRole("button", { name: "Erase everything" });
+    expect(document.body.textContent ?? "").toContain(ERASE_PLAID_ALL);
+    cleanup();
+
+    vi.mocked(api.listConnectors).mockResolvedValue([conn]);
+    renderErase();
+    await screen.findByLabelText("Which connection to erase");
+    fireEvent.click(screen.getByText("Everything"));
+    await screen.findByRole("button", { name: "Erase everything" });
+    expect(document.body.textContent ?? "").not.toMatch(/Plaid/);
   });
 });

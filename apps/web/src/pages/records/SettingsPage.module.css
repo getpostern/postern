@@ -1,5 +1,5 @@
-/* Settings — one scrolling hub of independent panels (`2YQ-0`): This gate · Remote access · Provider
- * apps · Your data · Appearance. Many rows are drawn ahead of the API; those degrade honestly (a
+/* Settings — one scrolling hub of independent panels (`2YQ-0`): This gate · Remote access · Private
+ * callback origins · Provider apps · Your data. Many rows are drawn ahead of the API; those degrade honestly (a
  * "not served" caption beside the drawn control), never a fabricated status. Every value via a token. */
 
 .page {
@@ -37,34 +37,6 @@
   line-height: 12px;
   text-transform: uppercase;
 }
-.gateNote {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.gateDot {
-  flex-shrink: 0;
-  align-self: center;
-  width: 6px;
-  height: 6px;
-  border-radius: 3px;
-  background: var(--state-idle);
-}
-.gateNoteText {
-  color: var(--color-ink);
-  font-family: var(--font-body);
-  font-size: 14px;
-  line-height: 18px;
-}
-.gateNoteAside {
-  color: var(--color-faded);
-  font-family: var(--font-body);
-  font-size: 13px;
-  font-style: italic;
-  line-height: 18px;
-}
-
 /* The "not served" caption beside a control drawn ahead of the API (degradation contract clause 2). */
 .notServed {
   color: var(--color-faded);
@@ -289,16 +261,6 @@
 }
 .consentLine {
   display: block;
-}
-
-/* What Postern cannot do for you (ADR 0035 §D9), below the bar. */
-.tailscaleNote {
-  color: var(--color-faded);
-  font-family: var(--font-body);
-  font-size: 13px;
-  font-style: italic;
-  line-height: 19px;
-  max-width: 640px;
 }
 
 /* What has actually reached this address (#119) — evidence, drawn beside the address it is about.

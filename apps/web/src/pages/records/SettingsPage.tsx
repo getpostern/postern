@@ -19,10 +19,17 @@
 //   3. Postern runs no `tailscale` command and holds no tailnet identity — the account, the machine,
 //      MagicDNS/HTTPS certs and the Funnel itself stay the user's job. So the row's SUBJECT is the
 //      address this gateway answers on, which is the part Postern owns; Funnel is named where the
-//      user acts on it (a prerequisite in `TAILSCALE_NOTE`, and step by step in
-//      `RemoteAccessSetup`) and where they might otherwise assume it (`NOT_SERVED.funnelReach`, on
-//      the row). Retitling a row to a mechanism this process cannot touch is how the operator came
-//      to ask what the button did (#118).
+//      user acts on it (step by step in `RemoteAccessSetup`, which links the remote-access field
+//      guide) and where they might otherwise assume it (`NOT_SERVED.funnelReach`, on the row — the
+//      ONE statement that Postern runs no Tailscale command). Retitling a row to a mechanism this
+//      process cannot touch is how the operator came to ask what the button did (#118).
+//
+// **It shows less until asked** (a-console-that-says-less, Acceptance 8). Private callback origins
+// is a section rule with its state and an "Add an origin" toggle. "What a stranger can reach" is
+// OPEN whenever this gateway is serving a public address — then it is the most decision-relevant
+// fact on the page, and hiding it is the "suppressed exactly when it was true" defect the U4 cells
+// guard — and folded behind a toggle while an address is only saved. The publish warnings stay in
+// full in the consent bar, where the person decides.
 //   4. **Three claims, three different standings, and the row may never trade one for another**
 //      (#120). *This process is answering on this address* is FACT (`mountedBridgeConfig()`).
 //      *Something has reached us here* is EVIDENCE (`reachEvidence`), dated by the process and
@@ -42,26 +49,39 @@ import { useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Masthead, SectionRule } from "../../shell";
-import { ConfirmBar, Copyable, FieldError, Skeleton, useToast } from "../../kit";
+import { ConfirmBar, Copyable, FieldError, FoldedNote, Skeleton, useToast } from "../../kit";
 import { api, RestError, type OAuthProvider } from "../../api/client";
 import { qk, useExposure, useInvalidateExposure, usePrivateOrigins } from "../../api/hooks";
-import { EXPOSURE_UNANSWERED, localMcpPort, reachEvidence, routeSentence } from "../../api/exposure";
+import {
+  EXPOSURE_UNANSWERED,
+  NO_MCP_ENDPOINT,
+  NO_MCP_ENDPOINT_FIX,
+  localMcpPort,
+  reachEvidence,
+  routeSentence,
+} from "../../api/exposure";
 import { ago } from "../../api/format";
 import type { BridgeRouteDescriptor } from "../../api/types";
+// The one remote-access guide URL, derived beside the other field guides (#136) — never typed here.
+import { REMOTE_ACCESS_GUIDE_URL } from "../connect/catalog";
 import { downloadExport } from "./download";
 import {
   NOT_SERVED,
-  NO_MCP_ENDPOINT,
   PROVIDER_APPS,
   PUBLIC_ADDRESS_ROW_TITLE,
   PUBLIC_URL_PLACEHOLDER,
   PUBLIC_URL_SHAPE_NOTE,
-  PRIVATE_ORIGINS_EMPTY,
+  PRIVATE_ORIGINS_ADD,
+  PRIVATE_ORIGINS_OFF,
+  PRIVATE_ORIGINS_ON,
+  PRIVATE_ORIGINS_OWN_WHY,
   PRIVATE_ORIGINS_TEXT,
+  PRIVATE_ORIGINS_UNREAD,
   PRIVATE_ORIGIN_PLACEHOLDER,
   privateOriginAdded,
   privateOriginRemoved,
   REACH_NOTE,
+  REACH_NOTE_NOTHING_WHY,
   SETUP_COMMAND_LABEL,
   SETUP_COMMAND_NOTE,
   SETUP_HEADING,
@@ -70,6 +90,7 @@ import {
   SETUP_HOSTNAME_LABEL,
   SETUP_SILENT_PAIR,
   SETUP_WHY_443,
+  SETUP_WHY_443_LABEL,
   SET_ADDRESS_ACTION,
   TAILSCALE_CONSOLE_MARK,
   TAILSCALE_SETUP_STEPS,
@@ -81,18 +102,16 @@ import {
 } from "./settings";
 import styles from "./SettingsPage.module.css";
 
-/**
- * The irreducible setup Postern cannot do for the user (ADR 0035 §D9), stated where they decide.
- *
- * **Funnel is one of "these", in the same breath as the account and the certificates** (#118). It
- * used to arrive in a separate sentence after them — "Then publish the port with Tailscale Funnel
- * on 443" — which reads as a step this flow performs once the others are done. It is not: it is the
- * fourth thing the user does in Tailscale's own console, and the one that actually carries the
- * internet to the gate. Moving it out of the row title (see `PUBLIC_ADDRESS_ROW_TITLE`) is only
- * half the fix; the other half is that it lands HERE, among its peers, and not nowhere.
- */
-const TAILSCALE_NOTE =
-  "Postern cannot do these for you: create a Tailscale account, sign this machine into it, turn on MagicDNS and HTTPS certificates in Tailscale's own admin console, and publish this port with Funnel on 443. MagicDNS and the certificates are tailnet-wide settings only you can change, and Funnel is what actually carries the internet to your gate. Postern records the address and serves the bridge on it; it runs no Tailscale command and has no tailnet identity of its own.";
+/** The Back up row (#17's other half). No REST surface reports backup age; backup is
+ *  `scripts/backup.sh` on the box (ADR 0011 / 9C), so the row says where it runs and the control
+ *  stays drawn and disabled. */
+const BACKUP_WHAT = "The master key plus a pg_dump tarball, run on the box.";
+const BACKUP_IRREPLACEABLE = "Only the key and Apple Health data cannot be re-synced.";
+/** Where the vault key lives, and what destroys it — the one screen that says it (false statement 6).
+ *  SECURITY.md (the volume at /app/.pci, `docker compose down -v` destroys it and every sealed
+ *  credential) and docs/SETUP.md (the `pci_master_key` volume). Two sentences: one would be 17 words. */
+const VAULT_KEY_WHERE =
+  "In Docker, the master key lives in the pci_master_key volume. docker compose down -v destroys it, and every stored credential with it.";
 
 /** BYO-app configured status — served today (oauth/plaid app routes). The secret is never returned. */
 function useOAuthAppStatus(provider: OAuthProvider) {
@@ -142,7 +161,11 @@ function LocalEndpointCard(): JSX.Element {
       ) : (
         <>
           <div className={styles.gateCardLabel}>MCP endpoint</div>
-          <div className={styles.notServed}>{failed ? EXPOSURE_UNANSWERED : NO_MCP_ENDPOINT}</div>
+          {/* `EXPOSURE_UNANSWERED` is drawn ONCE per view, here; the Remote access slots that read the
+              same failed query show "—" (a-console-that-says-less.design.md §2). */}
+          <div className={styles.notServed}>
+            {failed ? EXPOSURE_UNANSWERED : `${NO_MCP_ENDPOINT} ${NO_MCP_ENDPOINT_FIX}`}
+          </div>
         </>
       )}
     </div>
@@ -154,8 +177,8 @@ function LocalEndpointCard(): JSX.Element {
  *
  * The row shipped with a text field and no path to filling it: the address a user must type does
  * not exist until five things are true in Tailscale, and Postern can see none of them (ADR 0035
- * §D9). `TAILSCALE_NOTE` states the boundary — what this flow will not do for you — and this is its
- * concrete half: the five in order, then where the hostname comes from, then the one command.
+ * §D9). This is what the person does: the five in order, then where the hostname comes from, then the
+ * one command — with the remote-access field guide linked at the top, for the walkthrough.
  *
  * **Where it is drawn is part of the design.** It appears in exactly two situations: while the user
  * is filling in the field, and when the row has evidence that nothing has arrived — a diagnosis
@@ -169,6 +192,12 @@ function RemoteAccessSetup({ port }: { port: string | null }): JSX.Element {
       <div className={styles.setupHead} id={headingId}>
         {SETUP_HEADING}
       </div>
+      {/* The walkthrough, at the top of the steps rather than after the last one — past the step where
+          a person gets stuck (cut list §6.8). `_blank` because the reader is mid-setup; `noopener
+          noreferrer` so the tab gets no `window.opener` and no Referer. The URL carries nothing. */}
+      <a className={styles.linkAction} href={REMOTE_ACCESS_GUIDE_URL} target="_blank" rel="noopener noreferrer">
+        The full remote-access field guide, at docs.getpostern.com →
+      </a>
       <ol className={styles.setupSteps} aria-labelledby={headingId}>
         {TAILSCALE_SETUP_STEPS.map((step) => (
           <li key={step.text} className={styles.setupStep}>
@@ -193,20 +222,24 @@ function RemoteAccessSetup({ port }: { port: string | null }): JSX.Element {
         {/* The port is the SERVED one (`localMcpPort`), never a build-time guess: pointing Funnel at
             the wrong port is not a typo, it is publishing the wrong server. */}
         <Copyable value={funnelCommand(port)} mono />
-        <p className={styles.setupNote}>{SETUP_COMMAND_NOTE}</p>
+        <p className={styles.setupNote}>
+          {SETUP_COMMAND_NOTE}
+          <FoldedNote label={SETUP_WHY_443_LABEL}>{SETUP_WHY_443}</FoldedNote>
+        </p>
       </div>
-
-      <p className={styles.setupNote}>{SETUP_WHY_443}</p>
     </div>
   );
 }
 
+const ROUTES_HEAD = "What a stranger can reach";
+
 /** The published-route disclosure, rendered FROM THE SERVED ARRAY — never a hardcoded list. A
- *  bridge route that ships without a descriptor must not be able to reach the internet unannounced. */
-function PublishedRoutes({ routes }: { routes: BridgeRouteDescriptor[] }): JSX.Element {
+ *  bridge route that ships without a descriptor must not be able to reach the internet unannounced.
+ *  `head` is false when the toggle that opened it already carries the same words. */
+function PublishedRoutes({ routes, head = true }: { routes: BridgeRouteDescriptor[]; head?: boolean }): JSX.Element {
   return (
     <div className={styles.disclosure}>
-      <div className={styles.disclosureHead}>What a stranger can reach</div>
+      {head ? <div className={styles.disclosureHead}>{ROUTES_HEAD}</div> : null}
       <ul className={styles.doorList}>
         {routes.map((r) => (
           <li key={`${r.methods.join(" ")} ${r.path}`} className={styles.door}>
@@ -218,7 +251,7 @@ function PublishedRoutes({ routes }: { routes: BridgeRouteDescriptor[] }): JSX.E
         ))}
       </ul>
       <p className={styles.disclosureFoot}>
-        Your Console, your connections and your keys are on a different port and are never published.
+        Your Console, connections and keys are on another port and never published.
       </p>
     </div>
   );
@@ -236,6 +269,7 @@ function RemoteAccessSection(): JSX.Element {
 
   const [enabling, setEnabling] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [routesOpen, setRoutesOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -255,6 +289,9 @@ function RemoteAccessSection(): JSX.Element {
   // diagnosis carries them. Otherwise they appear only while the field is open (§119) — a working
   // gate does not need a permanent wall of setup on its row.
   const showSetup = enabling || evidence === "nothing_yet" || evidence === "reached_elsewhere";
+  // A stranger can reach this gate RIGHT NOW exactly when this process mounted a public edge. Then the
+  // table is open without a click; while an address is only saved, it waits behind a toggle.
+  const servingNow = s?.serving != null;
 
   async function onPublish() {
     const publicUrl = draft.trim();
@@ -327,15 +364,15 @@ function RemoteAccessSection(): JSX.Element {
         {/* Row 2 — the live control. A plain row among the others, by law (§D2).
             Its subject is the ADDRESS this gateway answers on, which is the only part of remote
             access Postern owns (#118). The mechanism that carries the internet to that address is
-            named where the user acts on it: as a prerequisite in `TAILSCALE_NOTE`, and as the
+            named where the user acts on it: as a step in `RemoteAccessSetup`, and as the
             unknowable below. */}
         <div className={styles.rowGroup}>
           <div className={`${styles.row} ${styles.rowFlush}`}>
             <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
               <div className={styles.rowTitle}>{PUBLIC_ADDRESS_ROW_TITLE}</div>
               <div className={styles.rowSub}>
-                Where hosted clients (claude.ai, ChatGPT) reach this gate, on port 443 — the one
-                path that leaves your tailnet. Postern records the address and answers on it.
+                Where hosted clients such as claude.ai and ChatGPT reach this gate, on port 443. It is
+                the one path that leaves your tailnet.
               </div>
               {/* The honest unknown, in the drawn shape the row above already uses: a reason in the
                   "not served" register, never a synthesised status. It sits UNDER the sub-line
@@ -353,7 +390,8 @@ function RemoteAccessSection(): JSX.Element {
                 <Skeleton width="110px" height={14} />
               </span>
             ) : failed || state == null ? (
-              <span className={styles.notServed}>{EXPOSURE_UNANSWERED}</span>
+              // Said once per view, on the MCP endpoint card above.
+              <span className={styles.notServed}>—</span>
             ) : (
               <span className={styles.statusChip}>
                 <span
@@ -420,6 +458,9 @@ function RemoteAccessSection(): JSX.Element {
               {reachNote != null ? (
                 <p className={styles.observation} data-evidence={evidence}>
                   {reachNote}
+                  {evidence === "nothing_yet" ? (
+                    <FoldedNote about="where the break is">{REACH_NOTE_NOTHING_WHY}</FoldedNote>
+                  ) : null}
                 </p>
               ) : null}
               {/* The recorded consent behind the configured address (§Decision 1 puts it on the
@@ -427,9 +468,7 @@ function RemoteAccessSection(): JSX.Element {
                   "never" for anything it cannot parse, and "consent recorded never" is a sentence
                   worse than no sentence — so that case renders nothing at all. */}
               {state.consentedAt != null && ago(state.consentedAt) !== "never" ? (
-                <p className={styles.notServed}>
-                  Consent for this address was recorded {ago(state.consentedAt)}.
-                </p>
+                <p className={styles.notServed}>Consent recorded {ago(state.consentedAt)}.</p>
               ) : null}
             </div>
           ) : null}
@@ -460,13 +499,12 @@ function RemoteAccessSection(): JSX.Element {
                 blastRadius={
                   <span className={styles.consentBlock}>
                     <span className={styles.consentLine}>
-                      Anyone on the internet will be able to reach this address. That is the point of
-                      publishing it, and it is also the whole of the risk.
+                      Anyone on the internet will be able to reach this address. That is the point,
+                      and the whole risk.
                     </span>
                     <span className={styles.consentLine}>
-                      Your machine’s name goes into a public certificate ledger the moment tailnet
-                      HTTPS issues its certificate. Assume strangers find this address within hours —
-                      hiding the name protects nothing.
+                      Its certificate puts your machine’s name in a public log. Assume strangers find
+                      it within hours.
                     </span>
                     <span className={styles.consentLine}>
                       An agent key is then the only thing between a stranger and your data. Give a
@@ -481,7 +519,6 @@ function RemoteAccessSection(): JSX.Element {
                 }}
                 busy={busy}
               />
-              <p className={styles.tailscaleNote}>{TAILSCALE_NOTE}</p>
             </div>
           ) : null}
 
@@ -502,13 +539,11 @@ function RemoteAccessSection(): JSX.Element {
                 blastRadius={
                   <span className={styles.consentBlock}>
                     <span className={styles.consentLine}>
-                      The address is removed from this gateway’s settings, and any hosted client
-                      connected through it stops working.
+                      The address is removed, and hosted clients that use it stop working.
                     </span>
                     <span className={styles.consentLine}>
-                      It stays reachable on the internet until you restart the gateway — stopping is
-                      not instant. After that restart every bridge path answers 404 and the edge is
-                      bearer-only again.
+                      It stays reachable until you restart the gateway. Then every bridge path answers
+                      404.
                     </span>
                   </span>
                 }
@@ -520,9 +555,27 @@ function RemoteAccessSection(): JSX.Element {
           ) : null}
 
           {state?.showDisclosure && s != null ? (
-            <div className={styles.rowPanel}>
-              <PublishedRoutes routes={s.publishedRoutes} />
-            </div>
+            servingNow ? (
+              <div className={styles.rowPanel}>
+                <PublishedRoutes routes={s.publishedRoutes} />
+              </div>
+            ) : (
+              // A section that opens and closes, so a plain toggle — not a FoldedNote (design note §1).
+              <div className={styles.rowPanel}>
+                {/* The wrapper keeps the button at its own width inside the flex column. */}
+                <div>
+                  <button
+                    type="button"
+                    className={styles.linkAction}
+                    aria-expanded={routesOpen}
+                    onClick={() => setRoutesOpen((o) => !o)}
+                  >
+                    {ROUTES_HEAD}
+                  </button>
+                </div>
+                {routesOpen ? <PublishedRoutes routes={s.publishedRoutes} head={false} /> : null}
+              </div>
+            )
           ) : null}
         </div>
 
@@ -532,8 +585,7 @@ function RemoteAccessSection(): JSX.Element {
           <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
             <div className={styles.rowTitle}>OAuth bridge</div>
             <div className={styles.rowSub}>
-              Wraps agent keys for strict hosted clients. It is on exactly when this gate is
-              published, and off otherwise — there is no separate switch.
+              Wraps agent keys for strict hosted clients. On exactly when this gate is published.
             </div>
           </div>
           {exposure.isPending ? (
@@ -541,7 +593,8 @@ function RemoteAccessSection(): JSX.Element {
           ) : !failed && s != null ? (
             <span className={styles.statusWord}>{bridgeLine(s)}</span>
           ) : (
-            <span className={styles.notServed}>{EXPOSURE_UNANSWERED}</span>
+            // Said once per view, on the MCP endpoint card above.
+            <span className={styles.notServed}>—</span>
           )}
         </div>
       </div>
@@ -550,16 +603,19 @@ function RemoteAccessSection(): JSX.Element {
 }
 
 /**
- * Private callback origins (design note §8, §17) — off until the person lists one. Built from this page's own
- * row vocabulary: the listed origins are plain rows with an inline Remove, and adding one is the public
- * address row's input and button. The gateway is the ONE validator: its refusal is shown verbatim, because it
- * names the entry and why (plain http, a path, this machine, a metadata address…).
+ * Private callback origins (design note §8, §17) — off until the person lists one, and shown that way:
+ * a section rule with its state and an "Add an origin" toggle. Few people need it, so the explanation
+ * and the input wait behind the toggle (a-console-that-says-less, Acceptance 8); a listed origin is
+ * a plain row with an inline Remove, always visible, because it changes what the gate calls. The gateway
+ * is the ONE validator: its refusal is shown verbatim, because it names the entry and why (plain http,
+ * a path, this machine, a metadata address…).
  */
 function PrivateOriginsSection(): JSX.Element {
   const toast = useToast();
   const qc = useQueryClient();
   const q = usePrivateOrigins();
   const fieldId = useId();
+  const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -600,25 +656,20 @@ function PrivateOriginsSection(): JSX.Element {
     );
   }
 
+  // The rule carries the state; nothing is claimed while the list is being read or could not be.
+  const gloss = q.isPending || q.isError ? undefined : origins.length === 0 ? PRIVATE_ORIGINS_OFF : PRIVATE_ORIGINS_ON;
+
   return (
     <div className={styles.section}>
-      <SectionRule label="Private callback origins" gloss="off until you list one" />
-      <p className={styles.publishSentence}>{PRIVATE_ORIGINS_TEXT}</p>
-      <div className={styles.rows}>
-        {q.isPending ? (
-          <div className={`${styles.row} ${styles.rowLast}`}>
-            <Skeleton width="260px" height={14} />
-          </div>
-        ) : q.isError ? (
-          <div className={`${styles.row} ${styles.rowLast}`}>
-            <span className={styles.notServed}>The gateway did not answer with its list of origins.</span>
-          </div>
-        ) : origins.length === 0 ? (
-          <div className={`${styles.row} ${styles.rowLast}`}>
-            <span className={styles.notServed}>{PRIVATE_ORIGINS_EMPTY}</span>
-          </div>
-        ) : (
-          origins.map((o, i) => (
+      <SectionRule label="Private callback origins" gloss={gloss} />
+      {q.isPending ? (
+        <Skeleton width="260px" height={14} />
+      ) : q.isError ? (
+        // Never the "off" state: a list that was not read is not an empty list.
+        <span className={styles.notServed}>{PRIVATE_ORIGINS_UNREAD}</span>
+      ) : origins.length > 0 ? (
+        <div className={styles.rows}>
+          {origins.map((o, i) => (
             <div key={o} className={i === origins.length - 1 ? `${styles.row} ${styles.rowLast}` : styles.row}>
               <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
                 <code className={styles.doorPath}>{o}</code>
@@ -629,13 +680,26 @@ function PrivateOriginsSection(): JSX.Element {
                 </button>
               </span>
             </div>
-          ))
-        )}
-      </div>
-      {!q.isError ? (
+          ))}
+        </div>
+      ) : null}
+      {/* Nothing can be added blind: with the list unread, there is no toggle and no field. */}
+      {!q.isError && !q.isPending ? (
+        <div>
+          {/* A section that opens and closes: a plain toggle, not a FoldedNote (design note §1). */}
+          <button type="button" className={styles.linkAction} aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
+            {PRIVATE_ORIGINS_ADD}
+          </button>
+        </div>
+      ) : null}
+      {adding && !q.isError && !q.isPending ? (
         <div className={styles.rowPanel}>
+          <p className={styles.publishSentence}>
+            {PRIVATE_ORIGINS_TEXT}
+            <FoldedNote about="this gateway’s own addresses">{PRIVATE_ORIGINS_OWN_WHY}</FoldedNote>
+          </p>
           <label className={styles.publishLabel} htmlFor={fieldId}>
-            Add an origin
+            Origin
           </label>
           <input
             id={fieldId}
@@ -648,7 +712,7 @@ function PrivateOriginsSection(): JSX.Element {
           />
           {formError != null ? <FieldError kind="shape" message={formError} /> : null}
           <span className={styles.rowRight}>
-            <button type="button" className={styles.btn} disabled={busy || q.isPending} onClick={onAdd}>
+            <button type="button" className={styles.btn} disabled={busy} onClick={onAdd}>
               {busy ? "Saving…" : "Add"}
             </button>
           </span>
@@ -713,11 +777,8 @@ export function SettingsPage(): JSX.Element {
 
   return (
     <div className={styles.page}>
-      <Masthead
-        kicker="The gate"
-        verdict="Settings"
-        sub="The gate itself — its address, the apps it speaks through, and the levers over your own data. All of it operator-only, over loopback."
-      />
+      {/* No sub: the section rules below name the parts, and "This gate" says loopback-only. */}
+      <Masthead kicker="The gate" verdict="Settings" />
 
       {/* ── This gate ──────────────────────────────────────────────────── */}
       <div className={styles.section}>
@@ -734,14 +795,6 @@ export function SettingsPage(): JSX.Element {
             </div>
           </div>
         </div>
-        <div className={styles.gateNote}>
-          <span className={styles.gateDot} aria-hidden="true" />
-          <span className={styles.gateNoteText}>{NOT_SERVED.backupStatus}</span>
-          <span className={styles.gateNoteAside}>
-            — only the master key and Apple Health are irreplaceable; everything else re-syncs from the
-            providers.
-          </span>
-        </div>
       </div>
 
       {/* ── Remote access (served: /api/exposure) ──────────────────────── */}
@@ -752,7 +805,7 @@ export function SettingsPage(): JSX.Element {
 
       {/* ── Provider apps (served) ─────────────────────────────────────── */}
       <div className={styles.section}>
-        <SectionRule label="Provider apps" gloss="your own OAuth clients · secrets sealed in the vault" />
+        <SectionRule label="Provider apps" gloss="your own clients · secrets sealed in the vault" />
         <div className={styles.rows}>
           {PROVIDER_APPS.map((p, i) => {
             const st = statusOf(statusById[p.id].configured);
@@ -811,9 +864,11 @@ export function SettingsPage(): JSX.Element {
           <div className={styles.row}>
             <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
               <div className={styles.rowTitle}>Export everything</div>
+              {/* The Console's one bundle export (the per-connection one is gone): raw included,
+                  loopback only, and no import — said here, where the person takes it. */}
               <div className={styles.rowSub}>
-                One JSON bundle of every sector, raw included. Loopback only — there is no import;
-                restore is the backup.
+                One JSON file of every sector, raw included, served on loopback only. There is no import;
+                restore uses the backup.
               </div>
             </div>
             <button type="button" className={styles.btn} onClick={onExport} disabled={exporting}>
@@ -824,8 +879,9 @@ export function SettingsPage(): JSX.Element {
             <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
               <div className={styles.rowTitle}>Back up now</div>
               <div className={styles.rowSub}>
-                The master key plus a pg_dump tarball. {NOT_SERVED.backupStatus}
+                {BACKUP_WHAT} {BACKUP_IRREPLACEABLE}
               </div>
+              <div className={styles.rowSub}>{VAULT_KEY_WHERE}</div>
             </div>
             <button type="button" className={styles.btn} disabled>
               Back up
@@ -834,10 +890,7 @@ export function SettingsPage(): JSX.Element {
           <div className={`${styles.row} ${styles.rowLast}`}>
             <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
               <div className={styles.rowTitle}>Erase data</div>
-              <div className={styles.rowSub}>
-                Hard-delete by scope — one connection, a sector, or everything. Export-first, typed
-                confirmation.
-              </div>
+              <div className={styles.rowSub}>Hard-delete one connection, a sector, or everything.</div>
             </div>
             <Link to="/settings/erase" className={`${styles.btn} ${styles.btnSeal}`}>
               Erase…
