@@ -1,0 +1,41 @@
+/* NotFound — the body for an unknown address. The block, kicker and headline are the old
+ * placeholder's treatment, unchanged; the link is the Gatehouse's one inline-link treatment
+ * (`GateAddress.module.css .link`). No value here is new. */
+
+.body {
+  box-sizing: border-box;
+  max-width: 620px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 30px 32px;
+  background: var(--color-paper-inset);
+  border-radius: var(--radius-md);
+}
+
+.kicker {
+  color: var(--color-faded);
+  font-family: var(--font-sc);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  line-height: 12px;
+  text-transform: uppercase;
+}
+
+.headline {
+  color: var(--color-ink);
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: var(--weight-regular);
+  line-height: 28px;
+}
+
+.link {
+  color: var(--color-ink);
+  border-bottom: 1px solid var(--color-rule-strong);
+}
+.link:hover {
+  border-bottom-color: var(--color-seal);
+  color: var(--color-seal);
+}

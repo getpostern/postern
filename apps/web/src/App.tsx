@@ -1,7 +1,7 @@
 // App — the full route table (console-port-plan §4 / D5). Phase 1 owns the router so seven phase-2
 // children each replace ONLY their own page directory and no child ever edits routing — the seam
 // that makes seven-way parallelism safe. Every route renders the real shell (rail + active state,
-// derived from the URL in AppShell) around a marked <PlaceholderBody> naming its owning group.
+// derived from the URL in AppShell) around its page; an address no route owns gets <NotFound>.
 //
 // Reveal-once is a STATE of `/agents/new` after minting, NEVER a route: a plaintext key must not be
 // able to reach a URL, a history entry, or a referer.
@@ -11,7 +11,7 @@ import { createBrowserRouter, Outlet, RouterProvider } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 import { AppShell } from "./shell";
 import { AttentionBanner, Skeleton } from "./kit";
-import { PlaceholderBody } from "./pages/_placeholder/PlaceholderBody";
+import { NotFound } from "./pages/_placeholder/NotFound";
 
 // ── A page that fails to arrive must never take the Console with it ───────────────────────────────
 //
@@ -72,6 +72,11 @@ function PendingBody(): JSX.Element | null {
  * a flicker instead of an error; a page that THREW is a bug, and reloading would only hit it again,
  * so it goes straight to the sentence. Either way this renders inside the shell and never shows a
  * stack.
+ *
+ * The detail line names the likely cause only for the cause it fits. It said "Its code did not
+ * arrive." for both, which is false of a page that threw (its code arrived, and failed); the update
+ * line is a guess about a missing chunk, so a thrown page gets no detail at all
+ * (a-console-that-says-less, cut list 4.1).
  */
 function PageUnavailable({ recover }: { recover: boolean }): JSX.Element {
   const [recovering, setRecovering] = useState(recover);
@@ -86,7 +91,7 @@ function PageUnavailable({ recover }: { recover: boolean }): JSX.Element {
   return (
     <AttentionBanner
       cause="This page did not load."
-      detail="Its code did not arrive. The gate may have been updated while this tab was open."
+      detail={recover ? "The gate may have been updated since this tab opened." : undefined}
       action={{ label: "Try again →", onAct: () => window.location.reload() }}
     />
   );
@@ -115,7 +120,7 @@ function lazyPage(load: () => Promise<PageModule>): ComponentType {
   });
 }
 
-// Phase-2 page groups, wired in by the mother as each lands (replacing its PlaceholderBody).
+// Phase-2 page groups, each behind its own chunk.
 //
 // LAZY, one dynamic import per group (perf wave 2026-08, finding console-1). Statically imported,
 // all seven groups were one 556 kB chunk, so opening the Gatehouse downloaded, parsed and executed
@@ -189,7 +194,7 @@ function guarded(routes: RouteObject[]): RouteObject[] {
  * to — was deleted with the dark-SaaS surface in 4bbb22f and matched only the `*` route below.
  * A redirect target that resolves to `*` is a dead end (#96 §1).
  *
- * Every phase-2 route points at its placeholder until its group lands. `unit` names that group.
+ * Every phase-2 group has landed; an address none of them owns renders <NotFound>.
  */
 export const ROUTE_TABLE: RouteObject[] = [
   {
@@ -230,7 +235,7 @@ export const ROUTE_TABLE: RouteObject[] = [
       { path: "settings", element: <SettingsPage /> },
       { path: "settings/erase", element: <EraseConfirmPage /> },
 
-      { path: "*", element: <PlaceholderBody unit="— not found" /> },
+      { path: "*", element: <NotFound /> },
     ]),
   },
 ];
