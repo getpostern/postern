@@ -6,7 +6,7 @@ The map of this directory — which file answers which question.
 
 ## Getting it running
 
-- [`SETUP.md`](SETUP.md) — **the one to read first.** Compose up, the Console, every provider split by how much work it costs you, the redirect-URI trap, connecting an agent, and what to do when something is wrong.
+- [`SETUP.md`](SETUP.md) — **the one to read first.** Compose up, the Console, every provider split by how much work it costs you, the redirect-URI trap, connecting an agent, seeing and stopping what an agent asked to be told, and what to do when something is wrong.
 - [`../setup-with-your-agent.md`](../setup-with-your-agent.md) — the same path written as a contract for an agent doing the setup: the phases in order, every human stop marked, the exact routes with body shapes, and the traps — verified end to end by a first-time user's agent on a clean machine.
 - [`runbooks/plaid-onboarding.md`](runbooks/plaid-onboarding.md) — connecting banks through Plaid, end to end, including what it costs.
 - [`runbooks/remote-access.md`](runbooks/remote-access.md) — reaching your gateway from away. Tailnet-private by default; the public `:443` endpoint that hosted clients require, opt-in and hardened. Read it in full before you publish anything.
@@ -19,7 +19,7 @@ The map of this directory — which file answers which question.
 ## How it works
 
 - [`what-this-is.html`](what-this-is.html) — the idea in plain English: connect your life once, reach it from any agent, swap the harness without losing the context.
-- [`how-it-works.html`](how-it-works.html) — the product end to end.
+- [`how-it-works.html`](how-it-works.html) — the product end to end, including how an agent asks what changed and asks to be told.
 - [`architecture.html`](architecture.html) — the rendered architecture: invariants, ingest → store → core → adapters, the schema contract, security, repository layout. ([`ARCHITECTURE.md`](ARCHITECTURE.md) is a pointer to it and nothing more.)
 - [`agent-authored-connectors.html`](agent-authored-connectors.html) — the breadth thesis: hand-build the universal core, extract the SDK and the conformance harness, then let agents author the long tail against it.
 
@@ -37,5 +37,5 @@ The map of this directory — which file answers which question.
 ## Contributing
 
 - [`../CONTRIBUTING.md`](../CONTRIBUTING.md) — setup, the test-database rule, the invariants that are decided, and connector authoring as the headline path.
-- [`../SECURITY.md`](../SECURITY.md) — the honest trust boundary, and how to report a vulnerability.
+- [`../SECURITY.md`](../SECURITY.md) — the honest trust boundary, the rules for every call Postern makes to an address an agent names, and how to report a vulnerability.
 - [`../CLAUDE.md`](../CLAUDE.md) — the working notes an agent needs before touching this codebase.
