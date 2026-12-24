@@ -4,7 +4,8 @@
 import { describe, it, expect } from "vitest";
 import type { Agent } from "../../api/types";
 import {
-  PASSAGE_LOWER_BOUND_NOTE,
+  PASSAGE_FLOOR,
+  PASSAGE_FLOOR_WHY,
   PASSAGE_NOT_REPORTED,
   REMOVE_BLAST_RADIUS,
   REVOKE_BLAST_RADIUS,
@@ -217,31 +218,36 @@ describe("the shared agent copy (#106)", () => {
     expect(PASSAGE_NOT_REPORTED).not.toMatch(/record|serve|wire|field/i);
   });
 
+  // The Revoke confirm is the ONE place the Console says what Revoke ends (a-console-that-says-less,
+  // Acceptance 3), so it must say all of it. MUTATION (each → RED): drop a clause — the hosted clients' tokens,
+  // the session that may finish, the wake-ups and streams, the ledger; or weaken "stop now".
   it("the revoke blast radius keeps every fact, and drops every noun that is ours", () => {
-    // The four facts, each load-bearing. Naming the hosted client is the one that must not weaken:
-    // UNDERSTATING what dies with the key is the dangerous direction on this screen.
-    expect(REVOKE_BLAST_RADIUS).toMatch(/stops working immediately/);
-    expect(REVOKE_BLAST_RADIUS).toMatch(/claude\.ai/); // which tokens die with it, by name
-    expect(REVOKE_BLAST_RADIUS).toMatch(/ChatGPT/); // BOTH hosted clients, since the 2026-08-01 witness (#141)
-    expect(REVOKE_BLAST_RADIUS).toMatch(/ledger are kept/); // the trail survives
+    // Naming the hosted clients is the one that must not weaken: UNDERSTATING what dies with the key is the
+    // dangerous direction on this screen.
+    expect(REVOKE_BLAST_RADIUS).toMatch(/^The key and every token claude\.ai or ChatGPT holds through it stop now\./);
     // The honest limit on how instant a revoke is — grants resolve once per session. Softening this to
     // "takes effect immediately" is the overclaim the sentence exists to refuse.
-    expect(REVOKE_BLAST_RADIUS).toMatch(/already under way/);
-    expect(REVOKE_BLAST_RADIUS).toMatch(/the next one is denied/);
+    expect(REVOKE_BLAST_RADIUS).toMatch(/A session under way may finish; the next is denied\./);
+    // What the key's agent asked to be told ends too, a stream another process holds included (truth 5).
+    expect(REVOKE_BLAST_RADIUS).toMatch(/Its wake-ups stop, and its open streams end within 5 s\./);
+    expect(REVOKE_BLAST_RADIUS).toMatch(/Its ledger entries stay\.$/); // the trail survives
     // …and none of the vocabulary #106 bans from a person-facing string.
     expect(REVOKE_BLAST_RADIUS).not.toMatch(/bridge|bearer|audit|in-flight|rotating/i);
   });
 
   it("the remove blast radius still says the thing that makes it safe — nothing changes", () => {
     expect(REMOVE_BLAST_RADIUS).toMatch(/already revoked, so no access changes/);
-    expect(REMOVE_BLAST_RADIUS).toMatch(/ledger survive the delete/);
-    expect(REMOVE_BLAST_RADIUS).not.toMatch(/audit/i);
+    expect(REMOVE_BLAST_RADIUS).toMatch(/ledger entries stay/);
+    expect(REMOVE_BLAST_RADIUS).not.toMatch(/audit|grant row/i);
   });
 
-  it("the lower-bound note says WHICH WAY the number can be wrong, in nobody's jargon", () => {
+  it("the passage floor says WHICH WAY the number can be wrong, in nobody's jargon", () => {
     // Without the direction the figure is unsafe to revoke on; with it, a quiet reading is never an
-    // overstatement. Already #106-clean before this sweep — pinned so it stays that way.
-    expect(PASSAGE_LOWER_BOUND_NOTE).toMatch(/quieter here than it really was, never busier/);
-    expect(PASSAGE_LOWER_BOUND_NOTE).not.toMatch(/audit_log|served|invariant|fire-and-forget/i);
+    // overstatement. The claim is on the line; the cause and the direction, in its fold.
+    // MUTATION: drop "never add one" from the claim, or "never busier" from the fold → RED.
+    expect(PASSAGE_FLOOR).toBe("Passage is a floor: a busy moment can drop an entry, never add one.");
+    expect(PASSAGE_FLOOR_WHY).toMatch(/after the answer has gone out/);
+    expect(PASSAGE_FLOOR_WHY).toMatch(/quieter here than it was, never busier/);
+    expect(`${PASSAGE_FLOOR} ${PASSAGE_FLOOR_WHY}`).not.toMatch(/audit_log|served|invariant|fire-and-forget/i);
   });
 });

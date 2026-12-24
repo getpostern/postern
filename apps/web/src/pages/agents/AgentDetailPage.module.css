@@ -181,8 +181,8 @@
   color: var(--color-ink);
 }
 /* The dim is for an INACTIVE CONTROL, which WCAG 1.4.3 exempts — and it reaches type only through
- * `:disabled`, i.e. only when the gateway genuinely will not accept a move (a revoked or lapsed key,
- * or an edit in flight). It is NOT the styling of a read-out: dimming a value display to 50% would be
+ * `:disabled`, i.e. only while an edit is in flight (a revoked or lapsed key draws no chips at all).
+ * It is NOT the styling of a read-out: dimming a value display to 50% would be
  * an unexempted contrast failure, which is exactly the reading these chips used to have while they
  * were permanently disabled. Keep the two joined — if this row ever stops being a control, the dim
  * has to go with it. */

@@ -28,13 +28,13 @@ import { WakeUpsSection } from "./WakeUps";
 import {
   FAILURE_WORDS,
   resumedToast,
+  HOW_WAKE_UPS_WORK,
   NO_WAKE_UPS,
   REMOVE_BLAST,
   STREAMS_SCOPE,
+  STREAMS_WHY,
   endStreamBlast,
   endedToast,
-  WAKE_UPS_ACTIONS_NOTE,
-  WAKE_UPS_HELP,
   detailLines,
   endsWords,
   intervalWords,
@@ -116,6 +116,20 @@ function ui(node: React.ReactNode) {
 /** The table's body rows (the first role=row is the header). */
 const bodyRows = (): HTMLElement[] => screen.getAllByRole("row").slice(1);
 
+/** Words and sentences, counted the way the plan counts them (a-console-that-says-less, cut list §3). */
+const wordsOf = (s: string): number => s.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+const sentencesOf = (s: string): string[] => s.split(/(?<=[.!?])\s+/);
+
+/** The section's one fold, by its own name. */
+const howButton = (): HTMLElement => screen.getByRole("button", { name: "How wake-ups work" });
+const noteOf = (button: HTMLElement): HTMLElement => document.getElementById(button.getAttribute("aria-controls") ?? "") as HTMLElement;
+/** A line that starts with `text`: the empty and scope lines carry a fold after their words, so an exact match would
+ *  never find them, and a `queryByText(text)` that is null would pass whether the line is there or not. */
+const lineStarting =
+  (text: string) =>
+  (_: string, el: Element | null): boolean =>
+    el?.tagName === "P" && (el.textContent ?? "").startsWith(text);
+
 beforeEach(() => {
   for (const f of Object.values(M)) f.mockReset();
   served([]);
@@ -127,11 +141,11 @@ afterEach(() => cleanup());
 describe("the words of a request (wakeUpModel)", () => {
   // Mutation: render seconds as they are ("every 60 s"), or drop the day unit.
   it("the interval in the unit a person reads", () => {
-    expect(intervalWords(10)).toBe("at most one wake-up every 10 s");
-    expect(intervalWords(60)).toBe("at most one wake-up every 1 min");
-    expect(intervalWords(7200)).toBe("at most one wake-up every 2 h");
-    expect(intervalWords(86_400)).toBe("at most one wake-up every 1 day");
-    expect(intervalWords(90)).toBe("at most one wake-up every 90 s");
+    expect(intervalWords(10)).toBe("every 10 s at most");
+    expect(intervalWords(60)).toBe("every 1 min at most");
+    expect(intervalWords(7200)).toBe("every 2 h at most");
+    expect(intervalWords(86_400)).toBe("every 1 day at most");
+    expect(intervalWords(90)).toBe("every 90 s at most");
     expect(intervalWords("soon")).toBeNull();
   });
 
@@ -142,7 +156,7 @@ describe("the words of a request (wakeUpModel)", () => {
     expect(
       detailLines({ sectors: ["finance"], kinds: ["appeared", "changed"], intervalSeconds: 600, object: "finance.transaction", where: { amount: { lt: -500 } }, future: [1, "two"], note: "plain text", nothing: null, weird: cyclic }),
     ).toEqual([
-      "appeared, changed · at most one wake-up every 10 min",
+      "appeared, changed · every 10 min at most",
       "finance.transaction where amount is below -500",
       'future: [1,"two"]',
       "note: plain text",
@@ -181,49 +195,119 @@ describe("the words of a request (wakeUpModel)", () => {
     expect(stateOf(req())).toBe("delivering");
     expect(stateDetail(req({ failing }), new Date(NOW))).toBe(`${FAILURE_WORDS.timeout}, since 2h ago · tried again later`);
     expect(stateDetail(req({ suspended: true, failing: { category: null, since: at(DAY + HOUR) } }), new Date(NOW))).toBe(
-      "its calls fail, since 1d1h ago · it resumes when the agent renews it",
+      "its calls fail, since 1d1h ago · until the agent renews it",
     );
+    // A healthy request has no line to say: its last delivery is in the Last column.
+    expect(stateDetail(req({ lastDeliveryAt: at(MIN) }), new Date(NOW))).toBeNull();
   });
 
   // Mutation: compare against a week, or never set `soon`.
   it("an end less than a day away is soon; further is not", () => {
-    expect(endsWords(req({ expiresAt: ahead(5 * HOUR) }), new Date(NOW))).toEqual({ text: "ends in 5h unless the agent renews it", soon: true });
+    expect(endsWords(req({ expiresAt: ahead(5 * HOUR) }), new Date(NOW))).toEqual({ text: "ends in 5h unless renewed", soon: true });
     expect(endsWords(req({ expiresAt: ahead(3 * DAY) }), new Date(NOW)).soon).toBe(false);
   });
 
-  // Mutation: any of these words in the help, or the help losing one of its three facts.
-  it("the help says what is true, to you, without the words this product never uses", () => {
-    const all = [...WAKE_UPS_HELP, WAKE_UPS_ACTIONS_NOTE, STREAMS_SCOPE, REMOVE_BLAST, endStreamBlast({ via: "key" }), endStreamBlast({ via: "local" })].join(" ");
+  // Mutations, each RED here: drop the health sentence (or "the account"); say "only counts"; claim real time;
+  // let Remove promise that the agent is told; drop "only what you allow"; a word from the banned list.
+  it("the fold and the confirms say what is true, to you, without the words this product never uses", () => {
+    const all = [HOW_WAKE_UPS_WORK, STREAMS_SCOPE, STREAMS_WHY, REMOVE_BLAST, endStreamBlast({ via: "key" }), endStreamBlast({ via: "local" })].join(" ");
     expect(all).not.toMatch(/\b(simply|just|seamless(ly)?)\b/i);
-    expect(all).toContain("It never carries their content");
-    // What a wake-up carries is said whole, not as "only counts".
-    expect(all).toContain("how many changes there are, of which kinds, in which sectors and record types, and when");
+    // What a wake-up carries: counts and a position (its content never: the section gloss says so).
+    expect(HOW_WAKE_UPS_WORK).toContain("counts and a position");
     expect(all).not.toMatch(/only counts/);
-    // The pace is the agent's, and a failing address delays it.
-    expect(all).toContain("at the pace the agent chose, from every ten seconds to once a day, and later while the agent’s address fails");
+    // The pace is the agent's, and a change is seen only when a source syncs: nothing claims real time.
+    expect(HOW_WAKE_UPS_WORK).toContain("Wake-ups go after a sync, at the agent’s pace: 10 s to a day.");
+    // …and later while the agent's address fails: docs/SETUP.md §6 does not say it, so the fold must.
+    expect(HOW_WAKE_UPS_WORK).toContain("A failing address is retried later.");
+    expect(all).not.toMatch(/real[- ]?time|instant/i);
+    // The health wake-up's limit, word for word (truth 2 of the cut list's section 5).
+    expect(HOW_WAKE_UPS_WORK).toContain("A health wake-up names the connection and one state word. It never carries the source’s name, the account or the error.");
+    expect(HOW_WAKE_UPS_WORK).toContain("only what you allow");
     // Remove TRIES to tell: an address may not answer.
-    expect(all).toContain("tries to tell");
+    expect(REMOVE_BLAST).toContain("tries to tell");
     expect(all).not.toMatch(/Remove ends the request now and tells the agent/);
-    expect(all).toContain("it does not act");
-    expect(all).toContain("It is not real time");
-    expect(all).toContain("only what you allow");
     expect(all).toMatch(/\byou\b/i);
+  });
+
+  // Mutation: grow either fold by one sentence of the old help, or join two of its sentences → RED. A fold is
+  // at most 60 words with no sentence over 14 (the cut list's rules 2 and 4); past that it is a page again.
+  it("each fold is a footnote, not a page: at most 60 words, no sentence over 14", () => {
+    for (const fold of [HOW_WAKE_UPS_WORK, STREAMS_WHY]) {
+      expect(wordsOf(fold)).toBeLessThanOrEqual(60);
+      for (const s of sentencesOf(fold)) expect(wordsOf(s), s).toBeLessThanOrEqual(14);
+    }
+    for (const line of [NO_WAKE_UPS, noWakeUpsFor("study-helper"), STREAMS_SCOPE]) expect(wordsOf(line), line).toBeLessThanOrEqual(14);
   });
 });
 
 // ── Every state, rendered ──────────────────────────────────────────────────────────────────────────
 
 describe("WakeUpsSection — what the person sees", () => {
-  // Mutation: render nothing for an empty list, or the agent sentence on the gate-wide view.
-  it("no requests: one sentence, and still the streams note (an empty list is not 'no streams')", async () => {
+  // Mutations, each RED: render the table (its column heads) over an empty list; drop the scope from the empty
+  // line (an empty list is not "no streams": another process's are not listed); show the agent sentence on the
+  // gate-wide view; drop the fold.
+  it("no requests: one line, scoped to this process, and the one fold; no table of column heads", async () => {
     ui(<WakeUpsSection />);
-    expect(await screen.findByText(NO_WAKE_UPS)).toBeTruthy();
-    expect(screen.getByText(STREAMS_SCOPE)).toBeTruthy();
-    expect(screen.queryByText(WAKE_UPS_ACTIONS_NOTE)).toBeNull();
+    const line = await screen.findByText(lineStarting(NO_WAKE_UPS));
+    expect(NO_WAKE_UPS).toMatch(/in this gateway process/);
+    expect(screen.queryAllByRole("row")).toHaveLength(0);
+    // The line's own Why? says which streams it cannot see; the scope line is not drawn a second time.
+    const why = within(line).getByRole("button", { name: "Why? which streams are listed" });
+    expect(noteOf(why).textContent).toBe(STREAMS_WHY);
+    expect(screen.queryByText(lineStarting(STREAMS_SCOPE))).toBeNull();
+    expect(howButton()).toBeTruthy();
     cleanup();
     ui(<WakeUpsSection agentId="study-helper" />);
-    expect(await screen.findByText(noWakeUpsFor("study-helper"))).toBeTruthy();
+    expect(await screen.findByText(lineStarting(noWakeUpsFor("study-helper")))).toBeTruthy();
+    expect(screen.queryByText(lineStarting(NO_WAKE_UPS))).toBeNull();
     expect(M.listWakeUps).toHaveBeenLastCalledWith("study-helper");
+  });
+
+  // Mutations, each RED: start the fold open; render the help as visible paragraphs; let it hold other text.
+  it("How wake-ups work is closed on load and opens to the help, on both views", async () => {
+    for (const node of [<WakeUpsSection key="gate" />, <WakeUpsSection key="agent" agentId="study-helper" />]) {
+      served([req()]);
+      ui(node);
+      await waitFor(() => expect(bodyRows()).toHaveLength(1));
+      const button = howButton();
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(noteOf(button).hidden).toBe(true);
+      fireEvent.click(button);
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      expect(noteOf(button).hidden).toBe(false);
+      expect(noteOf(button).textContent).toBe(HOW_WAKE_UPS_WORK);
+      cleanup();
+    }
+  });
+
+  // Mutation: draw the scope line on one agent's page too (the help drawn again), or drop it from the whole gate's.
+  it("one agent's page draws its list and the fold only; the whole gate's list also says which streams it lists", async () => {
+    served([req()]);
+    ui(<WakeUpsSection agentId="study-helper" />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(1));
+    expect(screen.queryByText(lineStarting(STREAMS_SCOPE))).toBeNull();
+    expect(screen.getAllByRole("button", { name: /^(Why\?|How wake-ups work)/ }).map((b) => b.textContent)).toEqual(["How wake-ups work"]);
+    cleanup();
+    served([req()]);
+    ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(1));
+    const scope = screen.getByText(lineStarting(STREAMS_SCOPE));
+    expect(noteOf(within(scope).getByRole("button", { name: "Why? which streams are listed" })).textContent).toBe(STREAMS_WHY);
+  });
+
+  // Mutation: restore a healthy word ("Delivering", "calls are accepted") or its dot → RED. A healthy request
+  // shows its last delivery time; only a state that needs the person's eye gets a word (the cut list's ruling).
+  it("a healthy request shows its last delivery time and no healthy word; a failing one says so", async () => {
+    served([req({ lastDeliveryAt: at(2 * MIN) }), req({ agentId: "trip-planner", failing: { category: "timeout", since: at(HOUR) } })]);
+    ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(2));
+    const healthy = within(bodyRows()[0]);
+    expect(healthy.getByText("delivered 2m ago")).toBeTruthy();
+    expect(healthy.queryByText(/Delivering|calls are accepted|no wake-up sent yet/)).toBeNull();
+    expect(bodyRows()[0].querySelector("[data-state]")).toBeNull();
+    const failing = within(bodyRows()[1]);
+    expect(failing.getByText("Failing")).toBeTruthy();
+    expect(bodyRows()[1].querySelector('[data-state="failing"]')).not.toBeNull();
   });
 
   // Mutation: show the agent column on an agent's page, or drop its link.
@@ -239,20 +323,19 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(r.getByRole("link", { name: "study-helper" }).getAttribute("href")).toBe("/agents/study-helper");
     expect(r.getByText("mail")).toBeTruthy();
     expect(r.getByText("calendar")).toBeTruthy();
-    expect(r.getByText("appeared · at most one wake-up every 10 min")).toBeTruthy();
+    expect(r.getByText("appeared · every 10 min at most")).toBeTruthy();
     expect(r.getByText("https://hooks.example.com")).toBeTruthy();
-    expect(r.getByText("a call to this origin")).toBeTruthy();
+    // The column head says "Delivered by"; the origin needs no sentence under it.
+    expect(r.queryByText(/a call to this origin/)).toBeNull();
     expect(r.getByText("matched 3m ago")).toBeTruthy();
     expect(r.getByText("delivered 2m ago")).toBeTruthy();
-    expect(r.getByText("Delivering")).toBeTruthy();
-    expect(r.getByText("calls are accepted")).toBeTruthy();
     expect(r.getByRole("button", { name: "Pause" })).toBeTruthy();
     expect(r.queryByRole("button", { name: "Resume" })).toBeNull();
     cleanup();
     ui(<WakeUpsSection agentId="study-helper" />);
     await waitFor(() => expect(bodyRows()).toHaveLength(1));
     expect(screen.queryByRole("link", { name: "study-helper" })).toBeNull();
-    expect(screen.getByRole("link", { name: /every agent asked/ }).getAttribute("href")).toBe("/agents#wake-ups");
+    expect(screen.getByRole("link", { name: "All wake-ups →" }).getAttribute("href")).toBe("/agents#wake-ups");
   });
 
   // Mutation: draw "every sector" for a named list, or chips for no list.
@@ -260,17 +343,16 @@ describe("WakeUpsSection — what the person sees", () => {
     served([req({ arguments: { sectors: null, kinds: null, intervalSeconds: 10 } })]);
     ui(<WakeUpsSection />);
     expect(await screen.findByText("every sector it is granted")).toBeTruthy();
-    expect(screen.getByText("every kind of change · at most one wake-up every 10 s")).toBeTruthy();
+    expect(screen.getByText("every kind of change · every 10 s at most")).toBeTruthy();
     expect(screen.getByText("no match yet")).toBeTruthy();
     expect(screen.getByText("nothing delivered yet")).toBeTruthy();
-    expect(screen.getByText("no wake-up sent yet")).toBeTruthy();
   });
 
   // Mutation: drop the sign-in words.
   it("a request saved through a sign-in says so", async () => {
     served([req({ via: "sign-in" })]);
     ui(<WakeUpsSection />);
-    expect(await screen.findByText("a call to this origin · saved through a sign-in")).toBeTruthy();
+    expect(await screen.findByText("saved through a sign-in")).toBeTruthy();
   });
 
   // Mutation: the dot for failing drawn as delivering, or the category's words dropped.
@@ -287,7 +369,7 @@ describe("WakeUpsSection — what the person sees", () => {
     served([req({ suspended: true, failing: { category: "timeout", since: at(DAY + 2 * HOUR) } })]);
     const { container } = ui(<WakeUpsSection />);
     expect(await screen.findByText("Suspended")).toBeTruthy();
-    expect(screen.getByText(`${FAILURE_WORDS.timeout}, since 1d2h ago · it resumes when the agent renews it`)).toBeTruthy();
+    expect(screen.getByText(`${FAILURE_WORDS.timeout}, since 1d2h ago · until the agent renews it`)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
     expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
     expect(container.querySelector('[data-state="suspended"]')).not.toBeNull();
@@ -305,7 +387,7 @@ describe("WakeUpsSection — what the person sees", () => {
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(M.resumeWakeUp).toHaveBeenCalledWith(r.id));
     expect(M.pauseWakeUp).not.toHaveBeenCalled();
-    expect(await screen.findByText("Resumed. study-helper is told about what matched while it was paused.")).toBeTruthy();
+    expect(await screen.findByText("Resumed. study-helper is told what matched while paused.")).toBeTruthy();
     await waitFor(() => expect(M.listWakeUps.mock.calls.length).toBeGreaterThan(calls));
   });
 
@@ -317,8 +399,8 @@ describe("WakeUpsSection — what the person sees", () => {
     ui(<WakeUpsSection />);
     fireEvent.click(await screen.findByRole("button", { name: "Resume" }));
     expect(await screen.findByText("Resumed. It stays suspended until study-helper renews it.")).toBeTruthy();
-    expect(screen.queryByText(/is told about what matched while it was paused/)).toBeNull();
-    expect(resumedToast({ agentId: "study-helper", suspended: false })).toBe("Resumed. study-helper is told about what matched while it was paused.");
+    expect(screen.queryByText(/is told what matched while paused/)).toBeNull();
+    expect(resumedToast({ agentId: "study-helper", suspended: false })).toBe("Resumed. study-helper is told what matched while paused.");
   });
 
   // Mutation: render the origin as a link, or as markup (it is a value the agent chose).
@@ -348,7 +430,8 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(await screen.findByText("Not paused — no such saved request: it may have ended or been removed")).toBeTruthy();
   });
 
-  // Mutation: remove without the ConfirmBar, or remove another id.
+  // Mutations, each RED: remove without the ConfirmBar, or remove another id; drop from the confirm that the
+  // agent can ask again, or how to stop it for good; let the toast claim the agent was told.
   it("Remove goes through the one ConfirmBar, removes that request, and says the gate tries to tell the agent", async () => {
     const r = req({ agentId: "trip-planner", delivery: { mode: "webhook", origin: "https://b.hooks.example.com:8443" } });
     served([req(), r]);
@@ -360,10 +443,14 @@ describe("WakeUpsSection — what the person sees", () => {
     const dialog = screen.getByRole("dialog", { name: "Remove a wake-up request of trip-planner" });
     expect(within(dialog).getByText("Remove trip-planner's request to be called at https://b.hooks.example.com:8443?")).toBeTruthy();
     expect(within(dialog).getByText(REMOVE_BLAST)).toBeTruthy();
+    expect(REMOVE_BLAST).toBe(
+      "It ends now; a waiting wake-up is not sent. Your gate tries to tell the agent, then deletes its secrets. The agent can ask again. To stop it for good, revoke its key or take the sector away.",
+    );
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove the request" }));
     await waitFor(() => expect(M.removeWakeUp).toHaveBeenCalledWith(r.id));
     expect(await screen.findByText(removedToast("trip-planner"))).toBeTruthy();
-    expect(removedToast("trip-planner")).toBe("Removed. trip-planner gets no more wake-ups from this request; your gate tries to tell it that the request ended.");
+    expect(removedToast("trip-planner")).toBe("Removed. trip-planner gets no more wake-ups from this request.");
+    expect(removedToast("trip-planner")).not.toMatch(/told|tell|heard/);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
@@ -386,7 +473,7 @@ describe("WakeUpsSection — what the person sees", () => {
   it("an end less than a day away is said in ink; a far one is not", async () => {
     served([req({ expiresAt: ahead(5 * HOUR + 30_000) }), req({ expiresAt: ahead(6 * DAY) })]);
     ui(<WakeUpsSection />);
-    const soon = await screen.findByText("ends in 5h unless the agent renews it");
+    const soon = await screen.findByText("ends in 5h unless renewed");
     expect(soon.hasAttribute("data-soon")).toBe(true);
     expect(screen.getByText(/ends in 5d23h|ends in 6d/).hasAttribute("data-soon")).toBe(false);
   });
@@ -433,24 +520,30 @@ describe("WakeUpsSection — what the person sees", () => {
     M.listWakeUps.mockRejectedValue(new Error("Failed to fetch"));
     ui(<WakeUpsSection />);
     expect(await screen.findByText("Couldn't load the wake-ups — Failed to fetch")).toBeTruthy();
-    expect(screen.queryByText(NO_WAKE_UPS)).toBeNull();
+    expect(screen.queryByText(lineStarting(NO_WAKE_UPS))).toBeNull();
     served([req()]);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(bodyRows()).toHaveLength(1));
   });
 
-  // Mutations: claim the list is every stream; drop the other-process sentence; say revoking ends it "at once".
-  it("the sentence about streams claims only what this process can know, and says what to do for the rest", () => {
-    expect(STREAMS_SCOPE).toBe(
-      "Open streams are shown only when this gateway process holds them. A stream that another Postern process holds is not shown here: one an agent started over stdio, or one held by a second server. Revoking the agent’s key ends such a stream within five seconds. A stream over stdio has no key: it ends when the agent closes it, when that process stops, or after an hour.",
+  // Mutations: claim the list is every stream; drop the other-process sentence; say revoking ends it "at once";
+  // drop the hour a stdio stream lasts; drop from a confirm how to stop the agent for good.
+  it("the line about streams claims only what this process can know, and its fold says what to do for the rest", () => {
+    expect(STREAMS_SCOPE).toBe("Lists only streams this gateway process holds.");
+    expect(STREAMS_WHY).toBe(
+      "Streams another process holds are not listed: stdio ones, or a second server’s. Revoking a key ends that key’s streams within 5 s. A stdio stream has no key. It ends when the agent closes it, its process stops, or after an hour.",
     );
-    expect(STREAMS_SCOPE).not.toMatch(/every (open )?stream|all (open )?streams/i);
-    expect(endStreamBlast({ via: "key" })).toMatch(/It can open a new one: to stop it for good, revoke its key or take the sector away\.$/);
-    expect(endStreamBlast({ via: "local" })).toMatch(/over stdio there is no key to revoke/);
+    expect(`${STREAMS_SCOPE} ${STREAMS_WHY}`).not.toMatch(/every (open )?stream|all (open )?streams|at once/i);
+    expect(endStreamBlast({ via: "key" })).toBe(
+      "It ends now; the agent is told why and can open another. To stop it for good, revoke its key or take the sector away.",
+    );
+    expect(endStreamBlast({ via: "local" })).toBe("It ends now; the agent is told why and can open another. To stop it for good, close the agent.");
+    expect(endedToast("study-helper")).toBe("Ended study-helper’s stream.");
   });
 
-  // Mutations: draw a stream as a request (Pause, Remove, an origin), or link the operator to an agent page.
-  it("an open stream: held open by the agent, through its key; Open since when, and when it ends at the latest; End only", async () => {
+  // Mutations: draw a stream as a request (Pause, Remove, an origin), link the operator to an agent page, or give
+  // it a healthy word ("Open") — it is listed only while this process holds it, so the word said nothing more.
+  it("an open stream: held open by the agent, through its key; since when, and when it ends at the latest; End only", async () => {
     served([], [stream({ lastMatchAt: at(2 * MIN), lastWakeAt: at(MIN), wakeUps: 3 })]);
     ui(<WakeUpsSection />);
     await waitFor(() => expect(bodyRows()).toHaveLength(1));
@@ -460,14 +553,15 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(r.getByText("through its key")).toBeTruthy();
     expect(r.getByText("matched 2m ago")).toBeTruthy();
     expect(r.getByText("woken 1m ago")).toBeTruthy();
-    expect(r.getByText("Open")).toBeTruthy();
+    expect(r.queryByText("Open")).toBeNull();
+    expect(bodyRows()[0].querySelector("[data-state]")).toBeNull();
     expect(r.getByText("opened 4m ago")).toBeTruthy();
-    expect(r.getByText("ends in 56m at the latest; the agent may open it again")).toBeTruthy();
+    expect(r.getByText("ends in 56m at the latest")).toBeTruthy();
     expect(r.getByRole("button", { name: "End" })).toBeTruthy();
     expect(r.queryByRole("button", { name: "Pause" })).toBeNull();
     expect(r.queryByRole("button", { name: "Remove" })).toBeNull();
-    expect(screen.getByText(STREAMS_SCOPE)).toBeTruthy();
-    expect(screen.queryByText(NO_WAKE_UPS)).toBeNull();
+    expect(screen.getByText(lineStarting(STREAMS_SCOPE))).toBeTruthy();
+    expect(screen.queryByText(lineStarting(NO_WAKE_UPS))).toBeNull();
   });
 
   // Mutation: show a stream's condition as JSON, or drop it.
@@ -475,7 +569,7 @@ describe("WakeUpsSection — what the person sees", () => {
     served([], [stream({ arguments: { sectors: ["mail"], kinds: ["appeared"], intervalSeconds: 10, object: "mail", where: { from_address: { eq: "sender@example.com" } } } })]);
     ui(<WakeUpsSection />);
     expect(await screen.findByText('mail where from_address is "sender@example.com"')).toBeTruthy();
-    expect(screen.getByText("appeared · at most one wake-up every 10 s")).toBeTruthy();
+    expect(screen.getByText("appeared · every 10 s at most")).toBeTruthy();
   });
 
   // Mutation: link "operator" to an agent page, or offer revoking a key that does not exist.
@@ -530,22 +624,14 @@ describe("WakeUpsSection — what the person sees", () => {
     expect((window as unknown as { __wakeStream?: number }).__wakeStream).toBeUndefined();
   });
 
-  // Mutation: print the help only on one of the two views.
-  it("the help and the actions note, on both views", async () => {
-    served([req()]);
-    ui(<WakeUpsSection agentId="study-helper" />);
-    await waitFor(() => expect(bodyRows()).toHaveLength(1));
-    for (const line of WAKE_UPS_HELP) expect(screen.getByText(line)).toBeTruthy();
-    expect(screen.getByText(WAKE_UPS_ACTIONS_NOTE)).toBeTruthy();
-  });
 });
 
 describe("a request or a stream about the health of its connections (connections.health)", () => {
   // MUTATION: read a health request's arguments as a changes request's (kinds, conditions) → red.
   it("says what it asks for: the health of its connections, its sectors or every sector, and its interval; never kinds or a condition", async () => {
-    expect(detailLines({ sectors: null, intervalSeconds: 60 }, "connections.health")).toEqual(["at most one wake-up every 1 min"]);
-    expect(detailLines({ sectors: ["mail"], intervalSeconds: 10, window: 5 }, "connections.health")).toEqual(["at most one wake-up every 10 s", "window: 5"]);
-    expect(detailLines({ sectors: null, intervalSeconds: 60 }, "changes.matched")).toEqual(["every kind of change · at most one wake-up every 1 min"]);
+    expect(detailLines({ sectors: null, intervalSeconds: 60 }, "connections.health")).toEqual(["every 1 min at most"]);
+    expect(detailLines({ sectors: ["mail"], intervalSeconds: 10, window: 5 }, "connections.health")).toEqual(["every 10 s at most", "window: 5"]);
+    expect(detailLines({ sectors: null, intervalSeconds: 60 }, "changes.matched")).toEqual(["every kind of change · every 1 min at most"]);
     served(
       [req({ name: "connections.health", arguments: { sectors: null, intervalSeconds: 60 } })],
       [stream({ name: "connections.health", arguments: { sectors: ["mail"], intervalSeconds: 10 } })],
@@ -553,30 +639,27 @@ describe("a request or a stream about the health of its connections (connections
     ui(<WakeUpsSection />);
     expect(await screen.findAllByText("the health of its connections")).toHaveLength(2);
     expect(screen.getByText("every sector it is granted")).toBeTruthy();
-    expect(screen.getByText("at most one wake-up every 1 min")).toBeTruthy();
-    expect(screen.getByText("at most one wake-up every 10 s")).toBeTruthy();
+    expect(screen.getByText("every 1 min at most")).toBeTruthy();
+    expect(screen.getByText("every 10 s at most")).toBeTruthy();
     expect(screen.queryByText(/every kind of change/)).toBeNull();
   });
 
   // MUTATION: a health request resumed with the changes request's sentence → red.
-  it("a resume says what is told: from where it stopped, the health it has not been told yet", () => {
-    expect(resumedToast({ agentId: "study-helper", suspended: false, name: "connections.health" })).toBe(
-      "Resumed. study-helper is told, from where it stopped, the health it has not been told yet.",
-    );
-    expect(resumedToast({ agentId: "study-helper", suspended: false, name: "changes.matched" })).toBe("Resumed. study-helper is told about what matched while it was paused.");
+  it("a resume says what is told: the health changes it missed", () => {
+    expect(resumedToast({ agentId: "study-helper", suspended: false, name: "connections.health" })).toBe("Resumed. study-helper is told the health changes it missed.");
+    expect(resumedToast({ agentId: "study-helper", suspended: false, name: "changes.matched" })).toBe("Resumed. study-helper is told what matched while paused.");
     expect(resumedToast({ agentId: "study-helper", suspended: true, name: "connections.health" })).toBe("Resumed. It stays suspended until study-helper renews it.");
   });
 
-  // MUTATION: drop the health paragraph, or keep the gloss about counts and kinds → red.
-  it("the section's words: the help tells what a health wake-up carries and never carries; the gloss and the empty lists name no counts", async () => {
-    expect(WAKE_UPS_HELP).toContain(
-      "An agent can also ask to be told when one of your sources stops delivering, needs you, or delivers again. That wake-up names the connection and one word for its state. It never carries the source’s name, the account or the error.",
-    );
-    expect(NO_WAKE_UPS).toBe("No agent has asked to be told about a change or about a source’s health.");
-    expect(noWakeUpsFor("study-helper")).toBe("study-helper has not asked to be told about a change or about a source’s health.");
+  // MUTATION: drop the health sentences from the fold, or keep the gloss about counts and kinds → red.
+  it("the section's words: the fold tells what a health wake-up carries and never carries; the gloss and the empty lists name no counts", async () => {
+    expect(HOW_WAKE_UPS_WORK).toContain("A health wake-up names the connection and one state word.");
+    expect(HOW_WAKE_UPS_WORK).toContain("It never carries the source’s name, the account or the error.");
+    expect(NO_WAKE_UPS).toBe("No agent has a saved wake-up request or a stream in this gateway process.");
+    expect(noWakeUpsFor("study-helper")).toBe("study-helper has no saved wake-up request and no stream in this gateway process.");
     served([]);
     ui(<WakeUpsSection />);
-    expect(await screen.findByText(NO_WAKE_UPS)).toBeTruthy();
+    expect(await screen.findByText(lineStarting(NO_WAKE_UPS))).toBeTruthy();
     expect(screen.getByText("never the content")).toBeTruthy();
     expect(screen.queryByText(/counts and kinds/)).toBeNull();
   });

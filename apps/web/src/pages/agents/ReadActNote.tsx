@@ -65,15 +65,13 @@ export function ReadActNote({ granted }: { granted: Sector[] }): JSX.Element {
     actPhrase = q.data.truncated ? `at least ${n} ${noun}` : `${n} ${noun}`;
   }
 
-  // Empty draft → the vocabulary, so a minter under default-deny learns what "act" means.
+  // Empty draft → the one fact the sub above does not say: which sector can act today. "read and act"
+  // is the sub's; this names the exception.
   if (granted.length === 0) {
-    const allReadOnly = SECTORS.filter((s) => s !== ACT_SECTOR)
-      .map((s) => SECTOR_TITLE[s])
-      .join(", ");
+    const others = SECTORS.length - 1;
     return (
       <p className={styles.note}>
-        A grant covers read <em>and</em> act, but only <strong>Home</strong> has a catalogue to act
-        on today; {allReadOnly} are read-only.
+        Only <strong>Home</strong> can act today; the other {others} sectors are read-only.
       </p>
     );
   }
@@ -91,8 +89,7 @@ export function ReadActNote({ granted }: { granted: Sector[] }): JSX.Element {
         </>
       ) : (
         <>
-          This grant is <strong>read-only today</strong> — {readOnlyNames} have no action catalogue;
-          only Home can act, and it isn’t granted here.
+          <strong>Read-only today</strong>: only Home can act, and it is not granted here.
         </>
       )}
     </p>
