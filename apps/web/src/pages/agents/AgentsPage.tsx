@@ -14,6 +14,9 @@
 //     sub-line shows only served facts (the expiry phrase); the "key_9f2a···" mock is not fabricated.
 //   - Revoke/Rotate/Remove are real mutations. Remove is revoked-only (server-gated, #24). Reveal of a
 //     new key on Rotate happens on /agents/new — a plaintext key never reaches a URL.
+//   - One job first (a-console-that-says-less, Acceptance 8): the register, then the wake-ups list, then the
+//     endpoint with its recipes folded. What Revoke ends is said once, in full, in its confirm
+//     (`REVOKE_BLAST_RADIUS`); the sub, the toasts and the recipes no longer repeat it.
 
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -24,13 +27,14 @@ import { useAgents, useInvalidateAgents } from "../../api/hooks";
 import { ago } from "../../api/format";
 import type { Agent } from "../../api/types";
 import { Masthead, SectionRule } from "../../shell";
-import { LedgerTable, ZeroState, ConfirmBar, useToast, type LedgerColumn } from "../../kit";
+import { LedgerTable, ZeroState, ConfirmBar, FoldedNote, useToast, type LedgerColumn } from "../../kit";
 import { GrantChip } from "./SectorToggle";
 import { ConnectRecipes } from "./ConnectRecipes";
 import { ConfirmOverlay } from "./ConfirmOverlay";
 import { WakeUpsSection } from "./WakeUps";
 import {
-  PASSAGE_LOWER_BOUND_NOTE,
+  PASSAGE_FLOOR,
+  PASSAGE_FLOOR_WHY,
   PASSAGE_NOT_REPORTED,
   REMOVE_BLAST_RADIUS,
   REVOKE_BLAST_RADIUS,
@@ -126,7 +130,8 @@ export function AgentsPage(): JSX.Element {
     onSuccess: (res) => {
       invalidate();
       setConfirm(null);
-      toast.show({ message: `${res.agentId} revoked — every token derived from it died too.` });
+      // The confirm just said what ends; the toast says only that it happened.
+      toast.show({ message: `${res.agentId} revoked.` });
     },
     onError: (e) => toast.show({ message: `Revoke failed — ${errMsg(e)}`, tone: "error" }),
   });
@@ -136,7 +141,7 @@ export function AgentsPage(): JSX.Element {
     onSuccess: (_res, agentId) => {
       invalidate();
       setConfirm(null);
-      toast.show({ message: `${agentId} removed — its entries in the ledger are kept.` });
+      toast.show({ message: `${agentId} removed.` });
     },
     onError: (e) => toast.show({ message: `Remove failed — ${errMsg(e)}`, tone: "error" }),
   });
@@ -244,11 +249,10 @@ export function AgentsPage(): JSX.Element {
       <Masthead
         kicker="The gate"
         verdict="Agents & keys"
-        // #106: "domain-level" is this repo's name for the invariant, and to a reader "domain" is a
-        // website. The blast radius it was there to state is unchanged and still said in full — a
-        // granted sector is read AND act, everywhere in that sector — with the part that matters most
-        // spelled out: there is nothing narrower on offer.
-        sub="Who holds a key to your gate, and which sectors it opens. Granting a sector grants read and act across every provider in it — there is nothing narrower to grant. Revoke kills a key and everything derived from it, at once."
+        // The page's job, and nothing it says elsewhere: "read and act" is the register's gloss below,
+        // "nothing narrower" is the Mint form's sub, where the grant is chosen, and what Revoke ends is
+        // the Revoke confirm (a-console-that-says-less, cut list 4.4).
+        sub="Who holds a key to your gate, and which sectors it opens."
         right={
           <div className={styles.mintCol}>
             <button type="button" className={styles.mintBtn} onClick={goMint}>
@@ -280,21 +284,22 @@ export function AgentsPage(): JSX.Element {
               <ZeroState
                 kind="unconnected"
                 headline="No keys issued yet"
-                // #106: "scoped bearer key", "default-deny" and "harness" are three of ours in one
-                // sentence, on the screen a first-run reader meets before they own anything. Same
-                // three facts — the key is the credential, sectors are granted one by one and nothing
-                // starts granted, and any agent can use it.
-                reason="An agent reaches your gate with a key you mint here. Nothing is granted until you pick it: choose whole sectors, then paste the key into your agent."
+                // The key is the credential, sectors are granted one by one, and any agent can use it.
+                // "Nothing is granted by default" is the register's gloss just above.
+                reason="An agent reaches your gate with a key. Mint one, grant it sectors, and paste it into your agent."
                 action={{ label: "Mint a key", onAct: goMint }}
               />
             }
           />
         )}
         {/* The Passage column's one caveat, printed once under the column rather than in every cell —
-            the same sentence the detail page prints beside the same value. Not shown on the zero state:
-            there is no column to qualify yet. */}
+            the same claim the detail page prints beside the same value, its cause folded. Not shown on
+            the zero state: there is no column to qualify yet. */}
         {!isError && rows.length > 0 ? (
-          <p className={styles.passageNote}>{PASSAGE_LOWER_BOUND_NOTE}</p>
+          <p className={styles.passageNote}>
+            {PASSAGE_FLOOR}
+            <FoldedNote about="passage is a floor">{PASSAGE_FLOOR_WHY}</FoldedNote>
+          </p>
         ) : null}
       </section>
 

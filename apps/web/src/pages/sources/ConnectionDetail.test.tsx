@@ -38,8 +38,10 @@ vi.mock("./credentials", () => ({
 }));
 
 import { ConnectionDetail, HOME_ASSISTANT_PROVIDER } from "./ConnectionDetail";
+import { SYNC_STILL_RUNNING } from "./model";
 import { RestError, api } from "../../api/client";
 import { ToastProvider } from "../../kit";
+import { PROVIDERS, REMOTE_ACCESS_GUIDE_URL, guideUrl } from "../connect/catalog";
 
 function fresh(state: FreshnessState, over: Partial<Freshness> = {}): Freshness {
   return { state, last_heard_at: "2026-07-23T12:00:00Z", next_expected_at: null, stream_state: null, error: null, ...over };
@@ -68,6 +70,21 @@ function renderDetail() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+}
+
+/** The innermost elements whose WHOLE text is `text` — for a sentence that a link splits into parts. */
+function byWholeText(text: string | RegExp): HTMLElement[] {
+  const hit = (el: Element | null) =>
+    el != null && (typeof text === "string" ? el.textContent === text : text.test(el.textContent ?? ""));
+  return screen.queryAllByText((_, el) => hit(el) && ![...(el?.children ?? [])].some((child) => hit(child)));
+}
+
+/** Words per sentence of a rendered text, by the cut list's rule (a token with a letter or a digit). */
+function sentenceLengths(text: string): number[] {
+  return text
+    .split(/(?<=[.?!])\s+/)
+    .map((sentence) => sentence.split(/\s+/).filter((t) => /[\p{L}\p{N}{]/u.test(t)).length)
+    .filter((n) => n > 0);
 }
 
 afterEach(() => {
@@ -159,11 +176,20 @@ describe("ConnectionDetail", () => {
     expect(screen.getAllByText(/\/api\/ingest\/ah1/).length).toBeGreaterThan(0);
     // The reachable-host note. #106 rewrote it — it used to cite an ADR and TWO of the operator's own
     // port numbers (":8443 (ADR 0024) — not this loopback console on :8787"), which are this box's
-    // ports and nobody else's. What must survive is the fact that Postern cannot supply the host, and
-    // a worked example in the plate's placeholder family.
-    const hostNote = screen.getByText(/Postern isn.t told it/);
+    // ports and nobody else's. What must survive is the fact that Postern cannot supply the host (now
+    // its fold, closed on load), a worked example in the plate's placeholder family, and the guide.
+    // MUTATION: drop the fold, or the guide link → red.
+    const hostNote = screen.getByText(/Add your remote-access address in front/);
     expect(hostNote.textContent).toMatch(/your-mac\.tailnet\.ts\.net:8443\/api\/ingest\/ah1/);
     expect(hostNote.textContent).not.toMatch(/ADR|loopback|8787/);
+    const why = screen.getByRole("button", { name: "Why? why Postern does not fill in the address" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+    const proof = document.getElementById(why.getAttribute("aria-controls") ?? "")!;
+    expect(proof.hidden).toBe(true);
+    expect(proof.textContent).toMatch(/Postern is not told your remote-access address\. The Console.s own address does not work from your phone\./);
+    fireEvent.click(why);
+    expect(proof.hidden).toBe(false);
+    expect(screen.getByRole("link", { name: "Remote access guide →" }).getAttribute("href")).toBe(REMOTE_ACCESS_GUIDE_URL);
     // Postern cannot pull a device push — there is no Sync now
     expect(screen.queryByRole("button", { name: /Sync now/ })).toBeNull();
     expect(screen.getByRole("button", { name: /Pause receiving/ })).toBeTruthy();
@@ -211,7 +237,12 @@ describe("ConnectionDetail", () => {
     expect(poll).toHaveBeenCalledTimes(2);
   }, 15_000);
 
-  it("a live stream's Reconnect is drawn but disabled, with a reason in the reader's words (#73/#89/#106)", () => {
+  // Acceptance 8 of a-console-that-says-less: no control that cannot act. A stream's Reconnect was
+  // drawn disabled with a 27-word excuse (which sign-in this source used is not served, #89), and its
+  // "Re-sync snapshot" called a sync-now that runs no pull for a push connection (core/lifecycle.ts,
+  // `ran: false`), then said "Synced". When the stream is down, the banner says to connect Home
+  // Assistant again from Add a source. MUTATION: draw either button again → red.
+  it("a stream offers only the controls that act: no disabled Reconnect, no Re-sync that syncs nothing", () => {
     h.detail = detail({
       connectionId: "ha1", provider: HOME_ASSISTANT_PROVIDER, sector: "home",
       policy_mode: "push", push_kind: "stream", freshness: fresh("ok", { stream_state: "connected" }),
@@ -219,14 +250,52 @@ describe("ConnectionDetail", () => {
     });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    const reconnect = screen.getByRole("button", { name: "Reconnect" });
-    expect((reconnect as HTMLButtonElement).disabled).toBe(true);
-    // It carries its reason inline, not in a tooltip — and the reason is about the SOURCE, not about
-    // which of our routes serves what. The notice may not disappear (a bare dim is the defect this
-    // guards) and may not name our wire.
-    const reason = screen.getByText(/can.t tell which sign-in this source used/);
-    expect(reason.textContent).toMatch(/Re-add it from Add a source/);
-    expect(reason.textContent).not.toMatch(/served|Console|route|mirror/i);
+    expect(screen.queryByRole("button", { name: /Reconnect/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Re-sync|Sync now/ })).toBeNull();
+    expect(screen.queryByText(/can.t tell which sign-in this source used/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+  });
+
+  // False statement 7 of the cut list: "Stream · live" printed for every stream, a down one too — the
+  // #39/#40 shape that grammar hard ban 2 forbids. No "live" anywhere on a stream page now; "Stream down"
+  // is the served stream_state, and the clock is the one clock. MUTATION: restore the strip's
+  // `{ label: "Stream", value: "live" }`, the "Live stream" sub or section, or "last event {t}" → red.
+  it("a stream page says no healthy word, down or up, and uses the one clock", () => {
+    h.detail = detail({
+      connectionId: "ha1", provider: HOME_ASSISTANT_PROVIDER, sector: "home",
+      policy_mode: "push", push_kind: "stream", cached_count: 1847,
+      freshness: fresh("unreachable", {
+        stream_state: "down",
+        error: { message: "push stream down", since: "2026-07-23T11:00:00Z", retrying: true, needs_person: false },
+        alarm: true,
+      }),
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    const down = renderDetail();
+    // Per TEXT NODE, not the body's textContent: the strip's figure and label are adjacent nodes, and
+    // concatenated they read "cachedliveStream", where a word boundary around "live" never matches.
+    const text = () => {
+      const walker = document.createTreeWalker(document.body, window.NodeFilter.SHOW_TEXT);
+      const words: string[] = [];
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) words.push(n.textContent ?? "");
+      return words.join("\n");
+    };
+    expect(text()).not.toMatch(/\blive\b|streaming|last event/i);
+    expect(screen.getByText("Stream down")).toBeTruthy();
+    expect(screen.getByText(/^Last synced .+ ago$/)).toBeTruthy();
+    expect(screen.getByText(/^Push stream/)).toBeTruthy();
+    down.unmount();
+
+    h.detail = detail({
+      connectionId: "ha1", provider: HOME_ASSISTANT_PROVIDER, sector: "home",
+      policy_mode: "push", push_kind: "stream", cached_count: 1847,
+      freshness: fresh("ok", { stream_state: "connected" }),
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(text()).not.toMatch(/\blive\b|streaming|last event|Stream down/i);
+    // The clock is said once, by the pill's caption.
+    expect(screen.getAllByText(/^Last synced .+ ago$/)).toHaveLength(1);
   });
 
   // The wire value is `home_assistant`; three Console sites (this page's four branches, the
@@ -309,11 +378,9 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     renderDetail();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(/resumes on its own/)).toBeNull();
-    expect(
-      screen.getByText(
-        "This connection was removed — its credential is gone from the vault. Syncing will not resume on its own; re-add the source to start a new connection.",
-      ),
-    ).toBeTruthy();
+    // Said once, by the banner; the line under the buttons that said it again is gone.
+    expect(byWholeText("Its credential is gone. Re-add Google (app password) from Add a source to start a new connection.")).toHaveLength(1);
+    expect(screen.queryByText(/Syncing will not resume/)).toBeNull();
   });
 
   // MUTATION: hold Sync now for a late poll row again (or say nothing about it) → red.
@@ -327,7 +394,9 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByText(/Its scheduled syncs are late\. Postern runs it again on its own schedule; Sync now tries once,\s+right away\./)).toBeTruthy();
+    // "late" is the served caption's; that Postern runs it again is the banner's. The line under the
+    // buttons keeps what the button does.
+    expect(screen.getByText("Sync now tries once, right away.")).toBeTruthy();
     expect(screen.queryByText(/nothing to poll for/)).toBeNull();
     expect(screen.queryByText(/gone from the vault/)).toBeNull();
   });
@@ -342,7 +411,8 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByText(/Once it is fixed at the source, Sync now tries once, right away\./)).toBeTruthy();
+    // Truth 9 of the cut list: waiting can cost a day, and Sync now tries at once.
+    expect(screen.getByText("A refused sign-in is retried once a day. After you fix it, Sync now tries right away.")).toBeTruthy();
     expect(screen.queryByText(/resumes on its own/)).toBeNull();
     expect(screen.queryByText(/gone from the vault/)).toBeNull();
   });
@@ -351,15 +421,10 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     h.detail = revoked();
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(
-      screen.getByText("Gmail · Mail was removed — its credential is gone from the vault."),
-    ).toBeTruthy();
-    expect(screen.queryByText(/needs your attention/)).toBeNull();
-    expect(
-      screen.getByText(
-        "Nothing will sync here again. Re-add Gmail from Add a source to start a new connection.",
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText("Google (app password) · Mail was removed.")).toBeTruthy();
+    expect(screen.queryByText(/needs you/)).toBeNull();
+    expect(byWholeText("Its credential is gone. Re-add Google (app password) from Add a source to start a new connection.")).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "Add a source" }).getAttribute("href")).toBe("/connect");
   });
 
   it("a removed Plaid bank is not offered Reconnect at Plaid", () => {
@@ -377,18 +442,18 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     renderDetail();
     expect(screen.queryByRole("button", { name: "Reconnect at Plaid" })).toBeNull();
     expect(screen.queryByText("This bank needs re-approving.")).toBeNull();
-    expect(
-      screen.getByText("Plaid · Finance was removed — its credential is gone from the vault."),
-    ).toBeTruthy();
+    expect(screen.getByText("Plaid · Finance was removed.")).toBeTruthy();
   });
 
-  it("a removed connection's next-poll cell claims nothing", () => {
+  it("a removed connection's next-check cell claims nothing", () => {
     h.detail = revoked();
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
     // "on hold" promises a resumption; "—" claims nothing.
     expect(screen.queryByText("on hold")).toBeNull();
-    expect(screen.getByText("Next poll")).toBeTruthy();
+    // The grammar's word (freshness-grammar.md, "Next check ~{t}"). MUTATION: "Next poll" again → red.
+    expect(screen.getByText("Next check")).toBeTruthy();
+    expect(screen.queryByText("Next poll")).toBeNull();
     expect(screen.getByText("—")).toBeTruthy();
   });
 
@@ -407,9 +472,7 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     // Disconnect STAYS — purging the cached rows and the connector row is still a real effect.
     expect(screen.getByRole("button", { name: "Disconnect" })).toBeTruthy();
     expect(
-      screen.getAllByText(
-        "Removes Home's cached data and this connection row. The credential is already gone.",
-      ).length,
+      screen.getAllByText("Removes Home's cached data and this connection row.").length,
     ).toBeGreaterThan(0);
   });
 
@@ -436,7 +499,8 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     ];
     h.creds = { c1: "cred-apple", c2: "cred-apple", c3: "cred-apple" };
     renderDetail();
-    expect(screen.getByText("This iCloud credential also feeds Calendar. Revoking the credential disconnects all of them; disconnecting just Mail leaves the others flowing.")).toBeTruthy();
+    // The two consequences are said at the buttons (the Disconnect and Revoke rows), once each.
+    expect(screen.getByText("This iCloud credential also feeds Calendar.")).toBeTruthy();
     expect(screen.queryByText(/also feeds Calendar and Contacts/)).toBeNull();
     // …and the revoke verb counts only what it will really take down
     expect(screen.getByRole("button", { name: "Revoke all 2" })).toBeTruthy();
@@ -561,10 +625,14 @@ describe("a paused Google connection that the other Google path also reads asks 
     h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
     h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
     renderDetail();
-    expect(screen.getByText("Also read by an app password")).toBeTruthy();
-    expect(screen.getByText(/a Google app password also reads Calendar here/)).toBeTruthy();
-    expect(screen.getByText(/If this sign-in is another Google account, press Resume as another account/)).toBeTruthy();
-    expect(screen.getByText(/If it is the same account, disconnect one of the two/)).toBeTruthy();
+    expect(screen.getByText("Also read by Google (app password)")).toBeTruthy();
+    // Truth 12 of the cut list: the same account by both paths gives every item twice, so it asks. The
+    // label says what reads it and the pill that it is paused; the text is the question and its answers.
+    expect(
+      screen.getByText(
+        "Another Google account: press Resume as another account. Same account: disconnect one, or an agent sees each item twice.",
+      ),
+    ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
   });
@@ -601,7 +669,7 @@ describe("a paused Google connection that the other Google path also reads asks 
     expect(button.disabled).toBe(true);
     fireEvent.click(button);
     expect(sync).not.toHaveBeenCalled();
-    expect(screen.getByText(/Sync now waits for your answer above/)).toBeTruthy();
+    expect(screen.getByText("Sync now waits for your answer above.")).toBeTruthy();
   });
 
   // The gateway asks in both directions: an app-password connection paused while sign-in reads its
@@ -610,8 +678,8 @@ describe("a paused Google connection that the other Google path also reads asks 
     h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
     h.all = [h.detail as ConnectorStatus, signIn("calendar")];
     renderDetail();
-    expect(screen.getByText("Also read by Google sign-in")).toBeTruthy();
-    expect(screen.getByText(/Google sign-in also reads Calendar here/)).toBeTruthy();
+    expect(screen.getByText("Also read by Google (sign-in)")).toBeTruthy();
+    expect(screen.getByText(/^Another Google account: press Resume as another account\./)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
   });
 
@@ -674,7 +742,7 @@ describe("a paused Google connection that the other Google path also reads asks 
     );
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     expect(
-      await screen.findByText("Google sign-in also reads Calendar here. Answer the question on this page first."),
+      await screen.findByText("Google (sign-in) also reads Calendar here. Answer the question on this page first."),
     ).toBeTruthy();
     expect(document.body.textContent).not.toContain("anotherAccount");
   });
@@ -683,14 +751,14 @@ describe("a paused Google connection that the other Google path also reads asks 
     h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "active", credentialId: "cred-g" });
     h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
     renderDetail();
-    expect(screen.queryByText("Also read by an app password")).toBeNull();
+    expect(screen.queryByText("Also read by Google (app password)")).toBeNull();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
     cleanup();
 
     h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
     h.all = [h.detail as ConnectorStatus, appPassword("contacts")];
     renderDetail();
-    expect(screen.queryByText("Also read by an app password")).toBeNull();
+    expect(screen.queryByText("Also read by Google (app password)")).toBeNull();
     expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
     cleanup();
 
@@ -713,22 +781,27 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     ...over,
   });
 
-  // MUTATION: the banner's Re-add note ignores needsPerson → red. MUTATION: the B2 note is dropped, or says
-  // there is nothing to do → red.
+  // Truth 8 of the cut list, the grammar's four facts when `needs_person` is false — not syncing (the
+  // cause), since when (the one clock), Postern does not know why and tries again, what can cause it —
+  // with connecting again as a sentence, never the banner's action. The one banner where "one sentence"
+  // bends, so it is said in short sentences. MUTATION: the banner's Re-add note ignores needsPerson → red.
+  // MUTATION: drop any one of the four facts, or say "since" again in place of the clock → red.
   it("a failure Postern tries again is loud, says it is not syncing and why it may be, and offers connecting again", () => {
     h.detail = detail({ provider: "gmail", status: "error", freshness: fresh("error", { error: failing(), alarm: true }) });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText("Gmail · Mail is not syncing.")).toBeTruthy(); // loud, not "needs you"
-    expect(screen.queryByText(/needs your attention/)).toBeNull();
-    expect(screen.queryByText(/Postern can’t clear this by trying again/)).toBeNull();
+    expect(screen.getByText("Google (app password) · Mail is not syncing.")).toBeTruthy(); // loud, not "needs you"
+    expect(screen.queryByText(/needs you/)).toBeNull();
+    expect(screen.queryByText(/Do what the message says/)).toBeNull();
     expect(screen.queryByText(/Nothing to reconnect/)).toBeNull();
-    const note = screen.getByText(/The last sync failed, and Postern does not know why\. It tries again on its own\./);
-    expect(note.textContent).toMatch(/It has not synced since .+ ago\./);
-    expect(note.textContent).toMatch(/A password changed or a consent withdrawn at the source can cause this; if so, connect Gmail again from Add a source\./);
+    const [note] = byWholeText(
+      /^Last synced .+ ago\. Postern does not know why and tries again\. A changed password or withdrawn consent can cause this\. If so, connect Google \(app password\) again from Add a source\.$/,
+    );
+    expect(note).toBeTruthy();
+    expect(Math.max(...sentenceLengths(note.textContent ?? ""))).toBeLessThanOrEqual(14);
     expect(screen.getByRole("link", { name: "Add a source" }).getAttribute("href")).toBe("/connect");
-    expect(screen.getByText("Postern tries again at the next sync, on its own. Sync now tries once, right away.")).toBeTruthy();
-    expect(screen.queryByText(/If the source refused the sign-in/)).toBeNull();
+    expect(screen.getByText("Sync now tries once, right away.")).toBeTruthy();
+    expect(screen.queryByText(/refused sign-in/)).toBeNull();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByText("on hold")).toBeNull();
     expect(screen.getByText("retrying")).toBeTruthy(); // the next-poll cell
@@ -742,16 +815,39 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText("Gmail · Mail needs your attention.")).toBeTruthy();
-    expect(screen.getByText(/re-add Gmail from Add a source if its sign-in changed/)).toBeTruthy();
-    expect(screen.getByText(/If the source refused the sign-in/)).toBeTruthy();
+    expect(screen.getByText("Google (app password) · Mail needs you.")).toBeTruthy();
+    expect(byWholeText(/^Do what the message says\. If the sign-in changed, re-add Google \(app password\) from Add a source\. Why\?/)).toHaveLength(1);
+    expect(screen.getByText(/^A refused sign-in is retried once a day\./)).toBeTruthy();
     expect(screen.queryByText(/Postern does not know why/)).toBeNull();
     expect(screen.getByText("on hold")).toBeTruthy();
   });
 
+  // The mechanism behind "re-add it" is the proof, not the claim: it folds (FoldedNote), closed on load,
+  // opened by the person, and the remedy stays on its line. MUTATION: render the reason inline again, or
+  // drop it → red.
+  it("folds why Postern cannot reconnect it, closed until the person opens it", () => {
+    h.detail = detail({
+      provider: "gmail",
+      status: "error",
+      freshness: fresh("error", { error: failing({ message: "gmail: sign-in refused", retrying: false, needs_person: true }), alarm: true }),
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    const why = screen.getByRole("button", { name: "Why? why Postern cannot reconnect it" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+    const proof = document.getElementById(why.getAttribute("aria-controls") ?? "")!;
+    expect(proof.hidden).toBe(true);
+    expect(proof.textContent).toBe("Postern cannot tell which sign-in this source used, so it cannot start one.");
+    fireEvent.click(why);
+    expect(why.getAttribute("aria-expanded")).toBe("true");
+    expect(proof.hidden).toBe(false);
+  });
+
   // Review B1: a failure the classification says is the person's (an API to enable), which the scheduler
   // still polls. MUTATION: the StateControls branch for it is dropped → the refusal sentence shows → red.
-  it("a failure that is the person's while Postern still polls it asks them, and says the next try will not clear it", () => {
+  // Fix round F7: "Retrying will not clear this." is false once the cause is fixed — Postern's own next try
+  // then clears it. MUTATION: restore those words → RED.
+  it("a failure that is the person's while Postern still polls it asks them, and says it clears only once fixed", () => {
     h.detail = detail({
       provider: "google",
       sector: "calendar",
@@ -763,8 +859,9 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText(/Postern can’t clear this by trying again\. Do what the message above says/)).toBeTruthy();
-    expect(screen.getByText(/this does not clear until it is fixed as the message above says/)).toBeTruthy();
+    expect(screen.getByText(/^Do what the message says\./)).toBeTruthy();
+    expect(screen.getByText("This does not clear until the cause is fixed. After you fix it, Sync now tries right away.")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Retrying will not clear/);
     expect(screen.queryByText(/— trying again/)).toBeNull(); // no promise that another try clears it
   });
 
@@ -778,9 +875,9 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     renderDetail();
     expect(screen.queryByText("This bank needs re-approving.")).toBeNull();
     expect(screen.getByText("Plaid · Finance is not syncing.")).toBeTruthy();
-    // The standing consent control stays where it always is; the banner offers nothing of its own.
+    // The consent control the banner's sentence names stays below; the banner offers nothing of its own.
     expect(screen.getAllByRole("button", { name: "Reconnect at Plaid" })).toHaveLength(1);
-    expect(screen.getByText(/if so, re-approve the bank with Reconnect at Plaid below\./)).toBeTruthy();
+    expect(byWholeText(/If so, re-approve the bank with Reconnect at Plaid below\.$/)).toHaveLength(1);
   });
 
   // MUTATION: ask the person on error.needs_person alone, ignoring the served word → red.
@@ -799,10 +896,10 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     h.detail = detail({ provider: "gmail", freshness: fresh("stale", { error: failing({ message: "gmail: calendar server returned 503" }), alarm: true }) });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText("Gmail · Mail is not syncing.")).toBeTruthy();
+    expect(screen.getByText("Google (app password) · Mail is not syncing.")).toBeTruthy();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByText(/Syncing is held until/)).toBeNull();
-    expect(screen.queryByText(/re-add Gmail/i)).toBeNull();
+    expect(screen.queryByText(/re-add Google/i)).toBeNull();
   });
 
   it("a loud connection no attempt of which failed (overdue) says Postern does not know why, and offers connecting again", () => {
@@ -815,8 +912,11 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    const note = screen.getByText(/^Postern does not know why\. It has not synced since/);
-    expect(note.textContent).toMatch(/connect Gmail again from Add a source\./);
+    // Not retried: the same four facts without "and tries again".
+    const [note] = byWholeText(/^Last synced .+ ago\. Postern does not know why\. A changed password/);
+    expect(note).toBeTruthy();
+    expect(note.textContent).toMatch(/connect Google \(app password\) again from Add a source\.$/);
+    expect(note.textContent).not.toMatch(/tries again/);
     expect(screen.queryByText(/Nothing to reconnect/)).toBeNull();
   });
 
@@ -824,8 +924,106 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     h.detail = detail({ provider: "gmail", freshness: fresh("syncing", { error: failing({ message: "gmail: calendar server returned 503" }), alarm: false }) });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.queryByText(/needs your attention|is not syncing\./)).toBeNull();
+    expect(screen.queryByText(/needs you|is not syncing\./)).toBeNull();
     expect(screen.getByText("Retrying")).toBeTruthy();
     expect(screen.getByText(/gmail: calendar server returned 503 · .* — trying again/)).toBeTruthy();
+  });
+});
+
+// a-console-that-says-less, Acceptance 8 and the cut list's 4.2: controls that cannot do what they say,
+// and texts the code made false, are gone from the page.
+describe("the connection page offers what it can do, and says only what is true", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // "Export this connection" exported the WHOLE gate (`api.exportBundle`), so its title was false and its
+  // body corrected it. Settings → "Export everything" is the one place for it. MUTATION: put the row back
+  // (or the "Every destructive action…" footer) → red.
+  it("has no per-connection export that exports everything, and no design note in the lifecycle", () => {
+    const exp = vi.spyOn(api, "exportBundle");
+    h.detail = detail({ provider: "gmail", sector: "mail" });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.queryByText(/Export this connection/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Export/ })).toBeNull();
+    expect(screen.queryByText(/Every destructive action/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeTruthy();
+    expect(exp).not.toHaveBeenCalled();
+  });
+
+  // False statement 8 (N6): "Change it on the Plaid group →" led to a page with no cadence control, and
+  // "set once, for all Plaid banks" is not true (the server keeps one cadence per connection). False
+  // statement 6: "Reconnect at Plaid" sat on healthy banks. MUTATION: draw the link, the note, or the
+  // consent button on a healthy bank again → red.
+  it("a healthy Plaid bank shows its own cadence and offers no re-approval and no dead-end link", () => {
+    h.detail = detail({
+      connectionId: "plaid-chase", provider: "plaid", sector: "finance",
+      sync_interval_sec: 21600, min_interval_sec: 7200, default_interval_sec: 21600,
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    h.banks = [
+      {
+        institution: "Chase", mask: "8830", bankKey: "kc", dedupGroupId: null,
+        providers: [{ provider: "plaid", connectionId: "plaid-chase", itemStatus: "ok", lastSyncedAt: null }],
+        accountCount: 1, health: "ok", unmergedDuplicate: false, classConflict: false,
+      },
+    ];
+    renderDetail();
+    expect(screen.getByText("Sync every")).toBeTruthy();
+    expect(screen.getByText("6h")).toBeTruthy();
+    expect(screen.queryByText(/Plaid group|set once|for all Plaid banks|drift/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect at Plaid" })).toBeNull();
+    // "read-only" survives from the deleted gloss, as a value on the sub.
+    expect(screen.getByText(/^via Plaid · ••••8830 · read-only/)).toBeTruthy();
+    expect(screen.getByText("Renews about once a year. If it lapses, Reconnect at Plaid renews it in place.")).toBeTruthy();
+  });
+
+  // Cut list 6.8: the help that left the page lives in the provider's field guide, linked at the top,
+  // from the connect catalog's ONE derivation (never an address typed here). MUTATION: drop the link, or
+  // key it on the display name instead of the served provider → red.
+  it("links the provider's field guide in the masthead, from the catalog's one source", () => {
+    for (const provider of ["gmail", "apple", "plaid", HOME_ASSISTANT_PROVIDER, "apple_health"]) {
+      const def = PROVIDERS.find((p) => p.providerKey === provider)!;
+      expect(def).toBeTruthy();
+      h.detail = detail({
+        provider,
+        ...(provider === HOME_ASSISTANT_PROVIDER ? { sector: "home", policy_mode: "push", push_kind: "stream" } : {}),
+        ...(provider === "apple_health" ? { sector: "health", policy_mode: "push", push_kind: "webhook" } : {}),
+      });
+      h.all = [{ ...h.detail } as ConnectorStatus];
+      const view = renderDetail();
+      const link = screen.getByRole("link", { name: "Field guide →" });
+      expect(link.getAttribute("href")).toBe(guideUrl(def));
+      expect(link.getAttribute("target")).toBe("_blank");
+      view.unmount();
+    }
+    // A provider the catalog does not carry gets no link, never a guessed one.
+    h.detail = detail({ provider: "notion" });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    renderDetail();
+    expect(screen.queryByRole("link", { name: "Field guide →" })).toBeNull();
+  });
+
+  // The gateway stops waiting on a sync-now after a bound and the sync goes on in the background
+  // (`timed_out`, core/lifecycle.ts). "Synced — 0 updated." said it had finished. MUTATION: drop the
+  // timed-out branch → red.
+  it("a sync still running when the gateway stops waiting is not called synced", async () => {
+    vi.spyOn(api, "syncNow").mockResolvedValue({ connectionId: "c1", provider: "gmail", mode: "poll", ran: true, timed_out: true, note: "sync still running" });
+    h.detail = detail({ provider: "gmail" });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ToastProvider>
+          <MemoryRouter initialEntries={["/sources/c1"]}>
+            <Routes>
+              <Route path="/sources/:connectionId" element={<ConnectionDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+    expect(await screen.findByText(SYNC_STILL_RUNNING)).toBeTruthy();
+    expect(screen.queryByText(/^Synced/)).toBeNull();
   });
 });

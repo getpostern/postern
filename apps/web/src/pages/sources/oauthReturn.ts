@@ -69,7 +69,7 @@ export function oauthReturnToast(
     const one = heldLabels.length === 1;
     return {
       tone: "ok",
-      message: `${lead} ${joinList(heldLabels)} ${one ? "is" : "are"} paused, because a Google app password already reads ${one ? "it" : "them"} here. Open ${one ? "it" : "each"} to choose.`,
+      message: `${lead} ${joinList(heldLabels)} paused: ${providerDisplay("gmail")} already reads ${one ? "it" : "them"}. Open ${one ? "it" : "each"} to choose.`,
     };
   }
   if (sectorLabels.length === 0) {

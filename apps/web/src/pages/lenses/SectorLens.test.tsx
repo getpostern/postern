@@ -11,12 +11,13 @@
 // the PAGE did with the answer, not in a derivation.
 
 import "../../api/test-dom"; // jsdom global before React / testing-library load
-import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, NotServedError } from "../../api/client";
 import { ToastProvider } from "../../kit";
+import { ago } from "../../api/format";
 import { SectorLens } from "./SectorLens";
 import type {
   ActionCatalog,
@@ -121,14 +122,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("#100 item 5 — an empty sector's Sync now is drawn, disabled, and says why", () => {
-  it("an empty sector draws Sync now DISABLED with its reason, beside a live Connect CTA", async () => {
+describe("#100 item 5 — an empty sector draws no Sync now, and Connect is the one next step", () => {
+  it("an empty sector draws NO Sync now and no excuse for one, beside a live Connect CTA", async () => {
+    // #100 item 5 found an enabled Sync now that did nothing; it was then drawn disabled with a
+    // sentence to excuse it. a-console-that-says-less (cut list §6.6): a control that cannot act is
+    // not drawn, and its excuse goes with it. MUTATION: pass `onSyncNow` on the empty branch again
+    // (or drop the `onSyncNow ?` guard in LensMasthead) → RED.
     mockApi([]);
     renderLens();
     await screen.findByText(/No Finance source connected/i);
 
-    expect(syncBtn().disabled).toBe(true);
-    expect(screen.getByText(/no source is connected here yet/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /sync now/i })).toBeNull();
+    expect(screen.queryByText(/no source is connected here yet/i)).toBeNull();
+    expect(screen.getByText("Agents see nothing in Finance until you connect one.")).toBeTruthy();
+    // No masthead sentence either: the zero state says the sector is empty, once.
+    expect(screen.queryByText("Nothing is connected here yet.")).toBeNull();
 
     // …and the CTA next to it is NOT disabled. Disabling both would "fix" the dead button by
     // removing the one live affordance on the page.
@@ -286,7 +294,7 @@ describe("#58 — HOME renders its actions, and never reports itself read-only",
     // The whole served fact, in one sentence: the gate answered and its list here is empty. The
     // footnote `actions: [ ]` that used to carry the evidence is deleted (#106 §2c) — the wire's own
     // notation as a caption, saying nothing the sentence had not, in a form only we can read.
-    expect(container.textContent).toMatch(/No actions are exposed/);
+    expect(container.textContent).toMatch(/Read-only\. No actions here\./);
     expect(container.textContent).not.toMatch(/actions: ?\[/);
   });
 });
@@ -308,7 +316,7 @@ describe("#58 — a trimmed catalog is surfaced, and the narrowing reaches the w
     });
     const { container } = renderLens("home");
     await screen.findByText("home.light.turn_on");
-    expect(screen.getByText(/whole groups after the last one above may be missing/i)).toBeTruthy();
+    expect(screen.getByText("…and more. The list stops at 1, in id order.")).toBeTruthy();
     // "1 action" would be a claim about the catalog; the response only supports "showing 1".
     expect(container.textContent).not.toMatch(/\b1 action\b/);
     expect(screen.getByText("showing 1")).toBeTruthy();
@@ -346,7 +354,7 @@ describe("#58 — an outage in the catalog read is not an absent capability", ()
     await waitFor(() => expect(container.textContent).toMatch(/could not be read/i));
     expect(screen.getByText("gateway unreachable")).toBeTruthy();
     expect(container.textContent).not.toMatch(/read-only/i);
-    expect(container.textContent).not.toMatch(/build from before it could list/i);
+    expect(container.textContent).not.toMatch(/Update the gate to list/i);
   });
 
   it("a gateway with no catalog route still says exactly that — in the reader's words", async () => {
@@ -359,9 +367,67 @@ describe("#58 — an outage in the catalog read is not an absent capability", ()
     // person ever reads it. MUTATION: pass `err.message` through and print it → RED on the negative.
     mockApi([conn()]);
     const { container } = renderLens("finance");
-    await waitFor(() => expect(container.textContent).toMatch(/build from before it could list/i));
-    expect(container.textContent).toMatch(/update the gate/i);
+    await waitFor(() => expect(container.textContent).toMatch(/Update the gate to list what agents can do here/i));
     expect(container.textContent).not.toMatch(/no route|not served/i);
     expect(container.textContent).not.toMatch(/could not be read/i);
+  });
+});
+
+// ── a-console-that-says-less: one clock, and a failed read that is not a verdict ─────────────────
+
+describe("the sources band shows the one clock for every healthy row", () => {
+  it("a connected push stream shows its last time, never the healthy word 'streaming'", async () => {
+    // "streaming" sat in the clock's slot for a healthy stream — the shape the grammar's hard ban 2
+    // was written against ("live", "streaming", "Delivering" were each shown for something down).
+    // MUTATION: restore the `nextLine === "Instant — connected"` → "streaming" branch in
+    // SourcesBand's RowFreshness → RED.
+    mockApi([
+      conn({
+        connectionId: "ha1",
+        provider: "home_assistant",
+        sector: "home",
+        policy_mode: "push",
+        push_kind: "stream",
+        freshness: fresh("ok", { stream_state: "connected" }),
+      }),
+    ]);
+    renderLens("home");
+    await screen.findByText("Home Assistant");
+    // Inside the ROW: the masthead carries its own clock, and the page's text runs "push stream" and
+    // "streaming" together with no space, so a page-wide word match passes vacuously (found by the
+    // mutation, which stayed green against the first shape of this cell).
+    const row = screen.getByRole("link", { name: /Manage/ }).parentElement as HTMLElement;
+    expect(within(row).queryByText("streaming")).toBeNull();
+    expect(within(row).getByText(ago("2026-07-24T12:00:00Z"))).toBeTruthy();
+  });
+});
+
+// Fix round F6: the lens named a Google connection "Gmail" while the connect screens said "Google".
+// Both Google ways can hold one sector, so each row carries its way. MUTATION: put `gmail: "Gmail"`
+// back in api/format.ts, or name both "Google" → RED.
+describe("the sources band names a Google connection as Sources does", () => {
+  it("two Google ways in one sector are two named rows", async () => {
+    mockApi([
+      conn({ connectionId: "gm1", provider: "gmail", sector: "calendar", freshness: fresh("ok") }),
+      conn({ connectionId: "go1", provider: "google", sector: "calendar", status: "paused", freshness: fresh("paused") }),
+    ]);
+    renderLens("calendar");
+    expect(await screen.findByText("Google (app password)")).toBeTruthy();
+    expect(screen.getByText("Google (sign-in)")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Gmail/);
+  });
+});
+
+describe("a failed connections read on the lens", () => {
+  it("says the read failed and that it retries, never that the gate is not answering", async () => {
+    // Any failed read lands here — a 403 from the Host guard, a 500 — so "The gate isn't answering"
+    // claimed an outage it could not know. MUTATION: restore the old headline → RED.
+    mockApi([]);
+    vi.mocked(api.listConnectors).mockRejectedValue(new Error("Forbidden"));
+    const { container } = renderLens("finance");
+    expect(await screen.findByText("Could not read your connections")).toBeTruthy();
+    expect(screen.getByText("Retrying on its own.")).toBeTruthy();
+    expect(container.textContent).not.toMatch(/isn.t answering/i);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
   });
 });

@@ -48,6 +48,15 @@
   line-height: 19px;
 }
 
+/* The failed export's own message, under its lead line. The blast line's treatment, verbatim. */
+.exportReason {
+  display: block;
+  color: var(--color-faded);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 21px;
+}
+
 .exportBtn {
   flex-shrink: 0;
   padding: 9px 20px;
@@ -59,6 +68,11 @@
   font-size: 14px;
   font-weight: var(--weight-medium);
   line-height: 18px;
+}
+/* While the export runs. The seal's own disabled treatment. */
+.exportBtn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .typedBlock {

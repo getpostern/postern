@@ -16,7 +16,7 @@ export function SectorLensPage(): JSX.Element {
       <div className={styles.lens}>
         <ZeroState
           headline="No such sector"
-          reason={`“${sector ?? ""}” is not one of the six domains this gateway serves.`}
+          reason="The rail lists the six sectors."
           kind="unconnected"
           action={{ label: "Back to the Gatehouse", onAct: () => navigate("/") }}
         />

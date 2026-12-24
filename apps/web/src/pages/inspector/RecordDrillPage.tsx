@@ -59,8 +59,8 @@ export function RecordDrillPage(): JSX.Element {
       if (res.mode !== "record") {
         setLive({
           ok: false,
-          reason:
-            "The gate ran a whole-sector sync instead of fetching this one entry, so nothing here came from the source just now.",
+          // Truth 32: when the gate falls back to a sector sync, nothing shown is live.
+          reason: "The gate synced the whole sector instead. Nothing here is live.",
         });
         return;
       }
@@ -71,7 +71,7 @@ export function RecordDrillPage(): JSX.Element {
         reason:
           err instanceof NotServedError
             ? // Plain words: "no route for fetch_live" is our vocabulary, not the reader's (#106).
-              "This gate is running a build from before it could go out to the source for one entry. Update the gate and this will work."
+              "Update the gate to fetch one entry live."
             : err instanceof Error && err.message
               ? err.message // the SERVED reason — including "live record fetch not supported for <provider>"
               : "The source did not answer.",
@@ -175,19 +175,16 @@ export function RecordDrillPage(): JSX.Element {
                providers both report, so it has no provider payload of its own — the ones behind it do.
                "Merged" is the word every other finance surface already uses for it. */
             <div className={styles.rawEmpty}>
-              No payload — this entry is the merged one Postern serves for an account more than one
-              provider reports, so it has none of its own. Open the rows behind the merge to read
-              theirs.
+              No payload: this is a merged account. Its provider rows hold the payloads.
             </div>
           ) : (
             <div className={styles.rawScroll}>
               <pre className={styles.raw}>{rawText}</pre>
             </div>
           )}
-          <p className={styles.rawCaption}>
-            The faithful cache — the provider's own payload, normalized on top. Postern stores and
-            serves; it never derives.
-          </p>
+          {/* The caption under the raw block is deleted (a-console-that-says-less, cut list 4.1):
+              the section titles "Normalized" and "Raw · as the provider returned it" say it, and
+              "it never derives" was a creed, not a caption. */}
 
           {/* #57 — the per-record live drill, WIRED. The button reaches the source; whatever comes
               back is rendered below as its own thing, so a live answer can never be mistaken for the
@@ -205,9 +202,9 @@ export function RecordDrillPage(): JSX.Element {
                   ? "Fetch the body & attachments live"
                   : "Fetch live from source"}
             </button>
+            {/* Truth 32: a live fetch never replaces the cached copy, and is not stored. */}
             <span className={styles.liveReason}>
-              Goes out to the source for this one entry. Nothing above changes — what comes back is
-              shown separately, so you can see the difference.
+              Asks the source for this entry now. The cached copy stays as it is.
             </span>
 
             {live == null ? null : live.ok ? (
@@ -217,8 +214,7 @@ export function RecordDrillPage(): JSX.Element {
                 <Section title="Live · straight from the source, not stored" />
                 {live.record == null ? (
                   <div className={styles.rawEmpty}>
-                    The source says this entry no longer exists. The cached copy above is what Postern
-                    still holds.
+                    The source no longer has this entry. The copy above is cached.
                   </div>
                 ) : (
                   <div className={styles.rawScroll}>

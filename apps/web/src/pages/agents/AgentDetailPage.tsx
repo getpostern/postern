@@ -7,6 +7,10 @@
 //     grants once per session) and a 2026-07-28 client resolves them on every request. The sectors patch sends NO expiry key — see the toggle handler.
 //   - EXPIRY is a live control now (#80): `patchAgent` takes a tri-state `expiresInDays`, so all three
 //     meanings are reachable — leave it alone (absent), move it (a number), or never expire (null).
+//   - NO CONTROL THAT CANNOT ACT (a-console-that-says-less, Acceptance 8). The gateway refuses to move a
+//     revoked or lapsed key's deadline, and a revoked key's grants, so neither is drawn as a disabled control
+//     with a sentence excusing it: a revoked key's grants are a recap, and a dead key has no expiry chips.
+//     A lapsed key's next step (Rotate) is said once, on the grants line, with why in its fold.
 //   - PASSAGE is served (#89): `last_seen_at` is an aggregate over the WHOLE ledger, never reduced
 //     from the capped audit feed. It is a LOWER BOUND (audit is fire-and-forget and droppable), so the
 //     copy says "recorded" and the caveat is printed once, beside the value.
@@ -21,7 +25,7 @@ import { useAgents, useAudit, useInvalidateAgents } from "../../api/hooks";
 import { ago } from "../../api/format";
 import { SECTORS, isSector, type Agent, type AuditRow, type Sector } from "../../api/types";
 import { SectionRule } from "../../shell";
-import { ConfirmBar, ZeroState, useToast } from "../../kit";
+import { ConfirmBar, FoldedNote, ZeroState, useToast } from "../../kit";
 import { SectorToggle, GrantChip } from "./SectorToggle";
 import { ReadActNote } from "./ReadActNote";
 import { ConfirmOverlay } from "./ConfirmOverlay";
@@ -29,7 +33,8 @@ import { WakeUpsSection } from "./WakeUps";
 import type { MintPreset } from "./AgentsPage";
 import {
   EXPIRY_OPTIONS,
-  PASSAGE_LOWER_BOUND_NOTE,
+  PASSAGE_FLOOR,
+  PASSAGE_FLOOR_WHY,
   PASSAGE_NOT_REPORTED,
   REMOVE_BLAST_RADIUS,
   REVOKE_BLAST_RADIUS,
@@ -179,7 +184,8 @@ export function AgentDetailPage(): JSX.Element {
     onSuccess: () => {
       invalidate();
       setConfirm(null);
-      toast.show({ message: `${agentId} revoked — every token derived from it died too.` });
+      // The confirm just said what ends; the toast says only that it happened.
+      toast.show({ message: `${agentId} revoked.` });
       navigate("/agents");
     },
     onError: (e) => toast.show({ message: `Revoke failed — ${errMsg(e)}`, tone: "error" }),
@@ -190,7 +196,7 @@ export function AgentDetailPage(): JSX.Element {
     onSuccess: () => {
       invalidate();
       setConfirm(null);
-      toast.show({ message: `${agentId} removed — its entries in the ledger are kept.` });
+      toast.show({ message: `${agentId} removed.` });
       navigate("/agents");
     },
     onError: (e) => toast.show({ message: `Remove failed — ${errMsg(e)}`, tone: "error" }),
@@ -239,10 +245,10 @@ export function AgentDetailPage(): JSX.Element {
   // The expiry control's two facts: where the served deadline sits, and whether the gateway will
   // accept a move at all. An expiry edit is REFUSED on a dead key — moving the deadline of a revoked
   // or lapsed grant would hand the ORIGINAL secret its access back (`resolveBearer` re-reads the row
-  // per request), and every bridge refresh token derived from it with it. Rotation is the only way
-  // back from dead, so the chips stay drawn-and-disabled with that sentence rather than inviting a
-  // click the gateway will answer 400. Verified against `src/rest/admin.ts` `patchAgent`, whose guard
-  // is a clause in the UPDATE's own WHERE (both revoked and past-deadline).
+  // per request), and every bridge refresh token derived from it with it. Verified against
+  // `src/rest/admin.ts` `patchAgent`, whose guard is a clause in the UPDATE's own WHERE (both revoked
+  // and past-deadline). Rotation is the only way back from dead, so a dead key draws NO chips: a row of
+  // disabled chips and a sentence excusing them was a control that cannot act.
   const expirySel = expirySelection(agent.expires_at);
   const expiryEditable = status === "active";
 
@@ -264,43 +270,56 @@ export function AgentDetailPage(): JSX.Element {
         </div>
       </header>
 
-      {/* GRANTS — editable, one <SectorToggle>. */}
+      {/* GRANTS — editable, one <SectorToggle>; a revoked key's grants can never change, so they are a
+          recap (the register's chips), not six disabled toggles. */}
       <section className={styles.section} aria-label="Grants">
         <SectionRule label="Grants" />
-        <div className={styles.toggleGrid} role="group" aria-label="Granted sectors">
-          {SECTORS.map((s) => (
-            <SectorToggle
-              key={s}
-              sector={s}
-              granted={sectors.includes(s)}
-              onToggle={toggle}
-              disabled={revoked}
-            />
-          ))}
-        </div>
-        {/* The third case is not decoration: a LAPSED key can still have its grants edited (the gateway
-            allows a sectors-only patch on a dead grant, deliberately), but it has no next session to
-            apply them in — so the live-key sentence would promise something rotation is the only route
-            to. Status is already computed for the expiry control; this is the same fact, said once. */}
-        {/* #106: "Domain-level —" was the invariant's name, not the reader's. The rest of the sentence
-            already says the thing it was labelling, so the label was pure jargon overhead. */}
-        <p className={styles.hint}>
-          Each granted sector covers read and act across every provider in it.{" "}
-          {status === "revoked"
-            ? "This key is revoked; its grants can no longer change."
-            : status === "expired"
-              ? "Tap to toggle — but this key has lapsed, so nothing reaches your gate with it until you rotate it."
-              : "Tap to toggle; the change applies from the agent's next call."}
-        </p>
+        {revoked ? (
+          <div className={styles.toggleGrid} role="group" aria-label="Granted sectors">
+            {sectors.length > 0 ? (
+              SECTORS.filter((s) => sectors.includes(s)).map((s) => <GrantChip key={s} sector={s} />)
+            ) : (
+              <span className={styles.hint}>no sectors</span>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className={styles.toggleGrid} role="group" aria-label="Granted sectors">
+              {SECTORS.map((s) => (
+                <SectorToggle key={s} sector={s} granted={sectors.includes(s)} onToggle={toggle} />
+              ))}
+            </div>
+            {/* The second case is not decoration: a LAPSED key can still have its grants edited (the
+                gateway allows a sectors-only patch on a dead grant, deliberately), but it has no next
+                session to apply them in — so the live-key sentence would promise something rotation is
+                the only route to. Its expiry chips are not drawn (they cannot act), so this line is where
+                the lapsed key's next step is said, and its fold says why it is not "extend". */}
+            <p className={styles.hint}>
+              Each sector covers read and act across all its providers.{" "}
+              {status === "expired" ? (
+                <>
+                  Lapsed: nothing gets through with this key until you rotate it.
+                  <FoldedNote about="why rotate, not extend">
+                    Moving a lapsed or revoked key’s deadline would let the old key back in. So Postern
+                    refuses it.
+                  </FoldedNote>
+                </>
+              ) : (
+                "Changes apply from the agent's next call."
+              )}
+            </p>
+          </>
+        )}
         <GrantsReached agent={agent} />
-        <ReadActNote granted={sectors} />
+        {/* What a grant can do is a fact about a key that can still come through; a revoked key cannot. */}
+        {revoked ? null : <ReadActNote granted={sectors} />}
       </section>
 
       {/* KEY — the fingerprint, the served passage readout, the in-place expiry edit, the actions. */}
       <section className={styles.section} aria-label="Key">
         <SectionRule label="Key" />
         <div className={styles.keyRow}>
-          <span className={styles.keyFingerprint}>stored as sha-256 — the key itself is shown only once</span>
+          <span className={styles.keyFingerprint}>hash only · cannot be shown again</span>
           <LastSeen agent={agent} />
           <span className={styles.keySpacer} />
           {revoked ? (
@@ -335,7 +354,10 @@ export function AgentDetailPage(): JSX.Element {
         {/* The caveat that qualifies the readout above it — printed once, beside the value, in the same
             words the register uses. Audit is fire-and-forget by invariant, so this is a floor rather
             than a measurement, and the direction is the safe one for a revoke decision. */}
-        <p className={styles.hint}>{PASSAGE_LOWER_BOUND_NOTE}</p>
+        <p className={styles.hint}>
+          {PASSAGE_FLOOR}
+          <FoldedNote about="passage is a floor">{PASSAGE_FLOOR_WHY}</FoldedNote>
+        </p>
 
         {/* #80 in-place expiry edit — LIVE. `patchAgent`'s `expiresInDays` is tri-state, so all three
             meanings are reachable from here: Never sends explicit `null`, a preset sends the number,
@@ -347,50 +369,47 @@ export function AgentDetailPage(): JSX.Element {
             control, same markup, as the Mint form's expiry row.
 
             THE 50% DIM (see the module CSS): it applies through `:disabled` only, i.e. only while the
-            gateway will genuinely not accept a move (a dead key, or an edit in flight). On an inactive
+            gateway will genuinely not accept a move (an edit in flight; a dead key draws no chips). On an inactive
             control that dim is WCAG-exempt; as the permanent styling of a READ-OUT it would have been
             an unexempted contrast failure. Making these live is what settles that — do not "fix" the
             dim, and do not re-disable the row to display a value. */}
-        <div className={styles.expiryBlock}>
-          <span className={styles.expiryLabel}>Expiry</span>
-          {/* The reason is wired to the CONTROL, not just printed under it: a `disabled` button is not
-              focusable, so a screen-reader user who never lands on a chip would otherwise never hear
-              why it cannot be moved. Describing the group carries the sentence with the affordance. */}
-          <div
-            className={styles.expiryRow}
-            role="group"
-            aria-label="Expiry"
-            aria-describedby="agent-expiry-note"
-          >
-            {EXPIRY_OPTIONS.map((opt) => {
-              const on = isExpiryChipOn(expirySel, opt.days);
-              return (
-                <button
-                  key={opt.label}
-                  type="button"
-                  className={styles.expiryChip}
-                  data-on={on || undefined}
-                  aria-pressed={on}
-                  disabled={!expiryEditable || expiryMut.isPending}
-                  onClick={() => expiryMut.mutate(opt.days)}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+        {expiryEditable ? (
+          <div className={styles.expiryBlock}>
+            <span className={styles.expiryLabel}>Expiry</span>
+            {/* The note is wired to the CONTROL, not just printed under it: describing the group carries
+                what a move does (and, while one is in flight, that it is moving) with the affordance. */}
+            <div
+              className={styles.expiryRow}
+              role="group"
+              aria-label="Expiry"
+              aria-describedby="agent-expiry-note"
+            >
+              {EXPIRY_OPTIONS.map((opt) => {
+                const on = isExpiryChipOn(expirySel, opt.days);
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    className={styles.expiryChip}
+                    data-on={on || undefined}
+                    aria-pressed={on}
+                    disabled={expiryMut.isPending}
+                    onClick={() => expiryMut.mutate(opt.days)}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className={styles.hint} id="agent-expiry-note">
+              {expiryMut.isPending
+                ? "Moving the deadline…"
+                : `${
+                    expirySel.kind === "custom" ? `${expirySel.days} days left, not a preset; picking one replaces it. ` : ""
+                  }Same key, nothing to re-paste; a change ends the agent's open sessions.`}
+            </p>
           </div>
-          <p className={styles.hint} id="agent-expiry-note">
-            {expiryMut.isPending
-              ? "Moving the deadline…"
-              : status === "revoked"
-                ? "This key is revoked, so its deadline is fixed where it stopped — moving it would let the old key back in. Rotate to mint a fresh key with a new deadline."
-                : status === "expired"
-                  ? "This key has already lapsed, and moving the deadline would let the old key back in — so Postern refuses it. Rotate to mint a fresh key with a new deadline."
-                  : expirySel.kind === "custom"
-                    ? `This key lapses in ${expirySel.days} days, which isn’t one of the presets. Picking one replaces that deadline. The key itself doesn’t change, so nothing has to be re-pasted — but any open session of the agent ends, and the next one uses the same key.`
-                    : "Set when this key lapses. The key itself doesn’t change, so nothing has to be re-pasted — but any open session of the agent ends, and the next one uses the same key."}
-          </p>
-        </div>
+        ) : null}
       </section>
 
       {/* WAKE-UPS — what this agent asked to be told, with pause, resume and remove (design note §17). */}
@@ -402,7 +421,8 @@ export function AgentDetailPage(): JSX.Element {
         {passage.isLoading ? (
           <p className={styles.loading}>Reading the ledger…</p>
         ) : (passage.data ?? []).length === 0 ? (
-          <p className={styles.hint}>No calls recorded for {agent.agentId} in the reachable ledger window.</p>
+          // The feed this reads is the ledger's recent window, filtered: "recent" is all it can vouch for.
+          <p className={styles.hint}>No recent calls recorded for {agent.agentId}.</p>
         ) : (
           <div className={styles.passageList}>
             {(passage.data ?? []).map((row) => (

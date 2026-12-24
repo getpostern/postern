@@ -1,4 +1,4 @@
-/* ConnectRecipes — values ported from Paper 2IG-0 (endpoint card + three-path strip). */
+/* ConnectRecipes — values ported from Paper 2IG-0 (endpoint card + path strip). */
 
 .section {
   display: flex;
@@ -54,7 +54,24 @@
   line-height: 18px;
 }
 
-/* The three paths. */
+/* "Show recipes" — a layout toggle in the Console's text-button voice: `.pathLink` below, with the
+ * button resets and hover of the inspector's `.schemaBtn`. No new value. */
+.recipesToggle {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-seal);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.recipesToggle:hover {
+  text-decoration: underline;
+}
+
+/* The two paths. */
 .paths {
   display: flex;
   gap: 32px;
@@ -91,18 +108,6 @@
   font-family: var(--font-body);
   font-size: 14px;
   line-height: 1.5;
-}
-
-/* The stdio column's unavailability marker. Replaces the dead `.tag` (`transport: stdio`) rule:
-   .tag's box, in the small-caps treatment .recipeCopy already uses — no new token, no new size. */
-.unavailable {
-  align-self: flex-start;
-  color: var(--color-faded);
-  font-family: var(--font-sc);
-  font-size: 10px;
-  letter-spacing: 0.1em;
-  line-height: 16px;
-  text-transform: uppercase;
 }
 
 .recipe {

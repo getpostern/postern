@@ -145,7 +145,9 @@ const PROVIDER: Record<ProviderId, ProviderSpec> = {
   apple_health: { width: 26, height: 26, viewBox: "0 0 24 24", name: "Apple Health", Glyph: AppleGlyph },
   microsoft: { width: 24, height: 26, viewBox: "0 0 24 26", name: "Microsoft", Glyph: MicrosoftGlyph },
   google: { width: 24, height: 26, viewBox: "0 0 24 26", name: "Google", Glyph: GoogleGlyph },
-  gmail: { width: 24, height: 26, viewBox: "0 0 24 26", name: "Gmail", Glyph: GmailGlyph },
+  // The mail glyph names the brand, as the Google one does: the text beside it carries the way
+  // ("Google (app password)", api/format.ts). The glyph is the plate's and is unchanged.
+  gmail: { width: 24, height: 26, viewBox: "0 0 24 26", name: "Google", Glyph: GmailGlyph },
   simplefin: { width: 26, height: 26, viewBox: "0 0 400.808 400.808", name: "SimpleFIN", Glyph: SimplefinGlyph },
   plaid: { width: 24, height: 26, viewBox: "0 0 24 26", name: "Plaid", Glyph: PlaidGlyph },
   whoop: { width: 24, height: 24, viewBox: "0 0 24 24", name: "WHOOP", Glyph: WhoopGlyph },

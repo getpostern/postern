@@ -1,5 +1,8 @@
 import "../../api/test-dom";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { ToastProvider } from "../../kit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NotServedError, RestError, api } from "../../api/client";
 import { ConnectProvider } from "./ConnectProvider";
@@ -11,6 +14,25 @@ const routes = [
   { pattern: "/connect", element: <div>Add a source page</div> },
   { pattern: "/sources", element: <div>Sources page</div> },
 ];
+
+/** renderAt, with a handle on the query client, so a test can make the polled list answer again. */
+function renderWithClient(path: string): QueryClient {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <ToastProvider>
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            {routes.map((r) => (
+              <Route key={r.pattern} path={r.pattern} element={r.element} />
+            ))}
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>
+    </QueryClientProvider>,
+  );
+  return qc;
+}
 
 beforeEach(() => {
   vi.spyOn(api, "healthz").mockResolvedValue({ ok: true });
@@ -32,7 +54,9 @@ describe("ConnectProvider — the shared template", () => {
     expect(screen.getByText("SimpleFIN")).toBeTruthy();
     expect(screen.getByText("Get your access URL")).toBeTruthy();
     // The creates footer names the sector the credential fans out to.
-    expect(screen.getByText(/read-only\. Your banks are linked at SimpleFIN Bridge/)).toBeTruthy();
+    expect(screen.getByText("— read-only.")).toBeTruthy();
+    // Where the banks are linked is said once, by the custody footnote.
+    expect(screen.getByText(/SimpleFIN's Bridge holds those/)).toBeTruthy();
   });
 
   it("splices the OAuth redirect URI into step 2 (not a mock literal)", async () => {
@@ -48,6 +72,8 @@ describe("ConnectProvider — the shared template", () => {
   it("an unknown slug degrades to a zero-state, never a blank screen", () => {
     renderAt("/connect/nonsense", routes);
     expect(screen.getByText("No such source")).toBeTruthy();
+    expect(screen.getByText(/Postern has no connector called/).textContent).toMatch(/called nonsense\.$/);
+    expect(screen.getByRole("button", { name: "Back to Add a source" })).toBeTruthy();
   });
 });
 
@@ -276,6 +302,54 @@ describe("a connect whose first sync fails (#96 §4)", () => {
   });
 });
 
+// a Console that says less, false statement N5: "A device is already pushing Health data here." The
+// code checks only that a live connection exists (`useExisting`), and one that never received a push
+// meets that too. What is true is that an endpoint exists.
+// MUTATION: restore "A device is already pushing Health data here. …" in alreadyText → RED.
+describe("the already-connected notices say the state the code checks", () => {
+  it("Apple Health: an endpoint exists, whether or not anything was pushed to it", async () => {
+    vi.spyOn(api, "listConnectors").mockResolvedValue([
+      conn({ provider: "apple_health", sector: "health", connectionId: "hc0", policy_mode: "push", last_synced_at: null }),
+    ]);
+    renderAt("/connect/apple-health", routes);
+    expect(
+      await screen.findByText("Apple Health already has an endpoint here. Create another only for a second device."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/pushing/)).toBeNull();
+    // Creating a second one still takes an explicit yes (#55).
+    const create = screen.getByRole("button", { name: "Create another endpoint" }) as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+  });
+
+  // The consequence is the intent box; the notice says the state (rule 5).
+  // MUTATION: restore "Connecting again replaces the stored credential — it won’t create a second copy." → RED.
+  it("a paste source says it is connected, and the intent box says what connecting again does", async () => {
+    vi.spyOn(api, "listConnectors").mockResolvedValue([conn({ provider: "simplefin", sector: "finance", connectionId: "sf1" })]);
+    renderAt("/connect/simplefin", routes);
+    expect(await screen.findByText(/^SimpleFIN is already connected\.$/)).toBeTruthy();
+    expect(screen.getByLabelText("Yes — replace the stored credential.")).toBeTruthy();
+  });
+});
+
+// Truth 29: Postern never sees a bank login. Once per screen: the footnote, which stays in view while
+// Plaid Link is open in its own tab.
+// MUTATION: restore "…; Postern never sees your bank login." in the linking lead → RED (said twice).
+describe("Plaid's custody sentence is said once, also while linking", () => {
+  it("the linking state says where to choose banks, and the footnote alone says what Postern never sees", async () => {
+    vi.spyOn(api, "plaidAppStatus").mockResolvedValue({ configured: false, clientId: null, env: "production" });
+    vi.spyOn(api, "setPlaidApp").mockResolvedValue(undefined as never);
+    vi.spyOn(api, "plaidHostedLink").mockResolvedValue({ linkToken: "lt-1", hostedLinkUrl: "https://example.invalid/link" } as never);
+    vi.spyOn(api, "plaidPoll").mockResolvedValue({ connections: [], complete: false } as never);
+    vi.spyOn(window, "open").mockReturnValue(null);
+    renderAt("/connect/plaid", routes);
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "cid" } });
+    fireEvent.change(screen.getByLabelText("Secret"), { target: { value: "sec" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save & add a bank" }));
+    expect(await screen.findByText("Plaid Link opened in a new tab. Choose your banks there; each appears below when done.")).toBeTruthy();
+    expect(document.body.textContent!.match(/never sees your bank login/g)).toHaveLength(1);
+  });
+});
+
 describe("Apple Health device walkthrough (#27)", () => {
   it("shows the SERVED relative ingest path honestly and never dresses loopback as the reachable endpoint", async () => {
     vi.spyOn(api, "addCredential").mockResolvedValue({ credentialId: "cred1", provider: "apple_health", status: "active" });
@@ -307,6 +381,9 @@ describe("Apple Health device walkthrough (#27)", () => {
       /X-PCI-Webhook-Secret/,
     );
     expect(screen.getByText(/waiting for the first push/i)).toBeTruthy();
+    // The other half of the old "To build it by hand" note was a second copy of the Shortcuts route;
+    // it is said once now, inside "Build the request yourself".
+    expect(screen.queryByText(/To build it by hand/)).toBeNull();
     // #27: no origin is dressed up as the reachable endpoint. What PINS that is the exact-text
     // assertion above — the copyable value is the served `/api/ingest/abc123` and nothing else.
     //
@@ -324,6 +401,61 @@ describe("Apple Health device walkthrough (#27)", () => {
     expect(screen.queryByText("http://localhost:8787/api/ingest/abc123")).toBeNull();
     // The operator is told the reachable host is their configured remote-access address, not the Console.
     expect(screen.getByText(/remote-access host/i)).toBeTruthy();
+    expect(screen.getByText(/your phone cannot reach that/)).toBeTruthy();
+  });
+
+  // Found by a Console that says less (Unit 2 design note §4): "waiting for the first push" stayed on
+  // screen after the phone had pushed, because nothing checked it. It now reads the minted connection
+  // from the list the screen already polls.
+  //
+  // MUTATION: render the waiting line whatever `lastPush` is → RED (it stays after the push).
+  it("says it is waiting only until the served clock shows the first push", async () => {
+    vi.spyOn(api, "addCredential").mockResolvedValue({ credentialId: "cred1", provider: "apple_health", status: "active" });
+    vi.spyOn(api, "createConnector").mockResolvedValue({
+      connectionId: "hc1",
+      sector: "health",
+      provider: "apple_health",
+      status: "active",
+    });
+    vi.spyOn(api, "mintIngestSecret").mockResolvedValue({ ingestUrl: "/api/ingest/hc1", secret: "whsec_test_0002" });
+    const served = (lastHeardAt: string | null) =>
+      conn({
+        connectionId: "hc1",
+        provider: "apple_health",
+        sector: "health",
+        policy_mode: "push",
+        push_kind: "webhook",
+        last_synced_at: lastHeardAt,
+        freshness: {
+          state: lastHeardAt ? "ok" : "never_synced",
+          last_heard_at: lastHeardAt,
+          next_expected_at: null,
+          stream_state: null,
+          error: null,
+        },
+      });
+    const list = vi.mocked(api.listConnectors);
+    list.mockResolvedValue([]);
+    const qc = renderWithClient("/connect/apple-health");
+    fireEvent.click(screen.getByRole("button", { name: "Create your ingest endpoint" }));
+    expect(await screen.findByText("/api/ingest/hc1")).toBeTruthy();
+
+    // Listed, never pushed: the served clock is empty, so the screen is still waiting.
+    list.mockResolvedValue([served(null)]);
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    expect(screen.getByText(/waiting for the first push/)).toBeTruthy();
+
+    // The phone pushes; the gateway's next answer carries the clock (the screen polls this list).
+    list.mockResolvedValue([served(new Date(Date.now() - 120_000).toISOString())]);
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    await waitFor(() => expect(screen.queryByText(/waiting for the first push/)).toBeNull());
+    expect(screen.getByText(/^Last synced /)).toBeTruthy();
+    // No healthy word stands in for the time (freshness grammar, hard ban 2).
+    expect(screen.queryByText(/received|live|streaming/i)).toBeNull();
   });
 });
 
@@ -372,31 +504,83 @@ describe("the Apple Health payload template (#27, step 4)", () => {
     });
   }
 
-  it("names Health Auto Export — the app the issue names — and keeps the Shortcuts route beside it", async () => {
+  /** "Build the request yourself": the one section toggle on these screens. */
+  const toggle = () => screen.getByRole("button", { name: "Build the request yourself" });
+  /** The section it controls, found through its own aria-controls, so a dangling IDREF fails here. */
+  function section(): HTMLElement {
+    const id = toggle().getAttribute("aria-controls");
+    expect(id).toBeTruthy();
+    const el = document.getElementById(id!);
+    expect(el).not.toBeNull();
+    return el!;
+  }
+
+  it("names Health Auto Export — the app the issue names — as the lead, and keeps the Shortcuts route", async () => {
     stubMint();
     renderAt("/connect/apple-health", routes);
-    expect(screen.getByText("Health Auto Export")).toBeTruthy();
+    // The lead path is a step, visible on load.
+    expect(screen.getByText("In the Health Auto Export app, add a REST API automation to that endpoint.")).toBeTruthy();
 
     // NOT a replacement: #27 asks for the app OR a Shortcuts automation, and the hand-built route may
-    // not be removed to make room for this one. It lives in the minted branch, so reach that branch
-    // rather than assert it into existence.
+    // not be removed to make room for this one. It is said once, inside the section, in BOTH states.
     //
     // #106 §2b removed the AFFORDANCE and kept the ROUTE: there is no Postern-published shortcut and
     // no endpoint that serves one, so a disabled "Add the Postern Health shortcut" button beside a
-    // fake QR captioned "not served" was a dead control plus a build-status label. The instruction it
-    // was sitting on top of is now the instruction. Both halves are asserted, because deleting the
-    // button without keeping the instruction would be removing a capability.
+    // fake QR captioned "not served" was a dead control plus a build-status label.
+    fireEvent.click(toggle());
+    expect(within(section()).getByText(/In Shortcuts, POST it with “Get Contents of URL”/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Create your ingest endpoint" }));
     expect(await screen.findByText("/api/ingest/abc123")).toBeTruthy();
-    expect(screen.getByText(/Get Contents of\s+URL/)).toBeTruthy();
-    expect(screen.getByText("Health Auto Export")).toBeTruthy();
+    expect(within(section()).getByText(/Get Contents of URL/)).toBeTruthy();
     // No dead control, and no caption narrating what we have not built.
     expect(screen.queryByRole("button", { name: /Add the Postern Health shortcut/ })).toBeNull();
     expect(screen.queryByText("not served")).toBeNull();
   });
 
+  /**
+   * a Console that says less, structural finding 7: the full payload contract rendered on first view,
+   * though the lead path, Health Auto Export, never needs it. It sits behind a section toggle: a plain
+   * button with aria-expanded and aria-controls, closed on load, the section in the DOM and `hidden`.
+   *
+   * MUTATION: start the toggle open (`useState(true)`) → RED. Drop `hidden={!open}` → RED.
+   */
+  it("keeps the payload contract behind a section toggle, closed on load", () => {
+    const { container } = renderAt("/connect/apple-health", routes);
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(section().hidden).toBe(true);
+    expect(section().contains(container.querySelector("pre"))).toBe(true);
+    // The template, its copy button and the body rules are all inside it.
+    expect(screen.queryByRole("button", { name: "Copy the template" })).toBeNull();
+
+    fireEvent.click(toggle());
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    expect(section().hidden).toBe(false);
+    expect(screen.getByRole("button", { name: "Copy the template" })).toBeTruthy();
+    // The date rule is in view once open: a point Postern cannot date is skipped in silence.
+    expect(within(section()).getByText(/Postern skips a point it cannot date\./)).toBeTruthy();
+
+    fireEvent.click(toggle());
+    expect(section().hidden).toBe(true);
+  });
+
+  // The body's key rules are a mechanism, folded under a self-naming mark inside the section.
+  // MUTATION: render the five rules as plain text in the section → RED (visible once the section opens).
+  it("folds the body's key rules under “How Postern reads this body”", () => {
+    renderAt("/connect/apple-health", routes);
+    fireEvent.click(toggle());
+    const mark = screen.getByRole("button", { name: "How Postern reads this body" });
+    expect(mark.getAttribute("aria-expanded")).toBe("false");
+    const note = document.getElementById(mark.getAttribute("aria-controls")!)!;
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toMatch(/sleep_analysis becomes a sleep session/);
+    expect(note.textContent).toMatch(/never duplicates them/);
+    fireEvent.click(mark);
+    expect(note.hidden).toBe(false);
+  });
+
   it("renders the template verbatim, character for character", () => {
     const { container } = renderAt("/connect/apple-health", routes);
+    fireEvent.click(toggle());
     expect(renderedTemplate(container)).toBe(HEALTH_PUSH_TEMPLATE);
     // The three keys a reader is here for, so a template gutted to `{}` cannot pass on identity alone.
     for (const key of ["metrics", "sleep_analysis", "workouts"]) {
@@ -408,16 +592,17 @@ describe("the Apple Health payload template (#27, step 4)", () => {
     // The exact copy that made source-diving necessary. Rendering the template while ALSO still
     // saying "your Health export" would leave the vague instruction as the thing a user follows.
     //
-    // The sentence lives in the MINTED branch, so this must mint before it can see anything. Written
-    // without the mint first, it was vacuous — mutation-verified: restoring the old wording left it
-    // green, because the element it looks for had never rendered.
+    // The Shortcuts sentence now lives in the section, in both states; this mints first so the
+    // minted branch is in the scan too.
     stubMint();
     renderAt("/connect/apple-health", routes);
     fireEvent.click(screen.getByRole("button", { name: "Create your ingest endpoint" }));
+    expect(await screen.findByText("/api/ingest/abc123")).toBeTruthy();
+    fireEvent.click(toggle());
     // The positive half proves the sentence is on screen at all, so the negative half is a claim about
     // its WORDING rather than about its absence.
-    expect(await screen.findByText(/POSTs the body below/)).toBeTruthy();
-    expect(screen.queryByText(/POSTs your Health export/)).toBeNull();
+    expect(screen.getByText(/POST it with “Get Contents of URL”/)).toBeTruthy();
+    expect(screen.queryByText(/Health export/)).toBeNull();
   });
 
   it("is reachable BEFORE a mint and AFTER one — a returning operator never lands on the mint branch", async () => {
@@ -439,6 +624,7 @@ describe("the Apple Health payload template (#27, step 4)", () => {
     // One stringify, rendered and copied. Two would drift, and the one a user pastes is the one they
     // never proofread.
     const { container } = renderAt("/connect/apple-health", routes);
+    fireEvent.click(toggle());
     fireEvent.click(screen.getByRole("button", { name: "Copy the template" }));
     expect(writeText).toHaveBeenCalledWith(renderedTemplate(container));
     expect(writeText).toHaveBeenCalledWith(HEALTH_PUSH_TEMPLATE);
@@ -480,7 +666,7 @@ describe("the Home Assistant screen gets a first user to the token and a reachab
 
     const field = screen.getByLabelText("Instance URL").parentElement!;
     expect(field.textContent).toMatch(/Settings → System → Network/);
-    expect(field.textContent).toMatch(/IPv4 address of the connected adapter/);
+    expect(field.textContent).toMatch(/connected adapter’s IPv4 address/);
     // Still the one field it belongs to — the token field does not carry it.
     expect(screen.getByLabelText("Long-lived token").parentElement!.textContent).not.toMatch(/IPv4/);
   });

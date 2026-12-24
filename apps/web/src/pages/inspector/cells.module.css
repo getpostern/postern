@@ -99,7 +99,7 @@
  *
  * Its two former companions in that register are gone (#106): `AgentsBand.module.css
  * .agentSeenUnserved` (deleted — an unserved last-seen prints nothing now) and
- * `InspectorPage.module.css .degradedReason` (no longer italic — it carries a sentence, not a gap).
+ * `InspectorPage.module.css .degradedReason` (deleted with its caption, a-console-that-says-less).
  * This one survives on purpose and is a different thing from both: a TABLE CELL, in a lane of mono
  * values, whose 12px/16px treatment is read off the Finance inspector artboard (`6I9-0` / node `6ML-0`).
  * A cell must hold something, and italic is what says "this is not one of the values above". */

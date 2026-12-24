@@ -72,7 +72,7 @@ describe("provenanceEntries", () => {
     expect(map.connection).toBe("SimpleFIN");
     expect(map.source_object_id).toBe("sfin_txn_8f3a2c");
     expect(map.deleted_at).toBe("— · live");
-    expect(map.dedup).toBe("not shadowed");
+    expect(map.dedup).toBe("not merged");
   });
 
   it("falls back to the raw connection_id when the connector isn't loaded", () => {
@@ -88,18 +88,27 @@ describe("provenanceEntries", () => {
   });
 });
 
+// One word for the finance merge across the Console, "merged" (a-console-that-says-less, cut list
+// 4.0): "shadowed", "merged (winner)" and "deduped" were three more names for one thing.
+// MUTATION: restore any of the old four values → RED on its cell.
 describe("dedupLabel — finance-aware", () => {
-  it("a shadowed provider row", () => {
-    expect(dedupLabel({ ...txn, shadowed_by_id: "win-1" })).toBe("shadowed by a merge");
+  it("a provider row behind a merge", () => {
+    expect(dedupLabel({ ...txn, shadowed_by_id: "win-1" })).toBe("behind a merge");
   });
-  it("a merged winner", () => {
-    expect(dedupLabel({ ...txn, shadowed_by_id: null, dedup_group_id: "grp-1" })).toBe("merged (winner)");
+  it("the merged row Postern serves", () => {
+    expect(dedupLabel({ ...txn, shadowed_by_id: null, dedup_group_id: "grp-1" })).toBe("merged (served)");
   });
-  it("a pristine un-merged finance row", () => {
-    expect(dedupLabel(txn)).toBe("not shadowed");
+  it("an un-merged finance row", () => {
+    expect(dedupLabel(txn)).toBe("not merged");
   });
   it("a non-finance row has no shadow columns at all", () => {
-    expect(dedupLabel({ id: "x", subject: "hi" })).toBe("not deduped");
+    expect(dedupLabel({ id: "x", subject: "hi" })).toBe("not merged");
+  });
+  it("a merged account has no connection of its own, and says what it is", () => {
+    const map = Object.fromEntries(
+      provenanceEntries({ ...txn, connection_id: null }, null, false).map((e) => [e.key, e.value]),
+    );
+    expect(map.connection).toBe("merged account");
   });
 });
 

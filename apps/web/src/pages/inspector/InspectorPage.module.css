@@ -89,8 +89,8 @@
  * Was a struck-through, unpressable affordance with a bearer-gated reason beside it. `get_schema` is
  * served to the loopback Console now, so `.degradedBtn` (line-through, cursor:not-allowed, opacity)
  * is GONE — a disabled treatment on a working control is the lie in the other direction. The row
- * layout survives unchanged, so the surface sits exactly where it did; the caption's italic did NOT
- * survive #106 §3 — see `.degradedReason`. */
+ * layout survives unchanged, so the surface sits exactly where it did. The caption that sat beside
+ * the button is deleted (a-console-that-says-less): the button's own words say what it does. */
 .degraded {
   display: flex;
   align-items: baseline;
@@ -116,19 +116,6 @@
 .schemaBtn:hover,
 .pagerBtn:hover {
   text-decoration: underline;
-}
-
-/* The caption beside the schema control (#106 §3). It was 12.5px italic — a size the token scale does
- * not carry (it steps 11 → 13) and, in Paper, a size used only for dense mono/data lines: pager counts,
- * field keys, raw payload rows, table cells. `find_nodes` on the Console file returns 81 nodes at
- * 12.5px and NOT ONE of them is italic, and none is a prose caption. So this treatment was invented
- * twice over, for a sentence that is now a plain statement of what the control does rather than an
- * apology for what it cannot. 13px is `--text-sm`; upright, because this is a fact, not a gap. */
-.degradedReason {
-  color: var(--color-faded);
-  font-family: var(--font-body);
-  font-size: 13px;
-  line-height: 18px;
 }
 
 /* The panel itself. Values reused verbatim from the record drill's raw block

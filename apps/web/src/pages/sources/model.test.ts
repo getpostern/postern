@@ -412,7 +412,7 @@ describe("sourceGroupAnchorId — one key for the link and for the group it land
 });
 
 describe("cadenceCell / lastHeardCell — read the served freshness, never a clock", () => {
-  it("a healthy poll names its cadence; a held (errored) poll says 'held'", () => {
+  it("a healthy poll names its cadence; an errored poll not retried says 'not syncing'", () => {
     const ok = conn({ policy_mode: "poll", sync_interval_sec: 900, freshness: fresh("ok") });
     expect(cadenceCell(ok)).toEqual({ text: "every 15m · poll", alarm: false });
     const errored = conn({
@@ -420,11 +420,12 @@ describe("cadenceCell / lastHeardCell — read the served freshness, never a clo
       status: "error",
       freshness: fresh("error", { error: { message: "consent withdrawn", since: null } }),
     });
-    expect(cadenceCell(errored).text).toBe("held");
+    expect(cadenceCell(errored).text).toBe("not syncing");
   });
-  // when-a-source-goes-quiet.md: "held" is true only of a connection Postern does not poll on its cadence.
+  // when-a-source-goes-quiet.md: "not syncing" is true only of a connection Postern does not poll on its
+  // cadence. "held" was the word until the cut: it read as a third name for "needs you".
   // MUTATION: cadenceCell ignores the served `retrying` → red.
-  it("a poll Postern is retrying keeps its cadence; one that needs the person is held", () => {
+  it("a poll Postern is retrying keeps its cadence; one that needs the person is not syncing", () => {
     const failing = conn({
       policy_mode: "poll",
       sync_interval_sec: 900,
@@ -438,12 +439,19 @@ describe("cadenceCell / lastHeardCell — read the served freshness, never a clo
       status: "error",
       freshness: fresh("error", { error: { message: "gmail: sign-in refused", since: null, retrying: false, needs_person: true }, alarm: true }),
     });
-    expect(cadenceCell(refused).text).toBe("held");
+    expect(cadenceCell(refused).text).toBe("not syncing");
+    expect(cadenceCell(refused).text).not.toMatch(/held/);
   });
   // #106: the cadence lane answers "how often?", so it stopped answering with two transport names —
   // "websocket" is a protocol a person managing their home has never met, and "on write" was ours for
   // the moment a device posts. MUTATION: put either old string back → RED here.
-  it("a live stream reads 'streaming' in last-heard, 'push · live' in cadence — never a protocol name", () => {
+  //
+  // And no healthy word (grammar hard ban 2): "push · live" printed for a stream that was down, and a
+  // connected stream's clock cell read "streaming", a second name for the one clock. A stream shows the
+  // grammar's "instant" while it is healthy, "not syncing" while the server says it is loud, and its
+  // last time like every other row. MUTATION: restore "push · live" or "streaming", or let a down
+  // stream keep "push · instant" → red.
+  it("a stream reads 'push · instant' and its last time, never 'live' or 'streaming', and 'not syncing' when down", () => {
     const ha = conn({
       provider: "home_assistant",
       sector: "home",
@@ -451,9 +459,24 @@ describe("cadenceCell / lastHeardCell — read the served freshness, never a clo
       push_kind: "stream",
       freshness: fresh("ok", { stream_state: "connected" }),
     });
-    expect(cadenceCell(ha).text).toBe("push · live");
-    expect(cadenceCell(ha).text).not.toMatch(/websocket/i);
-    expect(lastHeardCell(ha).text).toBe("streaming");
+    expect(cadenceCell(ha).text).toBe("push · instant");
+    expect(cadenceCell(ha).text).not.toMatch(/websocket|live/i);
+    expect(lastHeardCell(ha).text).toMatch(/ ago$/);
+    expect(lastHeardCell(ha).text).not.toMatch(/stream/i);
+
+    const down = conn({
+      provider: "home_assistant",
+      sector: "home",
+      policy_mode: "push",
+      push_kind: "stream",
+      freshness: fresh("unreachable", {
+        stream_state: "down",
+        error: { message: "push stream down", since: null, retrying: true, needs_person: false },
+        alarm: true,
+      }),
+    });
+    expect(cadenceCell(down).text).toBe("not syncing");
+    expect(lastHeardCell(down)).toEqual({ text: lastHeardCell(ha).text, alarm: true });
   });
   it("a device push reads 'push · when sent' — the schedule from the reader's side", () => {
     const ah = conn({ provider: "apple_health", sector: "health", policy_mode: "push", push_kind: "webhook" });
@@ -489,12 +512,20 @@ describe("groupHealth — ok / partial / down", () => {
 });
 
 describe("plaidGroupCadence (#88, read-only from per-bank values)", () => {
-  it("uniform intervals → 'every N, all of them'", () => {
+  // MUTATION: restore "every N, all of them" (the value already says it is all of them) → red.
+  it("uniform intervals → 'every N'", () => {
     const cs = [
       conn({ provider: "plaid", sync_interval_sec: 7200, min_interval_sec: 7200, default_interval_sec: 7200 }),
       conn({ provider: "plaid", sync_interval_sec: 7200, min_interval_sec: 7200, default_interval_sec: 7200 }),
     ];
-    expect(plaidGroupCadence(cs)).toBe("every 2h, all of them");
+    expect(plaidGroupCadence(cs)).toBe("every 2h");
+  });
+  // "shared cadence" claimed a sharing the code never checks. MUTATION: return it again → red.
+  it("no served interval → no cadence claim at all", () => {
+    const cs = [
+      conn({ provider: "plaid", sync_interval_sec: null, min_interval_sec: null, default_interval_sec: null }),
+    ];
+    expect(plaidGroupCadence(cs)).toBeNull();
   });
   it("divergent intervals are reported honestly, never faked into one", () => {
     const cs = [
@@ -525,7 +556,7 @@ describe("sourcesSummary — the design's spelled structural counts (#91)", () =
       true,
     );
     // …and no bare figure survives in the structural clause (the tell of the second speller).
-    expect(s.sentence.split(" — ")[0]).not.toMatch(/\d/);
+    expect(s.sentence).not.toMatch(/\d/);
   });
 
   it("keeps the singular nouns singular", () => {
@@ -535,13 +566,18 @@ describe("sourcesSummary — the design's spelled structural counts (#91)", () =
 });
 
 describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", () => {
-  it("all flowing keeps the explanatory tail", () => {
+  // Quiet is the healthy state (grammar Rule 1): the structure, and no healthy word. The grouping rule
+  // the tail explained is what the nested rows show, and what a Remove takes is said in its confirm.
+  // MUTATION: put "— all flowing" or the grouping tail back → red.
+  it("healthy, it is the structure alone", () => {
     const s = sourcesSummary(groupConnectors([conn({ provider: "apple", sector: "mail" })]));
     expect(s.needsYou).toBe(0);
-    expect(s.sentence).toContain("all flowing");
-    expect(s.sentence).toContain("Removing either takes everything under it");
+    expect(s.sentence).toBe("One connection behind one provider, across one sector.");
   });
-  it("changes shape when something is wrong and demotes the healthy summary to the last clause", () => {
+  // Wrong, it is the exceptions alone, one short sentence per group: the totals and the "need you" tally
+  // are the mono count line beside it. MUTATION: put the lead, the tally or "Everything else is flowing"
+  // back → red.
+  it("changes shape when something is wrong: the exceptions alone, no lead, no tally, no healthy word", () => {
     const cs = [
       // One Microsoft credential feeding mail+calendar, whole thing down.
       conn({ provider: "microsoft", sector: "mail", credentialId: "ms-1", freshness: fresh("error") }),
@@ -550,11 +586,8 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
     ];
     const s = sourcesSummary(groupConnectors(cs));
     expect(s.needsYou).toBe(2);
-    expect(s.sentence).toMatch(/need you/i);
-    expect(s.sentence).toContain("Microsoft needs you");
-    expect(s.sentence).toContain("Everything else is flowing");
-    // never a healthy badge word appended to an unchanged sentence — the shape changed.
-    expect(s.sentence).not.toContain("all flowing");
+    expect(s.sentence).toBe("Microsoft needs you — two sectors at once.");
+    expect(s.sentence).not.toMatch(/flowing|connections behind|need you:/i);
   });
 
   // The two exception clauses were the only spelled counts in this file with no cell at all, and both
@@ -569,7 +602,7 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
         conn({ provider: "plaid", sector: "finance", credentialId: "p-a", freshness: fresh("error") }),
       ]),
     );
-    expect(one.sentence).toContain("one Plaid bank is due for re-approval");
+    expect(one.sentence).toBe("One Plaid bank is due for re-approval.");
 
     const two = sourcesSummary(
       groupConnectors([
@@ -577,7 +610,7 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
         conn({ provider: "plaid", sector: "finance", credentialId: "p-b", freshness: fresh("error") }),
       ]),
     );
-    expect(two.sentence).toContain("two Plaid banks are due for re-approval");
+    expect(two.sentence).toBe("Two Plaid banks are due for re-approval.");
   });
 
   // when-a-source-goes-quiet.md: re-approval is named only for a bank the served health says is the
@@ -588,7 +621,7 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
     const only = sourcesSummary(
       groupConnectors([conn({ provider: "plaid", sector: "finance", credentialId: "p-a", freshness: fresh("error", { error: passing, alarm: true }) })]),
     );
-    expect(only.sentence).toContain("one Plaid bank is not syncing");
+    expect(only.sentence).toBe("One Plaid bank is not syncing.");
     expect(only.sentence).not.toContain("re-approval");
     const both = sourcesSummary(
       groupConnectors([
@@ -596,16 +629,16 @@ describe("sourcesSummary — the exceptions-first masthead sentence (§14.4)", (
         conn({ provider: "plaid", sector: "finance", credentialId: "p-b", freshness: fresh("error", { error: refused, alarm: true }) }),
       ]),
     );
-    expect(both.sentence).toContain("one Plaid bank is due for re-approval and one Plaid bank is not syncing");
+    expect(both.sentence).toBe("One Plaid bank is due for re-approval; one is not syncing.");
   });
 
-  it("spells the held-sector count of a credential that is wholly down", () => {
+  // "held" also meant "not retrying" on this page (the cadence cell); "needs you" already says it.
+  // MUTATION: put "held" back in the clause → red.
+  it("spells the sector count of a credential that is wholly down, without 'held'", () => {
     const cs = ["mail", "calendar", "contacts"].map((sector) =>
       conn({ provider: "apple", sector: sector as Sector, credentialId: "apple-1", freshness: fresh("error") }),
     );
-    expect(sourcesSummary(groupConnectors(cs)).sentence).toContain(
-      "iCloud needs you — three sectors held at once",
-    );
+    expect(sourcesSummary(groupConnectors(cs)).sentence).toBe("iCloud needs you — three sectors at once.");
   });
 });
 
@@ -623,6 +656,25 @@ describe("provider vocabulary", () => {
     expect(providerTileId("apple_health")).toBe("apple_health");
     expect(providerTileId("nonsense")).toBeNull();
     expect(providerSub("apple")).toBe("app-password · imap + dav");
+  });
+
+  // Fix round F6: a Google connection's name carries its way ("Google (app password)"), so the sub-line
+  // under it does not say the way a second time. MUTATION: put "app-password · " back on gmail → RED.
+  it("names a Google connection with its way, and says the way once", () => {
+    expect(providerDisplay("gmail")).toBe("Google (app password)");
+    expect(providerDisplay("google")).toBe("Google (sign-in)");
+    expect(providerSub("gmail")).toBe("imap + dav");
+    expect(providerSub("gmail")).not.toMatch(/app.password/);
+  });
+
+  // "byo" is jargon; the person registers the app themselves. MUTATION: put "byo app" back on any
+  // provider → red.
+  it("says 'own app', never 'byo app'", () => {
+    expect(providerSub("microsoft")).toBe("own app · oauth");
+    for (const p of ["microsoft", "google", "plaid", "whoop"]) {
+      expect(providerSub(p)).toMatch(/^own app · /);
+      expect(providerSub(p)).not.toMatch(/byo/i);
+    }
   });
 
   // Home Assistant is the one provider whose WIRE value (`home_assistant`) and whose MARK id
@@ -711,9 +763,7 @@ describe("the Sources masthead says 'needs you' only when the person must act", 
     );
     expect(s.needsYou).toBe(1);
     expect(s.notSyncing).toBe(1);
-    expect(s.sentence).toContain("One needs you, one is not syncing:");
-    expect(s.sentence).toContain("Gmail is not syncing");
-    expect(s.sentence).toContain("Microsoft needs you");
+    expect(s.sentence).toBe("Google (app password) is not syncing. Microsoft needs you.");
   });
 
   it("a credential wholly down that Postern tries again is not 'held'", () => {
@@ -721,7 +771,7 @@ describe("the Sources masthead says 'needs you' only when the person must act", 
       conn({ provider: "apple", sector: sector as Sector, credentialId: "apple-1", status: "error", freshness: fresh("error", { error: loud, alarm: true }) }),
     );
     const s = sourcesSummary(groupConnectors(cs));
-    expect(s.sentence).toContain("iCloud is not syncing — two sectors at once");
+    expect(s.sentence).toBe("iCloud is not syncing — two sectors at once.");
     expect(s.sentence).not.toMatch(/needs? you|held/);
   });
 });

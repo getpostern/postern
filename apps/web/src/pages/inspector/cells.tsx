@@ -137,6 +137,12 @@ export function rowProvenance(row: Row): RowProvenance | null {
   };
 }
 
+/** ONE word for the finance merge across the lens, the inspector and the record drill
+ *  (a-console-that-says-less, cut list 4.0): "union", "shadowed", "merged (winner)" and "deduped"
+ *  were four names for one thing. "merged" is the word the merge question and its toast use. */
+const MERGED = "merged";
+const BEHIND_A_MERGE = "behind a merge";
+
 /** Which of the four answers a `__source` cell is rendering — the cell's ink follows from it. */
 export type SourceKind = "union" | "provider" | "unknown" | "unserved";
 
@@ -156,15 +162,18 @@ export function sourceCell(row: Row): { text: string; kind: SourceKind } {
     // Not served. Finance's reserved-namespace derivation is the one honest thing still available
     // (CLAUDE.md / ADR 0021: `union:%` is a reserved `source_object_id` namespace).
     const soid = typeof row.source_object_id === "string" ? row.source_object_id : "";
-    if (soid.startsWith("union:")) return { text: "union", kind: "union" };
-    if (shadowed) return { text: "shadowed", kind: "provider" };
-    return { text: "not served", kind: "unserved" };
+    if (soid.startsWith("union:")) return { text: MERGED, kind: "union" };
+    if (shadowed) return { text: BEHIND_A_MERGE, kind: "provider" };
+    // The wire carried no provenance: a dash, which claims nothing. It is still never "unknown
+    // source", which is an answer the gateway gave (api/notserved.test.ts). "not served" was our
+    // word for our wire (#106 §2a) in a cell a person reads.
+    return { text: DASH, kind: "unserved" };
   }
 
-  if (p.merged) return { text: "union", kind: "union" };
+  if (p.merged) return { text: MERGED, kind: "union" };
   if (p.provider !== null) {
     const name = humanize(p.provider);
-    return { text: shadowed ? `${name} · shadowed` : name, kind: "provider" };
+    return { text: shadowed ? `${name} · ${BEHIND_A_MERGE}` : name, kind: "provider" };
   }
   return { text: "unknown source", kind: "unknown" };
 }

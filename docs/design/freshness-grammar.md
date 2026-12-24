@@ -81,7 +81,7 @@ The one derivation remains `src/core/freshness.ts`. Never re-derive it in an ada
 
 ## Verbs (buttons), so actions match the grammar
 
-- **Check now** (poll/on_demand): runs a real pull; result toast uses the tuple.
+- **Sync now** (poll/on_demand): runs a real pull; result toast uses the tuple.
 - On push connections the same button reports stream truth instead of pretending: connected → "Streaming — nothing to pull"; down → the `unreachable` alarm with `since`. Never the old "Sync skipped".
 - **Fetch live** (agent verb / record drill) is a READ-time concept — don't reuse its wording for sync health.
 

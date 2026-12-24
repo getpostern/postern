@@ -127,11 +127,7 @@ export function validateShape(def: ProviderDef, v: ConnectValues): ShapeError | 
   if (def.custody === "paste") {
     if (def.providerKey === "apple") {
       if (!EMAIL_RE.test(trimmed(v.username))) {
-        return {
-          field: "username",
-          message:
-            "That doesn’t look like an Apple ID — it should be an email like you@icloud.com.",
-        };
+        return { field: "username", message: "An Apple ID is an email address, like you@icloud.com." };
       }
       if (trimmed(v.secret).length === 0) {
         // #95 item 5: this said "your normal Apple password won't work" two fields from a footnote
@@ -139,11 +135,9 @@ export function validateShape(def: ProviderDef, v: ConnectValues): ShapeError | 
         // app-specific one — so "normal" was drawing a distinction that does not exist, and it told
         // the person what would FAIL instead of what Postern can see. Same vocabulary as the
         // footnote on this screen ("Apple ID password" vs "app-specific password"), so the two agree.
-        return {
-          field: "secret",
-          message:
-            "Paste the app-specific password you generated — four groups of four. Postern never sees your Apple ID password, only this one.",
-        };
+        // What Postern never sees is that footnote's sentence, said once per screen; the seal says only
+        // what right looks like.
+        return { field: "secret", message: "Paste the app-specific password you generated: four groups of four." };
       }
       return null;
     }
@@ -154,22 +148,20 @@ export function validateShape(def: ProviderDef, v: ConnectValues): ShapeError | 
       // The gateway's own rule (src/rest/google-onboard.ts `appPasswordOf`): 16 letters once the spaces
       // go. Postern cannot see whether the account has 2-Step Verification; without it there is no app
       // password, so what arrives is the normal Google password, and this is where it stops.
+      // The rest is on the same screen: "spaces are fine" is the field hint, 2-Step Verification is
+      // step 1, and "never enter your Google password" is the form lead. The field is still cleared.
       if (compactAppPassword(v.secret) === null) {
         return {
           field: "secret",
           message:
-            "That is not a Google app password. An app password is 16 lowercase letters, shown as four groups of four; the spaces are fine. Make one at myaccount.google.com/apppasswords (2-Step Verification must be on). Never enter your normal Google password here.",
+            "That is not a Google app password: those are 16 lowercase letters. Make one at myaccount.google.com/apppasswords.",
         };
       }
       return null;
     }
     if (def.providerKey === "home_assistant") {
       if (!URL_RE.test(trimmed(v.instanceUrl))) {
-        return {
-          field: "instanceUrl",
-          message:
-            "That isn’t a URL — your Home Assistant address starts with http:// or https://, e.g. http://192.168.1.50:8123.",
-        };
+        return { field: "instanceUrl", message: "Start with http:// or https://, e.g. http://192.168.1.50:8123." };
       }
       if (trimmed(v.secret).length === 0) {
         return { field: "secret", message: "Paste the long-lived access token you copied from Home Assistant." };
@@ -205,10 +197,7 @@ export function validateShape(def: ProviderDef, v: ConnectValues): ShapeError | 
     // Confidential clients (google/whoop/plaid) cannot sign in without the secret; a public client
     // (microsoft) must NOT collect one.
     if (def.confidential && trimmed(v.clientSecret).length === 0) {
-      return {
-        field: "clientSecret",
-        message: `${def.name} is a confidential client — paste the client secret too, or the sign-in will be refused.`,
-      };
+      return { field: "clientSecret", message: `Paste the client secret too. ${def.name} refuses sign-in without it.` };
     }
     return null;
   }

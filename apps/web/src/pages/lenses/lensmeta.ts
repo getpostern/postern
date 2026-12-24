@@ -14,6 +14,7 @@ import { count } from "../../api/format";
 // SECTOR_META is the first); both directories are owned by this unit, so it is legal here — but the
 // clean home for the shared editorial vocabulary is `api/` or `marks/`, and that hoist is #91's.
 import { sectorAgentsClause } from "../gatehouse/helpers";
+import { SYNC_STILL_RUNNING } from "../sources/model";
 
 /** The display name that leads the masthead, per sector. */
 export const SECTOR_NAME: Record<Sector, string> = {
@@ -58,7 +59,9 @@ export const SECTOR_COVERAGE: Record<Sector, CoverageObject[]> = {
     { object: "finance.transaction", label: "Transactions", sub: "" },
     { object: "finance.holding", label: "Holdings", sub: "" },
   ],
-  mail: [{ object: "mail", label: "Envelopes", sub: "sender · subject · snippet — bodies stay at the source" }],
+  // No sub: the lens says "Envelopes only. Bodies and attachments stay at the source." once, under
+  // THE SOURCES; a second copy on the same screen was the cut list's P2 (a-console-that-says-less).
+  mail: [{ object: "mail", label: "Envelopes", sub: "" }],
   calendar: [{ object: "calendar", label: "Events", sub: "" }],
   contacts: [{ object: "contacts", label: "Contacts", sub: "" }],
   health: [
@@ -66,7 +69,7 @@ export const SECTOR_COVERAGE: Record<Sector, CoverageObject[]> = {
     { object: "health.workout", label: "Workouts", sub: "" },
     { object: "health.sleep_session", label: "Sleep sessions", sub: "" },
   ],
-  home: [{ object: "home", label: "Entities", sub: "the live state of every device" }],
+  home: [{ object: "home", label: "Entities", sub: "live state" }],
 };
 
 /**
@@ -75,9 +78,8 @@ export const SECTOR_COVERAGE: Record<Sector, CoverageObject[]> = {
  * truths about how the connector stores, not content.
  */
 export function footprintGloss(sector: Sector): string {
-  return sector === "mail"
-    ? "cached as metadata — a recency window"
-    : "cached in full — a bounded source";
+  // "a recency window" and "a bounded source" were our design words, not the reader's.
+  return sector === "mail" ? "recent envelopes only" : "cached in full";
 }
 
 // `INSPECT_COLUMN_HINTS` USED TO LIVE HERE AND IS DELETED (#107 §2, operator ruling). It was a
@@ -93,10 +95,10 @@ export function footprintGloss(sector: Sector): string {
 // were about the SURFACE, not the source: "column names are not a teaser for anything — they are
 // furniture that a person cannot act on."
 
-/** The INSPECT-teaser supporting line — the same "raw cache, for verification not analysis" copy the
- *  artboards carry (this is the gateway-not-dashboard framing #64 leads with). */
-export const INSPECT_SUB =
-  "The raw cache — for verification, not analysis. Every row cached, exactly as the source served it.";
+/** The INSPECT-teaser supporting line. It said "The raw cache — for verification, not analysis." —
+ *  a creed said six times across the lens and the inspector (a-console-that-says-less, cut list
+ *  4.1). What the inspector is FOR, in the reader's words, is enough. */
+export const INSPECT_SUB = "Check any row against what the source sent.";
 
 /**
  * A connection's transport descriptor for the sources-row cadence cell and the masthead caption —
@@ -173,8 +175,9 @@ export function composeVerdict(input: {
 }): string {
   const { connectionCount, providerCount, agentCount, unhealthy } = input;
 
+  // No sentence for an empty sector: the zero state beneath it says so.
   if (connectionCount === 0) {
-    return "Nothing is connected here yet.";
+    return "";
   }
 
   const conn = `${count(connectionCount)} connection${connectionCount === 1 ? "" : "s"}`;
@@ -200,7 +203,8 @@ export function composeVerdict(input: {
     return `${lead} Everything else is flowing — ${conn}${behind}${read}.`;
   }
 
-  return `${conn}${behind}, all flowing${read} — nothing needs you.`;
+  // No "— nothing needs you": "all flowing" says it.
+  return `${conn}${behind}${read} · all flowing.`;
 }
 
 /**
@@ -243,12 +247,18 @@ export interface SyncSummary {
 }
 
 /** A settled outcome is a FAILURE iff it rejected, or the value says `ok === false`, or it carries a
- *  non-empty `error`, or it timed out. `ran === false` is NOT a failure: a push connection
- *  legitimately answers `ran:false, ok:true` with a note (src/core/lifecycle.ts). */
+ *  non-empty `error`. `ran === false` is NOT a failure: a push connection legitimately answers
+ *  `ran:false, ok:true` with a note (src/core/lifecycle.ts). */
 function isFailure(r: PromiseSettledResult<SyncNowResult>): boolean {
   if (r.status === "rejected") return true;
   const v = r.value;
-  return v.ok === false || (v.error != null && v.error !== "") || v.timed_out === true;
+  return v.ok === false || (v.error != null && v.error !== "");
+}
+
+/** The gateway stopped WAITING and the sync goes on (`timed_out`). Not a failure, and not synced:
+ *  the connection page says it in the same words and the same calm tone (fix round F2). */
+function isStillRunning(r: PromiseSettledResult<SyncNowResult>): boolean {
+  return r.status === "fulfilled" && !isFailure(r) && r.value.timed_out === true;
 }
 
 /** The first failure's reason, resolved in a fixed order. NEVER an empty string, never
@@ -261,7 +271,6 @@ function reasonOf(r: PromiseSettledResult<SyncNowResult>): string {
   }
   const v = r.value;
   if (v.error != null && v.error !== "") return v.error;
-  if (v.timed_out === true) return "timed out — the sync is still running";
   return "the connector reported a failure";
 }
 
@@ -282,15 +291,19 @@ export function summarizeSectorSync(
 
   const failures = results.filter(isFailure);
   const failed = failures.length;
+  const running = results.filter(isStillRunning).length;
 
   if (failed === 0) {
+    // A sync still running is said calmly, in the one wording, whatever else finished beside it.
+    if (running > 0) return { tone: "ok", message: SYNC_STILL_RUNNING };
     const values = results.map((r) => (r as PromiseFulfilledResult<SyncNowResult>).value);
     // An event-driven sector pulled nothing because there is nothing to pull — reporting that as a
     // sync of 0 rows would make every Home Assistant sync look like a no-op failure.
     if (values.every((v) => v.ran === false)) {
       return {
         tone: "ok",
-        message: `${sectorName} is event-driven — these sources push to Postern; there is nothing to pull.`,
+        // No stream-health word: a `ran: false` answer does not say whether the stream is up.
+        message: `${sectorName} sources push to Postern — nothing to pull.`,
       };
     }
     const upserted = values.reduce((n, v) => n + (v.upserted ?? 0), 0);
@@ -301,9 +314,14 @@ export function summarizeSectorSync(
   if (failed === total) {
     return { tone: "error", message: `${sectorName} could not sync — ${firstReason}` };
   }
+  // A sync still running is neither synced nor failed: it is counted apart.
+  const synced = total - failed - running;
   return {
     tone: "error",
-    message: `Synced ${total - failed} of ${total} — ${failed} failed: ${firstReason}`,
+    message:
+      running > 0
+        ? `Synced ${synced} of ${total}, ${running} still syncing — ${failed} failed: ${firstReason}`
+        : `Synced ${synced} of ${total} — ${failed} failed: ${firstReason}`,
   };
 }
 

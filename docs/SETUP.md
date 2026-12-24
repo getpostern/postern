@@ -155,7 +155,7 @@ Everything about this — the port-443-only constraint, what exactly is exposed,
 
 ### Mint a key
 
-In the Console: **Agents & keys** → **Mint a key**. Name the agent, tick the sectors it may reach, and set an expiry. The key is shown **once** and only its hash is stored — there is no way to recover it later, only to rotate it.
+In the Console: **Agents & keys** → **Mint a key**. Name the agent, tick the sectors it may reach, and set an expiry. The key is shown **once** and only its hash is stored — there is no way to recover it later, only to rotate it. You can move the expiry of a live key. You cannot move it on a key that is revoked or has lapsed, because that would let the old key back in: rotate that key instead.
 
 Grants are **default-deny** and **domain-level**: a granted sector covers both reading and acting across every provider in it, and there is no per-connector, per-action or per-call gating. An agent with no sectors connects successfully and is denied on every read; that is the intended shape, not a bug.
 
@@ -187,6 +187,8 @@ An agent can ask your gateway to wake it when something it reads has changed. In
 
 - **Pause** stops the calls and keeps the request. When you resume it, the agent is told about what matched in the meantime, at the pace it chose.
 - **Remove** ends the request now: no wake-up is sent from it, and Postern tries to tell the agent's address that it ended. The agent can ask again: to stop it for good, revoke its key or take the sector away.
+- **A call that fails** is tried again later: after 5 seconds, 30 seconds, 2 minutes and 5 minutes. Then Postern gives up on that wake-up, and the next one covers the same changes. A request whose calls have all failed for 24 hours is suspended until the agent renews it.
+- **An open stream** lasts an hour at most; then the agent opens a new one. The list shows only the streams that this gateway process holds. A stream that another Postern process holds (one that an agent started over stdio, or a second server) is not listed: revoking the agent's key ends it within five seconds, and a stdio stream, which has no key, ends when the agent closes it, when its process stops, or after the hour. **End** closes a listed stream and tells the agent why.
 
 An agent can also ask to be told when one of your sources stops delivering, needs you, or delivers again (the event `connections.health`, by poll, by an open stream, or saved with a callback address). The list above shows such a request too, as asking about the health of its connections; pause, resume and remove work on it the same way, and a resumed one tells, once for each connection, the health that changed while it was paused. That wake-up names the connection and one word for its state, only for the sectors the agent's key is granted. It never carries the source's name, the account or the error: the agent reads those in describe_context, under the same grant. Its silence means that nothing changed only up to a bound: Postern tells that a source stopped after that source's own cadence and retries, then within about a minute, and a source that sends when it wants is told quiet only after two days. If Postern itself stops, it cannot tell anyone, so an agent should treat a failing poll or a closed stream as a sign of that.
 

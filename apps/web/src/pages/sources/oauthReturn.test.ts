@@ -45,7 +45,7 @@ describe("oauthReturnToast", () => {
     const t = oauthReturnToast("google", []);
     expect(t.tone).toBe("error");
     expect(t.message).toBe(
-      "Google signed in, but granted no sectors. Check the scopes on your app, then sign in again.",
+      "Google (sign-in) signed in, but granted no sectors. Check the scopes on your app, then sign in again.",
     );
     expect(t.message).not.toMatch(/connected/);
   });
@@ -53,7 +53,7 @@ describe("oauthReturnToast", () => {
   it("a consent names the sectors it actually activated", () => {
     const t = oauthReturnToast("google", ["Calendar", "Contacts"]);
     expect(t.tone).toBe("ok");
-    expect(t.message).toBe("Google connected — Calendar and Contacts.");
+    expect(t.message).toBe("Google (sign-in) connected — Calendar and Contacts.");
   });
 
   it('two sectors join with "and"; three join with commas then "and"', () => {
@@ -95,14 +95,14 @@ describe("the held sectors of a Google sign-in", () => {
     const t = oauthReturnToast("google", [], ["Calendar", "Contacts"]);
     expect(t.message).not.toMatch(/granted no sectors/);
     expect(t.message).toBe(
-      "Google signed in. Calendar and Contacts are paused, because a Google app password already reads them here. Open each to choose.",
+      "Google (sign-in) signed in. Calendar and Contacts paused: Google (app password) already reads them. Open each to choose.",
     );
     expect(t.tone).toBe("ok");
   });
 
   it("names what runs and what is held when a consent did both", () => {
     expect(oauthReturnToast("google", ["Contacts"], ["Calendar"]).message).toBe(
-      "Google connected: Contacts. Calendar is paused, because a Google app password already reads it here. Open it to choose.",
+      "Google (sign-in) connected: Contacts. Calendar paused: Google (app password) already reads it. Open it to choose.",
     );
   });
 });

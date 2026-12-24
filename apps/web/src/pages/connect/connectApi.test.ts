@@ -39,32 +39,32 @@ describe("validateShape (the ours-failure kind)", () => {
   });
 
   /**
-   * #95 item 5 — the two iCloud sentences agree, and both say what Postern can SEE.
+   * #95 item 5 — the two iCloud sentences agree on their nouns. Since a Console that says less (rule 5,
+   * "say a fact once per screen"), only the footnote says what Postern never sees; the seal says what
+   * right looks like.
    *
-   * This message read "your normal Apple password won't work" two fields away from a footnote that had
-   * already been corrected to "Postern never sees your Apple ID password". The credential IS an Apple
-   * ID password — an app-specific one — so "normal" drew a distinction that does not exist, and it told
-   * the person what would FAIL where the footnote told them what we cannot read.
+   * This message once read "your normal Apple password won't work" two fields away from a footnote
+   * that had been corrected to "Postern never sees your Apple ID password": "normal" drew a distinction
+   * that does not exist. Then it repeated the footnote's custody sentence, a second copy of one fact on
+   * one screen.
    *
-   * Pinned as the SENTENCE, not as non-emptiness, and pinned against `catalog.ts`'s footnote rather
-   * than against a second literal: two copies of one framing are how the drift happened.
+   * Pinned as the SENTENCE, and pinned against `catalog.ts`'s footnote rather than a second literal.
    *
-   * MUTATION: put "your normal Apple password won't work" back → RED on both the exact-text assertion
-   * and the shared-framing one.
+   * MUTATION: restore "…four groups of four. Postern never sees your Apple ID password, only this one."
+   * → RED on the exact text and on the said-once assertion. Restore "normal Apple password" → RED.
    */
-  it("the iCloud secret message says what Postern can see, in the same words as the screen's footnote", () => {
+  it("the iCloud secret message says what right looks like, and only the footnote says what Postern never sees", () => {
     const err = validateShape(def("icloud"), { username: "me@icloud.com", secret: "" });
     expect(err?.field).toBe("secret");
-    expect(err?.message).toBe(
-      "Paste the app-specific password you generated — four groups of four. Postern never sees your Apple ID password, only this one.",
-    );
+    expect(err?.message).toBe("Paste the app-specific password you generated: four groups of four.");
     // Never again the framing that names what fails.
     expect(err?.message).not.toMatch(/normal Apple password|won.t work/);
-    // The footnote two fields away uses the same two nouns for the same two things.
+    // The custody sentence is the footnote's, once.
     const footnote = def("icloud").footnote;
     expect(footnote).toMatch(/never sees your Apple ID password/);
-    expect(err?.message).toMatch(/never sees your Apple ID password/);
-    expect(footnote).toMatch(/app-password/);
+    expect(err?.message).not.toMatch(/never sees/);
+    // The same noun for the same thing on both.
+    expect(footnote).toMatch(/app-specific password/);
     expect(err?.message).toMatch(/app-specific password/);
   });
 
@@ -89,10 +89,13 @@ describe("validateShape (the ours-failure kind)", () => {
     ]) {
       const err = validateShape(def("gmail"), { username: "pat.quill@example.com", secret });
       expect(err?.field, secret).toBe("secret");
-      expect(err?.message).toMatch(/Never enter your normal Google password here/);
-      expect(err?.message).toMatch(/16 lowercase letters, shown as four groups of four/);
+      expect(err?.message).toMatch(/^That is not a Google app password/);
+      expect(err?.message).toMatch(/16 lowercase letters/);
       expect(err?.message).toMatch(/myaccount\.google\.com\/apppasswords/);
     }
+    // "Never enter your Google password" is said once on the screen, by the form lead above the field
+    // the seal sits on (cut list 4.3); the field is cleared all the same (GoogleAppPasswordForm.test).
+    expect(def("gmail").formLead).toMatch(/Never enter your Google password here/);
   });
 });
 
@@ -147,9 +150,7 @@ describe("the Google app password on the wire", () => {
 
   it("the instance-URL shape message's worked example is a LAN IP", () => {
     const err = validateShape(def("home-assistant"), { instanceUrl: "homeassistant.local", secret: "t" });
-    expect(err?.message).toBe(
-      "That isn’t a URL — your Home Assistant address starts with http:// or https://, e.g. http://192.168.1.50:8123.",
-    );
+    expect(err?.message).toBe("Start with http:// or https://, e.g. http://192.168.1.50:8123.");
     expect(err?.message).not.toMatch(/\.local/);
   });
 

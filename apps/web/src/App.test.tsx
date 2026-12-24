@@ -84,6 +84,10 @@ describe("a page chunk that fails to arrive", () => {
     expect(document.body.textContent ?? "").not.toContain("Failed to fetch dynamically imported");
     // …and the way back is a control, not an instruction to the user to know what a chunk is.
     expect(screen.getByRole("button", { name: /Try again/i })).toBeTruthy();
+    // The likely cause, for this cause only — and not the mechanism ("Its code did not arrive").
+    // MUTATION: drop the detail for a chunk failure (`detail={undefined}`) → RED.
+    expect(screen.getByText("The gate may have been updated since this tab opened.")).toBeTruthy();
+    expect(document.body.textContent ?? "").not.toMatch(/did not arrive/i);
   });
 
   it("reloads once to pick up the new build, and cannot loop", async () => {
@@ -156,6 +160,9 @@ describe("a page that throws", () => {
     expect(shellIsIntact()).toBe(true);
     expect(frameworkErrorScreen()).toBe(false);
     expect(document.body.textContent ?? "").not.toContain("kaboom");
+    // A page that threw had its code arrive; "the gate may have been updated" is a guess about a
+    // missing chunk and false here. MUTATION: show the update line for every cause → RED.
+    expect(document.body.textContent ?? "").not.toMatch(/may have been updated|did not arrive/i);
   });
 });
 
@@ -174,5 +181,20 @@ describe("a page chunk that is slow", () => {
     // …and a pending body is not an error message.
     expect(document.body.textContent ?? "").not.toMatch(/This page did not load/i);
     expect(frameworkErrorScreen()).toBe(false);
+  });
+});
+
+// a-console-that-says-less, false statement 14: a mistyped address rendered the build-time
+// placeholder — "The Console · in progress / This page is being ported." — telling anyone who
+// mistyped a URL that the product is unfinished. It has its own page now.
+describe("an address no route owns", () => {
+  it("says there is no page there, and offers the way home — never that the Console is unfinished", async () => {
+    // MUTATION: route `*` back to the old placeholder (or any body that says "being ported") → RED.
+    renderAt(await loadTable(), "/no/such/place");
+    expect(await screen.findByRole("heading", { name: "No page at this address." })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Back to the Gatehouse" }).getAttribute("href")).toBe("/");
+    expect(shellIsIntact()).toBe(true);
+    const body = document.body.textContent ?? "";
+    expect(body).not.toMatch(/being ported|in progress|page group/i);
   });
 });

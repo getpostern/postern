@@ -5,11 +5,23 @@
 // Both candidate rows are shown side by side under VIA PLAID / VIA SIMPLEFIN with the fields the
 // dedup engine actually served (name · institution · currency · last-4-or-"no last-4 published"). The
 // engine never merges on a resemblance; the operator settles it. "They're the same" is an ink outline
-// (an offer, not a seal); both answers are reversible. Balance/class are NOT on the candidate wire, so
-// they are not shown — the margin note is honest about which field is missing.
+// (an offer, not a seal). Balance/class are NOT on the candidate wire, so they are not shown.
+//
+// TWO SENTENCES THIS BLOCK USED TO SAY WERE FALSE (a-console-that-says-less, false statements 1 and
+// 2), and both are gone until the code makes them true:
+//   · "Either answer is reversible, from the account's own page." No page reverses a merge: the
+//     client has only `confirmDedupMerge`, and the server's DELETE of a confirmation has no caller.
+//   · "Answer once and it stays answered." The second button only navigates away. Nothing stores a
+//     "keep them separate" answer (no route does), so the question comes back. The button is
+//     therefore "Decide later", which is what it does.
+//
+// What IS true is said where the person decides (fix round F5): the Console cannot undo a merge.
 
 import type { ReactNode } from "react";
 import styles from "./MergeQuestion.module.css";
+
+/** The consequence of "They're the same account", at the buttons: no page or call here reverses it. */
+export const MERGE_NO_UNDO = "The Console cannot undo a merge.";
 
 /** One side of the candidate pair, with only the served fields rendered. */
 export interface MergeSideVM {
@@ -36,10 +48,8 @@ export function MergeQuestion({
     return (
       <div className={styles.block}>
         <div className={styles.question}>Nothing to confirm here.</div>
-        <p className={styles.explain}>
-          This pair is no longer awaiting a decision — it may already be merged, or the flag cleared on
-          its own.
-        </p>
+        {/* The page does not know WHY the pair no longer waits, so it gives no guess. */}
+        <p className={styles.explain}>This pair no longer waits for a decision.</p>
         <div className={styles.answer}>
           <button type="button" className={styles.keepBtn} onClick={onKeepSeparate}>
             Back to the sources
@@ -52,17 +62,16 @@ export function MergeQuestion({
   return (
     <div className={styles.block}>
       <div className={styles.question}>Is this the same account, seen twice?</div>
+      {/* Truth 33: Postern never merges two accounts without a last-4 that proves it; the person
+          decides (the buttons below). */}
       <p className={styles.explain}>
-        One provider publishes no last-4, so the engine will not guess — it never merges on a
-        resemblance. You can settle it. Answer once and it stays answered.
+        The institution and currency agree. One provider gives no last-4, so Postern will not merge on
+        its own.
       </p>
 
       <div className={styles.candidates}>
         <Candidate side={sides[0]} />
         <Candidate side={sides[1]} />
-        <div className={styles.margin}>
-          The institution and currency agree; only the last-4 that would prove it is missing.
-        </div>
       </div>
 
       <div className={styles.answer}>
@@ -70,13 +79,10 @@ export function MergeQuestion({
           {busy ? "Merging…" : "They’re the same account"}
         </button>
         <button type="button" className={styles.keepBtn} onClick={onKeepSeparate} disabled={busy}>
-          Keep them separate
+          Decide later
         </button>
-        <span className={styles.spacer} />
-        <span className={styles.reversible}>
-          Either answer is reversible, from the account&rsquo;s own page.
-        </span>
       </div>
+      <p className={styles.explain}>{MERGE_NO_UNDO}</p>
     </div>
   );
 }

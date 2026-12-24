@@ -8,6 +8,7 @@ import {
   needsAttention,
   bySeverity,
   providerMark,
+  registerGloss,
   sectorAgentsClause,
   verdictLead,
   SECTOR_CARD_MAX_SOURCES,
@@ -256,6 +257,13 @@ describe("groupSectorSources — a glance card is not an unbounded list (#100 it
     expect(byName).toEqual({ plaid: 14, simplefin: 1 });
   });
 
+  // Fix round F6: both Google ways can hold one sector (the second starts paused). Home's card names
+  // each as Sources does, so the two rows can be told apart. MUTATION: name both "Google" → RED.
+  it("the two Google ways are two rows with two names", () => {
+    const { groups } = groupSectorSources([at("gmail", 0), at("google", 0, "paused")]);
+    expect(groups.map((g) => g.name).sort()).toEqual(["Google (app password)", "Google (sign-in)"]);
+  });
+
   it("the broken provider survives the cap", () => {
     // Alphabetically LAST and the only one in trouble: a slice-before-sort keeps a, b, c and drops
     // exactly the row the operator needs. A cap that can hide the broken source is worse than none.
@@ -363,5 +371,14 @@ describe("providerMark", () => {
   });
   it("returns null for an unknown provider rather than guessing a mark", () => {
     expect(providerMark("notion")).toBeNull();
+  });
+});
+
+describe("registerGloss — a count of sectors and nothing else (a-console-that-says-less)", () => {
+  it("names how many of the six sectors are connected", () => {
+    // MUTATION: append " · nothing stale" (the old healthy form) → RED.
+    expect(registerGloss(4)).toBe("four of six connected");
+    expect(registerGloss(6)).toBe("six of six connected");
+    expect(registerGloss(1)).toBe("one of six connected");
   });
 });

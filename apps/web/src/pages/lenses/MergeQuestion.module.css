@@ -1,6 +1,6 @@
 /* Finance — confirm a merge block (GAJ-0). A raised card with a marigold left border, the question in
  * display type, the two candidate cards side by side, and the answer row (ink-outline confirm · plain
- * keep-separate · reversible note). Libre Caslon Text in the design ports to --font-display (finding
+ * decide-later). Libre Caslon Text in the design ports to --font-display (finding
  * 1.2). */
 
 .block {
@@ -73,17 +73,6 @@
   line-height: 19px;
 }
 
-.margin {
-  flex-shrink: 0;
-  width: 190px;
-  align-content: center;
-  color: var(--color-faded);
-  font-family: var(--font-body);
-  font-size: 13px;
-  font-style: italic;
-  line-height: 18px;
-}
-
 .answer {
   display: flex;
   align-items: center;
@@ -124,15 +113,4 @@
   border-radius: var(--radius-sm);
 }
 
-.spacer {
-  flex-grow: 1;
-}
 
-.reversible {
-  flex-shrink: 0;
-  color: var(--color-faded);
-  font-family: var(--font-body);
-  font-size: 13px;
-  font-style: italic;
-  line-height: 18px;
-}

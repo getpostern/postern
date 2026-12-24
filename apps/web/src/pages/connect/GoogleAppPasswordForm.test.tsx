@@ -169,10 +169,22 @@ describe("the password is not kept", () => {
     fill(ADDRESS, normal);
     fireEvent.click(screen.getByRole("button", { name: CTA }));
 
-    expect(await screen.findByText(/That is not a Google app password\./)).toBeTruthy();
+    expect(await screen.findByText(/That is not a Google app password:/)).toBeTruthy();
     expect(send).not.toHaveBeenCalled();
     expect(pwInput().value).toBe("");
     expect(everywhere()).not.toContain(normal);
+  });
+
+  // a Console that says less, rule 5: a fact once per screen. The seal used to repeat "Never enter
+  // your normal Google password here" under a form lead that already says it.
+  // MUTATION: put "Never enter your normal Google password here." back in the gmail seal → RED.
+  it("with the seal showing, the screen says once never to enter the Google password", async () => {
+    renderAt("/connect/gmail", routes);
+    fill(ADDRESS, "Correct-Horse-Battery-9");
+    fireEvent.click(screen.getByRole("button", { name: CTA }));
+    await screen.findByText(/That is not a Google app password:/);
+    const said = document.body.textContent!.match(/Never enter your (normal )?Google password/g) ?? [];
+    expect(said).toHaveLength(1);
   });
 
   it("the request carries it in the JSON body of a POST, never in the URL", async () => {
@@ -206,7 +218,7 @@ describe("a pasted password with spaces is sent without them", () => {
     renderAt("/connect/gmail", routes);
     fill();
     fireEvent.click(screen.getByRole("button", { name: CTA }));
-    expect(await screen.findByText("Gmail connected: Mail, Calendar and Contacts.")).toBeTruthy();
+    expect(await screen.findByText("Google (app password) connected: Mail, Calendar and Contacts.")).toBeTruthy();
     expect(screen.getByText("Sources page")).toBeTruthy();
   });
 });
@@ -362,6 +374,10 @@ describe("'use the stored password' sends no password", () => {
     );
     renderAt("/connect/gmail", routes);
     const add = await screen.findByRole("button", { name: "Add calendar and contacts" });
+    // Fix round F6: the connection is named as Sources names it, never "Gmail". MUTATION: restore
+    // "Your Gmail connection’s app password…" → RED.
+    expect(screen.getByText(/^Your Google \(app password\) connection can also read calendar and contacts\. No new password needed\.$/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Gmail/);
     // Something typed in the other form must still not travel with this action.
     fill();
     fireEvent.click(add);
@@ -371,7 +387,7 @@ describe("'use the stored password' sends no password", () => {
     expect(sent).not.toContain(COMPACT);
     expect(sent).not.toContain("appPassword");
     expect(sent).not.toContain(ADDRESS);
-    expect(await screen.findByText("Gmail connected: Calendar and Contacts.")).toBeTruthy();
+    expect(await screen.findByText("Google (app password) connected: Calendar and Contacts.")).toBeTruthy();
   });
 
   it("offers only what the stored password does not read yet, and nothing once it reads all three", async () => {
@@ -426,7 +442,9 @@ describe("one Google account by app password at a time", () => {
     ]);
     const send = vi.spyOn(api, "googleOnboard").mockResolvedValue(created());
     renderAt("/connect/gmail", routes);
-    expect(await screen.findByText(/connects one Google account by app password at a time/)).toBeTruthy();
+    expect(await screen.findByText(/^One Google account at a time connects by app password\./)).toBeTruthy();
+    // The case a second account would hit, and the way round it.
+    expect(screen.getByText(/For another account, disconnect this one first, or use Google sign-in\./)).toBeTruthy();
     fill();
     const replace = screen.getByRole("button", { name: "Connect with a new app password" }) as HTMLButtonElement;
     expect(replace.disabled).toBe(true);
@@ -440,7 +458,11 @@ describe("Google sign-in stays reachable", () => {
   // MUTATION: drop `<OtherPath def={def} />` from GoogleAppPasswordForm → red.
   it("the app-password screen links Google sign-in, says when to take it, and the link lands there", async () => {
     renderAt("/connect/gmail", routes);
-    expect(screen.getByText(/work or school administrator turned them off/)).toBeTruthy();
+    expect(
+      screen.getByText(
+        /^Google does not promise app passwords for calendar and contacts\. If it stops working there, or your account cannot make one, use Google sign-in\./,
+      ),
+    ).toBeTruthy();
     const link = screen.getByRole("link", { name: "Connect with Google sign-in →" });
     expect(link.getAttribute("href")).toBe("/connect/google");
     fireEvent.click(link);
@@ -463,7 +485,49 @@ describe("the screen cannot be taken for a Google sign-in", () => {
     // Steps before the form, in document order.
     expect(steps.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByLabelText(PW_LABEL).getAttribute("type")).toBe("password");
-    expect(screen.getByText(/^This is not a Google sign-in\. Never enter your normal Google password here/)).toBeTruthy();
+    expect(screen.getByText(/^This is not a Google sign-in\. Never enter your Google password here\.$/)).toBeTruthy();
+  });
+});
+
+// Truth 10 of the cut list: a work or school account may not be able to make an app password. The
+// claim "your account cannot make one" stays on its line; which accounts, is its folded proof.
+// MUTATION: drop `why` from the gmail otherPath → RED (no mark). Render the note inline → RED (it shows
+// on load).
+describe("the other way's proof is folded under its claim", () => {
+  it("names work or school accounts in a fold that is closed on load and opens by the person", () => {
+    renderAt("/connect/gmail", routes);
+    const mark = screen.getByRole("button", { name: "Why? which accounts cannot make one" });
+    expect(mark.textContent).toBe("Why?");
+    expect(mark.getAttribute("aria-expanded")).toBe("false");
+    const note = document.getElementById(mark.getAttribute("aria-controls")!)!;
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toMatch(/A work or school administrator can turn app passwords off/);
+    expect(note.textContent).toMatch(/Advanced Protection/);
+    // The mark sits on the claim's own line.
+    expect(mark.closest("p")!.textContent).toMatch(/your account cannot make one/);
+    fireEvent.click(mark);
+    expect(note.hidden).toBe(false);
+  });
+});
+
+// Acceptance 8, "no control that cannot act": when Google sign-in reads every sector the stored
+// password could add, "Add …" was drawn disabled for good, beside its excuse.
+// MUTATION: render the Add button (disabled) when `storedAdds` is empty → RED.
+describe("the stored-password action is drawn only when it can add something", () => {
+  it("leaves only the state when sign-in reads everything it could add, and brings the button back on another answer", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([
+      conn({ connectionId: "gm-mail", provider: "gmail", sector: "mail", credentialId: "cred-gm" }),
+      signInCal,
+      signInCon,
+    ]);
+    renderAt("/connect/gmail", routes);
+    await screen.findByText("Google sign-in already reads Calendar and Contacts here");
+    fireEvent.click(screen.getByLabelText(/Yes, the same account/));
+    expect(screen.getByText(/so there is nothing to add\./)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Add / })).toBeNull();
+    fireEvent.click(screen.getByLabelText(/No, another Google account/));
+    expect(screen.getByRole("button", { name: "Add calendar and contacts" })).toBeTruthy();
+    expect(screen.queryByText(/so there is nothing to add\./)).toBeNull();
   });
 });
 
@@ -477,8 +541,24 @@ describe("the Google sign-in screen forewarns what it will start paused", () => 
     ]);
     renderAt("/connect/google", routes);
     expect(
-      await screen.findByText(/A Google app password already reads Calendar and Contacts here\. Signing in starts Calendar and Contacts paused/),
+      await screen.findByText(/^An app password already reads Calendar and Contacts here, so sign-in starts them paused\./),
     ).toBeTruthy();
+    expect(screen.getByText(/Resume them for another account; for the same account, disconnect one\./)).toBeTruthy();
+  });
+
+  // Truth 12: the same account by both ways gives every item twice. On this screen it is the folded
+  // reason of "starts them paused". MUTATION: drop the FoldedNote from heldText → RED.
+  it("folds why sign-in starts paused, under that claim", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([
+      conn({ connectionId: "gm-cal", provider: "gmail", sector: "calendar", credentialId: "cred-gm" }),
+    ]);
+    renderAt("/connect/google", routes);
+    const mark = await screen.findByRole("button", { name: "Why? sign-in starts paused" });
+    const note = document.getElementById(mark.getAttribute("aria-controls")!)!;
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toMatch(/gives an agent every item twice/);
+    fireEvent.click(mark);
+    expect(note.hidden).toBe(false);
   });
 
   it("leaves out a sector sign-in already runs (the person answered before), and says nothing with no app password", async () => {
@@ -488,7 +568,7 @@ describe("the Google sign-in screen forewarns what it will start paused", () => 
       conn({ connectionId: "g-cal", provider: "google", sector: "calendar", credentialId: "cred-g", status: "active" }),
     ]);
     renderAt("/connect/google", routes);
-    expect(await screen.findByText(/already reads Contacts here\. Signing in starts Contacts paused/)).toBeTruthy();
+    expect(await screen.findByText(/already reads Contacts here, so sign-in starts it paused/)).toBeTruthy();
     cleanup();
 
     vi.mocked(api.listConnectors).mockResolvedValue([]);
@@ -695,6 +775,6 @@ describe("B1: after 'Add contacts', a paused calendar is shown paused", () => {
     );
     renderAt("/connect/gmail", routes);
     fireEvent.click(await screen.findByRole("button", { name: "Add contacts" }));
-    expect(await screen.findByText("Gmail connected: Contacts.")).toBeTruthy();
+    expect(await screen.findByText("Google (app password) connected: Contacts.")).toBeTruthy();
   });
 });
