@@ -12,7 +12,9 @@ The plan is `after-an-erase-a-bank-is-told-truly.md`. This note records how it i
 
 ### What Plaid's answer means, and what is recorded
 
-`removePlaidItem` (`src/connectors/plaid.ts`) returns true only when Plaid confirmed that the Item is gone: a 2xx from `/item/remove`, or the error code `ITEM_NOT_FOUND`, which is Plaid's word for an Item that does not exist (the code's own `DEAD` bucket in `src/plaid/health.ts` already reads it so). Every other answer, a network failure, a missing token and a vault that will not open are "not confirmed". It still never throws.
+`removePlaidItem` (`src/connectors/plaid.ts`) returns true only when Plaid confirmed that the Item is gone: a 2xx from `/item/remove`, or the error code `ITEM_NOT_FOUND`. Every other answer, a network failure, a missing token and a vault that will not open are "not confirmed". It still never throws.
+
+**Assumption A (from Plaid's documentation, not from a recorded answer):** `/item/remove` answers `ITEM_NOT_FOUND` only for an Item that does not exist, including one already removed. The project holds no recorded `/item/remove` answer, so the tests pin what Postern does with each shape, not what Plaid sends. If A is false in the direction of a live Item answering `ITEM_NOT_FOUND`, Postern would say that link is gone while it is billed; nothing in the code can tell that case apart, and the code's own `DEAD` bucket (`src/plaid/health.ts`) already reads the code the same way. If A is false in the other direction (a removed Item answers something else), a bank removed outside Postern is reported as not confirmed on every try: the person is told so, and Disconnect's "Remove here only" still ends it.
 
 When Plaid confirmed, the erase stamps the credential `item_status = 'removed'`. This is a new value of an existing free-text column, so no migration is needed. It is a fact about what Postern did and what Plaid answered, never derived. It is not `dead`, because `dead` also means a terminal Plaid quota, where the Item still exists. When Plaid did not confirm, nothing is stamped: the bank keeps its link, its token and its status.
 
@@ -24,7 +26,7 @@ The answer of `POST /api/erase` keeps `{scope, deleted, total}` and adds `plaid`
 
 The audit line of the erase gains `plaidUnlinked` and `plaidNotUnlinked`, two counts. No id of a bank, no name, no token.
 
-A failure at Plaid never stops or undoes the erase of the rows (Acceptance 2). A failed database write does stop it, before any row goes; a second erase then finishes, because a removed Item answers `ITEM_NOT_FOUND`, which counts as confirmed.
+A failure at Plaid never stops or undoes the erase of the rows (Acceptance 2). A failed database write does stop it, before any row goes. **Assumption B, which rests on A:** a second erase then finishes, because the Item already removed answers `ITEM_NOT_FOUND`. If B is false, the second erase reports that bank as not confirmed although its link is gone: an untrue "may still be linked", never an untrue "gone". The person can then Disconnect it with "Remove here only". A bank stamped `removed` is never asked again, so B matters only for this one failure.
 
 ### A bank that may still be linked
 
@@ -38,9 +40,9 @@ The erase clears the cursor of every connection in scope (`resetFirstLoad`), so 
 
 ### What the Console draws
 
-- **Erase result.** When the scope held a Plaid bank, the page stays and shows, per bank, "{bank}: unlinked at Plaid." or "{bank}: Plaid did not confirm the unlink." with "Try again", and the warning "It may still be linked and billed. If so, it fills again at its next sync." in plain view. An erase with no Plaid bank behaves as before.
+- **Erase result.** When the scope held a Plaid bank, the page stays and shows, per bank, "{bank}: unlinked at Plaid." or "{bank}: Plaid did not confirm the unlink." with "Try again", and the warning "It may still be linked and billed. If so, it fills again at its next sync." in plain view ("…once you resume it." for a paused bank). An erase with no Plaid bank behaves as before.
 - **The bank's page, link gone** (read from the served `link_gone`): cause "This bank's link is gone.", the served message as detail, the action "Add the bank again" (to the Plaid connect screen), and the note "Then disconnect this entry. It cannot sync again." No "Reconnect at Plaid", no Sync now, and no "on hold".
-- **"Consent lapsed"** is said only for `action_required`. `error` reads "needs you", the Sources page's word for the same state. The Sources summary says "{n} Plaid bank(s) need(s) you" instead of "due for re-approval".
+- **"Consent lapsed"** is said nowhere: the banks view serves no reason, and `action_required` also covers a consent that ends within days, a login to renew and unknown codes. Every standing that asks the person reads "needs you", the Sources page's word for it; the bank's own page says what to do. The Sources summary says "{n} Plaid bank(s) need(s) you" instead of "due for re-approval".
 
 ### Disconnect
 
@@ -48,7 +50,7 @@ Disconnect calls the same removal and had a fault of its own: it never claims th
 
 ## Part 2: the vault key
 
-The three functions of ADR 0033 are used unchanged, and the banner's words do not change. The Console uses the banner's own verb, "acknowledge".
+The banner's words do not change, and the Console uses its own verb, "acknowledge". Review found that an acknowledgement belonged to the key's path, not to the key, so two of ADR 0033's functions changed behaviour (ADR 0033, addendum of 24 December 2026): `vaultKeyStatus()` counts a marker only for the key file now at the path, and `acknowledgeVaultKey()` writes that file's inode beside the timestamp.
 
 - `GET /api/vault-key` answers `vaultKeyStatus()`, with the key path made absolute against the process directory: `{custody, keyPath, keyExists, backupAcknowledged}`.
 - `POST /api/vault-key/acknowledge` takes `{confirm: keyPath}`. The person echoes the path they were shown, so an acknowledgement is bound to the key on screen. A wrong path, or no key file, is a 400. For a self-managed key it changes nothing and answers the status. It calls `acknowledgeVaultKey()` and writes one audit line with no arguments.
