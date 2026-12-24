@@ -14,6 +14,7 @@ import { count } from "../../api/format";
 // SECTOR_META is the first); both directories are owned by this unit, so it is legal here — but the
 // clean home for the shared editorial vocabulary is `api/` or `marks/`, and that hoist is #91's.
 import { sectorAgentsClause } from "../gatehouse/helpers";
+import { SYNC_STILL_RUNNING } from "../sources/model";
 
 /** The display name that leads the masthead, per sector. */
 export const SECTOR_NAME: Record<Sector, string> = {
@@ -246,12 +247,18 @@ export interface SyncSummary {
 }
 
 /** A settled outcome is a FAILURE iff it rejected, or the value says `ok === false`, or it carries a
- *  non-empty `error`, or it timed out. `ran === false` is NOT a failure: a push connection
- *  legitimately answers `ran:false, ok:true` with a note (src/core/lifecycle.ts). */
+ *  non-empty `error`. `ran === false` is NOT a failure: a push connection legitimately answers
+ *  `ran:false, ok:true` with a note (src/core/lifecycle.ts). */
 function isFailure(r: PromiseSettledResult<SyncNowResult>): boolean {
   if (r.status === "rejected") return true;
   const v = r.value;
-  return v.ok === false || (v.error != null && v.error !== "") || v.timed_out === true;
+  return v.ok === false || (v.error != null && v.error !== "");
+}
+
+/** The gateway stopped WAITING and the sync goes on (`timed_out`). Not a failure, and not synced:
+ *  the connection page says it in the same words and the same calm tone (fix round F2). */
+function isStillRunning(r: PromiseSettledResult<SyncNowResult>): boolean {
+  return r.status === "fulfilled" && !isFailure(r) && r.value.timed_out === true;
 }
 
 /** The first failure's reason, resolved in a fixed order. NEVER an empty string, never
@@ -264,7 +271,6 @@ function reasonOf(r: PromiseSettledResult<SyncNowResult>): string {
   }
   const v = r.value;
   if (v.error != null && v.error !== "") return v.error;
-  if (v.timed_out === true) return "timed out — the sync is still running";
   return "the connector reported a failure";
 }
 
@@ -285,8 +291,11 @@ export function summarizeSectorSync(
 
   const failures = results.filter(isFailure);
   const failed = failures.length;
+  const running = results.filter(isStillRunning).length;
 
   if (failed === 0) {
+    // A sync still running is said calmly, in the one wording, whatever else finished beside it.
+    if (running > 0) return { tone: "ok", message: SYNC_STILL_RUNNING };
     const values = results.map((r) => (r as PromiseFulfilledResult<SyncNowResult>).value);
     // An event-driven sector pulled nothing because there is nothing to pull — reporting that as a
     // sync of 0 rows would make every Home Assistant sync look like a no-op failure.
@@ -305,9 +314,14 @@ export function summarizeSectorSync(
   if (failed === total) {
     return { tone: "error", message: `${sectorName} could not sync — ${firstReason}` };
   }
+  // A sync still running is neither synced nor failed: it is counted apart.
+  const synced = total - failed - running;
   return {
     tone: "error",
-    message: `Synced ${total - failed} of ${total} — ${failed} failed: ${firstReason}`,
+    message:
+      running > 0
+        ? `Synced ${synced} of ${total}, ${running} still syncing — ${failed} failed: ${firstReason}`
+        : `Synced ${synced} of ${total} — ${failed} failed: ${firstReason}`,
   };
 }
 

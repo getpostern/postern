@@ -27,6 +27,13 @@ import { providerMarkFor } from "../../marks/providerMarks";
 import type { ProviderId } from "../../marks";
 import type { ConnectorStatus, Sector } from "../../api/types";
 
+/**
+ * The ONE wording for a "Sync now" the gateway stopped waiting for (`timed_out`). The gateway stops
+ * WAITING after a bound and the sync goes on (`src/core/lifecycle.ts`): it is neither "Synced" nor a
+ * failure, so it is said calmly, in these words, on the connection page and on the sector lens.
+ */
+export const SYNC_STILL_RUNNING = "Still syncing. It finishes in the background.";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Provider vocabulary — the mock-free descriptor sub and the mark id. The display NAME is not here:
 // there is one humanisation rule (`humanize`, api/format.ts) and this file defers to it.

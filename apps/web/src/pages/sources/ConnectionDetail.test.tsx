@@ -38,6 +38,7 @@ vi.mock("./credentials", () => ({
 }));
 
 import { ConnectionDetail, HOME_ASSISTANT_PROVIDER } from "./ConnectionDetail";
+import { SYNC_STILL_RUNNING } from "./model";
 import { RestError, api } from "../../api/client";
 import { ToastProvider } from "../../kit";
 import { PROVIDERS, REMOTE_ACCESS_GUIDE_URL, guideUrl } from "../connect/catalog";
@@ -1019,7 +1020,7 @@ describe("the connection page offers what it can do, and says only what is true"
       </QueryClientProvider>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
-    expect(await screen.findByText("Still syncing. It finishes in the background.")).toBeTruthy();
+    expect(await screen.findByText(SYNC_STILL_RUNNING)).toBeTruthy();
     expect(screen.queryByText(/^Synced/)).toBeNull();
   });
 });

@@ -32,6 +32,7 @@ import {
   providerDisplay,
   providerTileId,
   SECTOR_LABEL,
+  SYNC_STILL_RUNNING,
 } from "./model";
 import { liveConnectors } from "./grain";
 import { useConnectorCredentials } from "./credentials";
@@ -292,7 +293,7 @@ function DetailBody({
           : r.timed_out
             ? // The gateway stops waiting after a bound and the sync goes on (core/lifecycle.ts): it has
               // not finished, so it is not "Synced — 0 updated."
-              { tone: "ok", message: "Still syncing. It finishes in the background." }
+              { tone: "ok", message: SYNC_STILL_RUNNING }
             : { tone: "ok", message: `Synced — ${r.upserted ?? 0} updated.` },
       );
     },
