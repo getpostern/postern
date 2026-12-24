@@ -238,14 +238,21 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
     expect(screen.getByText(U)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
 
+    // Fix round F8: closed it names nothing; open it names the recipes it opened.
+    // MUTATION: drop `aria-controls` from the toggle, or the `id` from the recipes → RED.
+    expect(toggle.getAttribute("aria-controls")).toBeNull();
+
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(toggle.textContent).toBe("Hide recipes");
     expect(screen.getByRole("region", { name: "Remote · bearer" })).toBeTruthy();
     expect(screen.getByRole("region", { name: HOSTED_COLUMN })).toBeTruthy();
+    const controlled = document.getElementById(toggle.getAttribute("aria-controls") ?? "");
+    expect(controlled?.contains(screen.getByRole("region", { name: "Remote · bearer" }))).toBe(true);
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBeNull();
     expect(screen.queryByRole("region", { name: "Remote · bearer" })).toBeNull();
   });
 
