@@ -422,6 +422,20 @@ describe("connections.health by stream", () => {
     expect(eventsOf(s.frames).map(listed)).toEqual([[["c-1", "stopped"]], [["c-1", "delivering"]]]);
     s.abort();
   });
+
+  // MUTATION: the refusal is audited without resolving its caller → red.
+  it("a stream refused for its arguments is audited under its caller, as a refused poll is, and reads nothing", async () => {
+    for (const args of [{ bogus: 1 }, { intervalSeconds: 1 }]) {
+      await expect(handlers().get("events/stream")!({ name: NAME, arguments: args, cursor: null }, requestCtx(1).ctx)).rejects.toMatchObject({ code: -32602 });
+    }
+    expect(audits.map((a) => [a.tool, a.userId, a.agentId, a.decision, a.outcome])).toEqual([
+      ["events_stream", "u-1", "a", "allow", "error"],
+      ["events_stream", "u-1", "a", "allow", "error"],
+    ]);
+    expect(readMock).not.toHaveBeenCalled();
+    expect(askMock).not.toHaveBeenCalled();
+    expect(events.openStreamCount()).toBe(0);
+  });
 });
 
 describe("what an agent reads about connections.health", () => {

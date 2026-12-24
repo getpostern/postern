@@ -1424,6 +1424,8 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
     return { _meta: meta };
   } catch (e) {
     if (entry) streams.delete(entry);
+    // Refused before the caller was resolved (its arguments): the caller is resolved for the audit line only.
+    opened ??= await deps.resolveCtx(sctx).catch(() => undefined);
     auditFailure(deps, "events_stream", opened, e, { ...auditArgs, phase: "open" }, args, requestId);
     throw wireError(e);
   } finally {
