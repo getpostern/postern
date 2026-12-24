@@ -16,7 +16,7 @@ The three places also disagree with each other. A person who reads two of them g
 
 An inventory of all three places against the code, made on 24 December 2026, found:
 
-1. "Seven tools" on the website's page for agents, in its `llms.txt`, and on four pages of the docs site. There are eight, and the agent port also serves four event methods.
+1. "Seven tools" on the website's page for agents, in its `llms.txt`, and on four pages of the docs site. There are eight, and the agent port also serves the five event methods (`events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`).
 2. "Tools are the entire surface" on the docs site. The event methods are not tools.
 3. "Postern checks the key once, when the agent connects" on two docs pages, and "revocation is next session" in the website's own claim rules. Under revision `2026-07-28` there is no session, the key is checked on every request, and a revoke bites on the next call (`SECURITY.md`).
 4. An old shape of `describe_context` on the docs site: no `health_word`, no `alarm`, no `error.retrying`, no `error.needs_person`.
