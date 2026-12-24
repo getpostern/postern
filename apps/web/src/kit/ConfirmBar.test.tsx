@@ -3,7 +3,7 @@
 // (build-notes §4 "export-first is enforced"; the #17 data-loss lesson). Both must clear together.
 
 import "../api/test-dom"; // jsdom global before React/testing-library load
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfirmBar } from "./ConfirmBar";
 
@@ -70,6 +70,133 @@ describe("ConfirmBar — the destructive gate", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Export everything" }));
     fireEvent.change(screen.getByPlaceholderText("ERASE"), { target: { value: "erase" } }); // wrong case
+    expect((seal() as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+// ── "Exported." only once the export has worked (a-console-that-says-less.md, false statement 12) ──
+//
+// The bar used to flip to "Exported." and unlock the seal the moment Export was clicked — before the
+// download had done anything — and a failed export showed only a toast beside an armed erase. The
+// caller now hands the bar its promise, and the bar says and gates on what the promise says.
+
+/** A promise the test settles by hand, so each cell can look at the bar while the export runs. */
+function deferred(): { promise: Promise<void>; resolve: () => void; reject: (e: unknown) => void } {
+  let resolve!: () => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("ConfirmBar — the export seal tells the truth", () => {
+  it("says 'Exported.' and unlocks the seal only when the export's promise resolves", async () => {
+    // MUTATION: in ConfirmBar.tsx set `{ kind: "done" }` at once on click instead of `running` → the
+    // "while it runs" assertions go RED (the old behaviour: success claimed before the download).
+    const d = deferred();
+    const onExport = vi.fn(() => d.promise);
+    render(
+      <ConfirmBar
+        verb="Erase everything"
+        consequence="All cached data goes."
+        exportFirst={{ label: "Export first", onExport }}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+
+    // While it runs: no success claimed, the seal locked, and the export cannot be fired twice.
+    expect(document.body.textContent).not.toMatch(/Exported\./);
+    expect((seal() as HTMLButtonElement).disabled).toBe(true);
+    const running = screen.getByRole("button", { name: "Exporting…" }) as HTMLButtonElement;
+    expect(running.disabled).toBe(true);
+    fireEvent.click(running);
+    expect(onExport).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      d.resolve();
+      await d.promise;
+    });
+    expect(screen.getByText("Exported. Keep the file safe; it is the only copy.")).toBeTruthy();
+    expect((seal() as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("a failed export keeps the seal locked, says so with its own reason, and can be retried", async () => {
+    // MUTATION: treat a rejection like a success (`() => setExportState({ kind: "done" })` in the
+    // rejection arm) → RED: the seal unlocks over a download that never happened.
+    const first = deferred();
+    const second = deferred();
+    const onExport = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    render(
+      <ConfirmBar
+        verb="Erase everything"
+        consequence="All cached data goes."
+        exportFirst={{ label: "Export first", onExport }}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    await act(async () => {
+      first.reject(new Error("the gateway did not answer"));
+      await first.promise.catch(() => {});
+    });
+    expect(screen.getByText("The export failed. Try again.")).toBeTruthy();
+    expect(screen.getByText("the gateway did not answer")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Exported\./);
+    expect((seal() as HTMLButtonElement).disabled).toBe(true);
+
+    // The same control tries again, and a good second export opens the gate.
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    await act(async () => {
+      second.resolve();
+      await second.promise;
+    });
+    expect(onExport).toHaveBeenCalledTimes(2);
+    expect((seal() as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("a caller that returns no promise keeps the old gate, but is never told 'Exported.'", () => {
+    // The present erase caller returns nothing (it fires its download and toasts on its own). The bar
+    // cannot see that download, so it says only that the export started.
+    // MUTATION: map the `started` state's line back to "Exported. …" → RED.
+    render(
+      <ConfirmBar
+        verb="Erase everything"
+        consequence="All cached data goes."
+        exportFirst={{ label: "Export first", onExport: () => {} }}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    expect(screen.getByText("Export started. Continue only once the file has arrived.")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Exported\./);
+    expect((seal() as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("an export that throws before it starts is a failure, not a success", () => {
+    // MUTATION: drop the try/catch around `exportFirst.onExport()` → the throw escapes the click
+    // handler and the bar never says it failed → RED.
+    render(
+      <ConfirmBar
+        verb="Erase everything"
+        consequence="All cached data goes."
+        exportFirst={{
+          label: "Export first",
+          onExport: () => {
+            throw new Error("no download in this browser");
+          },
+        }}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    expect(screen.getByText("The export failed. Try again.")).toBeTruthy();
     expect((seal() as HTMLButtonElement).disabled).toBe(true);
   });
 });

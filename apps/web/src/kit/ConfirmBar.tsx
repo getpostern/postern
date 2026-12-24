@@ -6,6 +6,14 @@
 // #17 data-loss lesson: there is no undo and no import, restore is the backup). When `requireTyped`
 // is set the operator must also type the exact token. `busy` locks it mid-flight.
 //
+// "EXPORTED." ONLY ONCE IT HAS WORKED (a-console-that-says-less.md, false statement 12). The bar used
+// to set its flag the moment the button was clicked: it said "Exported." and unlocked the seal before
+// the download had done anything, and a failed export showed only a toast beside an armed erase. Now
+// the caller tells the bar the truth by returning the export's promise: the seal stays locked while it
+// runs, unlocks only when it resolves, and stays locked with "The export failed." when it rejects. A
+// caller that returns nothing keeps the old gate (the seal unlocks at once), but the bar no longer
+// claims a success it cannot see — it says only that the export started.
+//
 // REVEAL = IN VIEW (#134). Every ConfirmBar in the app mounts in response to a deliberate operator
 // act (Remove, Disconnect, Revoke, Stop publishing, picking an erase target) and several hosts
 // render it as the LAST child of a long page — on a multi-source gateway it sat below the fold, so
@@ -29,6 +37,33 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import styles from "./ConfirmBar.module.css";
 
+/** Where the export-first gate stands. `started` is a caller that returned no promise: the export
+ *  was asked for, and nothing says whether it worked. */
+type ExportState =
+  | { kind: "idle" }
+  | { kind: "running" }
+  | { kind: "done" }
+  | { kind: "started" }
+  | { kind: "failed"; message: string | null };
+
+/** One line per state. "Exported." belongs to `done` alone. */
+const EXPORT_LEAD: Record<ExportState["kind"], string> = {
+  idle: "Export a copy first. There is no import.",
+  running: "Export a copy first. There is no import.",
+  done: "Exported. Keep the file safe; it is the only copy.",
+  started: "Export started. Continue only once the file has arrived.",
+  failed: "The export failed. Try again.",
+};
+
+function isThenable(v: unknown): v is Promise<unknown> {
+  return typeof (v as { then?: unknown } | null | undefined)?.then === "function";
+}
+
+/** The failure's own words, or null. Never `String(e)`: "[object Object]" is not a reason. */
+function messageOf(e: unknown): string | null {
+  return e instanceof Error && e.message ? e.message : null;
+}
+
 export function ConfirmBar({
   verb,
   consequence,
@@ -43,19 +78,41 @@ export function ConfirmBar({
   consequence: ReactNode;
   blastRadius?: ReactNode;
   requireTyped?: string;
-  exportFirst?: { label: string; onExport: () => void };
+  /** `onExport` should return the export's promise: then "Exported." waits for it to resolve. */
+  exportFirst?: { label: string; onExport: () => void | Promise<unknown> };
   onConfirm: () => void;
   onCancel: () => void;
   busy?: boolean;
 }): JSX.Element {
   const [typed, setTyped] = useState("");
-  const [exported, setExported] = useState(false);
+  const [exportState, setExportState] = useState<ExportState>({ kind: "idle" });
   const inputId = useId();
   const barRef = useRef<HTMLDivElement>(null);
   const typedOk = !requireTyped || typed === requireTyped;
   // Export-first is a real gate, not just an offer: with exportFirst set, the seal stays disabled
-  // until the export has actually been taken.
-  const exportOk = !exportFirst || exported;
+  // until the export has actually been taken — and, when the caller hands over its promise, until
+  // that promise has resolved.
+  const exportOk = !exportFirst || exportState.kind === "done" || exportState.kind === "started";
+
+  function takeExport(): void {
+    if (!exportFirst || exportState.kind === "running") return;
+    let result: void | Promise<unknown>;
+    try {
+      result = exportFirst.onExport();
+    } catch (e) {
+      setExportState({ kind: "failed", message: messageOf(e) });
+      return;
+    }
+    if (!isThenable(result)) {
+      setExportState({ kind: "started" });
+      return;
+    }
+    setExportState({ kind: "running" });
+    result.then(
+      () => setExportState({ kind: "done" }),
+      (e: unknown) => setExportState({ kind: "failed", message: messageOf(e) }),
+    );
+  }
   const canConfirm = typedOk && exportOk && !busy;
 
   // The #134 reveal: bring the bar into view ONCE, on mount — see the file header. Empty deps on
@@ -73,21 +130,24 @@ export function ConfirmBar({
       </div>
 
       {exportFirst ? (
-        <div className={styles.exportRow} data-done={exported || undefined}>
-          <div className={styles.exportLead}>
-            {exported
-              ? "Exported. Keep that file safe — it is the only copy; there is no undo and no import."
-              : "Export a copy first — there is no undo and no import."}
+        <div className={styles.exportRow} data-done={exportOk || undefined}>
+          <div className={styles.exportLead} role="status">
+            {EXPORT_LEAD[exportState.kind]}
+            {exportState.kind === "failed" && exportState.message != null ? (
+              <span className={styles.exportReason}>{exportState.message}</span>
+            ) : null}
           </div>
           <button
             type="button"
             className={styles.exportBtn}
-            onClick={() => {
-              exportFirst.onExport();
-              setExported(true);
-            }}
+            onClick={takeExport}
+            disabled={exportState.kind === "running"}
           >
-            {exported ? "Export again" : exportFirst.label}
+            {exportState.kind === "running"
+              ? "Exporting…"
+              : exportOk
+                ? "Export again"
+                : exportFirst.label}
           </button>
         </div>
       ) : null}
