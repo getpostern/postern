@@ -9,11 +9,12 @@
 //     each connection, its id, its sector, one word and when Postern recorded it, and the sectors it is the
 //     baseline for: exactly what the core read `readHealth` returns from the same position (src/core/health.ts,
 //     its meaning in src/wake/health-event.ts). It is offered by poll, push and webhook, as changes are.
-// Every cursor here is sealed text from the core: nothing in this file reads one, builds one, compares two,
-// or keys anything on one (one position never gives the same text twice).
+// Every cursor here is sealed text from the core: nothing in this file reads one, builds one, or keys anything
+// on one (one position never gives the same text twice). Two are compared in one place only: a health stream
+// asks whether the text it keeps is the text its client was last sent.
 //
-// TWO WAYS ARE SERVED HERE: poll (`events/poll`) and push (`events/stream`). The webhook way's saved requests
-// are src/wake/'s (`events/subscribe`, `events/unsubscribe`), offered only to a caller with a key.
+// THE WAYS: poll (`events/poll`) and push (`events/stream`) for both event types. Webhook (`events/subscribe`,
+// `events/unsubscribe`, src/wake/) for both, to a caller with a key.
 //
 // POLL KEEPS NOTHING. Each poll is one count from the cursor the client sends (ADR 0045 decision 7), so it
 // costs what is new since the client's last poll. At most one event per answer; `nextPollMs` is the
@@ -46,12 +47,13 @@
 //
 // A HEALTH STREAM keeps one position: where its next wake-up starts. Each check is a look: the cheap question
 // (`healthChangedAfter`) hands back that position narrowed to the sectors the key follows now, and the stream
-// keeps it, also when there is nothing to tell, so a sector taken away and given back gets the baseline. Only
+// keeps it, also when there is nothing to tell, so a sector taken away and given back gets the baseline; a
+// position that moved is written to the client at once, so the client keeps it too. Only
 // when there is something to tell does it read, and a wake-up is what that read returns. The burst rule is the
 // one above, on what the read lists: told when spaced from the last wake-up, and once a look finds the same
 // list as the look before it (or it has waited the interval). A start, or a position that cannot be continued,
-// owes the baseline, which is the first wake-up after `active`. Every stream of a key, of either type, counts
-// against the same caps, and ends the same ways.
+// owes the baseline, which is the first wake-up after `active` when it lists anything. Every stream of a key,
+// of either type, counts against the same caps, and ends the same ways.
 //
 // SERVING IT TO A SESSION OF AN OLDER REVISION IS A REGISTRATION. The handlers depend on nothing but the
 // resolver and the audit that the tools use, so adding `eventsExtension(deps)` to a legacy instance is all
@@ -131,7 +133,7 @@ export function __setStreamTimingForTests(t: Partial<typeof DEFAULT_TIMING> | nu
  * a source still delivers.
  */
 export const SILENCE_SENTENCE =
-  "No change can mean that a source stopped delivering: ask for connections.health, or read describe_context, before you trust silence.";
+  "No change can mean that a source stopped delivering: read describe_context, or ask for connections.health where your client can, before you trust silence.";
 
 export const WAKE_EVENT_DESCRIPTION =
   "A wake-up says that changes you asked about were recorded: how many (`data.count`), of which `kinds`, in " +
@@ -205,11 +207,12 @@ export const HEALTH_EVENT_DESCRIPTION =
   "paused it); removed (the person removed it; describe_context no longer lists it). A wake-up carries no names, " +
   "accounts, providers or errors: read describe_context for them. `data.baseline` names the sectors that this " +
   "wake-up is the baseline for: for those, it lists every connection that is not delivering, so a connection of " +
-  "them that it does not list is delivering. The first wake-up after you start is the baseline for the sectors " +
-  "you follow, and so is the first one for a sector given back to your key after a look without it; otherwise a " +
-  "wake-up lists each connection whose word changed, once, with its word now. Keep the `cursor` of your last " +
-  "poll answer or stream frame, and give it back. `truncated: true` on a poll answer or on a stream's `active`: " +
-  "your position could not be continued, and the next wake-up is the baseline. A wake-up without data: call " +
+  "them that it does not list is delivering. A start owes you the baseline for the sectors you follow, and so " +
+  "does a sector given back to your key after a look without it. When a connection of those sectors is not " +
+  "delivering, the next wake-up is that baseline; when every one is delivering, no wake-up is sent for it. " +
+  "Every other wake-up lists each connection whose word changed, once, with its word now. Keep the `cursor` of " +
+  "your last poll answer or stream frame, and give it back. `truncated: true` on a poll answer or on a stream's " +
+  "`active`: your position could not be continued, and you are owed the baseline again. A wake-up without data: call " +
   "describe_context. Silence means that nothing changed only up to a bound: Postern tells that a source stopped " +
   "once describe_context has shown it loud for as long as it waits for that kind of source (a poll source that " +
   "fails or is overdue: its own cadence and retries; a stream: five minutes down), then within about a minute " +
@@ -1229,9 +1232,12 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
     const wakeKey = `${key}\u0000${JSON.stringify([HEALTH_EVENT_NAME, a.sectors ?? "*", a.intervalSeconds])}`;
     const recent = recentWakes.get(wakeKey);
     if (recent !== undefined && Date.now() - recent < a.intervalSeconds * timing.secondMs) lastSentAt = recent;
+    // The cursor of the last frame written: a check that leaves `pos` elsewhere writes it at once (ADR 0047 decision 8).
+    let told: string | null = null;
 
     const write = (method: string, p: Record<string, unknown>): void => {
       if (done) return;
+      if (typeof p.cursor === "string") told = p.cursor;
       chain = chain
         .then(() => sctx.mcpReq.notify({ method, params: { ...p, _meta: meta } }))
         .catch(() => finish("client"));
@@ -1372,6 +1378,9 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
       } finally {
         checking = false;
       }
+      // A look that narrowed the position (or a read that moved it with nothing to tell) is written now, not at the
+      // next heartbeat: a client that keeps the last frame's cursor keeps this one. The same text writes nothing.
+      if (pos !== told) write("notifications/events/heartbeat", { cursor: pos });
       if (checkAgain) {
         checkAgain = false;
         schedule(0);
@@ -1394,6 +1403,12 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
       requestId,
     });
 
+    // What the position owes that lists nothing (a baseline of sectors that all deliver) moves it before `active`,
+    // so that the first frame carries the position the stream keeps.
+    if (owed && owed.entries.length === 0) {
+      pos = owed.cursor;
+      owed = null;
+    }
     // The first frame: where the stream starts, and whether the position given could not be continued.
     write("notifications/events/active", { cursor: pos, truncated, heartbeatMs });
     if (owed && owed.entries.length > 0) {
@@ -1405,8 +1420,6 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
         waitingId = healthEventIdOf(a, owed);
         lastNewAt = waitingSince = Date.now();
       }
-    } else if (owed) {
-      pos = owed.cursor;
     }
     if (signal.aborted) finish("client");
     if (early.end) finish(early.end);
@@ -1415,6 +1428,8 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
     return { _meta: meta };
   } catch (e) {
     if (entry) streams.delete(entry);
+    // Refused before the caller was resolved (its arguments): the caller is resolved for the audit line only.
+    opened ??= await deps.resolveCtx(sctx).catch(() => undefined);
     auditFailure(deps, "events_stream", opened, e, { ...auditArgs, phase: "open" }, args, requestId);
     throw wireError(e);
   } finally {

@@ -5,6 +5,7 @@
 // burst rule, the narrowing, the baseline and the shared caps can be stepped through exactly. The end-to-end half,
 // on the real read and the real edges, is events-health.db.test.ts.
 
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ServerContext } from "@modelcontextprotocol/server";
 import { AccessDenied, type AuthContext } from "../auth/index.js";
@@ -430,6 +431,63 @@ describe("connections.health by stream", () => {
     expect(eventsOf(s.frames).map(listed)).toEqual([[["c-1", "stopped"]], [["c-1", "delivering"]]]);
     s.abort();
   });
+
+  // MUTATION: the refusal is audited without resolving its caller → red.
+  it("a stream refused for its arguments is audited under its caller, as a refused poll is, and reads nothing", async () => {
+    for (const args of [{ bogus: 1 }, { intervalSeconds: 1 }]) {
+      await expect(handlers().get("events/stream")!({ name: NAME, arguments: args, cursor: null }, requestCtx(1).ctx)).rejects.toMatchObject({ code: -32602 });
+    }
+    expect(audits.map((a) => [a.tool, a.userId, a.agentId, a.decision, a.outcome])).toEqual([
+      ["events_stream", "u-1", "a", "allow", "error"],
+      ["events_stream", "u-1", "a", "allow", "error"],
+    ]);
+    expect(readMock).not.toHaveBeenCalled();
+    expect(askMock).not.toHaveBeenCalled();
+    expect(events.openStreamCount()).toBe(0);
+  });
+
+  // MUTATION: the narrowed position waits for the next heartbeat (or every look writes a frame, or `active` carries
+  // the position from before the baseline) → red.
+  it("a look that narrows the position writes it at once; a look that leaves it as it is writes nothing", async () => {
+    record("c-1", "mail", "delivering");
+    const s = await open({ arguments: { intervalSeconds: 10 } });
+    // Two looks, nothing narrowed and nothing to tell: no frame after `active`, which carries the position kept.
+    await vi.advanceTimersByTimeAsync(2 * CHECK);
+    expect(methods(s.frames)).toEqual(["active"]);
+    expect(positions.get(s.frames[0].params.cursor as string)?.answered).toEqual(["calendar", "mail"]);
+    // Calendar is taken away, and the stream looks at once (as after endAgentSessions), well before its heartbeat.
+    resolved = ctxOf("a", ["mail"]);
+    events.recheckAgentStreams("u-1", "a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(methods(s.frames)).toEqual(["active", "heartbeat"]);
+    expect(positions.get(s.frames[1].params.cursor as string)?.answered).toEqual(["mail"]);
+    // Looks that keep that position write nothing more.
+    await vi.advanceTimersByTimeAsync(2 * CHECK);
+    expect(methods(s.frames)).toEqual(["active", "heartbeat"]);
+    s.abort();
+  });
+
+  // MUTATION: the open's baseline, a look, or the read after a look follows every granted sector instead of the
+  // named ones → red.
+  it("a stream that names its sectors keeps to them at every look: another granted sector is never told, before the open or after", async () => {
+    record("c-cal-before", "calendar", "stopped");
+    const s = await open({ arguments: { sectors: ["mail"], intervalSeconds: 10 } });
+    expect(methods(s.frames)).toEqual(["active"]);
+    await vi.advanceTimersByTimeAsync(CHECK);
+    const reads = readMock.mock.calls.length;
+    record("c-cal-after", "calendar", "needs_person");
+    await vi.advanceTimersByTimeAsync(3 * CHECK);
+    // Nothing told, the position never moved (every frame carries the cursor of `active`), and nothing read: each
+    // look asked only about mail, which did not change.
+    expect(eventsOf(s.frames)).toEqual([]);
+    expect(new Set(s.frames.map((f) => f.params.cursor))).toEqual(new Set([s.frames[0].params.cursor]));
+    expect(readMock.mock.calls.length).toBe(reads);
+    // Not vacuous: a step of the named sector is told, alone, and as no baseline.
+    record("c-mail", "mail", "stopped");
+    await vi.advanceTimersByTimeAsync(3 * CHECK);
+    expect(eventsOf(s.frames).map((e) => [listed(e), e.data.baseline])).toEqual([[[["c-mail", "stopped"]], []]]);
+    s.abort();
+  });
 });
 
 describe("what an agent reads about connections.health", () => {
@@ -442,7 +500,10 @@ describe("what an agent reads about connections.health", () => {
     expect(d).toContain("follow describe_context's rule for asking the person");
     expect(d).not.toMatch(/must act|ask (them|the person) to/);
     expect(d).toContain("carries no names, accounts, providers or errors");
-    expect(d).toContain("The first wake-up after you start is the baseline for the sectors you follow");
+    expect(d).toContain("A start owes you the baseline for the sectors you follow");
+    // A start whose sectors all deliver gets no wake-up: the text says so, and does not promise one.
+    expect(d).toContain("when every one is delivering, no wake-up is sent for it");
+    expect(d).not.toContain("The first wake-up after you start");
     expect(d).toContain("a sector given back to your key after a look without it");
     expect(d).toContain("Keep the `cursor` of your last poll answer or stream frame, and give it back");
     expect(d).toContain("A wake-up without data: call describe_context");
@@ -454,6 +515,34 @@ describe("what an agent reads about connections.health", () => {
       expect(t.endsWith(` ${events.SILENCE_SENTENCE}`)).toBe(true);
       expect(t.split(events.SILENCE_SENTENCE)).toHaveLength(2);
     }
-    expect(events.SILENCE_SENTENCE).toBe("No change can mean that a source stopped delivering: ask for connections.health, or read describe_context, before you trust silence.");
+    // True for a client of an older revision too, which cannot ask for an event: describe_context first.
+    expect(events.SILENCE_SENTENCE).toBe("No change can mean that a source stopped delivering: read describe_context, or ask for connections.health where your client can, before you trust silence.");
+  });
+
+  // MUTATION: the rule stated on error.needs_person and action_required alone (a dead bank link is not a case of it),
+  // or stated twice → red.
+  it("describe_context states the one rule for asking the person on health_word, once, and a dead bank link is a case of it", async () => {
+    // What a client receives (the pin, which server.published.test.ts keeps equal to what is served).
+    const pinned = JSON.parse(readFileSync(new URL("./published-tools.json", import.meta.url), "utf8")) as { toolsList: { tools: { name: string; description: string }[] } };
+    const d = pinned.toolsList.tools.find((t) => t.name === "describe_context")!.description;
+    expect(d.split("THE RULE for asking the person")).toHaveLength(2);
+    expect(d).toContain("ask them to act only when health_word is 'needs_person'");
+    expect(d).toContain("whenever error.needs_person is true or health.status is 'action_required' or 'dead'");
+    expect(d).toContain("When health_word is null, error.needs_person decides");
+    expect(d).toContain("Otherwise Postern does not know that the person must act, so do not tell them they must; if alarm is true, tell them the source has not synced since that time");
+    // What the rule says the word is, the one derivation says too: a bank link that needs re-consent or is dead,
+    // and a tuple that asks the person, are `needs_person`, unless the person paused the connection.
+    const { healthWordOf, itemStanding } = await import("../core/health-word.js");
+    const facts = (o: Partial<Parameters<typeof healthWordOf>[0]>) => ({ removed: false, paused: false, tone: "calm" as const, loud: null, failureBoundMs: null, silent: false, finance: null, ...o });
+    const now = new Date();
+    for (const item of ["action_required", "dead"]) {
+      expect(healthWordOf(facts({ finance: itemStanding("plaid", item) }), now), item).toBe("needs_person");
+      expect(healthWordOf(facts({ finance: itemStanding("plaid", item), paused: true }), now), `${item}, paused`).toBe("paused");
+    }
+    expect(healthWordOf(facts({ tone: "person" }), now)).toBe("needs_person");
+    // The texts that send an agent to the rule state no second one; describe_context names the event, once.
+    expect(events.HEALTH_EVENT_DESCRIPTION).toContain("follow describe_context's rule for asking the person");
+    expect(d.split("connections.health")).toHaveLength(2);
+    expect(d).toContain("where your client can, ask for the event connections.health to be told when this word changes");
   });
 });
