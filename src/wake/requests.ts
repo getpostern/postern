@@ -10,6 +10,8 @@ import { pool } from "../db.js";
 import { seal, deleteSecret } from "../secrets/index.js";
 import type { AuthContext, GrantRef } from "../auth/index.js";
 import { countChanges } from "../core/changes.js";
+import { healthChangedAfter, readHealth } from "../core/health.js";
+import { HEALTH_EVENT_NAME, type HealthArgs } from "./health-event.js";
 import { attemptDeadlineMs, CATEGORIES, categoryOf, takeSlot, type Category } from "./sender.js";
 import { sameFamily } from "./bridge.js";
 import { signedPost } from "./deliver.js";
@@ -64,6 +66,14 @@ export class WakeRefusal extends Error {
 export function canonicalArgs(a: WakeArgs): { sectors: string[] | null; kinds: string[] | null; intervalSeconds: number; object?: string; where?: Record<string, unknown> } {
   return { sectors: a.sectors ?? null, kinds: a.kinds ?? null, intervalSeconds: a.intervalSeconds, ...(a.object ? { object: a.object, where: a.where ?? {} } : {}) };
 }
+/** A health request's arguments as saved (and in its id): its sectors and its interval, nothing else. */
+export function canonicalHealthArgs(a: HealthArgs): { sectors: string[] | null; intervalSeconds: number } {
+  return { sectors: a.sectors ?? null, intervalSeconds: a.intervalSeconds };
+}
+/** The arguments as saved, by the event named: a `changes.matched` request is saved and named exactly as before. */
+export function canonicalArgsOf(name: string, a: WakeArgs | HealthArgs): Record<string, unknown> {
+  return name === HEALTH_EVENT_NAME ? canonicalHealthArgs(a) : canonicalArgs(a as WakeArgs);
+}
 export function argsOf(stored: { sectors?: string[] | null; kinds?: string[] | null; intervalSeconds: number; object?: string; where?: Record<string, unknown> }): WakeArgs {
   return {
     sectors: stored.sectors ?? undefined,
@@ -79,8 +89,8 @@ export function argsOf(stored: { sectors?: string[] | null; kinds?: string[] | n
  * key, or one sign-in family of the OAuth bridge: `bridge:<client>`), the callback, the event and its
  * arguments. A subscribe under another authorization is another request, never a refresh of this one.
  */
-export function requestIdOf(grant: GrantRef, authorization: string, url: string, name: string, args: WakeArgs): string {
-  const d = createHash("sha256").update(JSON.stringify([grant.id, grant.keyHash, authorization, url, name, canonicalArgs(args)])).digest("base64url");
+export function requestIdOf(grant: GrantRef, authorization: string, url: string, name: string, args: WakeArgs | HealthArgs): string {
+  const d = createHash("sha256").update(JSON.stringify([grant.id, grant.keyHash, authorization, url, name, canonicalArgsOf(name, args)])).digest("base64url");
   return `sub_${d.slice(0, 32)}`;
 }
 
@@ -113,7 +123,8 @@ export interface SubscribeAnswer {
 
 export interface SubscribeInput {
   name: string;
-  args: WakeArgs;
+  /** `changes.matched`'s arguments, or `connections.health`'s, as the name says. */
+  args: WakeArgs | HealthArgs;
   url: unknown;
   secret: unknown;
   ttlMs?: number | null;
@@ -260,7 +271,7 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
   const authorization = await authorizationOf(ctx);
   const id = requestIdOf(grant, authorization, u.href, input.name, input.args);
   // The read's own rules: every named sector checked now; a cursor of this user, or start from now.
-  const c = await countChanges(ctx, { cursor: input.cursor ?? null, sectors: input.args.sectors, kinds: input.args.kinds, object: input.args.object, where: input.args.where });
+  const c = input.name === HEALTH_EVENT_NAME ? await healthStart(ctx, input.args, input.cursor ?? null) : await changesStart(ctx, input.args as WakeArgs, input.cursor ?? null);
   const existing = await pool.query<{ ended_at: Date | null; suspended: boolean; bridge_token_id: string | null }>(
     `select ended_at, suspended, bridge_token_id::text as bridge_token_id from wake_requests where id = $1 and agent_grant_id = $2`,
     [id, grant.id],
@@ -280,7 +291,7 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
   // endpoint's consent.
   await checkCaps(pool, grant.id);
   await verifyEndpoint(grant.id, u, id, key);
-  const position = input.cursor != null && c.status !== "reset" ? c.from : c.cursor;
+  const position = c.position;
   const expires = new Date(now.getTime() + lifetime);
   const q = await pool.connect();
   try {
@@ -295,7 +306,7 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
                                   position, examined_to, expires_at, verified_at, created_at)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $14)
        on conflict (id) do nothing returning id`,
-      [id, ctx.userId, grant.id, grant.keyHash, ctx.grant.bridgeTokenId !== undefined, ctx.grant.bridgeTokenId ?? null, input.name, JSON.stringify(canonicalArgs(input.args)), urlRef, u.origin, ref, position, expires, now],
+      [id, ctx.userId, grant.id, grant.keyHash, ctx.grant.bridgeTokenId !== undefined, ctx.grant.bridgeTokenId ?? null, input.name, JSON.stringify(canonicalArgsOf(input.name, input.args)), urlRef, u.origin, ref, position, expires, now],
     );
     if (ins.rowCount === 0) {
       // Saved meanwhile by an identical subscribe: this one is a refresh of it.
@@ -312,6 +323,26 @@ export async function subscribe(ctx: AuthContext, input: SubscribeInput, now = n
     q.release();
   }
   return { id, refreshBefore: expires.toISOString(), cursor: position, truncated: c.truncated, created: true, origin: u.origin };
+}
+
+/** Where a new `changes.matched` request starts: the cursor's own position, or now. */
+async function changesStart(ctx: AuthContext, args: WakeArgs, cursor: string | null): Promise<{ position: string; truncated: boolean }> {
+  const c = await countChanges(ctx, { cursor, sectors: args.sectors, kinds: args.kinds, object: args.object, where: args.where });
+  return { position: cursor != null && c.status !== "reset" ? c.from : c.cursor, truncated: c.truncated };
+}
+
+/**
+ * Where a new `connections.health` request starts: the cursor given, narrowed by a look to the sectors it follows,
+ * or, without one or when it cannot be continued, a fresh position that owes the baseline (its first wake-up).
+ */
+async function healthStart(ctx: AuthContext, args: HealthArgs, cursor: string | null): Promise<{ position: string; truncated: boolean }> {
+  if (cursor !== null) {
+    const look = await healthChangedAfter(ctx, { cursor, sectors: args.sectors });
+    if (!look.changed) return { position: look.cursor, truncated: false };
+    const r = await readHealth(ctx, { cursor: look.cursor, sectors: args.sectors });
+    return r.reset ? { position: r.cursor, truncated: true } : { position: look.cursor, truncated: false };
+  }
+  return { position: (await readHealth(ctx, { cursor: null, sectors: args.sectors })).cursor, truncated: false };
 }
 
 /**
@@ -417,7 +448,7 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
  * Idempotent: a request of the caller's that is already gone is answered as removed, as a second removal of
  * the same thing; nothing is said about requests that are not the caller's.
  */
-export async function unsubscribe(ctx: AuthContext, input: { name: string; args: WakeArgs; url: unknown }): Promise<{ origin: string }> {
+export async function unsubscribe(ctx: AuthContext, input: { name: string; args: WakeArgs | HealthArgs; url: unknown }): Promise<{ origin: string }> {
   if (!ctx.grant) throw new WakeRefusal(WAKE_CODES.unsupported, "webhook delivery is offered only to a caller with a key");
   const u = parseCallbackUrl(input.url);
   if (typeof u === "string") throw new WakeRefusal(WAKE_CODES.invalidParams, "delivery.url must be an https URL with no user name or password");

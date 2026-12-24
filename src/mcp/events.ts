@@ -8,13 +8,12 @@
 //   * `connections.health` (ADR 0047): "the health of connections you can read changed". A wake-up lists, for
 //     each connection, its id, its sector, one word and when Postern recorded it, and the sectors it is the
 //     baseline for: exactly what the core read `readHealth` returns from the same position (src/core/health.ts,
-//     its meaning in src/wake/health-event.ts). It is offered by poll and push; not yet by webhook.
+//     its meaning in src/wake/health-event.ts). It is offered by poll, push and webhook, as changes are.
 // Every cursor here is sealed text from the core: nothing in this file reads one, builds one, compares two,
 // or keys anything on one (one position never gives the same text twice).
 //
-// TWO WAYS ARE SERVED HERE: poll (`events/poll`) and push (`events/stream`). Webhook is not built yet:
-// `events/list` lists poll and push only, and `events/subscribe` / `events/unsubscribe` are not registered,
-// so they answer as any unknown method does.
+// TWO WAYS ARE SERVED HERE: poll (`events/poll`) and push (`events/stream`). The webhook way's saved requests
+// are src/wake/'s (`events/subscribe`, `events/unsubscribe`), offered only to a caller with a key.
 //
 // POLL KEEPS NOTHING. Each poll is one count from the cursor the client sends (ADR 0045 decision 7), so it
 // costs what is new since the client's last poll. At most one event per answer; `nextPollMs` is the
@@ -220,6 +219,16 @@ export const HEALTH_EVENT_DESCRIPTION =
   `each look) and \`intervalSeconds\` (at most one wake-up per this many seconds, ${INTERVAL_SECONDS.min} to ` +
   `${INTERVAL_SECONDS.max}, default ${INTERVAL_SECONDS.default}). A poll answer carries at most one wake-up; ask ` +
   "again after `nextPollMs`. A stream ends after an hour at most: open it again with its cursor.";
+
+/** `changes.matched` or `connections.health`; any other name is refused as unknown, in the same words. */
+function requireKnownEvent(name: unknown): void {
+  if (name !== HEALTH_EVENT_NAME) requireEventName(name);
+}
+
+/** The arguments, by the event named, each by its own parser. */
+function argumentsOf(name: string, raw: unknown): WakeArgs | HealthArgs {
+  return name === HEALTH_EVENT_NAME ? parseHealthArguments(raw) : parseArguments(raw);
+}
 
 export function requireEventName(name: unknown): void {
   if (name !== WAKE_EVENT_NAME) {
@@ -565,8 +574,7 @@ export function eventsExtension(deps: EventsDeps): ServerExtension {
     setup(ext) {
       // Webhook is offered only to a caller with a key: a saved request belongs to a grant, which every later
       // step re-reads. The operator over stdio has none, and is offered poll and push. `changes.matched` comes
-      // first, so a client that reads only the first entry is unchanged. `connections.health` is offered by poll
-      // and push to every caller.
+      // first, so a client that reads only the first entry is unchanged.
       ext.setRequestHandler("events/list", { params: LIST_PARAMS }, async (_params, sctx) => {
         const ctx = await deps.resolveCtx(sctx).catch(() => undefined);
         return {
@@ -581,7 +589,7 @@ export function eventsExtension(deps: EventsDeps): ServerExtension {
             {
               name: HEALTH_EVENT_NAME,
               description: HEALTH_EVENT_DESCRIPTION,
-              delivery: ["poll", "push"],
+              delivery: ctx?.grant ? ["poll", "push", "webhook"] : ["poll", "push"],
               inputSchema: HEALTH_INPUT_SCHEMA,
               payloadSchema: HEALTH_PAYLOAD_SCHEMA,
             },
@@ -590,12 +598,8 @@ export function eventsExtension(deps: EventsDeps): ServerExtension {
       });
       // Each method answers by the event named; every name but these two is refused as unknown, as before.
       const isHealth = (p: { name: string }): boolean => p.name === HEALTH_EVENT_NAME;
-      ext.setRequestHandler("events/subscribe", { params: SUBSCRIBE_PARAMS }, (params, sctx) =>
-        isHealth(params) ? webhookNotOffered(deps, "events_subscribe", params, sctx) : subscribeHandler(deps, params, sctx),
-      );
-      ext.setRequestHandler("events/unsubscribe", { params: UNSUBSCRIBE_PARAMS }, (params, sctx) =>
-        isHealth(params) ? webhookNotOffered(deps, "events_unsubscribe", params, sctx) : unsubscribeHandler(deps, params, sctx),
-      );
+      ext.setRequestHandler("events/subscribe", { params: SUBSCRIBE_PARAMS }, (params, sctx) => subscribeHandler(deps, params, sctx));
+      ext.setRequestHandler("events/unsubscribe", { params: UNSUBSCRIBE_PARAMS }, (params, sctx) => unsubscribeHandler(deps, params, sctx));
       ext.setRequestHandler("events/poll", { params: POLL_PARAMS }, (params, sctx) => (isHealth(params) ? healthPoll(deps, params, sctx) : poll(deps, params, sctx)));
       ext.setRequestHandler("events/stream", { params: STREAM_PARAMS }, (params, sctx) => (isHealth(params) ? healthStream(deps, params, sctx) : stream(deps, params, sctx)));
     },
@@ -683,19 +687,6 @@ async function healthPoll(deps: EventsDeps, params: PollParams, sctx: ServerCont
   }
 }
 
-/** `connections.health` is offered by poll and push; a saved request of it is refused as a delivery not offered. */
-async function webhookNotOffered(
-  deps: EventsDeps,
-  tool: "events_subscribe" | "events_unsubscribe",
-  params: { name: string; arguments?: unknown; delivery: { url?: unknown } },
-  sctx: ServerContext,
-): Promise<Record<string, unknown>> {
-  const e = new ProtocolError(CODES.unsupported, `${HEALTH_EVENT_NAME} is offered by poll (events/poll) and push (events/stream)`);
-  const ctx = await deps.resolveCtx(sctx).catch(() => undefined);
-  auditFailure(deps, tool, ctx, e, { name: params.name, arguments: params.arguments, origin: originOf(params.delivery.url) }, undefined, requestIdOf(sctx));
-  throw e;
-}
-
 /** One audit line for a refused or failed events request: deny for an access denial, else an error. */
 function auditFailure(
   deps: EventsDeps,
@@ -733,12 +724,12 @@ async function subscribeHandler(deps: EventsDeps, params: SubscribeParams, sctx:
   const requestId = requestIdOf(sctx);
   const auditArgs = { name: params.name, arguments: params.arguments, origin: originOf(params.delivery.url), ttlMs: params.ttlMs ?? null };
   let ctx: AuthContext | undefined;
-  let args: WakeArgs | undefined;
+  let args: WakeArgs | HealthArgs | undefined;
   try {
-    requireEventName(params.name);
+    requireKnownEvent(params.name);
     ctx = await deps.resolveCtx(sctx);
     if (params.delivery.mode !== "webhook") throw new ProtocolError(CODES.unsupported, "events/subscribe serves webhook delivery only (poll with events/poll, push with events/stream)");
-    args = parseArguments(params.arguments);
+    args = argumentsOf(params.name, params.arguments);
     const a = await subscribe(ctx, { name: params.name, args, url: params.delivery.url, secret: params.delivery.secret, ttlMs: params.ttlMs, cursor: params.cursor });
     deps.audit({
       userId: ctx.userId,
@@ -764,11 +755,11 @@ async function unsubscribeHandler(deps: EventsDeps, params: UnsubscribeParams, s
   const requestId = requestIdOf(sctx);
   const auditArgs = { name: params.name, arguments: params.arguments, origin: originOf(params.delivery.url) };
   let ctx: AuthContext | undefined;
-  let args: WakeArgs | undefined;
+  let args: WakeArgs | HealthArgs | undefined;
   try {
-    requireEventName(params.name);
+    requireKnownEvent(params.name);
     ctx = await deps.resolveCtx(sctx);
-    args = parseArguments(params.arguments);
+    args = argumentsOf(params.name, params.arguments);
     await unsubscribe(ctx, { name: params.name, args, url: params.delivery.url });
     deps.audit({
       userId: ctx.userId,

@@ -240,11 +240,12 @@ describe("connections.health by poll", () => {
     expect(audits.filter((a) => (a.args as { name?: string }).name === NAME).every((a) => a.agentId === "a" && a.outcome === "error")).toBe(true);
   });
 
-  it("a saved request is refused as a delivery not offered: subscribe and unsubscribe answer -32026", async () => {
+  // MUTATION: a saved health request parsed by the changes parser → red.
+  it("a saved request is parsed by its own parser, before anything is read or saved", async () => {
     for (const method of ["events/subscribe", "events/unsubscribe"]) {
       await expect(
-        handlers().get(method)!({ name: NAME, arguments: {}, delivery: { mode: "webhook", url: "https://agent.example.test/hook", secret: "x".repeat(32) } }, requestCtx(1).ctx),
-      ).rejects.toMatchObject({ code: -32026, message: "connections.health is offered by poll (events/poll) and push (events/stream)" });
+        handlers().get(method)!({ name: NAME, arguments: { kinds: ["appeared"] }, delivery: { mode: "webhook", url: "https://agent.example.test/hook", secret: "x".repeat(32) } }, requestCtx(1).ctx),
+      ).rejects.toMatchObject({ code: -32602, message: "unknown argument: kinds (allowed: sectors, intervalSeconds)" });
     }
     expect(readMock).not.toHaveBeenCalled();
     expect(JSON.stringify(audits)).not.toContain("/hook"); // the audit keeps the origin, never the path

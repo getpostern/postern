@@ -164,6 +164,9 @@ export function healthSectors(ctx: AuthContext, sectors: unknown): string[] {
     if (s.length > MAX_SECTOR_CHARS) throw new QueryValidationError(`sectors takes sector names of at most ${MAX_SECTOR_CHARS} characters`);
     assertSector(ctx, s); // the permission check, first, for every named sector
     if (s.includes(".")) throw new QueryValidationError(`sectors takes bare sector names (${s.split(".")[0]}, not ${s})`);
+    // A sector a position cannot name (a build that knows a sector no position has a bit for) is a refusal of
+    // the arguments, never a fault that repeats at every look.
+    if (!CURSOR_SECTOR_BITS.includes(s)) throw new QueryValidationError(`sectors: ${s} cannot be followed for health`);
   }
   return [...new Set(sectors as string[])].sort();
 }
@@ -262,6 +265,50 @@ export interface HealthLook {
   cursor: string;
 }
 
+/** What the cheap question reads, for one user, in one statement: enough to answer it for any of its positions. */
+interface LookFacts {
+  generation: string | null;
+  handed: string;
+  /** The newest place of each sector's words, of this user. */
+  tops: Record<string, string>;
+  /** The horizon of each sector, of this user. */
+  horizons: Record<string, string>;
+}
+
+async function lookFacts(userId: string): Promise<LookFacts> {
+  const r = await pool.query<LookFacts>(
+    `select (select generation::text from change_log_meta where id = 1) as generation,
+            (select case when is_called then last_value else 0 end from connection_health_place)::text as handed,
+            (select coalesce(json_object_agg(t.sector, t.top), '{}') from
+               (select sector, max(place)::text as top from connection_health where user_id = $1 and place is not null group by sector) t) as tops,
+            (select coalesce(json_object_agg(sector, place::text), '{}') from connection_health_horizons where user_id = $1) as horizons`,
+    [userId],
+  );
+  return r.rows[0];
+}
+
+const big = (v: string | undefined): bigint => BigInt(v ?? "0");
+
+/**
+ * The cheap question from one position, on facts already read: true when a word of a followed sector changed after
+ * the mark, when a baseline is owed, or when the position cannot be continued. The position it hands back is
+ * narrowed to the sectors followed now.
+ */
+function lookOn(facts: LookFacts | null, userId: string, followed: string[], given: string | null): HealthLook & { facts: boolean } {
+  const opened = given === null ? null : decodeHealthCursor(given, userId);
+  if (given === null || opened === null) return { changed: true, cursor: given ?? "", facts: false };
+  const covered = opened.answered.filter((s) => followed.includes(s));
+  const cursor = covered.length === opened.answered.length ? given : encodeHealthCursor({ ...opened, answered: covered }, userId);
+  if (followed.some((s) => !covered.includes(s))) return { changed: true, cursor, facts: false };
+  if (!facts) return { changed: false, cursor, facts: true }; // the caller reads the facts and asks again
+  const mark = BigInt(opened.mark);
+  const changed =
+    facts.generation !== opened.generation ||
+    mark > big(facts.handed) ||
+    covered.some((s) => mark < big(facts.horizons[s]) || big(facts.tops[s]) > mark);
+  return { changed, cursor, facts: false };
+}
+
 /**
  * The cheap question a stream and the wake tick ask before they read: is there anything to tell from this
  * position? True when a word of a followed sector changed after the mark, when a baseline is owed, or when the
@@ -271,17 +318,46 @@ export interface HealthLook {
 export async function healthChangedAfter(ctx: AuthContext, params: HealthParams): Promise<HealthLook> {
   const followed = healthSectors(ctx, params.sectors);
   const given = typeof params.cursor === "string" ? params.cursor : null;
-  const opened = given === null ? null : decodeHealthCursor(given, ctx.userId);
-  if (given === null || opened === null) return { changed: true, cursor: given ?? "" };
-  const covered = opened.answered.filter((s) => followed.includes(s));
-  const cursor = covered.length === opened.answered.length ? given : encodeHealthCursor({ ...opened, answered: covered }, ctx.userId);
-  if (followed.some((s) => !covered.includes(s))) return { changed: true, cursor };
-  const r = await pool.query<{ any: boolean }>(
-    `select exists (select 1 from connection_health where user_id = $1 and place > $2::bigint and sector = any($3::text[]))
-         or (select generation::text from change_log_meta where id = 1) is distinct from $4
-         or $2::bigint > (select case when is_called then last_value else 0 end from connection_health_place)
-         or $2::bigint < (select coalesce(max(place), 0) from connection_health_horizons where user_id = $1 and sector = any($3::text[])) as any`,
-    [ctx.userId, opened.mark, covered, opened.generation],
-  );
-  return { changed: r.rows[0].any, cursor };
+  const first = lookOn(null, ctx.userId, followed, given);
+  if (!first.facts) return { changed: first.changed, cursor: first.cursor };
+  const again = lookOn(await lookFacts(ctx.userId), ctx.userId, followed, given);
+  return { changed: again.changed, cursor: again.cursor };
+}
+
+/** One saved request's question for the tick: its key now, the sectors it follows, and the positions to look from. */
+export interface HealthAsk {
+  ctx: AuthContext;
+  sectors: string[] | undefined;
+  cursors: (string | null)[];
+}
+
+/** The tick's answer for one request: a look from each position, the sectors followed, and a position past every word now. */
+export type HealthAnswer = { looks: HealthLook[]; followed: string[]; probe: string } | { error: unknown };
+
+/**
+ * The cheap question for every live health request of ONE user, in one statement however many requests the user
+ * has (the wake tick asks once per user, never once per request). Each answer is what `healthChangedAfter` would
+ * say from each of its positions; a request whose arguments are refused gets its error and costs no other its look.
+ * `probe` is a position answered for the sectors followed, past every word recorded now: the tick keeps it to tell
+ * a new word from one it has already seen.
+ */
+export async function healthLooksOfUser(userId: string, asks: HealthAsk[]): Promise<HealthAnswer[]> {
+  const facts = asks.length > 0 ? await lookFacts(userId) : null;
+  return asks.map((a): HealthAnswer => {
+    try {
+      if (a.ctx.userId !== userId) throw new AccessDenied(undefined, undefined, "another user's request");
+      const followed = healthSectors(a.ctx, a.sectors);
+      if (followed.length === 0) throw new AccessDenied(undefined, undefined, "this key is granted no sector");
+      const looks = a.cursors.map((c) => {
+        const l = lookOn(facts, userId, followed, c);
+        return { changed: l.changed, cursor: l.cursor };
+      });
+      if (facts === null || facts.generation === null) throw new Error("connections.health: no generation yet (the start-up check has not run)");
+      let mark = 0n;
+      for (const s of followed) for (const v of [facts.tops[s], facts.horizons[s]]) if (big(v) > mark) mark = big(v);
+      return { looks, followed, probe: encodeHealthCursor({ generation: facts.generation, mark: mark.toString(), answered: followed }, userId) };
+    } catch (error) {
+      return { error };
+    }
+  });
 }

@@ -32,6 +32,8 @@ export interface WakeUpRequest {
   /** Saved with the agent's key, or through a sign-in of Postern's own OAuth bridge. */
   via: "key" | "sign-in";
   delivery: { mode: "webhook"; origin: string };
+  /** The event it asks for: `changes.matched` or `connections.health`. */
+  name: string;
   /** What the request asks for, exactly as stored: keys added later reach the Console as they are. */
   arguments: Record<string, unknown>;
   createdAt: string;
@@ -47,6 +49,7 @@ export interface WakeUpRequest {
 
 interface Row {
   id: string;
+  name: string;
   agent_id: string;
   via_bridge: boolean;
   origin: string;
@@ -62,7 +65,7 @@ interface Row {
   last_error: string | null;
 }
 
-const COLUMNS = `r.id, g.agent_id, r.via_bridge, r.origin, r.arguments, r.created_at, r.refreshed_at, r.expires_at,
+const COLUMNS = `r.id, r.name, g.agent_id, r.via_bridge, r.origin, r.arguments, r.created_at, r.refreshed_at, r.expires_at,
                  r.last_match_at, r.last_delivery_at, r.paused_at, r.suspended, r.failing_since, r.last_error`;
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
@@ -74,6 +77,7 @@ function viewOf(r: Row): WakeUpRequest {
     agentId: r.agent_id,
     via: r.via_bridge ? "sign-in" : "key",
     delivery: { mode: "webhook", origin: r.origin },
+    name: r.name,
     arguments: args,
     createdAt: r.created_at.toISOString(),
     refreshedAt: iso(r.refreshed_at),

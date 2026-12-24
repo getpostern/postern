@@ -40,7 +40,7 @@ export function schemaErrors(schema: Schema, value: unknown, path = "$"): string
 
 const EVENT_BODY: Schema = {
   type: "object",
-  properties: { eventId: { type: "string" }, name: { type: "string", enum: ["changes.matched"] }, timestamp: { type: "string" }, data: { type: "object" }, cursor: { type: "string" } },
+  properties: { eventId: { type: "string" }, name: { type: "string", enum: ["changes.matched", "connections.health"] }, timestamp: { type: "string" }, data: { type: "object" }, cursor: { type: "string" } },
   required: ["eventId", "name", "timestamp", "data", "cursor"],
   additionalProperties: false,
 };
