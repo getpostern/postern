@@ -197,6 +197,7 @@
       <li><a href="#model">The mental model</a></li>
       <li><a href="#mantras">The three mantras</a></li>
       <li><a href="#primitives">The eight primitives</a></li>
+      <li><a href="#told">Ask what changed, or be told</a></li>
       <li><a href="#flow">A query, end to end</a></li>
       <li><a href="#cache">Cache vs. live — speed &amp; freshness</a></li>
       <li><a href="#fetchlive">How <code>fetch_live</code> works</a></li>
@@ -255,11 +256,11 @@
   <section id="primitives">
     <h2 class="sec">The interface</h2>
     <h3 class="head">Eight primitives — discover, read, act.</h3>
-    <p>Everything an agent can do maps onto these eight functions. They are the MCP tools, and a bearer-gated REST mirror serves the six reads for non-MCP harnesses (acting stays on MCP). Reads and writes are symmetric: each has a <em>discover</em> verb and a <em>do</em> verb.</p>
+    <p>Every tool an agent calls maps onto one of these eight functions. They are the MCP tools, and a bearer-gated REST mirror serves the six reads for non-MCP harnesses (acting stays on MCP). Reads and writes are symmetric: each has a <em>discover</em> verb and a <em>do</em> verb.</p>
     <table class="tbl">
       <thead><tr><th>Primitive</th><th>Kind</th><th>What it does</th></tr></thead>
       <tbody>
-        <tr><td><code>describe_context</code></td><td>discover</td><td>Which sectors you&rsquo;re granted + each connection&rsquo;s <code>last_synced_at</code> freshness. The agent self-serves the speed/freshness tradeoff from here.</td></tr>
+        <tr><td><code>describe_context</code></td><td>discover</td><td>Which sectors you&rsquo;re granted + each connection&rsquo;s <code>last_synced_at</code> freshness and one health word, the same word a <code>connections.health</code> wake-up tells. The agent self-serves the speed/freshness tradeoff from here.</td></tr>
         <tr><td><code>get_schema</code></td><td>discover</td><td>The queryable fields + types for a sector (the read contract). Cached in memory.</td></tr>
         <tr><td><code>query</code></td><td><span class="yes">read</span></td><td>Structured read from the cache — filters, operators, server-side aggregation. Always instant, never touches a provider.</td></tr>
         <tr><td><code>get_record</code></td><td><span class="yes">read</span></td><td>One record by id, drilled truthfully from the cache (tombstones included).</td></tr>
@@ -272,6 +273,33 @@
     <div class="call key">
       <p class="lab">The symmetry that makes it learnable</p>
       <p><code>get_schema</code> + <code>query</code> are to reading what <code>list_actions</code> + <code>invoke_action</code> are to acting. Discover the surface from <em>us</em> (from cache), then do the one thing. The agent never crafts a vendor request and never holds a vendor credential.</p>
+    </div>
+  </section>
+
+  <hr class="div">
+
+  <!-- 3b -->
+  <section id="told">
+    <h2 class="sec">Being told</h2>
+    <h3 class="head">The agent can ask what changed, or ask to be told.</h3>
+    <p>An agent no longer has to read everything again to find the difference. <code>get_changes</code> answers &ldquo;what changed since I last looked?&rdquo; The agent keeps the cursor from each answer and sends it back next time. Any MCP client can call it, on either revision, and the REST mirror serves it as <code>POST /api/changes</code>.</p>
+    <p>To be told, the agent asks through the MCP Events extension, on MCP revision <code>2026-07-28</code>. Its methods are not tools. Postern tells the agent with a message called a wake-up, in one of three ways:</p>
+    <table class="tbl">
+      <thead><tr><th>Method</th><th>Way</th><th>What happens</th></tr></thead>
+      <tbody>
+        <tr><td><code>events/poll</code></td><td>poll</td><td>The agent asks again later. Each answer holds at most one wake-up and says when to ask next, after the interval the agent chose. Postern keeps nothing between polls.</td></tr>
+        <tr><td><code>events/stream</code></td><td>push</td><td>The agent holds a stream open, for an hour at most, and wake-ups arrive on it.</td></tr>
+        <tr><td><code>events/subscribe</code></td><td>webhook</td><td>The agent saves a request, and Postern calls an <code>https</code> address that the agent names. <code>events/unsubscribe</code> removes the request.</td></tr>
+      </tbody>
+    </table>
+    <p>There are two events. <code>changes.matched</code> says that records the agent&rsquo;s key lets it read have changed. The agent can narrow it to some sectors, some kinds of change, or a condition written as a <code>query</code> filter. <code>connections.health</code> says that a source stopped delivering, needs the person, or delivers again. It tells one of six words for each connection: <code>delivering</code>, <code>quiet</code>, <code>stopped</code>, <code>needs_person</code>, <code>paused</code> or <code>removed</code>.</p>
+    <div class="call key">
+      <p class="lab">A wake-up is a hint</p>
+      <p>A wake-up never carries the content. A wake-up about changes gives counts, kinds of change, sectors, record types and a cursor to read from. A health wake-up gives each connection&rsquo;s id, sector and word. The agent reads the rest with <code>get_changes</code> and <code>describe_context</code>, under its own key, and gets only what that key allows. If the agent misses a wake-up, its next read from its own cursor still finds the change.</p>
+    </div>
+    <div class="call floor">
+      <p class="lab">The limits</p>
+      <p>Nothing here is real time. Postern sees a change when it syncs, and it sends at most one wake-up per interval that the agent chose. Postern tries to tell, and does not promise that the agent heard. A client that does not speak MCP Events can still ask with <code>get_changes</code>. Postern calls only public <code>https</code> addresses. It calls an address on the person&rsquo;s own network only when the person lists its origin. <a href="../SECURITY.md">SECURITY.md</a> states every rule for those calls.</p>
     </div>
   </section>
 
