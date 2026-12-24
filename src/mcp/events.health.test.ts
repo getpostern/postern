@@ -249,6 +249,13 @@ describe("connections.health by poll", () => {
     }
     expect(readMock).not.toHaveBeenCalled();
     expect(JSON.stringify(audits)).not.toContain("/hook"); // the audit keeps the origin, never the path
+    // MUTATION: audit the refusal before the caller is resolved (with nobody) → red.
+    // Each refusal names its user and its agent, as every other refusal does.
+    const refused = audits.filter((x) => x.tool === "events_subscribe" || x.tool === "events_unsubscribe");
+    expect(refused.map((x) => [x.tool, x.userId, x.agentId, x.outcome])).toEqual([
+      ["events_subscribe", "u-1", "a", "error"],
+      ["events_unsubscribe", "u-1", "a", "error"],
+    ]);
   });
 });
 
