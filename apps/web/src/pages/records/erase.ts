@@ -41,29 +41,48 @@ export function eraseBodyFrom(scope: EraseScope, t: EraseTarget): EraseBody {
 }
 
 /**
- * What an erase does BEYOND deleting rows, for the scope chosen — the two cases where "it stays
- * connected and its next sync reads the source again" is false.
+ * What happens to each kind of connection in scope once its rows are gone. "It stays connected and
+ * its next sync reads the source again" is true only for a `polled` one; each other kind has its own
+ * sentence, because the promise is false for it.
  *
- *  · `plaid` — the scope reaches a Plaid bank. The server asks Plaid to remove every Plaid Item in
- *    scope before it deletes a row (`src/core/erase.ts` `stopPlaidItems`: the connection when it is a
- *    Plaid bank, every Plaid bank for the finance sector and for everything). A removed Item cannot
- *    sync again; the bank needs a NEW link, never the update-mode Reconnect. The step is best-effort:
- *    the server does not check that Plaid confirmed, so the copy says what Postern ASKS and how the
- *    person can tell it did not happen, never that the bank is gone.
- *  · `pushed` — the scope reaches a source whose data only its device can send (Apple Health). Postern
- *    cannot pull it, so nothing reads it back (docs/SETUP.md §3.4: a faithful cache of a push, not a
- *    backup of the Health store).
+ *  · `plaid` — a LIVE Plaid bank. The server asks Plaid to remove every Plaid Item in scope before it
+ *    deletes a row (`src/core/erase.ts` `stopPlaidItems`: the connection when it is a Plaid bank, every
+ *    Plaid bank for the finance sector and for everything). A removed Item cannot sync again; the bank
+ *    needs a NEW link, never the update-mode Reconnect. The step is best-effort: the server does not
+ *    check that Plaid confirmed, so the copy says what Postern ASKS and how the person can tell it did
+ *    not happen, never that the bank is gone.
+ *  · `pushed` — a live source whose data only its device can send (Apple Health). Postern cannot pull
+ *    it, so nothing reads it back (docs/SETUP.md §3.4: a faithful cache of a push, not a backup).
+ *  · `stream` — a live push stream (Home Assistant). It has no sync: after an erase its connector reads
+ *    the whole source again once its stream is open (`src/connectors/homeassistant.ts`, the first-load
+ *    check, and every start or reconnect).
+ *  · `removed` — a revoked connection. The revoke nulled its credential's secrets
+ *    (`src/core/lifecycle.ts` `revokeCredential`), so nothing syncs it again, and the Plaid step has no
+ *    token to send (`removePlaidItem(null)` returns at once): what remains is deleted and that is all.
+ *  · `polled` — any other live connection. Its next sync reads the source again.
  *
- * Read off the connections list, the same list the page draws the connection picker from. When that
- * list is not in hand, a flag is ON wherever the server could act: the sentence it adds stays true
- * when no such source exists, and leaving it out would be the false one.
+ * Read off the connections list, the same list the page draws the connection picker from. When the
+ * page cannot see what is in scope (the list is not in hand, or the chosen connection is not on it), a
+ * flag is ON wherever the server could act: each added sentence stays true when no such source exists,
+ * and leaving one out is the false direction.
  */
 export interface EraseReach {
   plaid: boolean;
   pushed: boolean;
+  stream: boolean;
+  removed: boolean;
+  polled: boolean;
 }
 
-const NO_REACH: EraseReach = { plaid: false, pushed: false };
+/** The page cannot see what is in scope: every kind could be there. */
+const ANY_REACH: EraseReach = { plaid: true, pushed: true, stream: true, removed: true, polled: true };
+
+/** An ordinary live connection, and nothing else. */
+const POLLED_ONLY: EraseReach = { plaid: false, pushed: false, stream: false, removed: false, polled: true };
+
+function isRemoved(c: ConnectorStatus): boolean {
+  return c.status === "revoked";
+}
 
 function isPlaid(c: ConnectorStatus): boolean {
   return c.provider === "plaid";
@@ -75,6 +94,28 @@ function isDevicePushed(c: ConnectorStatus): boolean {
   return c.push_kind === "webhook" || c.provider === "apple_health";
 }
 
+/** A socket Postern holds open to the source (`push_kind` stream; Home Assistant on a gateway that
+ *  predates the field). */
+function isStream(c: ConnectorStatus): boolean {
+  return c.push_kind === "stream" || c.provider === "home_assistant";
+}
+
+/** The one kind a connection is, in the order the server's own steps decide it: a removed connection
+ *  is only removed (no token for Plaid, no sync, no push). */
+function kindOf(c: ConnectorStatus): keyof EraseReach {
+  if (isRemoved(c)) return "removed";
+  if (isPlaid(c)) return "plaid";
+  if (isDevicePushed(c)) return "pushed";
+  if (isStream(c)) return "stream";
+  return "polled";
+}
+
+function reachOf(cs: readonly ConnectorStatus[]): EraseReach {
+  const r: EraseReach = { plaid: false, pushed: false, stream: false, removed: false, polled: false };
+  for (const c of cs) r[kindOf(c)] = true;
+  return r;
+}
+
 export function eraseReach(
   scope: EraseScope,
   t: EraseTarget,
@@ -82,19 +123,25 @@ export function eraseReach(
 ): EraseReach {
   if (scope === "connection") {
     const c = connectors?.find((x) => x.connectionId === t.connectionId);
-    return c ? { plaid: isPlaid(c), pushed: isDevicePushed(c) } : NO_REACH;
+    return c ? reachOf([c]) : ANY_REACH;
   }
   if (scope === "sector") {
     // The server stops Plaid Items on a sector erase only when the sector is finance.
     const finance = t.sector === "finance";
-    if (connectors == null) return { plaid: finance, pushed: true };
-    return {
-      plaid: finance && connectors.some(isPlaid),
-      pushed: connectors.some((c) => c.sector === t.sector && isDevicePushed(c)),
-    };
+    if (connectors == null) return { ...ANY_REACH, plaid: finance };
+    const r = reachOf(connectors.filter((c) => c.sector === t.sector));
+    // Every Plaid bank is a finance connection; the server reaches them all for finance, whatever
+    // sector a gateway files them under.
+    return { ...r, plaid: finance && connectors.some((c) => kindOf(c) === "plaid") };
   }
-  if (connectors == null) return { plaid: true, pushed: true };
-  return { plaid: connectors.some(isPlaid), pushed: connectors.some(isDevicePushed) };
+  if (connectors == null) return ANY_REACH;
+  return reachOf(connectors);
+}
+
+/** True when the reach names exactly one kind: the one-connection scope then has its own line. */
+function singleKind(r: EraseReach): keyof EraseReach | null {
+  const on = (Object.keys(r) as (keyof EraseReach)[]).filter((k) => r[k]);
+  return on.length === 1 ? on[0] : null;
 }
 
 /** Said once, in the blast line — the confirm is where it changes the decision. */
@@ -117,21 +164,42 @@ export const ERASE_PLAID_ALL = [
 export const ERASE_PUSHED_ONE = "What your device pushed cannot be fetched again; only new pushes arrive.";
 export const ERASE_PUSHED_ALL = "What a device pushed cannot be fetched again; only new pushes arrive.";
 
-/** The sources an exception leaves alone, when there is an exception. */
+/** A push stream has no sync: its connector reads the source again over the stream. */
+export const ERASE_STREAM_ONE = "Postern reads the source again once its stream is open.";
+export const ERASE_STREAM_ALL = "A stream source is read again once its stream is open.";
+
+/** A removed (revoked) connection: its rows go, and nothing ever reads its source again. */
+export const ERASE_REMOVED_ONE = "It was removed, so nothing reads its source again.";
+export const ERASE_REMOVED_ALL = "Nothing reads a removed connection again.";
+
+/** One connection the page cannot see: only what is true of any connection. */
+export const ERASE_UNSEEN_ONE = [
+  "This page cannot see that connection now.",
+  "If it is a Plaid bank, Postern may also ask Plaid to unlink it.",
+].join(" ");
+
+/** The polled sources, when another kind is also in scope. */
 const ERASE_THE_REST = "The rest read their source again at their next sync.";
 
 /** The consequence copy ConfirmBar shows for the chosen scope: a title (what happens) + a blast line
  *  (the exact reach) + the seal-button verb. Erase drops CACHED ROWS — it is not disconnect: the
- *  connection rows, the agent keys and the gate's identity stay. Only a Plaid bank loses its link (at
- *  Plaid), and only a device-pushed source cannot be read back; `reach` says whether either is in
- *  scope, and each sentence below is true whichever way Plaid answered. */
+ *  connection rows, the agent keys and the gate's identity stay. `reach` says which kinds of
+ *  connection are in scope; "next sync" is said only of the polled ones, each other kind gets its own
+ *  sentence, and each sentence is true whichever way Plaid answered. */
 export function eraseConsequence(
   scope: EraseScope,
   labels: { sectorLabel?: string; connectionLabel?: string } = {},
-  reach: EraseReach = NO_REACH,
+  reach: EraseReach = POLLED_ONLY,
 ): { title: string; blast: string; verb: string } {
-  const exception = reach.plaid || reach.pushed;
+  const exception = reach.plaid || reach.pushed || reach.stream || reach.removed;
   const join = (...parts: (string | false)[]) => parts.filter(Boolean).join(" ");
+  /** The sentences for every kind but the polled one, in one order for both wide scopes. */
+  const kinds = [
+    reach.plaid && ERASE_PLAID_ALL,
+    reach.pushed && ERASE_PUSHED_ALL,
+    reach.stream && ERASE_STREAM_ALL,
+    reach.removed && ERASE_REMOVED_ALL,
+  ];
 
   if (scope === "all") {
     return {
@@ -139,9 +207,8 @@ export function eraseConsequence(
       blast: join(
         "All cached rows in every sector are hard-deleted.",
         "Connections, agent keys and the gate’s identity stay.",
-        reach.plaid && ERASE_PLAID_ALL,
-        reach.pushed && ERASE_PUSHED_ALL,
-        exception ? ERASE_THE_REST : "Each connection’s next sync reads its source again.",
+        ...kinds,
+        reach.polled && (exception ? ERASE_THE_REST : "Each connection’s next sync reads its source again."),
         ERASE_NO_UNDO,
       ),
       verb: "Erase everything",
@@ -153,27 +220,28 @@ export function eraseConsequence(
       title: `This erases the cached rows in ${s}.`,
       blast: join(
         `All cached rows in ${s} are hard-deleted.`,
-        exception ? "Its connections stay." : "Its connections stay, and their next sync reads each source again.",
-        reach.plaid && ERASE_PLAID_ALL,
-        reach.pushed && ERASE_PUSHED_ALL,
-        exception && ERASE_THE_REST,
+        reach.polled && !exception
+          ? "Its connections stay, and their next sync reads each source again."
+          : "Its connections stay.",
+        ...kinds,
+        reach.polled && exception && ERASE_THE_REST,
         ERASE_NO_UNDO,
       ),
       verb: "Erase this sector",
     };
   }
   const c = labels.connectionLabel ?? "this connection";
+  const one: Record<keyof EraseReach, string> = {
+    plaid: ERASE_PLAID_ONE,
+    pushed: `It stays connected. ${ERASE_PUSHED_ONE}`,
+    stream: `It stays connected. ${ERASE_STREAM_ONE}`,
+    removed: ERASE_REMOVED_ONE,
+    polled: "It stays connected, and its next sync reads the source again.",
+  };
+  const kind = singleKind(reach);
   return {
     title: `This erases the cached rows for ${c}.`,
-    blast: join(
-      `Only ${c}’s cached rows are hard-deleted.`,
-      reach.plaid
-        ? ERASE_PLAID_ONE
-        : reach.pushed
-          ? `It stays connected. ${ERASE_PUSHED_ONE}`
-          : "It stays connected, and its next sync reads the source again.",
-      ERASE_NO_UNDO,
-    ),
+    blast: join(`Only ${c}’s cached rows are hard-deleted.`, kind ? one[kind] : ERASE_UNSEEN_ONE, ERASE_NO_UNDO),
     verb: "Erase this connection",
   };
 }

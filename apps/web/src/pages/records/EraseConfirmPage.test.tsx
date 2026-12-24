@@ -13,7 +13,7 @@ import { api } from "../../api/client";
 import { ToastProvider } from "../../kit";
 import type { ConnectorStatus } from "../../api/types";
 import { EraseConfirmPage } from "./EraseConfirmPage";
-import { ERASE_NO_UNDO, ERASE_PLAID_ALL, ERASE_PLAID_ONE } from "./erase";
+import { ERASE_NO_UNDO, ERASE_PLAID_ALL, ERASE_PLAID_ONE, ERASE_REMOVED_ALL, ERASE_REMOVED_ONE } from "./erase";
 
 const conn: ConnectorStatus = {
   connectionId: "conn_abcdef12",
@@ -264,5 +264,40 @@ describe("the erase names what happens to a Plaid bank, for the scope chosen", (
     fireEvent.click(screen.getByText("Everything"));
     await screen.findByRole("button", { name: "Erase everything" });
     expect(document.body.textContent ?? "").not.toMatch(/Plaid/);
+  });
+});
+
+// ── A removed connection (fix round F1) ──────────────────────────────────────────────────────────
+//
+// The picker lists revoked connections (their rows stay until erased). A revoke nulls the
+// credential's secrets, so nothing syncs it again and the server has no token to send Plaid. The
+// page used to tell such a bank that Postern asks Plaid to unlink it, and any other removed source
+// that it stays connected and its next sync reads it again.
+describe("the erase tells a removed connection only what is true for it", () => {
+  const goneBank: ConnectorStatus = { ...conn, connectionId: "conn_gone0001", provider: "plaid", status: "revoked" };
+
+  // MUTATION: in erase.ts drop the `isRemoved` line from `kindOf` → RED: the removed bank is told
+  // Postern asks Plaid to unlink it.
+  it("one removed bank: nothing reads it again, and Plaid is not asked", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, goneBank]);
+    renderErase();
+    fireEvent.change(await screen.findByLabelText("Which connection to erase"), {
+      target: { value: "conn_gone0001" },
+    });
+    await screen.findByRole("button", { name: "Erase this connection" });
+    const body = document.body.textContent ?? "";
+    expect(body).toContain(ERASE_REMOVED_ONE);
+    expect(body).not.toMatch(/asks Plaid|stays connected|next sync/);
+  });
+
+  it("everything, with only a removed bank: no Plaid sentence, and the removed one is named", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([conn, goneBank]);
+    renderErase();
+    await screen.findByLabelText("Which connection to erase");
+    fireEvent.click(screen.getByText("Everything"));
+    await screen.findByRole("button", { name: "Erase everything" });
+    const body = document.body.textContent ?? "";
+    expect(body).not.toContain(ERASE_PLAID_ALL);
+    expect(body).toContain(ERASE_REMOVED_ALL);
   });
 });
