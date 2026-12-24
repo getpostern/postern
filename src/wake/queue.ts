@@ -16,6 +16,7 @@
 // wake-up under the same `webhook-id`, which a receiver drops as a duplicate. Nothing is lost.
 
 import { pool } from "../db.js";
+import { storeAcceptedPosition } from "./position.js";
 import { audit } from "../audit/index.js";
 import { AccessDenied, resolveGrant } from "../auth/index.js";
 import { open } from "../secrets/index.js";
@@ -84,6 +85,8 @@ interface Target {
   ended_at: Date | null;
   paused_at: Date | null;
   failing_since: Date | null;
+  /** The event it tells: how its accepted position is stored (src/wake/position.ts). */
+  name: string;
 }
 
 /** Deliveries claimed by this process and not yet finished, per key (a grant): its share in flight. */
@@ -187,7 +190,7 @@ export async function startDue(now = new Date(), limit = CALLS_PER_PROCESS): Pro
 
 async function targetsOf(claimed: Claimed[]): Promise<Map<string, Target>> {
   const r = await pool.query<Target>(
-    `select r.id, r.life::text as life, r.user_id, g.agent_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.bridge_token_id,
+    `select r.id, r.life::text as life, r.name, r.user_id, g.agent_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.bridge_token_id,
             r.url_ref, r.secret_ref, r.prev_secret_ref, r.prev_secret_until, r.arguments, r.ended_at, r.paused_at, r.failing_since
        from wake_requests r left join agent_grants g on g.id = r.agent_grant_id
       where r.id = any($1)`,
@@ -319,15 +322,20 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
     const q = await pool.connect();
     try {
       await q.query("begin");
-      const own = await q.query(`delete from wake_deliveries where id = $1 returning id`, [d.id]);
+      // Its position as it stands now: a look since the claim may have narrowed it (src/wake/position.ts).
+      const own = await q.query<{ position_to: string | null }>(`delete from wake_deliveries where id = $1 returning position_to`, [d.id]);
       if (d.kind === "terminated") await deleteRequestIn(q, t.id, d.life);
       else if (own.rowCount) {
+        // The one writer of a position: an accepted health position keeps only the sectors a look since its
+        // queueing still followed.
+        const to = own.rows[0]?.position_to ?? null;
+        if (to !== null) await storeAcceptedPosition(q, { id: t.id, life: d.life, name: t.name, userId: t.user_id, to });
         await q.query(
           failed
-            ? `update wake_requests set position = $2, failed_rounds = 0, next_round_at = null where id = $1 and life = $3::uuid`
-            : `update wake_requests set position = $2, last_delivery_at = $4, failing_since = null, last_error = null, failed_rounds = 0, next_round_at = null
-                where id = $1 and life = $3::uuid`,
-          failed ? [t.id, d.position_to, d.life] : [t.id, d.position_to, d.life, now],
+            ? `update wake_requests set failed_rounds = 0, next_round_at = null where id = $1 and life = $2::uuid`
+            : `update wake_requests set last_delivery_at = $3, failing_since = null, last_error = null, failed_rounds = 0, next_round_at = null
+                where id = $1 and life = $2::uuid`,
+          failed ? [t.id, d.life] : [t.id, d.life, now],
         );
       }
       await q.query("commit");

@@ -311,6 +311,94 @@ describe.skipIf(!HAS_DB)("a saved health request keeps its own position", () => 
   }, 120_000);
 });
 
+describe.skipIf(!HAS_DB)("an accepted wake-up never undoes a look's narrowing", () => {
+  // MUTATION: the sender writes the position its delivery carried (the acceptance as it was) → red.
+  it("a wake-up retried across a look without a sector, and accepted after the sector is given back, leaves the sector to its baseline, never its gap", async () => {
+    const u = await seeds.user();
+    const g = await seeds.grant(u, ["mail", "calendar"]);
+    const m = await seeds.conn(u, "mail");
+    const calGone = await seeds.conn(u, "calendar");
+    const calStops = await seeds.conn(u, "calendar");
+    await record();
+    const path = "retried";
+    const id = await save(g.key, HEALTH, { intervalSeconds: 10 }, path);
+    const clock = new Clock();
+    for (let i = 0; i < 3; i++) await clock.step(); // the baseline lists nothing: the position moves, nothing is sent
+    let refusals = 2;
+    receiver.behave = (seen, res) => {
+      if (!/"type":"verification"/.test(seen.body) && refusals > 0) {
+        refusals--;
+        res.writeHead(500).end();
+        return;
+      }
+      ACCEPT(seen, res);
+    };
+    script.set(m, "stopped");
+    await record();
+    await clock.until(() => bodiesAt(path).length >= 2); // two attempts of the wake-up (not the verification), both refused
+    expect((await queuedFor(id)).length).toBe(1); // still queued: its next attempt is 30 s away
+    // Between two attempts: calendar taken away, a look without it (written), the gap, calendar given back.
+    await setSectors(g.id, ["mail"]);
+    await clock.step();
+    expect(decodeHealthCursor((await requestRow(id)).position, u)?.answered).toEqual(["mail"]);
+    await pool.query(`delete from connectors where id = $1`, [calGone]);
+    script.set(calStops, "stopped");
+    await record();
+    await setSectors(g.id, ["mail", "calendar"]);
+    await clock.until(async () => (await queuedFor(id)).length === 0); // the retried wake-up is accepted
+    expect(bodiesAt(path)).toHaveLength(3); // the same wake-up, a third time: accepted, not dropped and read again
+    expect(decodeHealthCursor((await requestRow(id)).position, u)?.answered).toEqual(["mail"]);
+    await clock.until(() => bodiesAt(path).filter((b) => parsed(b).data.baseline.includes("calendar")).length > 0);
+    const told = bodiesAt(path).map(parsed);
+    const calendar = told.flatMap((b) => b.data.connections.filter((c) => c.sector === "calendar").map((c) => [c.connection_id, c.word]));
+    expect(calendar).toEqual([[calStops, "stopped"]]); // the baseline of calendar: no removal of the gap
+  }, 120_000);
+});
+
+describe.skipIf(!HAS_DB)("another user and another sector move nothing for a saved health request", () => {
+  /** Remove a connector and prune its health row at once: the horizon of its own user and sector moves. */
+  async function removeAndPrune(connectorId: string): Promise<void> {
+    await pool.query(`delete from connectors where id = $1`, [connectorId]);
+    await record();
+    await pool.query(`update connection_health set since = since - interval '400 days' where connection_id = $1`, [connectorId]);
+    expect((await checkHealth({ derive: scripted, prune: true })).pruned).toBeGreaterThan(0);
+  }
+  const state = async (id: string) =>
+    JSON.stringify((await pool.query(`select position, examined_to, waiting_since, last_sent_at, last_match_at, ended_at from wake_requests where id = $1`, [id])).rows[0]);
+
+  // MUTATION: the cheap question reads every user's horizons, or every user's newest places → red.
+  it("words that change, removals and prunes of another user, and of a sector the key does not hold, leave the request's row as it was and send nothing", async () => {
+    const a = await seeds.user();
+    const ga = await seeds.grant(a, ["mail"]);
+    await seeds.conn(a, "mail");
+    const aCal = await seeds.conn(a, "calendar");
+    const b = await seeds.user();
+    const bMail = await seeds.conn(b, "mail");
+    const bMail2 = await seeds.conn(b, "mail");
+    await record();
+    const id = await save(ga.key, HEALTH, { intervalSeconds: 10 }, "isolated");
+    const clock = new Clock();
+    for (let i = 0; i < 3; i++) await clock.step(); // past its baseline, which lists nothing
+    const before = await state(id);
+    const mark = decodeHealthCursor((await requestRow(id)).position, a)?.mark ?? "0";
+    for (const noise of [
+      async () => (script.set(bMail, "stopped"), void (await record())),
+      async () => (script.set(aCal, "needs_person"), void (await record())),
+      () => removeAndPrune(bMail2),
+      async () => (script.set(bMail, "delivering"), void (await record())),
+      () => removeAndPrune(aCal),
+    ]) {
+      await noise();
+      await clock.step();
+    }
+    expect(await state(id)).toBe(before);
+    expect(bodiesAt("isolated")).toHaveLength(0);
+    const horizons = (await pool.query(`select user_id, sector, place::text as place from connection_health_horizons where user_id = any($1::uuid[])`, [[a, b]])).rows as { user_id: string; sector: string; place: string }[];
+    expect(horizons.some((h) => h.user_id === b && h.sector === "mail" && BigInt(h.place) > BigInt(mark))).toBe(true); // not vacuous
+    expect(horizons.some((h) => h.user_id === a && h.sector === "calendar")).toBe(true);
+  }, 120_000);
+});
+
 // ── Nothing but the four facts ──────────────────────────────────────────────────────────────────────
 
 describe.skipIf(!HAS_DB)("a health wake-up carries only a connection id, a sector, a word and a time", () => {
@@ -442,6 +530,36 @@ describe.skipIf(!HAS_DB)("erase, grants and ends act on health requests as on ch
     expect(listed(parsed(bodiesAt(path)[0]), [m])).toEqual([[m, "stopped"]]);
     expect(bodiesAt("unreadable")).toHaveLength(0);
     expect(logged.join("").includes("the tick skipped")).toBe(false);
+  }, 120_000);
+
+  // MUTATION: read stored arguments that are not an object, or sectors that are not a list, as if they were → red.
+  it("stored arguments that cannot be read end as invalid, for either event; a readable changes request is unchanged", async () => {
+    const { u, g, m, clock, path } = await armed();
+    const ref = await seal({ userId: u, provider: "wake", purpose: "webhook secret" }, fakeSecret("shapes"));
+    const urlRef = await seal({ userId: u, provider: "wake", purpose: "webhook url" }, hookUrl("shapes"));
+    const position = (await requestRow((await pool.query(`select id from wake_requests where user_id = $1`, [u])).rows[0].id as string)).position;
+    const shapes: [string, string, string][] = [
+      ["nullHealth", HEALTH, "null"],
+      ["nullChanges", CHANGES, "null"],
+      ["sectorsTextHealth", HEALTH, `{"sectors":"mail","intervalSeconds":10}`],
+      ["sectorsTextChanges", CHANGES, `{"sectors":"mail","intervalSeconds":10}`],
+      ["sectorsNumberChanges", CHANGES, `{"sectors":[1],"intervalSeconds":10}`],
+    ];
+    for (const [tag, name, args] of shapes) {
+      await pool.query(
+        `insert into wake_requests (id, user_id, agent_grant_id, key_hash, name, arguments, url_ref, origin, secret_ref, position, examined_to, expires_at, verified_at)
+         select $1, $2, $3, key_hash, $4, $5::jsonb, $6, 'https://hooks.test', $7, $8, $8, now() + interval '1 day', now() from agent_grants where id = $3`,
+        [`sub_${tag}_${RUN}`, u, g.id, name, args, urlRef, ref, position],
+      );
+    }
+    const before = logged.length;
+    clock.t += 5_000;
+    await tick(clock.at()); // the tick alone: the sender would delete each row once its `terminated` is accepted
+    const ends = (await pool.query(`select id, end_reason from wake_requests where id = any($1::text[])`, [shapes.map(([t]) => `sub_${t}_${RUN}`)])).rows as { id: string; end_reason: string }[];
+    expect(ends.map((e) => e.end_reason)).toEqual(shapes.map(() => "invalid"));
+    expect(logged.slice(before).join("").includes("the tick skipped")).toBe(false);
+    await clock.until(() => bodiesAt(path).length > 0); // the readable request of the same user is still told
+    expect(listed(parsed(bodiesAt(path)[0]), [m])).toEqual([[m, "stopped"]]);
   }, 120_000);
 
   it("the 17th saved request of a key is refused whatever its event", async () => {

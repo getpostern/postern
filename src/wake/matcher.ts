@@ -23,6 +23,7 @@
 // requests are not looked at, so a resumed one tells from where it stopped: each connection whose word changed
 // meanwhile, once, with its word now.
 
+import type { PoolClient } from "pg";
 import { pool } from "../db.js";
 import { QueryValidationError } from "../core/query.js";
 import { AccessDenied, grantKey, resolveGrants, type AuthContext } from "../auth/index.js";
@@ -32,6 +33,7 @@ import { healthLooksOfUser, readHealth, type HealthAnswer } from "../core/health
 import { occurrence, stillGranted, wakeOf } from "./event.js";
 import { HEALTH_EVENT_NAME, healthOccurrence, parseHealthArguments, type HealthArgs } from "./health-event.js";
 import { argsOf, endRequest, insertDelivery, sweep, type EndReason } from "./requests.js";
+import { narrowQueuedPositions, storeLookedPosition } from "./position.js";
 import { nudgeSender } from "./nudge.js";
 import { bridgeFamilyHead, bridgeJudgement } from "./bridge.js";
 
@@ -66,6 +68,8 @@ interface Row {
   paused_at: Date | null;
   suspended: boolean;
   queued: boolean;
+  /** The sectors the wake-up queued for it follows, if one is queued. */
+  queued_sectors: string[] | null;
 }
 
 export interface TickResult {
@@ -140,7 +144,8 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
       `select r.id, r.life::text as life, r.name, r.user_id, r.agent_grant_id, r.key_hash, r.via_bridge, r.bridge_token_id::text as bridge_token_id, r.arguments, r.position,
               r.examined_to, r.examined_at, r.waiting_since, r.last_match_at, r.last_sent_at, r.expires_at,
               r.next_round_at, r.paused_at, r.suspended,
-              exists (select 1 from wake_deliveries d where d.request_id = r.id) as queued
+              exists (select 1 from wake_deliveries d where d.request_id = r.id) as queued,
+              (select d.sectors from wake_deliveries d where d.request_id = r.id and d.kind = 'event' limit 1) as queued_sectors
          from wake_requests r
         where r.ended_at is null
         order by r.user_id`,
@@ -180,12 +185,18 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
           await pool.query(`update wake_requests set bridge_token_id = $2::uuid, expires_at = least(expires_at, $3) where id = $1 and life = $4::uuid`, [row.id, head.id, head.ends, row.life]);
         }
       }
+      // Stored arguments this build cannot read (JSON null, sectors that are not a list) end the request, told, for
+      // either event: they never heal, and a request that fails at every tick would be logged at every tick for ever.
+      if (!storedArgumentsReadable(row.arguments)) {
+        await end(row, "invalid");
+        continue;
+      }
       const args = argsOf(row.arguments);
       let sectors: string[] | undefined;
       try {
         sectors = stillGranted(ctx, args.sectors);
-      } catch {
-        await end(row, "sector");
+      } catch (e) {
+        await end(row, e instanceof AccessDenied ? "sector" : "invalid");
         continue;
       }
       if (!sectors && ![...ctx.grantedSectors].some((x) => ALL_SECTORS.includes(x))) {
@@ -275,6 +286,21 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
   return { requests: rows.length, queued, ended };
 }
 
+/**
+ * Whether a request's stored arguments can be read at all: an object whose `sectors`, if any, is a list of names. What
+ * a readable `changes.matched` request holds always passes, so it is read as before.
+ */
+function storedArgumentsReadable(stored: unknown): boolean {
+  if (stored === null || typeof stored !== "object" || Array.isArray(stored)) return false;
+  const sectors = (stored as { sectors?: unknown }).sectors;
+  return sectors === undefined || sectors === null || (Array.isArray(sectors) && sectors.every((x) => typeof x === "string"));
+}
+
+/** Store a look's position for a request (src/wake/position.ts: the one writer), from the position the tick read. */
+function looked(q: Pick<PoolClient, "query"> | typeof pool, row: Row, to: string): Promise<boolean> {
+  return storeLookedPosition(q as never, { id: row.id, life: row.life, name: row.name, userId: row.user_id, to, from: row.position });
+}
+
 /** A health request's stored arguments, as its parser takes them (a stored null is "not named"). */
 function storedHealthArgs(stored: unknown): unknown {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) return stored;
@@ -297,6 +323,11 @@ async function decideHealth(row: Row, ctx: AuthContext, sectors: string[] | unde
     return false;
   }
   const [atPosition, atExamined] = a.looks;
+  // A wake-up still queued that follows a sector this look did not: its position is narrowed too, so that once
+  // accepted it answers for nothing this look dropped (src/wake/position.ts).
+  if (row.queued_sectors?.some((s) => !a.followed.includes(s))) {
+    await narrowQueuedPositions(pool as never, { id: row.id, life: row.life, name: row.name, userId: row.user_id }, a.followed);
+  }
   const owed = atPosition.changed;
   const fresh = atExamined.changed;
   // The look narrows its position; a word not seen before moves what the tick has looked to.
@@ -319,11 +350,12 @@ async function decideHealth(row: Row, ctx: AuthContext, sectors: string[] | unde
   }
   const sameWait = (waitingSince?.getTime() ?? null) === (row.waiting_since?.getTime() ?? null);
   if (position === row.position && examined === row.examined_to && sameWait && !fresh) return false; // an idle look writes nothing
+  if (position !== row.position) await looked(pool, row, position);
   await pool.query(
-    `update wake_requests set position = $2, examined_to = $3, examined_at = $4, waiting_since = $5,
-                              last_match_at = case when $6 then $4::timestamptz else last_match_at end
-      where id = $1 and life = $7::uuid`,
-    [row.id, position, examined, now, waitingSince, fresh && owed, row.life],
+    `update wake_requests set examined_to = $2, examined_at = $3, waiting_since = $4,
+                              last_match_at = case when $5 then $3::timestamptz else last_match_at end
+      where id = $1 and life = $6::uuid`,
+    [row.id, examined, now, waitingSince, fresh && owed, row.life],
   );
   return false;
 }
@@ -342,13 +374,15 @@ async function enqueueHealth(
   const read = await readHealth(ctx, { cursor: position, sectors });
   if (read.reset) {
     // The position cannot be continued: it starts again, and owes the baseline (told at a later tick).
-    await pool.query(`update wake_requests set position = $2, examined_to = $2, examined_at = $3, waiting_since = $3 where id = $1 and life = $4::uuid`, [row.id, read.cursor, now, row.life]);
+    await looked(pool, row, read.cursor);
+    await pool.query(`update wake_requests set examined_to = $2, examined_at = $3, waiting_since = $3 where id = $1 and life = $4::uuid`, [row.id, read.cursor, now, row.life]);
     return false;
   }
   const ev = healthOccurrence(args, read);
   if (!ev) {
     // Nothing to tell (a baseline of sectors that all deliver): nothing is posted, and the position moves.
-    await pool.query(`update wake_requests set position = $2, examined_to = $3, examined_at = $4, waiting_since = null where id = $1 and life = $5::uuid`, [row.id, read.cursor, examined, now, row.life]);
+    await looked(pool, row, read.cursor);
+    await pool.query(`update wake_requests set examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, examined, now, row.life]);
     return false;
   }
   const body = JSON.stringify({ ...ev, cursor: read.cursor });
@@ -362,10 +396,11 @@ async function enqueueHealth(
       (await insertDelivery(q, { requestId: row.id, life: row.life, userId: row.user_id, kind: "event", eventId: ev.eventId, sectors: followed, body, positionTo: read.cursor, at: now }));
     if (queuedNow) {
       // The position kept is the narrowed one until the receiver accepts; then it moves to the read's.
+      if (position !== row.position) await looked(q, row, position);
       await q.query(
-        `update wake_requests set position = $2, examined_to = $3, examined_at = $4, last_sent_at = $4, last_match_at = coalesce(last_match_at, $4), waiting_since = null
+        `update wake_requests set examined_to = $2, examined_at = $3, last_sent_at = $3, last_match_at = coalesce(last_match_at, $3), waiting_since = null
           where id = $1`,
-        [row.id, position, examined, now],
+        [row.id, examined, now],
       );
     }
     await q.query("commit");
@@ -401,7 +436,8 @@ async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined,
     return false;
   }
   if (r.status === "reset") {
-    await pool.query(`update wake_requests set position = $2, examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, r.next, now, row.life]);
+    await looked(pool, row, r.next);
+    await pool.query(`update wake_requests set examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, r.next, now, row.life]);
     return false;
   }
   const args = argsOf(row.arguments);
@@ -442,7 +478,8 @@ async function decide(row: Row, ctx: AuthContext, sectors: string[] | undefined,
 async function enqueue(row: Row, ctx: AuthContext, sectors: string[] | undefined, args: ReturnType<typeof argsOf>, examined: string, now: Date): Promise<boolean> {
   const c = await countChanges(ctx, { cursor: row.position, sectors, kinds: args.kinds, object: args.object, where: args.where, widen: true });
   if (c.status === "reset") {
-    await pool.query(`update wake_requests set position = $2, examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, c.cursor, now, row.life]);
+    await looked(pool, row, c.cursor);
+    await pool.query(`update wake_requests set examined_to = $2, examined_at = $3, waiting_since = null where id = $1 and life = $4::uuid`, [row.id, c.cursor, now, row.life]);
     return false;
   }
   if (c.count === 0) {
@@ -450,10 +487,8 @@ async function enqueue(row: Row, ctx: AuthContext, sectors: string[] | undefined
     // now, or was erased): nothing is posted (a wake-up always counts at least one change, as its schema
     // says), and the position moves past what was counted, which held no match. A prune found on the way is
     // told by get_changes when the agent reads.
-    await pool.query(
-      `update wake_requests set position = $2, examined_to = $3, examined_at = $4, waiting_since = $5 where id = $1 and life = $6::uuid`,
-      [row.id, c.cursor, examined, now, c.more ? now : null, row.life],
-    );
+    await looked(pool, row, c.cursor);
+    await pool.query(`update wake_requests set examined_to = $2, examined_at = $3, waiting_since = $4 where id = $1 and life = $5::uuid`, [row.id, examined, now, c.more ? now : null, row.life]);
     return false;
   }
   const body = JSON.stringify({ ...occurrence(args, wakeOf(c)), cursor: c.cursor });
