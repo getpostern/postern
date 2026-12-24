@@ -478,7 +478,7 @@ function DetailBody({
             ) : c.provider === "plaid" ? null : (
               // #106: the reason survives — Postern cannot tell which sign-in this source used, so it
               // cannot start the right one — but folded, and the remedy leads. "It can't clear this by
-              // trying again" is the reason line's ("Retrying will not clear this"), said once.
+              // trying again" is the reason line's ("This does not clear until the cause is fixed"), said once.
               <>
                 Do what the message says. If the sign-in changed, re-add {providerName} from{" "}
                 <Link to="/connect">Add a source</Link>.
@@ -1011,7 +1011,7 @@ function StateControls({
           under the buttons keeps only what the buttons do. */}
       {disconnected ? null : failed && needsPerson && retrying ? (
         <div className={styles.disabledReason}>
-          Retrying will not clear this. After you fix it, Sync now tries right away.
+          This does not clear until the cause is fixed. After you fix it, Sync now tries right away.
         </div>
       ) : failed && needsPerson ? (
         // Waiting can cost a day: a refused sign-in is not polled again until then (src/sync/scheduler.ts).

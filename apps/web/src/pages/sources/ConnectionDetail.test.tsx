@@ -845,7 +845,9 @@ describe("only a failure that needs the person asks them to reconnect", () => {
 
   // Review B1: a failure the classification says is the person's (an API to enable), which the scheduler
   // still polls. MUTATION: the StateControls branch for it is dropped → the refusal sentence shows → red.
-  it("a failure that is the person's while Postern still polls it asks them, and says the next try will not clear it", () => {
+  // Fix round F7: "Retrying will not clear this." is false once the cause is fixed — Postern's own next try
+  // then clears it. MUTATION: restore those words → RED.
+  it("a failure that is the person's while Postern still polls it asks them, and says it clears only once fixed", () => {
     h.detail = detail({
       provider: "google",
       sector: "calendar",
@@ -858,7 +860,8 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
     expect(screen.getByText(/^Do what the message says\./)).toBeTruthy();
-    expect(screen.getByText("Retrying will not clear this. After you fix it, Sync now tries right away.")).toBeTruthy();
+    expect(screen.getByText("This does not clear until the cause is fixed. After you fix it, Sync now tries right away.")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Retrying will not clear/);
     expect(screen.queryByText(/— trying again/)).toBeNull(); // no promise that another try clears it
   });
 
