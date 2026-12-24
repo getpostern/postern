@@ -473,6 +473,31 @@
   flex-direction: column;
   gap: 6px;
 }
+/* "Build the request yourself" — a section toggle (a plain button with aria-expanded, a-console-that-
+ * says-less design note §1). No new value: the type is `.manageLink`'s (seal ink, --text-sm, 18px) and
+ * the reset is the kit FoldedNote mark's. The section it opens keeps `.payload`'s 6px rhythm; an author
+ * `display` beats the user agent's `[hidden]`, so the closed state is restated. */
+.sectionToggle {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: 18px;
+  color: var(--color-seal);
+}
+.sectionToggle:hover {
+  text-decoration: underline;
+}
+.payloadSection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.payloadSection[hidden] {
+  display: none;
+}
 .payloadLabel {
   font-family: var(--font-sc);
   font-size: var(--text-2xs);

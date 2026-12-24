@@ -33,11 +33,13 @@
 // the field-guide slug on the public site — one string, two uses, no mapping to keep in step
 // (#136; see `guideUrl` at the foot of this file).
 //
-// Provider taxonomy is honest (#55): Gmail and Google are distinct cards, and so are Apple/iCloud
-// (mail+calendar+contacts) and Apple Health (device push). Since ADR 0043 both Google cards connect a
-// Google ACCOUNT, by two paths: `gmail` is the first path, one app password for mail (IMAP), calendar
-// (CalDAV) and contacts (CardDAV); `google` is the second, Google sign-in with your own app, for
-// calendar and contacts only (it never asks for a Gmail scope, ADR 0002). Each names the other.
+// Provider taxonomy is honest (#55): Apple/iCloud (mail+calendar+contacts) and Apple Health (device
+// push) are distinct cards. Google is ONE card with two ways in (ADR 0043; a-console-that-says-less
+// Acceptance 8, design note `a-console-that-says-less.unit2.design.md`): `gmail` is the first way, one
+// app password for mail (IMAP), calendar (CalDAV) and contacts (CardDAV), and the card opens it;
+// `google` is the second, Google sign-in with your own app, for calendar and contacts only (it never
+// asks for a Gmail scope, ADR 0002). It has a screen and a route, and no card of its own. Each screen
+// names the other in one line and a link (`otherPath`).
 
 import type { ProviderId } from "../../marks";
 import type { Sector } from "../../marks";
@@ -61,6 +63,13 @@ export interface ConnectField {
   /** An always-visible line under the input, for a constraint the placeholder cannot carry.
    *  Not an error: it is rendered whether or not the field is valid. */
   hint?: string;
+}
+
+/** The proof of a claim, folded under it (kit `FoldedNote`): closed on load, opened by the person.
+ *  `about` names the claim for a screen reader ("Why? {about}"); `note` is at most 60 words. */
+export interface Fold {
+  about: string;
+  note: string;
 }
 
 /** One numbered "at the source" step. `redirect` splices the templated redirect URI inline (OAuth). */
@@ -88,12 +97,13 @@ export interface ProviderDef {
    *  Apple fan-out (server-side) and for OAuth (auto-created from scopes). */
   connectSector?: Sector;
 
-  // ── Add-a-source card (1WR-0) ──
+  // ── Add-a-source card (1WR-0) ── only on a source with a card of its own (`CardDef`). Google
+  // sign-in has none: it is the second way into the Google card.
   /** The card's one-line descriptor under the name. */
-  cardSub: string;
+  cardSub?: string;
   /** The card's mono sector caption, beside the sector specimens ("Mail · Calendar · Contacts",
    *  "Finance · small fee", …). Named for the run, not for the dots it used to sit next to (§17.2). */
-  cardSectorRun: string;
+  cardSectorRun?: string;
 
   // ── Connect screen (masthead) ──
   /** The italic line under the provider name on the connect screen. */
@@ -103,6 +113,8 @@ export interface ProviderDef {
   stepsHeader: string;
   steps: ConnectStep[];
   footnote: string;
+  /** The folded proof of the footnote's last claim, when it has one. */
+  footnoteWhy?: Fold;
 
   // ── Connect screen (right card) ──
   /** The right-card small-caps header ("Paste it here" / "Configure the app" / "Your ingest endpoint"). */
@@ -115,9 +127,9 @@ export interface ProviderDef {
   /** One line under the right card's header, in ink, for the thing a person must not get wrong on
    *  this form (the Google app-password card: this is not a Google sign-in). */
   formLead?: string;
-  /** The other way to connect the same account, with WHEN to take it. Rendered under the form as an
-   *  in-app route to that card's screen (ADR 0043: Google's two paths name each other). */
-  otherPath?: { when: string; label: string; slug: string };
+  /** The other way to connect the same account, with WHEN to take it: one block and an in-app link
+   *  to that screen (ADR 0043: Google's two ways name each other). `why` folds the proof of `when`. */
+  otherPath?: { when: string; why?: Fold; label: string; slug: string };
 
   // ── OAuth-specific ──
   oauthProvider?: OAuthProvider;
@@ -125,9 +137,12 @@ export interface ProviderDef {
   confidential?: boolean;
 }
 
+/** A source with its own card on Add a source: the card copy is required. */
+export type CardDef = ProviderDef & { cardSub: string; cardSectorRun: string };
+
 // ── Paste-token sources ──
 
-const ICLOUD: ProviderDef = {
+const ICLOUD: CardDef = {
   slug: "icloud",
   providerKey: "apple",
   tile: "apple",
@@ -147,8 +162,9 @@ const ICLOUD: ProviderDef = {
   // is specifically the Apple ID password, and naming it that way is what separates it from the
   // app-specific password on the next line. The service is iCloud; the credential is an Apple ID
   // app-password (§18.4.1), so "Apple ID" stays everywhere the CREDENTIAL is named.
+  // "scoped" was false: an app password has no scopes (the same correction ADR 0043 made for Google).
   footnote:
-    "Postern never sees your Apple ID password — only this scoped, revocable app-password, sealed in the local vault.",
+    "Postern never sees your Apple ID password. This revocable app-specific password is sealed in the local vault.",
   formHeader: "Paste it here",
   fields: [
     { label: "Apple ID", placeholder: "you@icloud.com", wire: "username" },
@@ -161,45 +177,49 @@ const ICLOUD: ProviderDef = {
 // ONE Google account by ONE app password: mail over IMAP, calendar over CalDAV, contacts over CardDAV
 // (ADR 0043, plan docs/specs/google-by-one-app-password.md). The fan-out is server-side
 // (POST /api/onboard/google), so there is no single `connectSector`. The slug stays `gmail`: it is the
-// route and the field-guide slug, and the provider key the backend registers.
+// route and the field-guide slug, and the provider key the backend registers. The NAME and the MARK are
+// Google's: this is the Google card on Add a source, and its first way in (Unit 2 design note §1).
 //
 // The plan's first-time-user defect is why the copy reads as it does: a stranger took this form for a
 // Google sign-in, and believed Google makes the app password once 2-Step Verification is on. So the
 // steps come first and say the person makes it; the field label says it is not the Google password;
 // and one ink line at the top of the card (`formLead`) says never to enter the normal one.
-const GMAIL: ProviderDef = {
+const GMAIL: CardDef = {
   slug: "gmail",
   providerKey: "gmail",
-  tile: "gmail",
-  name: "Gmail",
+  tile: "google",
+  name: "Google",
   custody: "paste",
   sectors: ["mail", "calendar", "contacts"],
-  cardSub: "your Google account, by one app password",
+  // The card names both ways: Google sign-in has no card of its own, so a person whose account cannot
+  // make an app password must still see that this card is theirs.
+  cardSub: "one app password, or Google sign-in",
   cardSectorRun: "Mail · Calendar · Contacts",
-  mastheadSub: "your Google account, by one app password",
+  mastheadSub: "mail, calendar and contacts, by one app password",
   stepsHeader: "Make an app password yourself",
   steps: [
     {
       // The page the next step needs DOES NOT EXIST until 2SV is on (G1 walkthrough, #121), and turning
       // 2SV on does not make a password: the person makes it, in step 2.
-      before:
-        "Turn on 2-Step Verification in your Google Account, at myaccount.google.com. It only makes the app-passwords page appear. It does not make a password.",
+      before: "Turn on 2-Step Verification at myaccount.google.com. It only unlocks the app-passwords page.",
     },
     {
       // The DIRECT URL is the working instruction (onboarding-guide §2 Gmail): the Security page's
-      // search does not find the page. Google shows the password in one dialog only.
+      // search does not find the page. Google shows the password in one dialog only; its format is
+      // the field's ghost text.
       before:
-        "Open myaccount.google.com/apppasswords and make an app password yourself. Name it Postern. Google shows the password once, as four groups of four letters, so copy it before you close that window.",
-      warn: "Go to that address directly: searching the Security page does not find it. A work or school account may not allow app passwords. Then use Google sign-in, below the form.",
+        "Open myaccount.google.com/apppasswords and make an app password yourself, named Postern. Copy it now: Google shows it once.",
+      warn: "Go to that address directly: the Security page’s search does not find it.",
     },
     { before: "Paste your Google address and that app password here." },
   ],
   // "Scoped" was false: an app password has no scopes, and opens more than these three services
-  // (ADR 0043). What is true is what Postern does with it.
+  // (ADR 0043). What is true is what Postern does with it. "Google does not promise" is said once, on
+  // the other-way line, where it decides the path.
   footnote:
-    "One app password opens your mail, calendar and contacts, and it can do more than read. Postern only reads, every calendar the account lists included, and keeps the password sealed in the local vault. An app password opened calendar and contacts on a personal Google account when this was written. Google documents only Google sign-in for calendar and contacts, and does not promise that an app password keeps working for them.",
+    "The app password can do more than read. Postern only reads, every calendar included, and seals it in the local vault.",
   formHeader: "Paste it here",
-  formLead: "This is not a Google sign-in. Never enter your normal Google password here, only the app password you made.",
+  formLead: "This is not a Google sign-in. Never enter your Google password here.",
   fields: [
     { label: "Google address", placeholder: "you@gmail.com", wire: "username" },
     {
@@ -208,19 +228,35 @@ const GMAIL: ProviderDef = {
       mono: true,
       secret: true,
       wire: "secret",
-      hint: "Paste it as Google shows it. The spaces are removed before it is sent.",
+      hint: "Spaces are fine.",
     },
   ],
   cta: "Connect with app password",
-  createsLine: "— from one app password. Postern only reads them.",
+  createsLine: "— from one app password.",
+  // The other way, in one block: the caveat that decides it, and when to take it. The reasons an
+  // account cannot make one fold under that claim. "For a second Google account" is said by the
+  // already-connected notice, the one state where it applies; "main calendar only" by the sign-in
+  // screen's creates line.
   otherPath: {
-    when: "Use Google sign-in instead if your account cannot make app passwords (a work or school administrator turned them off, or Advanced Protection is on), for a second Google account, or if Google stops accepting the app password for calendar and contacts. Google sign-in reads calendar and contacts, and only your main calendar.",
+    when: "Google does not promise app passwords for calendar and contacts. If it stops working there, or your account cannot make one, use Google sign-in.",
+    why: {
+      about: "which accounts cannot make one",
+      note: "A work or school administrator can turn app passwords off. An account in Advanced Protection cannot make one either.",
+    },
     label: "Connect with Google sign-in →",
     slug: "google",
   },
 };
 
-const SIMPLEFIN: ProviderDef = {
+/**
+ * SimpleFIN Bridge, where a person links their banks and requests the access URL. Stated once, so a
+ * page that names the Bridge (the connection detail links it) does not write the address a second
+ * time. The connect screen prints its host as text: a provider's console is never an anchor here.
+ */
+export const SIMPLEFIN_BRIDGE_URL = "https://bridge.simplefin.org";
+const SIMPLEFIN_BRIDGE_HOST = new URL(SIMPLEFIN_BRIDGE_URL).host;
+
+const SIMPLEFIN: CardDef = {
   slug: "simplefin",
   providerKey: "simplefin",
   tile: "simplefin",
@@ -233,7 +269,7 @@ const SIMPLEFIN: ProviderDef = {
   mastheadSub: "access URL from the Bridge",
   stepsHeader: "Get your access URL",
   steps: [
-    { before: "Create an account at bridge.simplefin.org. The Bridge charges a small fee, by the month or by the year." },
+    { before: `Create an account at ${SIMPLEFIN_BRIDGE_HOST} (a small monthly or yearly fee).` },
     { before: "Connect your banks in the Bridge, then request an access URL." },
     { before: "Copy the setup token — or the full access URL." },
   ],
@@ -241,13 +277,14 @@ const SIMPLEFIN: ProviderDef = {
     "Postern never sees your bank logins — SimpleFIN's Bridge holds those. Postern gets a read-only access URL, sealed in the local vault.",
   formHeader: "Paste it here",
   fields: [
-    { label: "Access URL", placeholder: "https://…@bridge.simplefin.org/…", secret: true, wire: "secret" },
+    { label: "Access URL", placeholder: `https://…@${SIMPLEFIN_BRIDGE_HOST}/…`, secret: true, wire: "secret" },
   ],
   cta: "Connect SimpleFIN",
-  createsLine: "— read-only. Your banks are linked at SimpleFIN Bridge, not here.",
+  // Where the banks are linked is the footnote's custody sentence and step 2: said once.
+  createsLine: "— read-only.",
 };
 
-const HOME_ASSISTANT: ProviderDef = {
+const HOME_ASSISTANT: CardDef = {
   slug: "home-assistant",
   providerKey: "home_assistant",
   tile: "homeassistant",
@@ -269,8 +306,9 @@ const HOME_ASSISTANT: ProviderDef = {
   ],
   // "HA" is this repo's shorthand, not the reader's — the person is looking at a screen headed Home
   // Assistant and has never met the abbreviation (#106).
-  footnote:
-    "The token carries only what your Home Assistant user can do. Postern reads AND acts on Home, and state changes stream in live. Sealed in the local vault.",
+  // "state changes stream in live" broke the grammar's one phrasing ("Instant — connected", served
+  // only while the stream is connected); "reads AND acts" is the creates line.
+  footnote: "The token can do only what your Home Assistant user can do. It is sealed in the local vault.",
   formHeader: "Paste it here",
   fields: [
     // Our own packaging says an mDNS `.local` name will not resolve from inside the container
@@ -284,7 +322,8 @@ const HOME_ASSISTANT: ProviderDef = {
       label: "Instance URL",
       placeholder: "http://192.168.1.50:8123",
       wire: "instanceUrl",
-      hint: "Home Assistant lists several addresses under Settings → System → Network. Use the IPv4 address of the connected adapter, with its port (usually 8123). A .local (mDNS) address won't resolve from inside Postern's container.",
+      // "usually 8123" is the ghost text.
+      hint: "Use the connected adapter’s IPv4 address and port, from Settings → System → Network. A .local name does not resolve inside the container.",
     },
     { label: "Long-lived token", placeholder: "paste the token", mono: true, secret: true, wire: "secret" },
   ],
@@ -294,7 +333,7 @@ const HOME_ASSISTANT: ProviderDef = {
 
 // ── OAuth (BYO app) sources ──
 
-const MICROSOFT: ProviderDef = {
+const MICROSOFT: CardDef = {
   slug: "microsoft",
   providerKey: "microsoft",
   tile: "microsoft",
@@ -303,7 +342,7 @@ const MICROSOFT: ProviderDef = {
   oauthProvider: "microsoft",
   confidential: false,
   sectors: ["mail", "calendar", "contacts"],
-  cardSub: "public client · PKCE, no secret",
+  cardSub: "client ID only, no secret",
   cardSectorRun: "Mail · Calendar · Contacts",
   mastheadSub: "register your own app, then consent",
   stepsHeader: "Register your app",
@@ -316,17 +355,16 @@ const MICROSOFT: ProviderDef = {
         'Sign in at entra.microsoft.com → App registrations → New registration. Supported account types: "Any Entra ID Tenant + Personal Microsoft accounts".',
     },
     {
-      before: 'Add the redirect URI under the platform "Public client/native (mobile & desktop)" — the platform page calls the same thing "Mobile and desktop applications":',
+      before: 'Add this redirect URI under the platform "Public client/native (mobile & desktop)":',
       redirect: true,
-      warn: "Not Single-page application (SPA) — that platform caps sign-ins at 24 hours, so you'd re-consent daily.",
+      warn: 'Also listed as "Mobile and desktop applications". Not Single-page application (SPA): it caps sign-ins at 24 hours.',
     },
     {
-      before:
-        "Register, then copy the Application (client) ID from Overview. Skip API permissions entirely — unlike Google there is no API-enabling step; the consent screen at sign-in is where you grant the scopes.",
+      before: "Register, then copy the Application (client) ID from Overview. Skip API permissions: you grant scopes at sign-in.",
     },
   ],
-  footnote:
-    "Microsoft is a public client — no secret is stored. Postern receives only a scoped, revocable token, and can refresh it silently.",
+  // "No secret" is the disabled field's ghost text and the card's sub-line.
+  footnote: "Postern holds only a scoped, revocable token, and refreshes it on its own.",
   formHeader: "Configure the app",
   fields: [
     { label: "Application (client) ID", placeholder: "00000000-0000-0000-0000-000000000000", wire: "clientId" },
@@ -347,12 +385,11 @@ const GOOGLE: ProviderDef = {
   // calendar + contacts ONLY: sign-in never asks for a Gmail scope (ADR 0002), so mail is read only
   // by the app-password path (the `gmail` card). The Add-a-source card artboard drew three dots incl.
   // Mail; that is drift — the Google connect screen (5B9-0) and the backend both fan out to
-  // calendar+contacts. Ported honest; drift reported. This is the SECOND path for a Google account
-  // (ADR 0043), so it names the first one (`otherPath`).
+  // calendar+contacts. Ported honest; drift reported. This is the SECOND way into the Google card
+  // (ADR 0043): no card of its own, a screen and a route that stay (the OAuth return lands here, and
+  // Settings links here to edit the app). It names the first way (`otherPath`).
   sectors: ["calendar", "contacts"],
-  cardSub: "confidential · client id + secret",
-  cardSectorRun: "Calendar · Contacts",
-  mastheadSub: "register your own app, then consent",
+  mastheadSub: "Google sign-in, with your own app",
   stepsHeader: "Register your app",
   // Every step and warn below is a dead-end hit LIVE on the G1 fresh-install walkthrough (#121,
   // onboarding-guide §2 Google): the missing API-enablement step (with the legacy-Contacts-API
@@ -361,42 +398,47 @@ const GOOGLE: ProviderDef = {
   // failures. NEVER add a Gmail scope or suggest enabling the Gmail API here (ADR 0002 — it would
   // trigger Google's annual CASA assessment for every self-hosted deployment); mail stays on the
   // app-password path.
+  //
+  // Each wrong turn keeps ONE line here, at the step where it is taken. What it costs (the 403 after a
+  // good consent, the prominent button that ends the sign-in, a consent that grants nothing) is in the
+  // field guide, linked at the top of these steps (cut list 4.3, rule 4).
   steps: [
     {
       before:
-        'Sign in at console.cloud.google.com, pick (or create) a project, and under APIs & Services → Library enable "Google Calendar API" and "People API" — in the same project as everything below.',
-      warn: 'Searching "contacts" surfaces the deprecated legacy Contacts API first; enabling it does nothing. Contacts come through the People API. A 403 right after a good consent means one of these APIs isn\'t enabled yet.',
+        'At console.cloud.google.com, pick or create one project for every step here. Under APIs & Services → Library, enable "Google Calendar API" and "People API".',
+      warn: 'Not the legacy "Contacts API": contacts come through the People API.',
     },
     {
       before:
-        "Set up the OAuth consent screen before any client: audience External, then under Test users add your own address — while the app is in Testing, Google refuses every account not listed, including yours.",
+        "Set up the OAuth consent screen first, with audience External. Under Test users, add your own address: Google refuses anyone not listed.",
+      // The Testing status is this same screen's: the 7-day expiry and its way out belong here.
+      warn: "In Testing, Google ends access every 7 days. For a personal app, In production stops that: a form, not a review.",
     },
     {
-      before: "Create an OAuth client, type Web application — add this redirect URI, pasted exactly:",
+      before: "Create an OAuth client, type Web application, and paste this redirect URI:",
       redirect: true,
     },
     {
       before: "Copy the client ID and client secret into the card here, then sign in.",
-      warn: 'Two Google screens follow: on "Google hasn\'t verified this app", Continue is the small link — the prominent button aborts. On the scopes screen the checkboxes start EMPTY: tick them, or consent "succeeds" granting nothing.',
+      warn: 'On "Google hasn’t verified this app", click the small Continue link. On the scopes screen, tick every box: they start empty.',
     },
   ],
-  footnote:
-    "Google is a confidential client — the secret is sealed in the local vault and sent only to refresh. While the app's publishing status is Testing, Google expires access every 7 days; when weekly re-consents get old, set it to In production — a form, not a review, for a personal app.",
+  footnote: "The client secret is sealed in the local vault.",
   formHeader: "Configure the app",
   fields: [
     { label: "Client ID", placeholder: "…apps.googleusercontent.com", wire: "clientId" },
     { label: "Client secret", placeholder: "GOCSPX-…", mono: true, secret: true, wire: "clientSecret" },
   ],
   cta: "Save & sign in with Google",
-  createsLine: "— from this one consent. Mail connects only by app password.",
+  createsLine: "— from this one consent, main calendar only. Mail connects only by app password.",
   otherPath: {
-    when: "You can try one app password for mail, calendar and contacts instead, with no Google Cloud project. It worked on a personal Google account when this was written, but Google does not promise it for calendar and contacts, and a work or school account may not be allowed to make app passwords. The app password reads every calendar the account lists; Google sign-in reads only your main calendar.",
+    when: "Or use one app password: mail, contacts and every calendar, with no Cloud project. Google does not promise it for calendar and contacts.",
     label: "Connect with an app password →",
     slug: "gmail",
   },
 };
 
-const WHOOP: ProviderDef = {
+const WHOOP: CardDef = {
   slug: "whoop",
   providerKey: "whoop",
   tile: "whoop",
@@ -405,7 +447,7 @@ const WHOOP: ProviderDef = {
   oauthProvider: "whoop",
   confidential: true,
   sectors: ["health"],
-  cardSub: "confidential · offline scope",
+  cardSub: "client ID + secret",
   cardSectorRun: "Health",
   mastheadSub: "register your own app, then consent",
   stepsHeader: "Register your app",
@@ -416,20 +458,19 @@ const WHOOP: ProviderDef = {
     { before: "Request the offline scope, and add this redirect URI:", redirect: true },
     { before: "Copy the client ID and client secret." },
   ],
-  footnote:
-    "Whoop is a confidential client with offline access — the secret is sealed in the vault, sent only to refresh. Read-only recovery, strain & sleep.",
+  footnote: "The client secret is sealed in the local vault.",
   formHeader: "Configure the app",
   fields: [
     { label: "Client ID", placeholder: "your Whoop client id", wire: "clientId" },
     { label: "Client secret", placeholder: "your Whoop secret", mono: true, secret: true, wire: "clientSecret" },
   ],
   cta: "Save & sign in with Whoop",
-  createsLine: "— recovery, sleep and day-strain, alongside Apple Health.",
+  createsLine: "— recovery, sleep and day-strain, read-only.",
 };
 
 // ── Plaid (BYO app + hosted Link) ──
 
-const PLAID: ProviderDef = {
+const PLAID: CardDef = {
   slug: "plaid",
   providerKey: "plaid",
   tile: "plaid",
@@ -445,10 +486,12 @@ const PLAID: ProviderDef = {
   steps: [
     { before: "Sign in at dashboard.plaid.com → Developers → Keys." },
     { before: "Copy your client_id and the Production secret." },
-    { before: "A new US or Canada team starts on Plaid’s free Trial, which needs no Production request. An older team without Production access requests it first." },
+    { before: "New US and Canada teams start on the free Trial, no Production request. An older team requests Production access first." },
   ],
+  // "paid coverage" is the card's sector run. "Console defaults to Production" overstated a choice: the
+  // Console always sends production (connectApi.ts `startPlaid`), so there is nothing to default.
   footnote:
-    "Plaid is the paid coverage-upgrade. The secret is sealed in the vault. Banks link through Plaid's hosted flow — Postern never sees your bank login. Console defaults to Production.",
+    "The secret is sealed in the local vault. Banks link on Plaid’s own page: Postern never sees your bank login.",
   formHeader: "Configure the app",
   fields: [
     { label: "Client ID", placeholder: "your Plaid client_id", wire: "clientId" },
@@ -460,7 +503,7 @@ const PLAID: ProviderDef = {
 
 // ── Apple Health (on-device push) ──
 
-const APPLE_HEALTH: ProviderDef = {
+const APPLE_HEALTH: CardDef = {
   slug: "apple-health",
   providerKey: "apple_health",
   tile: "apple_health",
@@ -477,26 +520,28 @@ const APPLE_HEALTH: ProviderDef = {
   // production since June — so the app leads, with the exact settings that work, and the hand-built
   // Shortcut stays as the alternative beside the payload template. Still NO Postern-published
   // shortcut to scan or open (#106: never claim more than the data supports).
+  //
+  // "samples stream in" broke the grammar (a webhook is "Device controlled"; nothing streams), and the
+  // Shortcut route is said once, inside "Build the request yourself" on the right. The header the secret
+  // travels in is said where the secret is shown.
   steps: [
+    { before: "Create your ingest endpoint on the right: its URL and secret." },
     {
-      before:
-        "Create your ingest endpoint on the right — Postern mints the URL and secret your phone will POST to.",
+      before: "In the Health Auto Export app, add a REST API automation to that endpoint.",
+      warn: "Settings that work: JSON · export version v2 · file length day · Aggregate Data on. REST automations may need its paid tier.",
     },
-    {
-      before:
-        "On your iPhone, get the Health Auto Export app and add a REST API automation pointed at that endpoint, with the secret in the header.",
-      warn: "The settings that work: format JSON · export version v2 · file length day · Aggregate Data on. Its REST automations may need the app's paid tier.",
-    },
-    {
-      before:
-        "Pick your metrics, set the schedule, then run it once — samples stream in from then on. Prefer to build it yourself? A Shortcut that POSTs the template below works too.",
-    },
+    { before: "Pick your metrics and schedule, then run it once." },
   ],
   // "so Postern backs it up" claimed more than is true: Postern keeps the metrics your device chooses
   // to send, from the day you start sending them — that is a faithful cache of a push, not a backup of
-  // your Health store (#106).
+  // your Health store (#106). "the shortcut posts" named the path the steps no longer lead with: what
+  // posts is the phone, whichever app does it.
   footnote:
-    "Your Health data never goes to a third party — the shortcut posts straight to your own gateway. Nothing can read Apple Health from off your phone, so what you push here is what an agent can see.",
+    "Your phone posts straight to your own gateway, with no third party between. An agent sees only what it pushes.",
+  footnoteWhy: {
+    about: "an agent sees only what your phone pushes",
+    note: "Nothing can read Apple Health from off your phone.",
+  },
   formHeader: "Your ingest endpoint",
   fields: [],
   cta: "Create your ingest endpoint",
@@ -520,9 +565,12 @@ export const PROVIDERS: ProviderDef[] = [
 export interface AddSourceGroup {
   header: string;
   gloss?: string;
-  providers: ProviderDef[];
+  providers: CardDef[];
 }
 
+// Google is one card, in "Paste a token" where its first way is (ADR 0043; Unit 2 design note §1).
+// Google sign-in is reached from that card's screen, so "Sign in with the provider" holds the two
+// sources whose only way is a sign-in.
 export const ADD_SOURCE_GROUPS: AddSourceGroup[] = [
   {
     header: "Paste a token",
@@ -532,7 +580,7 @@ export const ADD_SOURCE_GROUPS: AddSourceGroup[] = [
   {
     header: "Sign in with the provider",
     gloss: "register your own app once, then click through consent",
-    providers: [MICROSOFT, GOOGLE, WHOOP],
+    providers: [MICROSOFT, WHOOP],
   },
   { header: "Hosted link", providers: [PLAID] },
   { header: "On your device", providers: [APPLE_HEALTH] },
@@ -541,6 +589,17 @@ export const ADD_SOURCE_GROUPS: AddSourceGroup[] = [
 /** Resolve a URL slug to its provider def, or undefined for an unknown slug. */
 export function providerBySlug(slug: string | undefined): ProviderDef | undefined {
   return PROVIDERS.find((p) => p.slug === slug);
+}
+
+/**
+ * Every provider key whose live connection means this card's account is connected: its own, and its
+ * other way's (`otherPath`, the catalog's one statement that two screens connect the same account).
+ * The Google card is connected for a live `gmail` OR a live `google` connection; every other card has
+ * one way, so one key.
+ */
+export function waysIn(def: ProviderDef): string[] {
+  const other = def.otherPath ? providerBySlug(def.otherPath.slug) : undefined;
+  return other ? [def.providerKey, other.providerKey] : [def.providerKey];
 }
 
 // ── The field guides on the public site (#136) ──

@@ -2,14 +2,15 @@
 // rules come from the frozen shell; the provider grid is ported here. Cards are CONNECTION-AWARE
 // (#55): a source that already has a live connection shows a quiet "connected" marker and still
 // routes to its connect screen, which handles the reconnect/replace intent rather than silently
-// re-running addCredential.
+// re-running addCredential. A card with two ways in (Google: app password, or Google sign-in) is
+// connected when either way holds a live connection (`waysIn`).
 
 import { Link } from "react-router-dom";
 import { Masthead, SectionRule } from "../../shell";
 import { SectorChip } from "../../marks";
 import { useConnectors } from "../../api/hooks";
 import type { ConnectorStatus } from "../../api/types";
-import { ADD_SOURCE_GROUPS, type AddSourceGroup, type ProviderDef } from "./catalog";
+import { ADD_SOURCE_GROUPS, waysIn, type AddSourceGroup, type CardDef } from "./catalog";
 import { ProviderTileBox } from "./parts";
 import styles from "./connect.module.css";
 
@@ -22,7 +23,7 @@ function connectedProviders(connectors: ConnectorStatus[] | undefined): Set<stri
   return set;
 }
 
-function ProviderCard({ def, connected }: { def: ProviderDef; connected: boolean }): JSX.Element {
+function ProviderCard({ def, connected }: { def: CardDef; connected: boolean }): JSX.Element {
   return (
     <Link className={styles.card} to={`/connect/${def.slug}`}>
       <div className={styles.cardHead}>
@@ -72,7 +73,7 @@ function Group({ group, connected }: { group: AddSourceGroup; connected: Set<str
       <SectionRule label={group.header} gloss={group.gloss} />
       <div className={styles.grid}>
         {group.providers.map((def) => (
-          <ProviderCard key={def.slug} def={def} connected={connected.has(def.providerKey)} />
+          <ProviderCard key={def.slug} def={def} connected={waysIn(def).some((k) => connected.has(k))} />
         ))}
       </div>
     </div>
@@ -92,7 +93,8 @@ export function AddASource(): JSX.Element {
       <Masthead
         kicker="The gate"
         verdict="Add a source"
-        sub="Connect a sector of your life once. Postern uses a credential you already hold — link the account at its source, then hand over the token or the consent. It is the gate that uses the key, never the locksmith."
+        // How each kind connects is its group's gloss; the wink stays (soul §8, one per surface).
+        sub="Connect a sector of your life once. It is the gate that uses the key, never the locksmith."
       />
 
       <div className={styles.groups}>
