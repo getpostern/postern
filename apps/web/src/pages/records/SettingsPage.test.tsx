@@ -43,6 +43,7 @@ import {
   SETUP_HOSTNAME_LABEL,
   SETUP_SILENT_PAIR,
   SETUP_WHY_443,
+  STOP_KEY_STILL_ANSWERS,
   SETUP_WHY_443_LABEL,
   SET_ADDRESS_ACTION,
   TAILSCALE_CONSOLE_MARK,
@@ -397,7 +398,10 @@ describe("Remote access — publishing this gate to the internet", () => {
     expect(screen.getByText(SAVED_URL)).toBeTruthy();
     expect(screen.getByText("Saved address")).toBeTruthy();
     expect(screen.getByText(/not live yet/)).toBeTruthy();
-    expect(screen.getByText(/Until a restart, nothing of yours is on the internet\./)).toBeTruthy();
+    // Fix round S3: only what the gateway knows — it reads the address at boot. MUTATION: restore
+    // "Until a restart, nothing of yours is on the internet." → RED. Postern cannot see the tunnel.
+    expect(screen.getByText("Saved, not live yet. This gateway serves it after its next restart.")).toBeTruthy();
+    expect(document.body.textContent ?? "").not.toMatch(/nothing of yours is on the internet/i);
 
     // No live word anywhere: not the row's label, not the bridge row's.
     expect(screen.queryByText("Published at")).toBeNull();
@@ -431,9 +435,12 @@ describe("Remote access — publishing this gate to the internet", () => {
 
     const body = document.body.textContent ?? "";
     expect(body).toContain(EXPOSURE_PROBLEM.db_unreadable);
-    // Nothing is mounted here, so "nothing of yours is on the internet" is a TRUE statement — and
-    // this is the only shape in which it may be made.
+    // Nothing is mounted here, and that is all the row says about it (fix round S3): Postern cannot
+    // see the tunnel, so it never claims "nothing of yours is on the internet". MUTATION: restore
+    // that sentence in EXPOSURE_PROBLEM_NOT_SERVING → RED.
     expect(body).toContain(EXPOSURE_PROBLEM_NOT_SERVING);
+    expect(EXPOSURE_PROBLEM_NOT_SERVING).toBe("This gateway mounted no public edge when it started.");
+    expect(body).not.toMatch(/nothing of yours is on the internet/i);
     const enable = screen.getByRole("button", { name: SET_ADDRESS_ACTION }) as HTMLButtonElement;
     expect(enable.disabled).toBe(true);
     expect(screen.queryByText("off")).toBeNull();
@@ -577,6 +584,10 @@ describe("Remote access — publishing this gate to the internet", () => {
     expect(await screen.findByText("Stop publishing this gate?")).toBeTruthy();
     expect(screen.getByText(/stays reachable until you restart the gateway/)).toBeTruthy();
     expect(screen.getByText(/every bridge path answers\s+404/)).toBeTruthy();
+    // Fix round S2: the stop ends the bridge, not the agent endpoint (`main`: "bearer-only again").
+    // MUTATION: drop the STOP_KEY_STILL_ANSWERS line from the confirm → RED.
+    expect(screen.getByText(STOP_KEY_STILL_ANSWERS)).toBeTruthy();
+    expect(STOP_KEY_STILL_ANSWERS).toMatch(/still answers a request that carries a live agent key/);
     expect(clear).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Stop publishing" }));
@@ -1056,9 +1067,16 @@ describe("the reach table: open when strangers can reach the gate, folded when i
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("list")).toBeNull();
 
+    // Fix round F8: closed, it names no element; open, it names the table it opened.
+    // MUTATION: drop `aria-controls` from the toggle, or the `id` from the table → RED.
+    expect(toggle.getAttribute("aria-controls")).toBeNull();
+
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(within(screen.getByRole("list")).getAllByRole("listitem")).toHaveLength(8);
+    const controlled = document.getElementById(toggle.getAttribute("aria-controls") ?? "");
+    expect(controlled).not.toBeNull();
+    expect(controlled!.contains(screen.getByRole("list"))).toBe(true);
     // The toggle is the heading; the table does not say it a second time.
     expect(screen.getAllByText("What a stranger can reach")).toHaveLength(1);
   });

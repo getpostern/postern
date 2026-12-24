@@ -20,6 +20,7 @@ import {
   PRIVATE_ORIGINS_TEXT,
   PRIVATE_ORIGINS_UNREAD,
   privateOriginAdded,
+  privateOriginNotRemoved,
   privateOriginRemoved,
 } from "./settings";
 
@@ -71,12 +72,16 @@ describe("Settings — private callback origins", () => {
     expect(await screen.findByText(PRIVATE_ORIGINS_OFF)).toBeTruthy();
     // Closed on load: a toggle, no text, no field.
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    expect(toggle().getAttribute("aria-controls")).toBeNull();
     expect(screen.queryByText(PRIVATE_ORIGINS_TEXT)).toBeNull();
     expect(screen.queryByLabelText("Origin")).toBeNull();
 
     await openAdd();
     expect(toggle().getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText(PRIVATE_ORIGINS_TEXT)).toBeTruthy();
+    // Fix round F8: open, the toggle names the section it opened; closed, it named nothing (above).
+    // MUTATION: drop `aria-controls` or the section's `id` → RED.
+    expect(document.getElementById(toggle().getAttribute("aria-controls") ?? "")?.contains(input())).toBe(true);
     expect(PRIVATE_ORIGINS_TEXT).toMatch(/Never allowed: plain http, loopback, this gateway’s own addresses, link-local or cloud metadata\./);
     expect(PRIVATE_ORIGINS_TEXT).not.toMatch(/\b(simply|just|seamless)\b/i);
     // The container case is the proof of "this gateway’s own addresses", folded under it.
@@ -152,6 +157,26 @@ describe("Settings — private callback origins", () => {
     expect(await screen.findByText(privateOriginRemoved("https://b.hooks.example.com"))).toBeTruthy();
     await waitFor(() => expect(screen.queryByText("https://b.hooks.example.com")).toBeNull());
     expect(screen.getByText("https://a.hooks.example.com")).toBeTruthy();
+  });
+
+  // Fix round S1: a refused Remove put its error where only the open Add section draws it, so with the
+  // section closed the person was told nothing, while the origin stayed listed and callable.
+  // MUTATION: route the Remove's failure back to the Add section's field error → RED.
+  it("a Remove the gateway refuses says so with the Add section closed: still listed, may still be called", async () => {
+    vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com"] });
+    const set = vi.spyOn(api, "setPrivateOrigins").mockRejectedValue(new RestError(500, "the store did not answer", null));
+    renderSettings();
+    const remove = await screen.findByRole("button", { name: "Remove" });
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(remove);
+    await waitFor(() => expect(set).toHaveBeenCalledWith([]));
+    const said = await screen.findByText((_, el) => el?.textContent === `${privateOriginNotRemoved("https://a.hooks.example.com")} the store did not answer`);
+    expect(said).toBeTruthy();
+    expect(screen.getByText("https://a.hooks.example.com")).toBeTruthy();
+    expect(screen.getByText(PRIVATE_ORIGINS_ON)).toBeTruthy();
+    // The Add section stays closed, and no success toast was shown.
+    expect(screen.queryByLabelText("Origin")).toBeNull();
+    expect(screen.queryByText(privateOriginRemoved("https://a.hooks.example.com"))).toBeNull();
   });
 
   // Mutation: draw the "off" gloss when the read failed (that would claim the list is empty), or draw the

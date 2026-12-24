@@ -79,6 +79,7 @@ import {
   PRIVATE_ORIGINS_UNREAD,
   PRIVATE_ORIGIN_PLACEHOLDER,
   privateOriginAdded,
+  privateOriginNotRemoved,
   privateOriginRemoved,
   REACH_NOTE,
   REACH_NOTE_NOTHING_WHY,
@@ -92,6 +93,7 @@ import {
   SETUP_WHY_443,
   SETUP_WHY_443_LABEL,
   SET_ADDRESS_ACTION,
+  STOP_KEY_STILL_ANSWERS,
   TAILSCALE_CONSOLE_MARK,
   TAILSCALE_SETUP_STEPS,
   bridgeLine,
@@ -236,9 +238,9 @@ const ROUTES_HEAD = "What a stranger can reach";
 /** The published-route disclosure, rendered FROM THE SERVED ARRAY — never a hardcoded list. A
  *  bridge route that ships without a descriptor must not be able to reach the internet unannounced.
  *  `head` is false when the toggle that opened it already carries the same words. */
-function PublishedRoutes({ routes, head = true }: { routes: BridgeRouteDescriptor[]; head?: boolean }): JSX.Element {
+function PublishedRoutes({ routes, head = true, id }: { routes: BridgeRouteDescriptor[]; head?: boolean; id?: string }): JSX.Element {
   return (
-    <div className={styles.disclosure}>
+    <div className={styles.disclosure} id={id}>
       {head ? <div className={styles.disclosureHead}>{ROUTES_HEAD}</div> : null}
       <ul className={styles.doorList}>
         {routes.map((r) => (
@@ -266,6 +268,7 @@ function RemoteAccessSection(): JSX.Element {
   const exposure = useExposure();
   const invalidateExposure = useInvalidateExposure();
   const urlFieldId = useId();
+  const routesId = useId();
 
   const [enabling, setEnabling] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -545,6 +548,7 @@ function RemoteAccessSection(): JSX.Element {
                       It stays reachable until you restart the gateway. Then every bridge path answers
                       404.
                     </span>
+                    <span className={styles.consentLine}>{STOP_KEY_STILL_ANSWERS}</span>
                   </span>
                 }
                 onConfirm={() => void onStop()}
@@ -568,12 +572,14 @@ function RemoteAccessSection(): JSX.Element {
                     type="button"
                     className={styles.linkAction}
                     aria-expanded={routesOpen}
+                    // Points at the table only while it is drawn, so it never names a missing element.
+                    aria-controls={routesOpen ? routesId : undefined}
                     onClick={() => setRoutesOpen((o) => !o)}
                   >
                     {ROUTES_HEAD}
                   </button>
                 </div>
-                {routesOpen ? <PublishedRoutes routes={s.publishedRoutes} head={false} /> : null}
+                {routesOpen ? <PublishedRoutes routes={s.publishedRoutes} head={false} id={routesId} /> : null}
               </div>
             )
           ) : null}
@@ -615,21 +621,26 @@ function PrivateOriginsSection(): JSX.Element {
   const qc = useQueryClient();
   const q = usePrivateOrigins();
   const fieldId = useId();
+  const addId = useId();
   const [adding, setAdding] = useState(false);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  // A refused Remove is said under the list, open or closed the Add section: the origin is still listed,
+  // and the gate may still call it (fix round S1). The Add section's field error is for an Add only.
+  const [removeError, setRemoveError] = useState<{ origin: string; message: string } | null>(null);
   const origins = q.data?.origins ?? [];
 
-  async function save(next: string[], done: (saved: string[]) => void) {
+  async function save(next: string[], done: (saved: string[]) => void, fail: (message: string) => void) {
     setBusy(true);
     setFormError(null);
+    setRemoveError(null);
     try {
       const saved = await api.setPrivateOrigins(next);
       qc.setQueryData(qk.privateOrigins(), saved);
       done(saved.origins);
     } catch (e) {
-      setFormError((e as Error).message);
+      fail((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -646,13 +657,14 @@ function PrivateOriginsSection(): JSX.Element {
       // The origin as the gateway wrote it (lower case, no default port); an entry already listed adds nothing.
       const added = saved.find((o) => !origins.includes(o));
       toast.show({ message: added ? privateOriginAdded(added) : "That origin is listed already.", tone: "ok" });
-    });
+    }, setFormError);
   }
 
   function onRemove(origin: string) {
     void save(
       origins.filter((o) => o !== origin),
       () => toast.show({ message: privateOriginRemoved(origin), tone: "ok" }),
+      (message) => setRemoveError({ origin, message }),
     );
   }
 
@@ -683,17 +695,34 @@ function PrivateOriginsSection(): JSX.Element {
           ))}
         </div>
       ) : null}
+      {removeError != null ? (
+        <FieldError
+          kind="shape"
+          message={
+            <>
+              {privateOriginNotRemoved(removeError.origin)} {removeError.message}
+            </>
+          }
+        />
+      ) : null}
       {/* Nothing can be added blind: with the list unread, there is no toggle and no field. */}
       {!q.isError && !q.isPending ? (
         <div>
-          {/* A section that opens and closes: a plain toggle, not a FoldedNote (design note §1). */}
-          <button type="button" className={styles.linkAction} aria-expanded={adding} onClick={() => setAdding((a) => !a)}>
+          {/* A section that opens and closes: a plain toggle, not a FoldedNote (design note §1). It points
+              at the section only while it is drawn. */}
+          <button
+            type="button"
+            className={styles.linkAction}
+            aria-expanded={adding}
+            aria-controls={adding ? addId : undefined}
+            onClick={() => setAdding((a) => !a)}
+          >
             {PRIVATE_ORIGINS_ADD}
           </button>
         </div>
       ) : null}
       {adding && !q.isError && !q.isPending ? (
-        <div className={styles.rowPanel}>
+        <div className={styles.rowPanel} id={addId}>
           <p className={styles.publishSentence}>
             {PRIVATE_ORIGINS_TEXT}
             <FoldedNote about="this gateway’s own addresses">{PRIVATE_ORIGINS_OWN_WHY}</FoldedNote>
