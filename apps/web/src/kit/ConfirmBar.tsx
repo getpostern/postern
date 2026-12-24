@@ -14,6 +14,14 @@
 // caller that returns nothing keeps the old gate (the seal unlocks at once), but the bar no longer
 // claims a success it cannot see — it says only that the export started.
 //
+// A BOUNDED WAIT (fix round F4). An export request has no time limit of its own, so one that never
+// settled left the button on "Exporting…" and the erase locked with no way forward. The bar now waits
+// at most EXPORT_WAIT_MS: then it ends the request through the signal it handed the caller, says the
+// export failed, and offers it again. A late answer from that attempt is ignored, so it can never
+// unlock the seal. The bound is the longest one-request bound the code already sets (60 s, the Google
+// request timeout in `src/connectors/dav-core.ts`); the gateway's own waits for a sync or an action
+// stop sooner (30 s, 45 s).
+//
 // REVEAL = IN VIEW (#134). Every ConfirmBar in the app mounts in response to a deliberate operator
 // act (Remove, Disconnect, Revoke, Stop publishing, picking an erase target) and several hosts
 // render it as the LAST child of a long page — on a multi-source gateway it sat below the fold, so
@@ -55,6 +63,12 @@ const EXPORT_LEAD: Record<ExportState["kind"], string> = {
   failed: "The export failed. Try again.",
 };
 
+/** How long the bar waits for an export's promise before it calls the export failed. */
+export const EXPORT_WAIT_MS = 60_000;
+
+/** The reason shown when the bound ends an export. */
+export const EXPORT_TOO_SLOW = `It did not finish within ${EXPORT_WAIT_MS / 1000} seconds.`;
+
 function isThenable(v: unknown): v is Promise<unknown> {
   return typeof (v as { then?: unknown } | null | undefined)?.then === "function";
 }
@@ -78,8 +92,9 @@ export function ConfirmBar({
   consequence: ReactNode;
   blastRadius?: ReactNode;
   requireTyped?: string;
-  /** `onExport` should return the export's promise: then "Exported." waits for it to resolve. */
-  exportFirst?: { label: string; onExport: () => void | Promise<unknown> };
+  /** `onExport` should return the export's promise: then "Exported." waits for it to resolve. The
+   *  signal fires when the bar stops waiting (the bound, or the bar going away): end the request. */
+  exportFirst?: { label: string; onExport: (signal: AbortSignal) => void | Promise<unknown> };
   onConfirm: () => void;
   onCancel: () => void;
   busy?: boolean;
@@ -94,23 +109,50 @@ export function ConfirmBar({
   // that promise has resolved.
   const exportOk = !exportFirst || exportState.kind === "done" || exportState.kind === "started";
 
+  // The attempt in flight: only its own answer may move the state, and only while it is current.
+  const attempt = useRef<{ stop: AbortController; timer: ReturnType<typeof setTimeout> | null } | null>(null);
+  function endAttempt(): void {
+    const a = attempt.current;
+    attempt.current = null;
+    if (!a) return;
+    if (a.timer != null) clearTimeout(a.timer);
+    a.stop.abort();
+  }
+  // The bar going away ends the request it is waiting for.
+  useEffect(() => endAttempt, []);
+
   function takeExport(): void {
     if (!exportFirst || exportState.kind === "running") return;
+    const mine = { stop: new AbortController(), timer: null as ReturnType<typeof setTimeout> | null };
+    attempt.current = mine;
     let result: void | Promise<unknown>;
     try {
-      result = exportFirst.onExport();
+      result = exportFirst.onExport(mine.stop.signal);
     } catch (e) {
+      attempt.current = null;
       setExportState({ kind: "failed", message: messageOf(e) });
       return;
     }
     if (!isThenable(result)) {
+      attempt.current = null;
       setExportState({ kind: "started" });
       return;
     }
     setExportState({ kind: "running" });
+    mine.timer = setTimeout(() => {
+      if (attempt.current !== mine) return;
+      endAttempt();
+      setExportState({ kind: "failed", message: EXPORT_TOO_SLOW });
+    }, EXPORT_WAIT_MS);
+    const settle = (next: ExportState) => {
+      if (attempt.current !== mine) return; // stopped by the bound or the unmount: never unlock
+      if (mine.timer != null) clearTimeout(mine.timer);
+      attempt.current = null;
+      setExportState(next);
+    };
     result.then(
-      () => setExportState({ kind: "done" }),
-      (e: unknown) => setExportState({ kind: "failed", message: messageOf(e) }),
+      () => settle({ kind: "done" }),
+      (e: unknown) => settle({ kind: "failed", message: messageOf(e) }),
     );
   }
   const canConfirm = typedOk && exportOk && !busy;

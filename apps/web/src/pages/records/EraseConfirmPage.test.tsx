@@ -5,14 +5,16 @@
 // the erase unlocks only once the export request succeeded and the browser was handed the file.
 
 import "../../api/test-dom";
-import { render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { ToastProvider } from "../../kit";
+import { EXPORT_TOO_SLOW, EXPORT_WAIT_MS } from "../../kit/ConfirmBar";
 import type { ConnectorStatus } from "../../api/types";
 import { EraseConfirmPage } from "./EraseConfirmPage";
+import { downloadExport } from "./download";
 import { ERASE_NO_UNDO, ERASE_PLAID_ALL, ERASE_PLAID_ONE, ERASE_REMOVED_ALL, ERASE_REMOVED_ONE } from "./erase";
 
 const conn: ConnectorStatus = {
@@ -199,6 +201,45 @@ describe("the export seal unlocks only once the export has worked", () => {
     finish({ ok: true });
     await waitFor(() => expect(seal.disabled).toBe(false));
     expect(screen.getByText(/^Exported\./)).toBeTruthy();
+  });
+
+  // Fix round F4. MUTATION: in EraseConfirmPage.tsx call `downloadExport()` without the signal →
+  // RED on the `aborted` line: the request runs on after the bar gave up, and its file would arrive
+  // after the page said the export failed.
+  it("an export that never answers ends failed after the bound, stops the request, keeps the seal", async () => {
+    const exp = vi.spyOn(api, "exportBundle").mockReturnValue(new Promise(() => undefined));
+    const erase = vi.spyOn(api, "erase").mockResolvedValue({});
+    const seal = await armEverything();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+      act(() => {
+        vi.advanceTimersByTime(EXPORT_WAIT_MS);
+      });
+      expect(screen.getByText(/The export failed\. Try again\./)).toBeTruthy();
+      expect(screen.getByText(EXPORT_TOO_SLOW)).toBeTruthy();
+      expect((exp.mock.calls[0][0] as AbortSignal | undefined)?.aborted).toBe(true);
+      expect(seal.disabled).toBe(true);
+      fireEvent.click(seal);
+      expect(erase).not.toHaveBeenCalled();
+      expect((screen.getByRole("button", { name: "Export first" }) as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // MUTATION: drop the `signal?.aborted` check in download.ts → RED: a bundle that lands after the
+  // bar gave up is still handed to the browser.
+  it("a bundle that lands after the wait was ended is not handed to the browser", async () => {
+    const stop = new AbortController();
+    vi.spyOn(api, "exportBundle").mockImplementation(async () => {
+      stop.abort();
+      return { ok: true };
+    });
+    const made = vi.fn(() => "blob:x");
+    Object.defineProperty(URL, "createObjectURL", { value: made, configurable: true });
+    await expect(downloadExport(stop.signal)).rejects.toThrow();
+    expect(made).not.toHaveBeenCalled();
   });
 
   // What no code can see: whether the browser saved the file. The page says so once the bar says

@@ -5,7 +5,7 @@
 import "../api/test-dom"; // jsdom global before React/testing-library load
 import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ConfirmBar } from "./ConfirmBar";
+import { ConfirmBar, EXPORT_TOO_SLOW, EXPORT_WAIT_MS } from "./ConfirmBar";
 
 afterEach(cleanup);
 
@@ -198,6 +198,88 @@ describe("ConfirmBar — the export seal tells the truth", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export first" }));
     expect(screen.getByText("The export failed. Try again.")).toBeTruthy();
     expect((seal() as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+// ── An export that never settles (fix round F4) ─────────────────────────────────────────────────
+//
+// A request has no time limit of its own. An export that never answered left the button on
+// "Exporting…" and the erase locked, with nothing the person could do. The bar now bounds the wait,
+// ends the request, says the export failed, and offers it again — and never unlocks the seal on a
+// late answer from the attempt it gave up on.
+describe("ConfirmBar — an export that never settles ends in the failed state", () => {
+  afterEach(() => vi.useRealTimers());
+
+  function renderStuck() {
+    const stuck = deferred();
+    const signals: AbortSignal[] = [];
+    const onExport = vi.fn((signal: AbortSignal) => {
+      signals.push(signal);
+      return stuck.promise;
+    });
+    render(
+      <ConfirmBar
+        verb="Erase everything"
+        consequence="All cached data goes."
+        exportFirst={{ label: "Export first", onExport }}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    return { stuck, signals, onExport };
+  }
+
+  // MUTATION: delete the `setTimeout` that bounds the wait in `takeExport` → RED: the bar says
+  // "Exporting…" for ever and the person has no way forward.
+  it("after the bound: failed, with the reason, the request ended, and the button offered again", () => {
+    vi.useFakeTimers();
+    const { signals, onExport } = renderStuck();
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+
+    act(() => {
+      vi.advanceTimersByTime(EXPORT_WAIT_MS - 1);
+    });
+    expect(screen.getByRole("button", { name: "Exporting…" })).toBeTruthy();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.getByText("The export failed. Try again.")).toBeTruthy();
+    expect(screen.getByText(EXPORT_TOO_SLOW)).toBeTruthy();
+    expect((seal() as HTMLButtonElement).disabled).toBe(true);
+    // MUTATION: drop `a.stop.abort()` from `endAttempt` → RED: the request keeps running.
+    expect(signals[0].aborted).toBe(true);
+
+    const again = screen.getByRole("button", { name: "Export first" }) as HTMLButtonElement;
+    expect(again.disabled).toBe(false);
+    fireEvent.click(again);
+    expect(onExport).toHaveBeenCalledTimes(2);
+    expect(signals[1].aborted).toBe(false);
+  });
+
+  // MUTATION: drop the `attempt.current !== mine` guard in `settle` → RED: the late answer unlocks.
+  it("a late answer from the attempt it gave up on never unlocks the seal", async () => {
+    vi.useFakeTimers();
+    const { stuck } = renderStuck();
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    act(() => {
+      vi.advanceTimersByTime(EXPORT_WAIT_MS);
+    });
+    await act(async () => {
+      stuck.resolve();
+      await stuck.promise;
+    });
+    expect(document.body.textContent).not.toMatch(/Exported\./);
+    expect(screen.getByText("The export failed. Try again.")).toBeTruthy();
+    expect((seal() as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  // MUTATION: drop the unmount effect (`useEffect(() => endAttempt, [])`) → RED.
+  it("the bar going away ends the request it was waiting for", () => {
+    const { signals } = renderStuck();
+    fireEvent.click(screen.getByRole("button", { name: "Export first" }));
+    cleanup();
+    expect(signals[0].aborted).toBe(true);
   });
 });
 

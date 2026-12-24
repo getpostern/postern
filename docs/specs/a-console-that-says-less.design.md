@@ -92,6 +92,8 @@ Each was confirmed in the code on this branch before the change.
 - **Return the promise of the download** (`onExport: () => downloadExport()`). The bar then shows "Exporting…", keeps the seal locked, and says "Exported. Keep the file safe; it is the only copy." and unlocks the seal only when the promise resolves. If it rejects, the bar says "The export failed. Try again.", shows the error's own message under it, and keeps the seal locked.
 - **Then drop the two export toasts** in `EraseConfirmPage.tsx`. The bar says both outcomes, and a fact is said once per screen.
 - **Until Unit 4 changes the caller**, the present caller returns nothing. The bar keeps the old gate for it (the seal unlocks at once), but it no longer claims success: it says "Export started. Erase only once the file has arrived."
+- **The wait is bounded** (fix round, F4). A request has no time limit of its own, so an export that never answered left the erase locked with no way forward. The bar waits at most 60 seconds (`EXPORT_WAIT_MS`: the longest one-request bound the code already sets, the Google request timeout in `src/connectors/dav-core.ts`; the gateway's own waits for a sync or an action stop sooner, at 30 and 45 seconds). Then it ends the request through the signal it passes to `onExport`, says "The export failed. Try again." with "It did not finish within 60 seconds.", offers the button again, and ignores any late answer from that attempt, so the seal never unlocks on it.
+- **Accepted limit:** an export that always fails, or always takes longer than the bound, keeps the erase locked from the Console; that is intended, because an erase without a copy is the loss this gate exists to prevent.
 
 ## 5. The freshness grammar
 

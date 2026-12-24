@@ -93,7 +93,7 @@ function EraseSeal({
           label: "Export first",
           // The promise IS the seal: ConfirmBar keeps the erase locked until it resolves and says
           // "The export failed." when it rejects. Returning nothing here would unlock it at once.
-          onExport: () => downloadExport().then(() => setHandedOver(true)),
+          onExport: (signal) => downloadExport(signal).then(() => setHandedOver(true)),
         }}
         onConfirm={onConfirm}
         onCancel={onCancel}
