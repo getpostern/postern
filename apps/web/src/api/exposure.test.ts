@@ -11,6 +11,8 @@
 import { describe, expect, it } from "vitest";
 import {
   EXPOSURE_UNANSWERED,
+  NO_MCP_ENDPOINT,
+  NO_MCP_ENDPOINT_FIX,
   defaultExpiryDays,
   displayEndpoint,
   restartCell,
@@ -127,17 +129,31 @@ describe("the sentence for a read that FAILED (spec §Decision 7)", () => {
   // running an MCP edge… Set MCP_HTTP_PORT on the box and restart it" — in response to an
   // ECONNREFUSED. This asserts the shape of the sentence, not just that one exists.
   //
-  // MUTATION: point EXPOSURE_UNANSWERED at the `NO_MCP_ENDPOINT` copy (or append "Set
-  // MCP_HTTP_PORT on the box and restart it." to it) → RED on the instruction assertions.
+  // MUTATION: point EXPOSURE_UNANSWERED at `NO_MCP_ENDPOINT` (or append `NO_MCP_ENDPOINT_FIX` to
+  // it) → RED on the instruction assertions. Make it "The gate did not answer. …" → RED on the
+  // verdict assertion.
   it("a failed read never instructs the user to go change their box", () => {
-    expect(EXPOSURE_UNANSWERED.length).toBeGreaterThan(40);
-    // It says the REQUEST failed…
-    expect(EXPOSURE_UNANSWERED).toMatch(/request failed/i);
+    // It says the READ failed, and offers the one thing a person can do about a failed read…
+    expect(EXPOSURE_UNANSWERED).toMatch(/could not be read/i);
+    expect(EXPOSURE_UNANSWERED).toMatch(/Reload/);
     // …and it names no environment variable, asks for no restart of the gateway, and makes no
-    // claim about how the gate is configured — a dropped request carries none of that.
+    // claim about how the gate is configured — a failed request carries none of that.
+    expect(EXPOSURE_UNANSWERED).not.toContain(NO_MCP_ENDPOINT);
+    expect(EXPOSURE_UNANSWERED).not.toContain(NO_MCP_ENDPOINT_FIX);
     expect(EXPOSURE_UNANSWERED).not.toMatch(/MCP_HTTP_PORT|MCP_PUBLIC_URL/);
     expect(EXPOSURE_UNANSWERED).not.toMatch(/on the box/i);
-    expect(EXPOSURE_UNANSWERED).not.toMatch(/isn.t running|isn.t serving|has published nothing/i);
+    expect(EXPOSURE_UNANSWERED).not.toMatch(/isn.t running|isn.t serving|serves no|has published nothing/i);
+    // Nor a verdict on reachability: a 403 or a 500 is an answer, so "did not answer" would be false.
+    expect(EXPOSURE_UNANSWERED).not.toMatch(/did ?n.t answer|did not answer|unreachable/i);
+  });
+
+  it("is short: no sentence over 14 words (a-console-that-says-less, Acceptance 1)", () => {
+    // MUTATION: restore the old 24-word text → RED (its first sentence is 21 words).
+    for (const text of [EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT, NO_MCP_ENDPOINT_FIX]) {
+      for (const sentence of text.split(/(?<=[.?!])\s+/)) {
+        expect(sentence.split(/\s+/).filter((w) => /[\p{L}\p{N}{]/u.test(w)).length).toBeLessThanOrEqual(14);
+      }
+    }
   });
 });
 

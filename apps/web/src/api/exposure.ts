@@ -14,21 +14,37 @@
 import type { BridgeRouteAuth, ExposureStatus } from "./types";
 
 /**
- * **The gateway did not ANSWER.** The one sentence every surface uses for `useQuery().isError`.
+ * **The read FAILED.** The one sentence every surface uses for `useQuery().isError`.
  *
- * *"The gateway did not answer"* and *"the gateway answered: nothing"* are different facts with
- * different remedies, and collapsing them is how five of the six exposure surfaces came to render a
- * failed fetch as `"This gateway isn't running an MCP edge… Set MCP_HTTP_PORT on the box and
- * restart it."` — an instruction to go change a working box because a request failed. **Never
- * render a failed read as a fact about the box** (spec §Decision 7).
+ * *"The read failed"* and *"the gateway answered: nothing"* are different facts with different
+ * remedies, and collapsing them is how five of the six exposure surfaces came to render a failed
+ * fetch as `"This gateway isn't running an MCP edge… Set MCP_HTTP_PORT on the box and restart it."`
+ * — an instruction to go change a working box because a request failed. **Never render a failed
+ * read as a fact about the box** (spec §Decision 7).
  *
- * So this sentence says only what is known: the request failed. It names no environment variable,
- * asks for no restart, and makes no claim about how the gate is configured — because a dropped
- * request carries no information about any of that. It is deliberately ONE constant: five
- * paraphrases is how one of them quietly grows an instruction again.
+ * So this sentence says only what is known: the address could not be read. It names no environment
+ * variable, asks for no restart, and makes no claim about how the gate is configured. It does not say
+ * "the gate did not answer" either: a 403 from the Host guard or a 500 IS an answer, and that is the
+ * false verdict the Gatehouse's "The gate is unreachable." gave (a-console-that-says-less.design.md
+ * §2). It is deliberately ONE constant, rendered once per view: five paraphrases is how one of them
+ * quietly grows an instruction again.
  */
-export const EXPOSURE_UNANSWERED =
-  "This gateway didn’t answer with its exposure state — the request failed, which says nothing about how the gate is configured. Reload to try again.";
+export const EXPOSURE_UNANSWERED = "The gate’s address could not be read. Reload to try again.";
+
+/**
+ * Served, and served as an ABSENCE: the gateway answered, and it runs no MCP edge, so it has no
+ * address to hand an agent. The ONE sentence for it (a-console-that-says-less, cut list 4.0): four
+ * surfaces had four of their own. Render it only when the gateway answered; a failed read is
+ * `EXPOSURE_UNANSWERED`.
+ */
+export const NO_MCP_ENDPOINT = "This gate serves no MCP endpoint.";
+
+/**
+ * The next step after `NO_MCP_ENDPOINT`, and only where the person can take it (Settings, the
+ * recipes) — never on Home, which is a verdict and configures nothing. True of the server: the MCP
+ * edge listens only when `MCP_HTTP_PORT` is set (src/index.ts, src/rest/exposure-routes.ts).
+ */
+export const NO_MCP_ENDPOINT_FIX = "Set MCP_HTTP_PORT on the box and restart it.";
 
 /**
  * The MCP endpoint a public address implies: its origin plus the one path the edge serves.
@@ -189,11 +205,11 @@ export function defaultExpiryDays(s: ExposureStatus | undefined): number | null 
 export function routeSentence(auth: BridgeRouteAuth): string {
   switch (auth) {
     case "open_no_user_data":
-      return "Anyone can fetch it. It carries no data about you — it only says where to sign in.";
+      return "Anyone can fetch it. It holds no data about you, only where to sign in.";
     case "open_write":
-      return "Anyone can call it, and it writes a row: it is how a hosted client introduces itself before it has any credential.";
+      return "Anyone can call it, and it writes a row. Hosted clients register here before sign-in.";
     case "code_gated":
-      return "Needs a valid one-time code from a sign-in you just completed. No code, no answer.";
+      return "Needs a valid one-time code from a sign-in you just completed.";
     case "key_login":
       return "The sign-in itself. It only accepts an agent key you minted here.";
     case "bearer_gated":
