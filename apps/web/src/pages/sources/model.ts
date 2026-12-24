@@ -51,13 +51,14 @@ import type { ConnectorStatus, Sector } from "../../api/types";
 const PROVIDER_SUB: Record<string, string> = {
   apple: "app-password · imap + dav",
   apple_health: "on-device · push · health",
-  microsoft: "byo app · oauth",
-  google: "byo app · oauth",
+  // "own app", not "byo app": the person registers the app themselves, and "byo" is jargon.
+  microsoft: "own app · oauth",
+  google: "own app · oauth",
   // One Google app password reads mail over IMAP and calendar + contacts over CalDAV/CardDAV (ADR 0043).
   gmail: "app-password · imap + dav",
-  plaid: "byo app · finance",
+  plaid: "own app · finance",
   simplefin: "static token · finance",
-  whoop: "byo app · oauth · health",
+  whoop: "own app · oauth · health",
   homeassistant: "long-lived token · home",
   home_assistant: "long-lived token · home",
 };
@@ -200,9 +201,17 @@ export interface Cell {
 }
 
 /**
- * The CADENCE column. Poll shows its effective interval; a live stream / device push name their
- * transport; a held (paused/errored) poll says so instead of quoting a schedule it isn't keeping. A poll
- * that Postern is retrying (served `retrying`) keeps its schedule, so it keeps its cadence.
+ * The CADENCE column. Poll shows its effective interval; a stream / device push name how they update;
+ * a poll or push that is loud and not being retried says "not syncing" instead of quoting a schedule it
+ * isn't keeping. A poll that Postern is retrying (served `retrying`) keeps its schedule, so it keeps its
+ * cadence.
+ *
+ * "not syncing", not "held": on this page "held" also read as "needs you", and the grammar's word for a
+ * loud connection is "not syncing" (freshness-grammar.md, tone rule).
+ *
+ * A stream reads "push · instant", the grammar's word for its model, never "live": "live" printed on a
+ * stream that was down is the #39/#40 shape (grammar hard ban 2). A loud stream (unreachable, retrying
+ * or not) is not instant, so it says "not syncing". All of it read off the served tone.
  *
  * A Plaid bank row inherits this cell from its own connector too (`plaidBankRows`) — it is only
  * displaced when that bank's consent has LAPSED, which is the one thing about a bank the schedule
@@ -215,24 +224,20 @@ export function cadenceCell(c: ConnectorStatus, d = freshnessDisplay(c)): Cell {
     // #106: this lane answers "how often does this update?", and it answered with two transport
     // names. "websocket" is a protocol nobody managing their own home recognises, and "on write" is
     // our word for the moment a device posts. Both now answer the question the column asks.
-    return { text: c.push_kind === "webhook" ? "push · when sent" : "push · live", alarm: false };
+    if (isUnhealthy(d)) return { text: "not syncing", alarm: false };
+    return { text: c.push_kind === "webhook" ? "push · when sent" : "push · instant", alarm: false };
   }
-  if (isUnhealthy(d) && !d.retrying) return { text: "held", alarm: false };
+  if (isUnhealthy(d) && !d.retrying) return { text: "not syncing", alarm: false };
   const iv = formatInterval(effectiveIntervalSec(c));
   return { text: iv ? `every ${iv} · poll` : "poll", alarm: false };
 }
 
 /**
- * The LAST HEARD column. A connected live stream reads "streaming" (a fact, not a clock); everything
- * else quotes the served `last_heard_at`, in seal when the connection is unhealthy.
+ * The LAST SYNCED column: the one clock (grammar Rule 1), the served `last_heard_at`, for every row and
+ * every mode, in seal when the connection is unhealthy. A connected stream used to read "streaming"
+ * here, a second name for the clock that `api/freshness.ts` lists among the killed words.
  */
 export function lastHeardCell(c: ConnectorStatus, d = freshnessDisplay(c)): Cell {
-  const streaming =
-    c.policy_mode === "push" &&
-    c.push_kind === "stream" &&
-    d.state === "ok" &&
-    (c.freshness?.stream_state ?? null) === "connected";
-  if (streaming) return { text: "streaming", alarm: false };
   return { text: ago(d.lastHeardAt), alarm: isUnhealthy(d) };
 }
 
@@ -437,28 +442,41 @@ export function groupHealth(connectors: ConnectorStatus[]): GroupHealth {
   return "partial";
 }
 
-export function groupUnhealthyCount(connectors: ConnectorStatus[]): number {
-  return connectors.map((c) => freshnessDisplay(c)).filter(isUnhealthy).length;
-}
-
 /** The Plaid group's read-only cadence (#88). The backend stores cadence per-row; the design shows
- *  one rule for all banks. Present it from the served per-bank values: uniform → "every {t}, all of
- *  them"; divergent → an honest "{k} cadences" rather than pretending one exists. */
-export function plaidGroupCadence(connectors: ConnectorStatus[]): string {
+ *  one rule for all banks. Present it from the served per-bank values: uniform → "every {t}" (the
+ *  value says it is all of them); divergent → an honest "{k} cadences" rather than pretending one
+ *  exists; none served → null, and the header says nothing about a cadence it cannot read. It used to
+ *  say "shared cadence" there, a claim about sharing the code never checks. */
+export function plaidGroupCadence(connectors: ConnectorStatus[]): string | null {
   const intervals = new Set(
     connectors.map((c) => formatInterval(effectiveIntervalSec(c)) ?? "?"),
   );
   if (intervals.size === 1) {
     const only = [...intervals][0];
-    return only === "?" ? "shared cadence" : `every ${only}, all of them`;
+    return only === "?" ? null : `every ${only}`;
   }
   return `${intervals.size} cadences`;
 }
 
+/**
+ * A group header's count of the connections that need the person and of the loud ones that do not, as
+ * served (the one rule, `unhealthySplit` below): "{n} need you" and "{n} not syncing", each only when
+ * it is not zero. "needs you" is said only where the served word says the person must act; a failing
+ * connection is "not syncing", never "lapsed" or "held" (freshness-grammar.md, "An alarm is not an ask").
+ */
+export function groupExceptionParts(connectors: ConnectorStatus[]): string[] {
+  const { theirs, other } = unhealthySplit(connectors);
+  const parts: string[] = [];
+  if (theirs > 0) parts.push(`${theirs} need you`);
+  if (other > 0) parts.push(`${other} not syncing`);
+  return parts;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // The exceptions-first masthead sentence (build-notes §14.4). It changes SHAPE when something is
-// wrong — it does not append a warning to an unchanged sentence — and demotes the healthy summary to
-// the last clause rather than deleting it.
+// wrong — it does not append a warning to an unchanged sentence. Healthy, it is the structure alone;
+// wrong, it is the exceptions alone, one short sentence per group, because the mono count line beside
+// it already prints the totals (a console-that-says-less, cut list 4.2).
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -512,47 +530,31 @@ export function sourcesSummary(groups: ProviderGroup[]): SourcesSummary {
   const needsYou = splits.reduce((n, x) => n + x.theirs, 0);
   const notSyncing = splits.reduce((n, x) => n + x.other, 0);
 
+  // Healthy: the structure, and nothing else. Quiet is the healthy state (grammar Rule 1), so no "all
+  // flowing"; the nested rows show the grouping; what a Remove takes is said at the act, in its confirm.
   if (affected.length === 0) {
-    return {
-      sources,
-      connections,
-      sectors,
-      needsYou: 0,
-      notSyncing: 0,
-      sentence: `${lead} — all flowing. One credential can feed several sectors; one app can feed several banks. Removing either takes everything under it.`,
-    };
+    return { sources, connections, sectors, needsYou: 0, notSyncing: 0, sentence: `${lead}.` };
   }
 
-  const clauses = affected.map(({ g, health }, i) => {
+  // Something is wrong: the sentence carries only the exceptions, one short sentence per group. The
+  // counts are the mono line beside it ("{n} need you · {n} not syncing"), so the sentence does not say
+  // them again, and "Everything else is flowing" went with "all flowing".
+  const sentences = affected.map(({ g, health }, i) => {
     const name = providerDisplay(g.provider);
     const { theirs, other } = splits[i];
     if (g.kind === "plaid") {
       // Re-approval is the person's act: named only for the banks whose served health says it is theirs
       // (when-a-source-goes-quiet.md). The others are counted as not syncing.
-      const parts: string[] = [];
-      if (theirs > 0) parts.push(`${spelled(theirs, "Plaid bank is", "Plaid banks are")} due for re-approval`);
-      if (other > 0) parts.push(`${spelled(other, "Plaid bank is", "Plaid banks are")} not syncing`);
-      return parts.join(" and ");
+      const due = theirs > 0 ? `${spelled(theirs, "Plaid bank is", "Plaid banks are")} due for re-approval` : null;
+      if (due && other > 0) return `${cap(due)}; ${numberWord(other)} ${other === 1 ? "is" : "are"} not syncing.`;
+      if (due) return `${cap(due)}.`;
+      return `${cap(spelled(other, "Plaid bank is", "Plaid banks are"))} not syncing.`;
     }
     const whole = health === "down" && g.connectors.length > 1;
-    if (theirs > 0) {
-      return whole && other === 0 ? `${name} needs you — ${spelled(g.connectors.length, "sector")} held at once` : `${name} needs you`;
-    }
-    return whole ? `${name} is not syncing — ${spelled(g.connectors.length, "sector")} at once` : `${name} is not syncing`;
+    const atOnce = `${spelled(g.connectors.length, "sector")} at once`;
+    if (theirs > 0) return whole && other === 0 ? `${name} needs you — ${atOnce}.` : `${name} needs you.`;
+    return whole ? `${name} is not syncing — ${atOnce}.` : `${name} is not syncing.`;
   });
 
-  const tally = [
-    needsYou > 0 ? `${cap(numberWord(needsYou))} ${needsYou === 1 ? "needs" : "need"} you` : null,
-    notSyncing > 0 ? `${numberWord(notSyncing)} ${notSyncing === 1 ? "is" : "are"} not syncing` : null,
-  ]
-    .filter((x): x is string => x != null)
-    .join(", ");
-  return {
-    sources,
-    connections,
-    sectors,
-    needsYou,
-    notSyncing,
-    sentence: `${lead}. ${cap(tally)}: ${clauses.join(", and ")}. Everything else is flowing.`,
-  };
+  return { sources, connections, sectors, needsYou, notSyncing, sentence: sentences.join(" ") };
 }

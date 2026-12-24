@@ -27,8 +27,8 @@ import {
   cadenceCell,
   coverageNoun,
   groupConnectors,
+  groupExceptionParts,
   groupHealth,
-  groupUnhealthyCount,
   lastHeardCell,
   plaidGroupCadence,
   providerDisplay,
@@ -108,7 +108,8 @@ function LedgerHead(): JSX.Element {
       <div className={`${styles.headName} ${styles.headLabel}`}>Credential · connection</div>
       <div className={`${styles.colCoverage} ${styles.headLabel}`}>Coverage</div>
       <div className={`${styles.colCadence} ${styles.headLabel}`}>Cadence</div>
-      <div className={`${styles.colHeard} ${styles.headLabel}`}>Last heard</div>
+      {/* The one clock (grammar Rule 1): "Last synced", the same name as on every other screen. */}
+      <div className={`${styles.colHeard} ${styles.headLabel}`}>Last synced</div>
       <div className={`${styles.colManage} ${styles.headLabel}`}>Manage</div>
     </div>
   );
@@ -138,38 +139,33 @@ function FanoutGroup({
 }): JSX.Element {
   const navigate = useNavigate();
   const health = groupHealth(group.connectors);
-  // "Reconnect" is pressed on the person only when the served health says one of these is theirs to fix.
-  const needsPerson = group.connectors.some((c) => freshnessDisplay(c).needsPerson);
+  // "Reconnect" is offered only when the served health says one of these is the person's to fix, and it
+  // opens that connection. It used to sit on every fan-out header, healthy ones too: an ask with
+  // nothing to ask (freshness-grammar.md, "An alarm is not an ask").
+  const theirs = group.connectors.find((c) => freshnessDisplay(c).needsPerson);
   const tileId = providerTileId(group.provider);
   const sorted = [...group.connectors].sort(
     (a, b) => (SECTOR_RANK[a.sector as Sector] ?? 9) - (SECTOR_RANK[b.sector as Sector] ?? 9),
   );
 
-  // Header meta: healthy names the fan-out; down names the served problem (in seal); partial counts.
+  // Header meta: the sector count, then each exception by its served word ("{n} need you", "{n} not
+  // syncing"); down names the served problem instead (in seal). "feeds", "flowing" and "held" are gone:
+  // the nested rows show what it feeds and which are healthy, and "held" read as a third word for
+  // "needs you".
   //
-  // Every count-with-noun goes through `plural` (#92). Both sector clauses read n > 1 today only
+  // Every count-with-noun goes through `plural` (#92). The sector clause reads n > 1 today only
   // because `groupConnectors` sets kind="fanout" above one sector — the same borrowed safety that let
-  // the Plaid header ship "feeds 1 banks", so neither is left depending on the grouping rule.
+  // the Plaid header ship "feeds 1 banks", so it is not left depending on the grouping rule.
   let meta: string;
   let metaDown = false;
-  if (health === "ok") {
-    meta = `feeds ${plural(group.connectors.length, "sector")}`;
-  } else if (health === "down") {
+  if (health === "down") {
     const rep = group.connectors.find((c) => freshnessDisplay(c).caption) ?? group.connectors[0];
     const d = freshnessDisplay(rep);
     // "needs you" only where the served health says so (when-a-source-goes-quiet.md, review B4).
-    meta = d.caption || (needsPerson ? "needs you" : "not syncing");
+    meta = d.caption || (theirs ? "needs you" : "not syncing");
     metaDown = true;
   } else {
-    const held = groupUnhealthyCount(group.connectors);
-    const theirs = group.connectors.filter((c) => {
-      const d = freshnessDisplay(c);
-      return d.needsPerson && (d.tone === "error" || d.tone === "attention");
-    }).length;
-    const parts = [`${group.connectors.length - held} flowing`];
-    if (theirs > 0) parts.push(`${theirs} held`);
-    if (held - theirs > 0) parts.push(`${held - theirs} not syncing`);
-    meta = `feeds ${plural(group.connectors.length, "sector")} · ${parts.join(", ")}`;
+    meta = [plural(group.connectors.length, "sector"), ...groupExceptionParts(group.connectors)].join(" · ");
   }
 
   return (
@@ -187,16 +183,20 @@ function FanoutGroup({
         <div className={styles.credSpacer} />
         <div className={`${styles.credMeta} ${metaDown ? styles.credMetaDown : ""}`}>{meta}</div>
         <GroupDot health={health} />
-        <button
-          type="button"
-          className={`${styles.credAction} ${needsPerson ? styles.credActionStrong : ""}`}
-          onClick={() => navigate(`/sources/${encodeURIComponent(sorted[0].connectionId)}`)}
-        >
-          Reconnect
-        </button>
-        <span className={styles.credActionSep} aria-hidden="true">
-          ·
-        </span>
+        {theirs ? (
+          <>
+            <button
+              type="button"
+              className={`${styles.credAction} ${styles.credActionStrong}`}
+              onClick={() => navigate(`/sources/${encodeURIComponent(theirs.connectionId)}`)}
+            >
+              Reconnect
+            </button>
+            <span className={styles.credActionSep} aria-hidden="true">
+              ·
+            </span>
+          </>
+        ) : null}
         <button
           type="button"
           className={styles.credAction}
@@ -273,13 +273,17 @@ function PlaidGroup({
   // THE #92 SITE. One connected bank printed "feeds 1 banks" on the live Console — reachable at n = 1
   // today, because `pages/sources/model.ts` draws the Plaid group whenever there is at least one Plaid
   // connector. Both branches go through the ONE count-with-noun rule (`plural`, api/format.ts).
-  let meta: string;
-  if (health === "ok") {
-    meta = `feeds ${plural(group.connectors.length, "bank")} · ${plaidGroupCadence(group.connectors)}`;
-  } else {
-    const held = groupUnhealthyCount(group.connectors);
-    meta = `feeds ${plural(group.connectors.length, "bank")} · ${group.connectors.length - held} flowing, ${held} lapsed`;
-  }
+  //
+  // The exceptions are counted by their served word. This header said "{n} lapsed" of every loud bank,
+  // and a failing bank (Postern tries again) is no lapse and asks the person for nothing; "needs you"
+  // now counts only the banks whose served word says the person must act.
+  const banksCount = plural(group.connectors.length, "bank");
+  const exceptions = groupExceptionParts(group.connectors);
+  const cadence = plaidGroupCadence(group.connectors);
+  const meta =
+    exceptions.length > 0
+      ? [banksCount, ...exceptions].join(" · ")
+      : [banksCount, ...(cadence ? [cadence] : [])].join(" · ");
 
   return (
     // `tabIndex={-1}` = the arrival target (#112 — see the page's arrival effect): programmatic focus
@@ -316,10 +320,10 @@ function PlaidGroup({
       {banksError && rows.length === 0 ? (
         <div className={styles.moreRow}>
           <div className={styles.marker} />
+          {/* "Bank names couldn't be read" is the page note's, shown at the same time (both need
+              `banksError`): said once per screen. */}
           <div className={styles.bankReadFailed}>
-            Bank names couldn&rsquo;t be read. {group.connectors.length} Plaid{" "}
-            {group.connectors.length === 1 ? "connection is" : "connections are"} still linked —
-            reload to try again.
+            {plural(group.connectors.length, "Plaid connection")} still linked. Reload to retry.
           </div>
         </div>
       ) : null}
@@ -398,11 +402,10 @@ function FlatGroup({
                 <span className={styles.institutionsMerged}>(merged above)</span>
               ) : null}
             </div>
-            <div className={styles.institutionsBridge}>
-              One link carries{" "}
-              {orgs.institutions.length === 1 ? "it" : `all ${orgs.institutions.length}`} — which banks
-              are in it is chosen at SimpleFIN Bridge ↗
-            </div>
+            {/* The names are on the line above, so "one link carries all {n}" said them again. The "↗"
+                that ended this line marked a link that was never one; the Bridge's address lives in
+                the connect catalog's prose, not in a constant this page can import. */}
+            <div className={styles.institutionsBridge}>Banks are chosen at SimpleFIN Bridge.</div>
           </div>
         </div>
       ) : null}
@@ -601,16 +604,15 @@ export function SourcesPage(): JSX.Element {
           so we say exactly what is missing rather than rendering its absence as zero (§7). */}
       {banksError && !connectorsQ.isError ? (
         <div className={styles.errorNote}>
-          Postern couldn&rsquo;t read your bank accounts.{" "}
+          Bank accounts did not load.{" "}
           {banksQ.error instanceof Error ? `${banksQ.error.message} ` : ""}
-          Account counts and bank names are missing below — your connections themselves are
-          unaffected.
+          Your connections are unaffected.
         </div>
       ) : null}
 
       {connectorsQ.isError ? (
         <div className={styles.errorNote}>
-          The gateway didn&rsquo;t answer the connections read.{" "}
+          Connections did not load.{" "}
           {connectorsQ.error instanceof Error ? connectorsQ.error.message : ""}
         </div>
       ) : connectorsQ.isLoading ? (
@@ -684,9 +686,8 @@ export function SourcesPage(): JSX.Element {
 function ZeroSources(): JSX.Element {
   return (
     <div className={styles.loadingBlock}>
-      <div className={styles.zeroNote}>
-        No sources connected yet. Add one to give an agent something to read.
-      </div>
+      {/* The button below says what to do; the purpose is on the Gatehouse's first run. */}
+      <div className={styles.zeroNote}>No sources connected yet.</div>
       <Link to="/connect" className={styles.addSource}>
         Add a source
       </Link>
