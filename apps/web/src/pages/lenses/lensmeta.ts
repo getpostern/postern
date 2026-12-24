@@ -216,7 +216,8 @@ export function unhealthyConnections(
   const OUT: { name: string; label: string; connectionId: string; needsPerson: boolean }[] = [];
   for (const c of connectors) {
     const d = displayOf(c);
-    if (d.tone === "error" || d.tone === "attention") {
+    // A loud connection, or one the person must act on (the one rule: the served word, loud or not).
+    if (d.tone === "error" || d.tone === "attention" || d.needsPerson) {
       OUT.push({ name: nameOf(c), label: d.label ?? d.state, connectionId: c.connectionId, needsPerson: d.needsPerson });
     }
   }

@@ -478,11 +478,14 @@ export interface SourcesSummary extends GrainCounts {
   sentence: string;
 }
 
-/** The connections of a group that are loud, split by whether the served health says they need the person. */
+/**
+ * The connections of a group that need the person (the one rule: the served word, loud or not: a dead bank link
+ * whose syncs run on time needs them too), and the loud ones that do not: they are not syncing, no more.
+ */
 function unhealthySplit(connectors: ConnectorStatus[]): { theirs: number; other: number } {
-  const unhealthy = connectors.map((c) => freshnessDisplay(c)).filter(isUnhealthy);
-  const theirs = unhealthy.filter((d) => d.needsPerson).length;
-  return { theirs, other: unhealthy.length - theirs };
+  const shown = connectors.map((c) => freshnessDisplay(c));
+  const theirs = shown.filter((d) => d.needsPerson).length;
+  return { theirs, other: shown.filter((d) => isUnhealthy(d) && !d.needsPerson).length };
 }
 
 /**
@@ -500,9 +503,11 @@ export function sourcesSummary(groups: ProviderGroup[]): SourcesSummary {
   // providers, across six sectors"). This clause used to spell only to nine.
   const lead = `${cap(spelled(connections, "connection"))} behind ${spelled(sources, "provider")}, across ${spelled(sectors, "sector")}`;
 
+  // A group is said when it is not syncing, or when one of its connections needs the person (the one rule: the
+  // served word, loud or not).
   const affected = groups
     .map((g) => ({ g, health: groupHealth(g.connectors) }))
-    .filter((x) => x.health !== "ok");
+    .filter((x) => x.health !== "ok" || x.g.connectors.some((c) => freshnessDisplay(c).needsPerson));
   const splits = affected.map((x) => unhealthySplit(x.g.connectors));
   const needsYou = splits.reduce((n, x) => n + x.theirs, 0);
   const notSyncing = splits.reduce((n, x) => n + x.other, 0);

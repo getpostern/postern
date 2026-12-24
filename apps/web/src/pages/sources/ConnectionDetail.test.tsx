@@ -787,9 +787,11 @@ describe("only a failure that needs the person asks them to reconnect", () => {
   it("a bank link the served word says needs the person asks for re-approval, though its tuple is calm (a dead link)", () => {
     h.detail = detail({ connectionId: "c1", provider: "plaid", sector: "finance", status: "active", freshness: fresh("ok"), health_word: "needs_person" });
     h.all = [{ ...h.detail } as ConnectorStatus];
-    renderDetail();
+    const { container } = renderDetail();
     expect(screen.getByText("This bank needs re-approving.")).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Reconnect at Plaid" }).length).toBeGreaterThan(0);
+    // MUTATION: fold "needs the person" into "not syncing" → red. Its syncs run on time: nothing says otherwise.
+    expect(container.textContent ?? "").not.toMatch(/scheduled syncs are late|on hold|not syncing/);
   });
 
   // MUTATION: StateControls keeps Sync now disabled for a loud retrying row → red.

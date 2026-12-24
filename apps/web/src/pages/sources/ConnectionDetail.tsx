@@ -241,10 +241,12 @@ function DetailBody({
   // on its own, ever. Splitting it out is what stops the banner and the controls contradicting each
   // other (#96 §6).
   const disconnected = d.state === "disconnected";
-  // Only the person can bring it back (the served word says so: a refused sign-in, a bank link to renew or
-  // relink). This alone lets the page ask them to reconnect, and it is a reason for the banner on its own.
+  // Two facts, each with its own sentences and cells. `broken`: the connection is not syncing (the tuple says so,
+  // or it was removed). `needsPerson`: only the person can bring it back (the served word says so: a refused
+  // sign-in, a bank link to renew or relink). The banner shows for either; what it says of syncing follows
+  // `broken` only, so a dead bank link whose syncs run on time is asked for, and is never called late.
   const needsPerson = d.needsPerson;
-  const broken = isUnhealthy(d) || disconnected || needsPerson;
+  const broken = isUnhealthy(d) || disconnected;
   // The served `error` state: the last run failed. Its Sync now stays live (see StateControls): when the
   // source refused the sign-in, Postern stops polling, and that click is the way back.
   const failed = d.state === "error";
@@ -416,7 +418,7 @@ function DetailBody({
       />
 
       {/* the broken banner (§1.5) — the banner owns the action; the section's copy is suppressed */}
-      {broken ? (
+      {broken || needsPerson ? (
         <AttentionBanner
           cause={brokenCause(c, providerName, sectorLabel, disconnected, needsPerson)}
           detail={d.caption || null}
