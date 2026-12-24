@@ -459,39 +459,46 @@ describe("AgentDetailPage", () => {
    * AN EXPIRY EDIT MUST NEVER RESURRECT A DEAD KEY. The gateway refuses it outright (verified in
    * `src/rest/admin.ts` `patchAgent` — the liveness clause is inside the UPDATE's own WHERE, for both
    * revoked and past-deadline), because moving the deadline would hand the ORIGINAL secret its access
-   * back. So the Console must not draw a control that looks like it would work.
+   * back. So the Console draws no control that cannot act (a-console-that-says-less, Acceptance 8): no
+   * expiry chips on a dead key, no toggles on a revoked key's grants, and no sentence excusing either.
+   * The old text told a revoked key to "Rotate", on a page whose only button for it is Re-mint.
    *
-   * MUTATION: gate on `revoked` instead of `status === "active"` → RED on the expired cell (a lapsed
-   * key offers four live chips whose every click the gateway answers 400).
+   * MUTATION (each → RED): draw the chips on a dead key (disabled or not); draw the grant toggles on a
+   * revoked key; restore "Rotate to mint a fresh key" on a revoked key; gate the chips on `revoked`
+   * instead of `status === "active"` (a lapsed key would offer four chips the gateway answers 400).
    */
-  it("refuses to look clickable on a key revoke or expiry already killed", () => {
+  it("draws no control that cannot act on a key revoke or expiry already killed", () => {
     H.agents = [
-      agent({ agentId: "gone", revoked_at: "2026-05-01T00:00:00Z" }),
+      agent({ agentId: "gone", sectors: ["mail", "finance"], revoked_at: "2026-05-01T00:00:00Z" }),
       agent({ agentId: "lapsed", expires_at: new Date(Date.now() - 86_400_000).toISOString() }),
     ];
     detail("gone");
-    expect(chip("Never").disabled).toBe(true);
-    expect(chip("90 days").disabled).toBe(true);
-    const reason = screen.getByText(/revoked, so its deadline is fixed where it stopped/);
-    expect(reason.textContent).toMatch(/Rotate to mint a fresh key with a new deadline/);
-    // The reason travels WITH the control: a disabled button cannot take focus, so an AT user who
-    // never lands on a chip has to hear it from the group's description instead.
-    // MUTATION: drop `aria-describedby` from the group → RED.
-    const group = screen.getByRole("group", { name: "Expiry" });
-    expect(group.getAttribute("aria-describedby")).toBe(reason.id);
-    expect(reason.id).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Expiry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Never" })).toBeNull();
+    // Its grants are a recap, in canonical order, and nothing on the page offers to change them.
+    const grants = screen.getByRole("group", { name: "Granted sectors" });
+    expect(within(grants).queryAllByRole("button")).toHaveLength(0);
+    expect(grants.textContent).toBe("financemail");
+    expect(document.body.textContent ?? "").not.toMatch(/Rotate to mint|can no longer change|Tap to toggle/);
+    // The one button for it is Re-mint, and no sentence names another.
+    expect(screen.getByRole("button", { name: "Re-mint" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Rotate" })).toBeNull();
     cleanup();
 
     detail("lapsed");
-    expect(chip("Never").disabled).toBe(true);
-    expect(chip("30 days").disabled).toBe(true);
-    expect(screen.getByText(/already lapsed/)).toBeTruthy();
-    // And the grants hint does not promise a session a lapsed key cannot open. Its sectors CAN still be
-    // patched (the gateway allows that on a dead grant), so the affordance stays — only the promise goes.
-    // MUTATION: collapse the hint back to `revoked ? … : "applies from the agent's next call"` → RED.
-    expect(screen.getByText(/this key has lapsed, so nothing reaches your gate/)).toBeTruthy();
-    expect(screen.queryByText(/applies from the agent's next call/)).toBeNull();
+    expect(screen.queryByRole("group", { name: "Expiry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "30 days" })).toBeNull();
+    // The grants line says the lapsed key's state and its next step, with why it is not "extend" folded.
+    // Its sectors CAN still be patched (the gateway allows that on a dead grant), so the toggles stay —
+    // only the promise of a next call goes.
+    const line = screen.getByText(/Lapsed: nothing gets through with this key until you rotate it\./);
+    const why = within(line).getByRole("button", { name: "Why? why rotate, not extend" });
+    expect(document.getElementById(why.getAttribute("aria-controls") ?? "")?.textContent).toMatch(
+      /Moving a lapsed or revoked key’s deadline would let the old key back in\. So Postern refuses it\./,
+    );
+    expect(screen.queryByText(/apply from the agent's next call/)).toBeNull();
     expect((screen.getByRole("button", { name: "Finance" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Rotate" })).toBeTruthy();
   });
 
   /**
@@ -527,7 +534,7 @@ describe("AgentDetailPage", () => {
     for (const name of ["Never", "30 days", "60 days", "90 days"]) {
       expect(chip(name).getAttribute("aria-pressed")).toBe("false");
     }
-    expect(screen.getByText(/lapses in 200 days, which isn’t one of the presets/)).toBeTruthy();
+    expect(screen.getByText("200 days left, not a preset; picking one replaces it. Same key, nothing to re-paste; a change ends the agent's open sessions.")).toBeTruthy();
     // And the page never says the opposite of its own sub-line.
     expect(screen.queryByText(/never expires/)).toBeNull();
   });
@@ -603,6 +610,51 @@ describe("AgentDetailPage", () => {
     );
     expect(note.textContent).toMatch(/only Home can act, and it is not granted here/);
     expect(note.textContent).not.toMatch(/can act on Home/i);
+  });
+
+  // Truth 21: the key is shown once, and only its hash is kept. MUTATION: drop the key row's words → RED.
+  it("the key row says only its hash is kept and the key cannot be shown again", () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    detail("myclaw");
+    expect(screen.getByText("hash only · cannot be shown again")).toBeTruthy();
+  });
+
+  /**
+   * a-console-that-says-less, Acceptance 1 and 8: one agent's page says the state and the next step in short
+   * blocks, and does not draw the wake-up help a second time (it used to be 38% of this page's first load).
+   *
+   * MUTATION (each → RED): restore the three-sentence custom-deadline note; restore the 36-word passage note;
+   * render the old wake-up help paragraphs on this page.
+   */
+  it("says each state in short blocks, and draws the wake-up list with its one fold only", () => {
+    const proseOf = (el: Element): string => {
+      const c = el.cloneNode(true) as Element;
+      for (const x of Array.from(c.querySelectorAll("a, button, [hidden], [aria-hidden='true']"))) x.remove();
+      return (c.textContent ?? "").replace(/\s+/g, " ").trim();
+    };
+    const words = (t: string) => t.split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
+    const day = 86_400_000;
+    H.agents = [
+      agent({ agentId: "preset", sectors: ["finance", "mail"], expires_at: new Date(Date.now() + 60 * day).toISOString(), last_seen_at: new Date().toISOString() }),
+      agent({ agentId: "custom", sectors: ["home"], expires_at: new Date(Date.now() + 200 * day).toISOString() }),
+      agent({ agentId: "lapsed", expires_at: new Date(Date.now() - day).toISOString() }),
+      agent({ agentId: "gone", revoked_at: "2026-05-01T00:00:00Z" }),
+    ];
+    H.wakeUps = { requests: [wakeUp({ agentId: "preset" })], streams: [] };
+    for (const id of ["preset", "custom", "lapsed", "gone"]) {
+      detail(id);
+      const blocks = Array.from(document.querySelectorAll("p")).map(proseOf).filter((t) => t.length > 0);
+      expect(blocks.length, id).toBeGreaterThanOrEqual(2); // vacuity guard: the passage floor and the recent-passage line at least
+      for (const b of blocks) {
+        const sentences = b.split(/(?<=[.!?])\s+/);
+        expect(sentences.length, b).toBeLessThanOrEqual(2);
+        for (const x of sentences) expect(words(x), x).toBeLessThanOrEqual(14);
+      }
+      const section = screen.getByRole("region", { name: "Wake-ups" });
+      expect(section.textContent ?? "").not.toMatch(/An agent can ask your gate|Pause stops the calls|Open streams are shown/);
+      expect(within(section).getAllByRole("button", { name: /How wake-ups work/ })).toHaveLength(1);
+      cleanup();
+    }
   });
 
   it("a revoked agent offers Remove (revoked-only), not Revoke", () => {
