@@ -17,7 +17,7 @@ import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { LIFETIME_MS } from "./requests.js";
 import { ACCEPT, NAMES, PUBLIC_A, startReceiver, TestNet, type Receiver, type Seen } from "../test-support/wake-net.js";
 import { testCerts } from "../test-support/tls.js";
-import { fakeSecret, NAME, rpc, Seeds, sleep } from "../test-support/wake-db.js";
+import { ENVELOPE, fakeSecret, NAME, rpc, Seeds, sleep } from "../test-support/wake-db.js";
 import { assertNoOpenSessions } from "../test-support/sessions.js";
 import { postedBodyErrors } from "../test-support/schema-check.js";
 import { WAKE_PAYLOAD_SCHEMA } from "../mcp/events.js";
@@ -63,6 +63,43 @@ const ASKED_TTL: [string, number | null, number][] = [
 ];
 /** F can allow plain-http loopback callbacks for development. Postern never does. */
 const F_DEV_ORIGIN = "http://127.0.0.1:8443";
+/**
+ * A client on the package one minor version older than Postern's: the methods its header table gives an `Mcp-Name`
+ * row. The four Events methods are not among them, so it sends them with `Mcp-Method` and without `Mcp-Name`.
+ */
+const OLDER_PACKAGE_NAME_ROWS: Record<string, string> = { "tools/call": "name", "prompts/get": "name", "resources/read": "uri", "tasks/get": "taskId", "tasks/update": "taskId", "tasks/cancel": "taskId" };
+/** The headers that client sends for one request (every value in these tests is a plain field value). */
+function olderPackageHeaders(key: string, method: string, params: Record<string, unknown>): Record<string, string> {
+  const h: Record<string, string> = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": method, authorization: `Bearer ${key}` };
+  const field = Object.hasOwn(OLDER_PACKAGE_NAME_ROWS, method) ? OLDER_PACKAGE_NAME_ROWS[method] : undefined;
+  if (field !== undefined && typeof params[field] === "string") h["mcp-name"] = params[field];
+  return h;
+}
+/** One request of that client; a stream is read up to its first frame, then hung up. */
+async function olderPackageRpc(key: string, method: string, params: Record<string, unknown>): Promise<{ status: number; result?: Record<string, unknown>; error?: { code: number }; method?: string }> {
+  const ac = new AbortController();
+  const r = await fetch(`${base}/mcp`, {
+    method: "POST",
+    signal: ac.signal,
+    headers: olderPackageHeaders(key, method, params),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: ENVELOPE } }),
+  });
+  let text = "";
+  if (method === "events/stream" && (r.headers.get("content-type") ?? "").includes("text/event-stream")) {
+    const reader = r.body!.getReader();
+    const dec = new TextDecoder();
+    for (let i = 0; i < 200 && !text.includes("\n\n"); i++) {
+      const x = await reader.read();
+      if (x.done) break;
+      text += dec.decode(x.value, { stream: true });
+    }
+    ac.abort();
+  } else {
+    text = await r.text();
+  }
+  const data = text.split("\n").find((l) => l.startsWith("data: "))?.slice(6) ?? text;
+  return { status: r.status, ...(JSON.parse(data) as object) };
+}
 
 const events = (r: Receiver): Seen[] => r.seen.filter((s) => !/"type":"(verification|terminated)"/.test(s.body));
 
@@ -321,6 +358,44 @@ describe.skipIf(!HAS_DB)("each client departure of §7, by its fixture", () => {
     const https = await rpc(base, grant.key, "events/subscribe", { name: NAME, delivery: { mode: "webhook", url: "https://127.0.0.1:8443/in", secret: fakeSecret("f") } });
     expect(https.error).toEqual({ code: -32027, message: "The callback could not be verified" });
     expect(net.dials).toEqual([]);
+  });
+
+  it("name header on event methods: a client on the older package sends all four without Mcp-Name; it saves its requests and is woken, it polls and streams, it removes a request", async () => {
+    const u = await seeds.user();
+    const mc = await seeds.conn(u, "mail");
+    const grant = await seeds.grant(u, ["mail"]);
+    const delivery = { mode: "webhook", url: "https://hooks.test/in", secret: fakeSecret("older") };
+    for (const method of ["events/subscribe", "events/poll", "events/stream", "events/unsubscribe"]) expect(olderPackageHeaders(grant.key, method, { name: NAME })["mcp-name"], method).toBeUndefined();
+    // The call seen on a real install: a saved request for connections.health. And one for changes.
+    const health = await olderPackageRpc(grant.key, "events/subscribe", { name: "connections.health", arguments: { sectors: ["mail"] }, delivery });
+    expect(health.status).toBe(200);
+    expect(health.error).toBeUndefined();
+    const changes = await olderPackageRpc(grant.key, "events/subscribe", { name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery });
+    expect(changes.error).toBeUndefined();
+    const saved = await pool.query<{ name: string }>(`select name from wake_requests where user_id = $1 order by name`, [u]);
+    expect(saved.rows.map((r) => r.name)).toEqual(["changes.matched", "connections.health"]);
+    // Woken by the saved request, as any client is.
+    await seeds.mail(u, mc, 2);
+    let t = Date.now();
+    for (let i = 0; i < 40 && events(receiver).filter((e) => e.body.includes(`"name":"${NAME}"`)).length === 0; i++) {
+      t += 5_000;
+      await tick(new Date(t));
+      await sendDue(new Date(t));
+      await sleep(30);
+    }
+    expect(events(receiver).filter((e) => e.body.includes(`"name":"${NAME}"`))).toHaveLength(1);
+    // Poll and push, the same way.
+    const polled = await olderPackageRpc(grant.key, "events/poll", { name: NAME, arguments: { sectors: ["mail"] }, cursor: null });
+    expect(polled.status).toBe(200);
+    expect(typeof polled.result?.cursor).toBe("string");
+    const streamed = await olderPackageRpc(grant.key, "events/stream", { name: NAME, arguments: { sectors: ["mail"] }, cursor: null });
+    expect(streamed.status).toBe(200);
+    expect(streamed.method).toBe("notifications/events/active");
+    // Removed: only the request it named.
+    const removed = await olderPackageRpc(grant.key, "events/unsubscribe", { name: NAME, arguments: { sectors: ["mail"], intervalSeconds: 10 }, delivery: { url: delivery.url } });
+    expect(removed.error).toBeUndefined();
+    const left = await pool.query<{ name: string }>(`select name from wake_requests where user_id = $1`, [u]);
+    expect(left.rows.map((r) => r.name)).toEqual(["connections.health"]);
   });
 });
 
