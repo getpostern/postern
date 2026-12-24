@@ -483,9 +483,15 @@ describe("AgentDetailPage", () => {
     // The one button for it is Re-mint, and no sentence names another.
     expect(screen.getByRole("button", { name: "Re-mint" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Rotate" })).toBeNull();
+    // Fix round F9: what a grant can read and act on is a fact about a key that can still come through;
+    // a revoked key cannot. MUTATION (the reviewer's S11): render `<ReadActNote>` whatever `revoked` says
+    // → RED here. The lapsed key below still draws the note, so this absence is not an empty page.
+    const readAct = /Read-only today|This grant can act|Only Home can act/;
+    expect(document.body.textContent ?? "").not.toMatch(readAct);
     cleanup();
 
     detail("lapsed");
+    expect(document.body.textContent ?? "").toMatch(readAct);
     expect(screen.queryByRole("group", { name: "Expiry" })).toBeNull();
     expect(screen.queryByRole("button", { name: "30 days" })).toBeNull();
     // The grants line says the lapsed key's state and its next step, with why it is not "extend" folded.
