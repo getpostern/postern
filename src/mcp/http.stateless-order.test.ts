@@ -32,6 +32,25 @@ vi.mock("@modelcontextprotocol/server", async (importOriginal) => {
     },
   };
 });
+// Postern's own step for an Events call without its name header writes that header into the request: every
+// write of it is counted, so that a test can tell whether the step ran for a caller it had not authorized.
+const nameWrites: string[] = [];
+vi.mock("node:http", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:http")>();
+  const createServer = ((listener: Parameters<typeof actual.createServer>[0]) =>
+    actual.createServer((req, res) => {
+      const headers = req.headers;
+      const watched = new Proxy(headers, {
+        set(target, key, value) {
+          if (key === "mcp-name") nameWrites.push(String(value));
+          return Reflect.set(target, key, value);
+        },
+      });
+      Object.defineProperty(req, "headers", { value: watched, writable: true, configurable: true });
+      (listener as (q: typeof req, s: typeof res) => void)(req, res);
+    })) as typeof actual.createServer;
+  return { ...actual, createServer, default: { ...actual, createServer } };
+});
 const resolveBearerMock = vi.fn<(token: string) => Promise<AuthContext>>();
 vi.mock("../auth/index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../auth/index.js")>();
@@ -54,6 +73,7 @@ let url: string;
 beforeEach(async () => {
   counts.classify = 0;
   counts.handle = 0;
+  nameWrites.length = 0;
   resolveBearerMock.mockReset().mockImplementation(async (t: string) => {
     if (t === ALICE) return { userId: "u-alice", agentId: "agent-alice", grantedSectors: new Set(["finance"]) };
     throw new AccessDenied(undefined, "unknown agent");
@@ -135,22 +155,39 @@ describe("the Events methods keep the same order (ADR 0045 decision 8): the bear
     ["events/poll without Mcp-Method and Mcp-Name", {}, claimed("events/poll", { name: "changes.matched", cursor: null })],
     ["events/stream without Mcp-Name", { "mcp-method": "events/stream" }, claimed("events/stream", { name: "changes.matched", cursor: null })],
     ["events/subscribe", { "mcp-method": "events/subscribe", "mcp-name": "changes.matched" }, claimed("events/subscribe", { name: "changes.matched" })],
+    // The shapes whose absent name header Postern forgives once the bearer is checked, and their neighbours.
+    ["events/poll without Mcp-Name", { "mcp-method": "events/poll" }, claimed("events/poll", { name: "changes.matched", cursor: null })],
+    ["events/subscribe without Mcp-Name", { "mcp-method": "events/subscribe" }, claimed("events/subscribe", { name: "connections.health" })],
+    ["events/unsubscribe without Mcp-Name", { "mcp-method": "events/unsubscribe" }, claimed("events/unsubscribe", { name: "changes.matched" })],
+    ["a name that needs the header encoding, without Mcp-Name", { "mcp-method": "events/poll" }, claimed("events/poll", { name: "=?base64?eA==?= événement", cursor: null })],
+    ["an Mcp-Name that disagrees", { "mcp-method": "events/poll", "mcp-name": "connections.health" }, claimed("events/poll", { name: "changes.matched", cursor: null })],
+    ["a batch of Events calls without Mcp-Name", { "mcp-method": "events/poll" }, Array.from({ length: 100 }, (_, i) => claimed("events/poll", { name: "changes.matched", cursor: null }, i))],
   ];
+  const UNAUTHORIZED = { jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null };
 
-  it("without a bearer, or with a refused one: 401 for every shape, nothing of the package runs, at most one lookup each", async () => {
+  it("without a bearer, or with a refused one: the same 401 for every shape, nothing of the package runs, nothing is written into a header, at most one lookup each", async () => {
     for (const [name, headers, body] of EVENTS) {
       const r = await post({ "mcp-protocol-version": "2026-07-28", ...headers }, body);
       expect(r.status, name).toBe(401);
-      await r.text();
+      expect(await r.json(), name).toEqual(UNAUTHORIZED);
     }
     expect(resolveBearerMock).not.toHaveBeenCalled();
     for (const [name, headers, body] of EVENTS) {
       const r = await post({ "mcp-protocol-version": "2026-07-28", ...headers, authorization: "Bearer not-a-key" }, body);
       expect(r.status, name).toBe(401);
-      await r.text();
+      expect(await r.json(), name).toEqual(UNAUTHORIZED);
     }
     expect(counts).toEqual({ classify: 0, handle: 0 });
+    expect(nameWrites).toEqual([]);
     expect(resolveBearerMock).toHaveBeenCalledTimes(EVENTS.length);
+  });
+
+  it("authorized: the absent name header is written once, after the one lookup, and the request is classified and served once", async () => {
+    const r = await post({ "mcp-protocol-version": "2026-07-28", "mcp-method": "events/poll", authorization: `Bearer ${ALICE}` }, claimed("events/poll", { name: "changes.matched", cursor: null }));
+    await r.text();
+    expect(nameWrites).toEqual([`=?base64?${Buffer.from("changes.matched").toString("base64")}?=`]);
+    expect(counts).toEqual({ classify: 1, handle: 1 });
+    expect(resolveBearerMock).toHaveBeenCalledTimes(1);
   });
 
   it("the cheap look routes them to the stateless edge with the envelope alone, headers or not; the package then judges the headers", async () => {
