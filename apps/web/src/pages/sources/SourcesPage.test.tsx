@@ -71,8 +71,13 @@ function conn(over: Partial<ConnectorStatus> = {}): ConnectorStatus {
 // still pass. (kit/Toast.tsx:29.)
 /** Reads the live router location back out, so an assertion about the URL is a real assertion. */
 function LocationProbe(): JSX.Element {
-  const { search } = useLocation();
-  return <span data-testid="probe-search">{search}</span>;
+  const { pathname, search } = useLocation();
+  return (
+    <>
+      <span data-testid="probe-path">{pathname}</span>
+      <span data-testid="probe-search">{search}</span>
+    </>
+  );
 }
 
 function tree(initialEntries: string[], client: QueryClient): JSX.Element {
@@ -204,15 +209,19 @@ describe("SourcesPage", () => {
     renderPage();
     expect(screen.getByText(/2 providers · 3 connections/)).toBeTruthy();
     expect(screen.getByText(/1 need you/)).toBeTruthy();
+    // The one clock's one name (grammar Rule 1). MUTATION: put "Last heard" back on the column → red.
+    expect(screen.getByText("Last synced")).toBeTruthy();
+    expect(screen.queryByText(/Last heard/)).toBeNull();
   });
 
-  it("a Microsoft credential whose consent is withdrawn shows 'held' cadence, not a fake schedule", () => {
+  it("a Microsoft credential whose consent is withdrawn shows 'not syncing' cadence, not a fake schedule", () => {
     h.connectors = [
       conn({ connectionId: "m-mail", provider: "microsoft", sector: "mail", credentialId: "ms-1", status: "error", freshness: fresh("error") }),
       conn({ connectionId: "m-cal", provider: "microsoft", sector: "calendar", credentialId: "ms-1", status: "error", freshness: fresh("error") }),
     ];
     renderPage();
-    expect(screen.getAllByText("held").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("not syncing").length).toBeGreaterThan(0);
+    expect(screen.queryByText("held")).toBeNull();
   });
 
   it("two Microsoft consents are TWO removable groups, not one that hides a live credential (BLOCK 2 / #74)", () => {
@@ -267,7 +276,7 @@ describe("a revoked connection is GONE from the ledger (#96 §5)", () => {
     ];
     renderPage();
     // The ledger is genuinely empty — the removal worked, so the zero-state is the honest surface.
-    expect(screen.getByText(/No sources connected yet/)).toBeTruthy();
+    expect(screen.getByText("No sources connected yet.")).toBeTruthy();
     expect(screen.queryByText("iCloud")).toBeNull();
     expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
   });
@@ -319,7 +328,7 @@ describe("landing back from an OAuth consent (#96 §1.5)", () => {
     renderPage(["/sources?credential_id=cred-x&provider=google&held=calendar,contacts"]);
     expect(
       await screen.findByText(
-        "Google connected: Contacts. Calendar is paused, because a Google app password already reads it here. Open it to choose.",
+        "Google connected: Contacts. Calendar paused: a Google app password already reads it. Open it to choose.",
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/granted no sectors/)).toBeNull();
@@ -351,7 +360,7 @@ describe("landing back from an OAuth consent (#96 §1.5)", () => {
     h.connectorsError = true;
     renderPage(["/sources?credential_id=cred-x&provider=google"]);
     // the read failure IS stated…
-    expect(screen.getByText(/didn’t answer the connections read/)).toBeTruthy();
+    expect(screen.getByText(/Connections did not load\./)).toBeTruthy();
     // …and no diagnosis is invented on top of it, in either direction
     await waitFor(() => {
       expect(
@@ -392,7 +401,7 @@ describe("a failed finance-banks read is stated, never rendered as zero (#96 §7
       }),
     ];
     renderPage();
-    expect(screen.getByText(/couldn’t read your bank accounts/)).toBeTruthy();
+    expect(screen.getByText(/Bank accounts did not load\..*Your connections are unaffected\./)).toBeTruthy();
     // The SimpleFIN row falls back to its OWN served row count — a real number from a read that
     // succeeded — never a derived "0 accounts" from one that did not.
     expect(screen.getByText("17 accounts")).toBeTruthy();
@@ -406,11 +415,11 @@ describe("a failed finance-banks read is stated, never rendered as zero (#96 §7
       conn({ connectionId: "p2", provider: "plaid", sector: "finance", credentialId: "p-2" }),
     ];
     renderPage();
-    expect(
-      screen.getByText(/Bank names couldn’t be read\. 2 Plaid connections are still linked/),
-    ).toBeTruthy();
+    // "Bank names couldn't be read" is the page note's, shown at the same time: said once.
+    expect(screen.getByText("2 Plaid connections still linked. Reload to retry.")).toBeTruthy();
+    expect(screen.getAllByText(/did not load/)).toHaveLength(1);
     // the header still counts connectors, which came from the read that DID succeed
-    expect(screen.getByText(/feeds 2 banks/)).toBeTruthy();
+    expect(screen.getByText(/^2 banks/)).toBeTruthy();
   });
 
   it("a healthy banks read is untouched by the error branch", () => {
@@ -428,7 +437,7 @@ describe("a failed finance-banks read is stated, never rendered as zero (#96 §7
       },
     ];
     renderPage();
-    expect(screen.queryByText(/couldn’t read your bank accounts/)).toBeNull();
+    expect(screen.queryByText(/Bank accounts did not load/)).toBeNull();
     expect(screen.getByText("3 accounts")).toBeTruthy();
   });
 
@@ -453,7 +462,7 @@ describe("a failed finance-banks read is stated, never rendered as zero (#96 §7
     ];
     renderPage();
     // no note over data that IS rendered…
-    expect(screen.queryByText(/couldn’t read your bank accounts/)).toBeNull();
+    expect(screen.queryByText(/Bank accounts did not load/)).toBeNull();
     // …and the specific cached truth survives, rather than being replaced by the connector's count
     expect(screen.getByText("3 accounts")).toBeTruthy();
     expect(screen.queryByText("17 accounts")).toBeNull();
@@ -473,8 +482,8 @@ describe("a failed finance-banks read is stated, never rendered as zero (#96 §7
     ];
     renderPage();
     expect(screen.getByText("Chase")).toBeTruthy();
-    expect(screen.queryByText(/Bank names couldn’t be read/)).toBeNull();
-    expect(screen.queryByText(/couldn’t read your bank accounts/)).toBeNull();
+    expect(screen.queryByText(/still linked/)).toBeNull();
+    expect(screen.queryByText(/Bank accounts did not load/)).toBeNull();
   });
 });
 
@@ -693,16 +702,17 @@ describe("every /sources group is addressable, by the key its links use (#112)",
 // Plaid fixtures and then only ever asserts the PLURAL case (`/feeds 2 banks/`, above). The witness
 // was the missing half: the defect was live and green the whole time.
 describe("a count is never printed against the wrong plural (#92)", () => {
-  it("ONE connected bank reads 'feeds 1 bank' — the state a new user's gate is in", () => {
+  it("ONE connected bank reads '1 bank' — the state a new user's gate is in", () => {
     // Reachable today, not hypothetically: `groupConnectors` draws the Plaid group whenever there is
     // at least one Plaid connector, and each Plaid Item is its own credential (one bank = one
     // connection), so a user who has linked their first bank sees this header.
     //
-    // MUTATION: put `feeds ${group.connectors.length} banks` back in PlaidGroup → red.
+    // MUTATION: put `${group.connectors.length} banks` back in PlaidGroup → red.
     h.connectors = [conn({ connectionId: "p1", provider: "plaid", sector: "finance" })];
     renderPage();
-    expect(screen.getByText(/feeds 1 bank ·/)).toBeTruthy();
-    expect(screen.queryByText(/feeds 1 banks/)).toBeNull();
+    // "every {t}", no "feeds" and no "all of them": the nested rows and the value say both.
+    expect(screen.getByText("1 bank · every 15m")).toBeTruthy();
+    expect(screen.queryByText(/1 banks/)).toBeNull();
   });
 
   it("…and the plural is still plural — the guard, not a swapped constant", () => {
@@ -712,12 +722,13 @@ describe("a count is never printed against the wrong plural (#92)", () => {
       conn({ connectionId: "p2", provider: "plaid", sector: "finance" }),
     ];
     renderPage();
-    expect(screen.getByText(/feeds 2 banks ·/)).toBeTruthy();
+    expect(screen.getByText(/^2 banks ·/)).toBeTruthy();
   });
 
   it("the unhealthy Plaid branch carries the same guard — it is reachable at one bank too", () => {
-    // The second of the two Plaid sites. A single LAPSED bank takes the else branch, so "feeds 1
-    // banks" was reachable there as well; the issue cited both lines for that reason.
+    // The second of the two Plaid sites. A single LAPSED bank takes the exceptions branch, so "1
+    // banks" was reachable there as well; the issue cited both lines for that reason. (A gateway that
+    // predates `needs_person` serves an `error` that asks for the person, so this bank needs you.)
     h.connectors = [
       conn({
         connectionId: "p1", provider: "plaid", sector: "finance", status: "error",
@@ -725,10 +736,27 @@ describe("a count is never printed against the wrong plural (#92)", () => {
       }),
     ];
     renderPage();
-    expect(screen.getByText(/feeds 1 bank · 0 flowing, 1 lapsed/)).toBeTruthy();
+    expect(screen.getByText("1 bank · 1 need you")).toBeTruthy();
   });
 
-  it("a fan-out credential says 'feeds 3 sectors', and its guard no longer depends on the grouping", () => {
+  // False statement 5 of the cut list: the header said "{n} lapsed" of every loud bank, and a bank that
+  // fails in passing (Postern tries again) is no lapse and asks nothing. Each exception is counted by
+  // its served word, and "flowing" went with the healthy count. MUTATION: count every loud bank as
+  // "need you" (or put "lapsed" back) → red.
+  it("a Plaid bank that fails in passing is counted 'not syncing', never 'lapsed' or 'need you'", () => {
+    const passing = { message: "plaid transactions_sync failed: 400 INSTITUTION_DOWN", since: null, retrying: true, needs_person: false };
+    const refused = { message: "plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED", since: null, retrying: false, needs_person: true };
+    h.connectors = [
+      conn({ connectionId: "p1", provider: "plaid", sector: "finance", status: "error", freshness: fresh("error", { error: passing, alarm: true }) }),
+      conn({ connectionId: "p2", provider: "plaid", sector: "finance", status: "error", freshness: fresh("error", { error: refused, alarm: true }) }),
+      conn({ connectionId: "p3", provider: "plaid", sector: "finance" }),
+    ];
+    renderPage();
+    expect(screen.getByText("3 banks · 1 need you · 1 not syncing")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/lapsed|flowing/);
+  });
+
+  it("a fan-out credential says '3 sectors', and its guard no longer depends on the grouping", () => {
     // The other two sites. They read n > 1 only because `groupConnectors` sets kind="fanout" above one
     // sector — safety on loan from a grouping rule, which is exactly how the Plaid header's omission
     // stayed invisible. n = 1 is therefore not renderable here; `api/format.test.ts` owns the rule's
@@ -739,7 +767,8 @@ describe("a count is never printed against the wrong plural (#92)", () => {
       conn({ connectionId: "a-con", provider: "apple", sector: "contacts", credentialId: "apple-1" }),
     ];
     renderPage();
-    expect(screen.getByText(/feeds 3 sectors/)).toBeTruthy();
+    // "feeds" is gone: the nested rows show what it feeds.
+    expect(screen.getByText("3 sectors")).toBeTruthy();
   });
 });
 
@@ -774,7 +803,7 @@ function card(over: Partial<FinanceBankSummary>): FinanceBankSummary {
 describe("a bank is named once, and the count is the institution count (#111)", () => {
   it("SimpleFIN's coverage line names three banks over six cards and nine accounts", () => {
     // MUTATION: push `bank.institution` per card → "American Express · AMERICAN EXPRESS · Amex · Ally ·
-    // Vanguard · Vanguard (Updated Monthly)" and "One link carries all 6". RED on both cells below.
+    // Vanguard · Vanguard (Updated Monthly)". RED below.
     h.connectors = [
       conn({ connectionId: "sf1", provider: "simplefin", sector: "finance", cached_count: 9 }),
     ];
@@ -790,26 +819,28 @@ describe("a bank is named once, and the count is the institution count (#111)", 
 
     // Each bank once, in served order — the first spelling the gateway sent, not a prettier pick.
     expect(screen.getByText("American Express · Ally · Vanguard")).toBeTruthy();
-    // …and the sentence counts INSTITUTIONS while the coverage cell counts ACCOUNTS. Two grains, two
-    // numbers, neither one substitutable for the other.
-    expect(screen.getByText(/One link carries all 3/)).toBeTruthy();
+    // …while the coverage cell counts ACCOUNTS. Two grains, neither substitutable for the other. The
+    // line under the names no longer counts them again ("One link carries all 3"): the names say it.
     expect(screen.getByText("9 accounts")).toBeTruthy();
-    expect(screen.queryByText(/One link carries all 6/)).toBeNull();
-    expect(screen.queryByText(/all 9/)).toBeNull();
+    expect(screen.queryByText(/One link carries/)).toBeNull();
+    expect(screen.queryByText(/all 9|all 6/)).toBeNull();
   });
 
-  it("…and one bank in the link reads 'One link carries it' — the guard, not a swapped constant", () => {
-    // The anti-vacuity partner: hardcoding "all 3" satisfies the cell above.
+  // The line ended in "↗", the mark of an external link, and it was never a link. The Bridge's address
+  // is prose in the connect catalog, not a constant, so the line says where banks are chosen and makes no
+  // link promise. MUTATION: put the "↗" back → red.
+  it("says where the link's banks are chosen, with no link mark on text that is not a link", () => {
     h.connectors = [conn({ connectionId: "sf1", provider: "simplefin", sector: "finance" })];
     h.banks = [card({ institution: "Ally", orgDomain: "ally.com" })];
     renderPage();
-    expect(screen.getByText(/One link carries it/)).toBeTruthy();
+    expect(screen.getByText("Banks are chosen at SimpleFIN Bridge.")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("↗");
   });
 
   it("a SimpleFIN link that has cached nothing yet does not list itself as a bank", () => {
     // `summarizeBanks` appends a zero-account card per finance connector so the link stays visible and
     // manageable; its `institution` is a CONNECTOR label. MUTATION: drop the placeholder guard → the
-    // page prints "SimpleFIN (connecting…)" as one of the user's banks and says "One link carries it".
+    // page prints "SimpleFIN (connecting…)" as one of the user's banks, above the Bridge line.
     h.connectors = [conn({ connectionId: "sf1", provider: "simplefin", sector: "finance", cached_count: 0 })];
     h.banks = [
       card({
@@ -822,7 +853,7 @@ describe("a bank is named once, and the count is the institution count (#111)", 
     ];
     renderPage();
     expect(screen.queryByText(/SimpleFIN \(connecting/)).toBeNull();
-    expect(screen.queryByText(/One link carries/)).toBeNull();
+    expect(screen.queryByText(/SimpleFIN Bridge/)).toBeNull();
   });
 
   it("one Plaid Item with three cards is ONE bank row, not three", () => {
@@ -958,10 +989,16 @@ describe("Remove reveals the typed confirm in view (#134)", () => {
   });
 });
 
-// when-a-source-goes-quiet.md: a fan-out group presses "Reconnect" on the person only when one of its
-// connections needs them. MUTATION: the emphasis keys off group health again → red.
-describe("a group's Reconnect is pressed on the person only when the served health says so", () => {
+// when-a-source-goes-quiet.md and false statement 6 of the cut list: "Reconnect" sat on every fan-out
+// group header, healthy ones too. It is offered only when the served health says one of the group's
+// connections is the person's to fix, and it opens THAT connection.
+describe("a group offers Reconnect only when the served health says the person must act", () => {
   const strong = (styles as Record<string, string>).credActionStrong;
+  const loud = (needsPerson: boolean) =>
+    fresh("error", {
+      error: { message: "microsoft: failed", since: null, retrying: !needsPerson, needs_person: needsPerson },
+      alarm: true,
+    });
   const group = (needsPerson: boolean) =>
     ["mail", "calendar"].map((sector) =>
       conn({
@@ -969,29 +1006,47 @@ describe("a group's Reconnect is pressed on the person only when the served heal
         sector: sector as ConnectorStatus["sector"],
         credentialId: "ms-1",
         status: "error",
-        freshness: fresh("error", {
-          error: { message: "microsoft: failed", since: null, retrying: !needsPerson, needs_person: needsPerson },
-          alarm: true,
-        }),
+        freshness: loud(needsPerson),
       }),
     );
 
-  it("a group that fails in passing keeps Reconnect plain", () => {
-    expect(strong).toBeTruthy();
+  // MUTATION: draw Reconnect on every fan-out header again (drop the `theirs` gate) → red.
+  it("a healthy group, and a group that fails in passing, offer no Reconnect", () => {
+    h.connectors = ["mail", "calendar"].map((sector) =>
+      conn({ provider: "microsoft", sector: sector as ConnectorStatus["sector"], credentialId: "ms-1" }),
+    );
+    const first = renderPage();
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Remove" })).toBeTruthy();
+    first.unmount();
+
     h.connectors = group(false);
     renderPage();
-    expect(screen.getByRole("button", { name: "Reconnect" }).className).not.toContain(strong);
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
   });
 
-  it("a group whose sign-in was refused presses it", () => {
+  it("a group whose sign-in was refused offers it, pressed", () => {
+    expect(strong).toBeTruthy();
     h.connectors = group(true);
     renderPage();
     expect(screen.getByRole("button", { name: "Reconnect" }).className).toContain(strong);
   });
+
+  // MUTATION: navigate to the group's first sector (`sorted[0]`) again → red: Mail is healthy here.
+  it("opens the connection that needs the person, not the group's first sector", () => {
+    h.connectors = [
+      conn({ connectionId: "ms-mail", provider: "microsoft", sector: "mail", credentialId: "ms-1" }),
+      conn({ connectionId: "ms-cal", provider: "microsoft", sector: "calendar", credentialId: "ms-1", status: "error", freshness: loud(true) }),
+    ];
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(screen.getByTestId("probe-path").textContent).toBe("/sources/ms-cal");
+  });
 });
 
 // Review B4: a partly loud group says "not syncing" for a connection Postern does not know to be the
-// person's, and "held" only for one that is. MUTATION: the partial meta says "held" for every loud one → red.
+// person's, and "need you" only for one that is ("held" was the old word for it, and read as a third
+// name). MUTATION: the meta says "need you" for every loud one, or brings back "flowing"/"held" → red.
 describe("a partly loud group names each loud connection for what it is", () => {
   const loud = (needsPerson: boolean) =>
     fresh("error", { error: { message: "microsoft: failed", since: null, retrying: !needsPerson, needs_person: needsPerson }, alarm: true });
@@ -1001,7 +1056,7 @@ describe("a partly loud group names each loud connection for what it is", () => 
       conn({ provider: "microsoft", sector: "calendar", credentialId: "ms-1", status: "error", freshness: loud(false) }),
     ];
     renderPage();
-    expect(screen.getByText("feeds 2 sectors · 1 flowing, 1 not syncing")).toBeTruthy();
+    expect(screen.getByText("2 sectors · 1 not syncing")).toBeTruthy();
   });
   it("one flowing and one the person must fix", () => {
     h.connectors = [
@@ -1009,6 +1064,6 @@ describe("a partly loud group names each loud connection for what it is", () => 
       conn({ provider: "microsoft", sector: "calendar", credentialId: "ms-1", status: "error", freshness: loud(true) }),
     ];
     renderPage();
-    expect(screen.getByText("feeds 2 sectors · 1 flowing, 1 held")).toBeTruthy();
+    expect(screen.getByText("2 sectors · 1 need you")).toBeTruthy();
   });
 });

@@ -4,7 +4,7 @@
 // The join is by CONNECTION ID, never by re-deriving dedup: a bank names its providers[] with each
 // one's connectionId, and we match those against the Plaid / SimpleFIN connectors. Zero FE dedup
 // logic (build-notes §12.3). A merged card (providers.length > 1) is shown once under Plaid with a
-// "also arrives via …" note and appears again only in SimpleFIN's coverage line marked "(merged
+// "merged with …" note and appears again only in SimpleFIN's coverage line marked "(merged
 // above)", so SimpleFIN's own count still adds up (§12.3).
 //
 // ⚠️ THE WIRE IS CARD-GRAINED, NOT INSTITUTION-GRAINED (#111). Its rows are canonical institution ×
@@ -40,7 +40,7 @@ export interface PlaidBankRow {
    * The coverage cell carries the count instead.
    */
   mask: string | null;
-  /** "also arrives via SimpleFIN — served as one" when this card is a cross-provider merge. */
+  /** "merged with SimpleFIN" when this card is a cross-provider merge. */
   mergedNote: string | null;
   coverage: string;
   /**
@@ -172,10 +172,9 @@ export function plaidBankRows(
           .map((x) => providerDisplay(x.provider)),
       ),
     ];
-    const mergedNote =
-      otherProviders.length > 0
-        ? `also arrives via ${otherProviders.join(" · ")} — served as one`
-        : null;
+    // "merged", the Console's one word for the finance merge (the lens, the inspector and the merge
+    // question use it too); "also arrives via … — served as one" was a second phrasing for it.
+    const mergedNote = otherProviders.length > 0 ? `merged with ${otherProviders.join(" · ")}` : null;
 
     const health = fold.cards.reduce(
       (worst, b) => (HEALTH_RANK[b.health] > HEALTH_RANK[worst] ? b.health : worst),

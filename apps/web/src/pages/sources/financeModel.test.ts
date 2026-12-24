@@ -174,7 +174,9 @@ describe("plaidBankRows", () => {
     expect(healthy.needsReconnect).toBe(false);
   });
 
-  it("a cross-provider merge is shown ONCE under Plaid with the 'also arrives via' note (§12.3)", () => {
+  // ONE word for the finance merge across the Console: "merged", the lens's and the merge question's
+  // word. MUTATION: restore "also arrives via … — served as one" → red.
+  it("a cross-provider merge is shown ONCE under Plaid with the 'merged with' note (§12.3)", () => {
     const banks = [
       bank({
         institution: "American Express",
@@ -186,7 +188,8 @@ describe("plaidBankRows", () => {
       }),
     ];
     const [row] = plaidBankRows(banks, [plaidConn()]);
-    expect(row.mergedNote).toBe("also arrives via SimpleFIN — served as one");
+    expect(row.mergedNote).toBe("merged with SimpleFIN");
+    expect(row.mergedNote).not.toMatch(/dedup|union|shadow|served as one/i);
   });
 
   it("names the other provider through the SHARED vocabulary, never a local table (#95 item 4)", () => {
@@ -213,10 +216,10 @@ describe("plaidBankRows", () => {
         ],
         [plaidConn()],
       );
-      expect(row.mergedNote).toBe(`also arrives via ${providerDisplay(other)} — served as one`);
+      expect(row.mergedNote).toBe(`merged with ${providerDisplay(other)}`);
       // …and the shared path is the ONE humanisation rule, so the note inherits the brand casing
       // rather than a local guess ("SimpleFIN", not "Simplefin").
-      expect(row.mergedNote).toBe(`also arrives via ${humanize(other)} — served as one`);
+      expect(row.mergedNote).toBe(`merged with ${humanize(other)}`);
     }
   });
 
@@ -442,7 +445,7 @@ describe("the Plaid lane is one row per (connection × institution), not per car
       [plaidConn()],
     );
     expect(rows).toHaveLength(1);
-    expect(rows[0].mergedNote).toBe("also arrives via SimpleFIN — served as one");
+    expect(rows[0].mergedNote).toBe("merged with SimpleFIN");
   });
 });
 

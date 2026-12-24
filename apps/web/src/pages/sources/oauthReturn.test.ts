@@ -95,14 +95,14 @@ describe("the held sectors of a Google sign-in", () => {
     const t = oauthReturnToast("google", [], ["Calendar", "Contacts"]);
     expect(t.message).not.toMatch(/granted no sectors/);
     expect(t.message).toBe(
-      "Google signed in. Calendar and Contacts are paused, because a Google app password already reads them here. Open each to choose.",
+      "Google signed in. Calendar and Contacts paused: a Google app password already reads them. Open each to choose.",
     );
     expect(t.tone).toBe("ok");
   });
 
   it("names what runs and what is held when a consent did both", () => {
     expect(oauthReturnToast("google", ["Contacts"], ["Calendar"]).message).toBe(
-      "Google connected: Contacts. Calendar is paused, because a Google app password already reads it here. Open it to choose.",
+      "Google connected: Contacts. Calendar paused: a Google app password already reads it. Open it to choose.",
     );
   });
 });
