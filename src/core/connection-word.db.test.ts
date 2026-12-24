@@ -133,6 +133,21 @@ describe.skipIf(!HAS_DB)("describe_context serves the one health word", () => {
     expect((await listConnectorsEnriched(ctx)).find((x) => x.connectionId === id)!.freshness.alarm).toBe(false);
     expect((await getConnectionDetail(ctx, id)).freshness.alarm).toBe(false);
   });
+
+  // MUTATION: the Console's reads leave the bank's standing out of the word (or serve no word) → red.
+  it("the Console's reads serve the word describe_context serves, a dead bank link's included: it asks for the person", async () => {
+    const { describeContext } = await import("./context.js");
+    const { listConnectorsEnriched, getConnectionDetail } = await import("./lifecycle.js");
+    const dead = await connection(`last_synced_at = now()`, "plaid", "dead", "finance");
+    const fine = await connection(`last_synced_at = now()`, "plaid", "ok", "finance");
+    for (const id of [dead, fine]) {
+      const served = (await describeContext(ctx)).connections.find((x) => x.connection_id === id)!.health_word;
+      expect((await listConnectorsEnriched(ctx)).find((x) => x.connectionId === id)!.health_word).toBe(served);
+      expect((await getConnectionDetail(ctx, id)).health_word).toBe(served);
+    }
+    expect((await getConnectionDetail(ctx, dead)).health_word).toBe("needs_person");
+    expect((await getConnectionDetail(ctx, fine)).health_word).toBe("delivering");
+  });
 });
 
 afterEach(() => vi.useRealTimers());

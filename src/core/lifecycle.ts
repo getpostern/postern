@@ -17,6 +17,8 @@ import { NotFoundError } from "./context.js";
 import { QueryValidationError } from "./query.js";
 import { tablesForSector, allDomainTables, type DomainTableRef } from "./schema.js";
 import { dbNow, deriveFreshness, pushKindOf, type Freshness } from "./freshness.js";
+import { connectionWordOf, type ConnectorWordRow } from "./connection-word.js";
+import type { HealthWord } from "./health-word.js";
 import { reconcileFinance } from "./finance-dedup.js";
 import { forgetChanges } from "../changes/forget.js";
 import { withQuietTransaction } from "../changes/quiet.js";
@@ -213,6 +215,12 @@ export interface ConnectorStatus {
   /** The one server-derived freshness tuple (ADR 0023) — the Console renders THIS, never re-derives. */
   freshness: Freshness;
   /**
+   * The one word for this connection's health, by the same rule describe_context serves it (src/core/connection-word.ts),
+   * on the tuple above and the bank's standing; null only when it could not be derived. The Console asks the person
+   * to act when it is `needs_person`.
+   */
+  health_word: HealthWord | null;
+  /**
    * How this connection is reconnected (#89 item 1) — ALWAYS served, on every row, healthy or not:
    * it is a property of the credential's custody, never of the connection's state, so a client picks
    * the button from this one field and the freshness tuple independently. `none` = we cannot name a
@@ -224,6 +232,8 @@ export interface ConnectorStatus {
 /** The connectors⋈credential row shape the enriched status is built from. */
 interface StatusRow {
   id: string;
+  /** provider_credentials.item_status: a finance Item's own standing (Plaid), for the word. */
+  cred_item_status?: string | null;
   credential_id: string;
   provider: string;
   sector: string;
@@ -263,7 +273,7 @@ const STATUS_SELECT = `
          c.sync_interval_sec,
          c.stream_state, c.stream_error, c.stream_changed_at, c.unreadable_count,
          pc.status as cred_status, pc.expires_at as cred_expires_at,
-         pc.custody as cred_custody, pc.external_item_id as cred_external_item_id,
+         pc.custody as cred_custody, pc.external_item_id as cred_external_item_id, pc.item_status as cred_item_status,
          c.activated_at, now() as db_now
     from connectors c
     join provider_credentials pc on pc.id = c.credential_id`;
@@ -330,6 +340,25 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
     mode === "poll" && intervalSec != null && lastSyncedAt != null
       ? new Date(new Date(lastSyncedAt).getTime() + intervalSec * 1000).toISOString()
       : null;
+  const freshness = deriveFreshness({
+    status: r.status,
+    mode: connector?.policy.mode ?? null,
+    pushKind: pushKindOf(connector),
+    lastSyncedAt: lastSyncedAt,
+    nextSyncAt,
+    intervalSec: intervalSec ?? null,
+    cachedCount,
+    streamState: r.stream_state ?? null,
+    streamError: r.stream_error ?? null,
+    streamChangedAt: (r.stream_changed_at ?? null) as Date | string | null,
+    lastError: r.last_error ?? null,
+    lastErrorAt: (r.last_error_at ?? null) as Date | string | null,
+    failingSince: (r.failing_since ?? null) as Date | string | null,
+    refusedAt: (r.refused_at ?? null) as Date | string | null,
+    needsPerson: r.needs_person ?? null,
+    activatedAt: (r.activated_at ?? null) as Date | string | null,
+    unreadableCount: r.unreadable_count ?? null,
+  }, dbNow(r.db_now));
   return {
     connectionId: r.id,
     credentialId: r.credential_id,
@@ -353,25 +382,8 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
     // no stored override, so the served label and the no-override scheduler can never disagree.
     default_interval_sec: effectiveIntervalSec(connector?.policy, null),
     cached_count: cachedCount,
-    freshness: deriveFreshness({
-      status: r.status,
-      mode: connector?.policy.mode ?? null,
-      pushKind: pushKindOf(connector),
-      lastSyncedAt: lastSyncedAt,
-      nextSyncAt,
-      intervalSec: intervalSec ?? null,
-      cachedCount,
-      streamState: r.stream_state ?? null,
-      streamError: r.stream_error ?? null,
-      streamChangedAt: (r.stream_changed_at ?? null) as Date | string | null,
-      lastError: r.last_error ?? null,
-      lastErrorAt: (r.last_error_at ?? null) as Date | string | null,
-      failingSince: (r.failing_since ?? null) as Date | string | null,
-      refusedAt: (r.refused_at ?? null) as Date | string | null,
-      needsPerson: r.needs_person ?? null,
-      activatedAt: (r.activated_at ?? null) as Date | string | null,
-      unreadableCount: r.unreadable_count ?? null,
-    }, dbNow(r.db_now)),
+    freshness,
+    health_word: wordOf(r, freshness),
     // #89 item 1 — the stored custody + the DECLARED transport, never a provider→custody map.
     reconnect_kind: reconnectKindOf({
       custody: r.cred_custody ?? null,
@@ -381,6 +393,15 @@ function toStatus(r: StatusRow, cachedCount: number): ConnectorStatus {
       pushKind,
     }),
   };
+}
+
+/** The word beside a row's tuple, by the one rule (describe_context's); null when it cannot be derived. */
+function wordOf(r: StatusRow, freshness: Freshness): HealthWord | null {
+  try {
+    return connectionWordOf({ ...r, needs_person: r.needs_person ?? null, item_status: r.cred_item_status ?? null } as ConnectorWordRow, dbNow(r.db_now) ?? new Date(), freshness);
+  } catch {
+    return null;
+  }
 }
 
 /** Every connector for the operator, with freshness, error reason, scopes, policy + credential status. */
