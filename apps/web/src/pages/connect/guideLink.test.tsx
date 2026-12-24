@@ -164,6 +164,27 @@ describe("every connect screen links its own field guide", () => {
     }
   });
 
+  /**
+   * a Console that says less, Acceptance 8: the guide link sat after the last step, past the step where
+   * a person gets stuck. It is at the TOP of the steps now: directly under the steps header, before
+   * step 1, on every screen.
+   *
+   * MUTATION: move the <a> back below the steps in StepsColumn → RED.
+   */
+  it("all nine put the guide at the top of the steps, before step 1", () => {
+    for (const p of PROVIDERS) {
+      const { container } = renderAt(`/connect/${p.slug}`, routes);
+      const link = guideAnchor(container, p.slug);
+      const header = screen.getByText(p.stepsHeader);
+      const firstStep = screen.getByText(p.steps[0].before, { exact: false });
+      expect(header.compareDocumentPosition(link) & Node.DOCUMENT_POSITION_FOLLOWING, p.slug).toBeTruthy();
+      expect(link.compareDocumentPosition(firstStep) & Node.DOCUMENT_POSITION_FOLLOWING, p.slug).toBeTruthy();
+      // Nothing stands between the header and the link.
+      expect(header.nextElementSibling, p.slug).toBe(link);
+      cleanup();
+    }
+  });
+
   it("reads as what it is: a fuller walkthrough, elsewhere", () => {
     const { container } = renderAt("/connect/whoop", routes);
     const link = guideAnchor(container, "whoop");
@@ -308,8 +329,15 @@ describe("Apple Health — the screen whose right card is not a form", () => {
    * right card mints an ingest endpoint rather than collecting a credential, and it has TWO states.
    * The guide link lives in the shared steps column, so it must survive the mint — asserted rather
    * than assumed.
+   *
+   * Once minted, the card adds ONE anchor of our own: the remote-access guide, beside the sentence
+   * that says the phone needs the remote-access host (truth 30 of a Console that says less: a
+   * localhost endpoint fails silently). It is published on our site, so the convention holds: no
+   * provider's console becomes a link.
+   *
+   * MUTATION: drop the remote-access <a> from the minted branch → RED. Point it at any other URL → RED.
    */
-  it("carries the guide before the endpoint is minted and after", async () => {
+  it("carries the guide before the endpoint is minted and after, and the remote-access guide once minted", async () => {
     vi.spyOn(api, "addCredential").mockResolvedValue({
       credentialId: "cred1",
       provider: "apple_health",
@@ -334,13 +362,28 @@ describe("Apple Health — the screen whose right card is not a form", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create your ingest endpoint" }));
     expect(await screen.findByText("/api/ingest/abc123")).toBeTruthy();
 
-    // Still exactly one external anchor — the minted branch neither dropped it nor added a second.
-    expect(guideAnchor(container, "apple-health").getAttribute("href")).toBe(
+    // Exactly two external anchors now: the provider's guide, kept, and the remote-access guide.
+    const { external } = anchors(container);
+    expect(external.map((a) => a.getAttribute("href"))).toEqual([
       expectedGuideUrl("apple-health"),
-    );
-    // And the minted values stayed off the public URL.
-    expect(guideAnchor(container, "apple-health").href).not.toContain("abc123");
-    expect(guideAnchor(container, "apple-health").href).not.toContain("whsec");
+      "https://docs.getpostern.com/start/remote-access",
+    ]);
+    for (const a of external) {
+      const url = new URL(a.href);
+      expect(url.host).toBe("docs.getpostern.com");
+      expect(url.search).toBe("");
+      expect(url.hash).toBe("");
+      expect(a.getAttribute("target")).toBe("_blank");
+      const rel = (a.getAttribute("rel") ?? "").split(/\s+/);
+      expect(rel).toContain("noopener");
+      expect(rel).toContain("noreferrer");
+      // And the minted values stayed off the public URL.
+      expect(a.href).not.toContain("abc123");
+      expect(a.href).not.toContain("whsec");
+    }
+    // The remote-access link sits right after the sentence that names the host.
+    const host = screen.getByText(/remote-access host/).closest("p")!;
+    expect(host.nextElementSibling).toBe(external[1]);
   });
 });
 
