@@ -30,6 +30,7 @@ import {
   resumedToast,
   HOW_WAKE_UPS_WORK,
   NO_WAKE_UPS,
+  PAUSE_RESUME,
   REMOVE_BLAST,
   STREAMS_SCOPE,
   STREAMS_WHY,
@@ -293,6 +294,29 @@ describe("WakeUpsSection — what the person sees", () => {
     await waitFor(() => expect(bodyRows()).toHaveLength(1));
     const scope = screen.getByText(lineStarting(STREAMS_SCOPE));
     expect(noteOf(within(scope).getByRole("button", { name: "Why? which streams are listed" })).textContent).toBe(STREAMS_WHY);
+  });
+
+  // Fix round F3: what Pause and Resume do was said only in the toast after the act. MUTATION: drop the
+  // PAUSE_RESUME line from WakeUps.tsx → RED; draw it over a list with no request (only a stream, which has
+  // no Pause) → RED on the last assertion.
+  it("under a list with a request, one visible line says what Pause keeps and what Resume tells", async () => {
+    for (const node of [<WakeUpsSection key="gate" />, <WakeUpsSection key="agent" agentId="study-helper" />]) {
+      served([req()]);
+      ui(node);
+      await waitFor(() => expect(bodyRows()).toHaveLength(1));
+      expect(screen.getByText(PAUSE_RESUME)).toBeTruthy();
+      cleanup();
+    }
+    expect(PAUSE_RESUME).toMatch(/^Pause keeps the request\./);
+    expect(PAUSE_RESUME).toMatch(/Resume tells the agent what matched meanwhile/);
+    expect(PAUSE_RESUME).toMatch(/health changes it missed/);
+    for (const s of sentencesOf(PAUSE_RESUME)) expect(wordsOf(s), s).toBeLessThanOrEqual(14);
+    expect(sentencesOf(PAUSE_RESUME)).toHaveLength(2);
+
+    served([], [stream()]);
+    ui(<WakeUpsSection />);
+    await waitFor(() => expect(bodyRows()).toHaveLength(1));
+    expect(screen.queryByText(PAUSE_RESUME)).toBeNull();
   });
 
   // Mutation: restore a healthy word ("Delivering", "calls are accepted") or its dot → RED. A healthy request
