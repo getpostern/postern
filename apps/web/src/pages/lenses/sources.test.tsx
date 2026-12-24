@@ -82,8 +82,14 @@ describe("buildFinanceSources — provider aggregation + the three dedup outcome
     // …and SimpleFIN's aggregate lands on ITS group, never on Plaid's.
     expect(sf.manageTo).toBe(sourceGroupHref(cs[2]));
     expect(sf.manageTo).not.toBe(plaid.manageTo);
-    expect(glossLabel).toContain("2 providers");
-    expect(glossLabel).toContain("23 accounts");
+    // The gloss carries only what the verdict does not: providers and connections are the verdict's
+    // (a-console-that-says-less, cut list 4.1). MUTATION: put "2 providers · 3 connections · " back
+    // in front → RED.
+    expect(glossLabel).toBe("23 accounts across 0 institutions");
+    expect(glossLabel).not.toMatch(/provider|connection/);
+    // The provider rows' subs say only what their count cell cannot.
+    expect(plaid.sub).toBe("each bank its own connection");
+    expect(sf.sub).toBe("banks chosen at SimpleFIN Bridge");
   });
 
   it("counts INSTITUTIONS by the served identifier, not by the number of bank rows (#111)", () => {
@@ -185,7 +191,10 @@ describe("buildFinanceSources — provider aggregation + the three dedup outcome
     });
     const { finance } = buildFinanceSources([conn()], [merged], undefined);
     expect(finance.mergedNote).toContain("American Express");
-    expect(finance.mergedNote).toContain("served as one");
+    // ONE word for the finance merge: "merged", the word the merge question and its toast use.
+    // MUTATION: restore "deduped — …, served as one." → RED.
+    expect(finance.mergedNote).toBe("1 account merged: American Express.");
+    expect(finance.mergedNote).not.toMatch(/dedup|union|shadow/i);
     // A successful merge is never a trust FLAG.
     expect(finance.trustFlags).toHaveLength(0);
   });
@@ -363,7 +372,9 @@ describe("#100 item 7 — the served alias-gap flag reaches the surface", () => 
 
   it("the alias-gap flag names the gap and offers no action", () => {
     renderFlags([{ kind: "unmerged", institution: "Chase", bankKey: "k1" }]);
-    expect(screen.getByText(/alias gap/i)).not.toBeNull();
+    // The fact, in the reader's words; "likely an alias gap" was our diagnosis.
+    expect(screen.getByText(/Same last-4 under another bank name\. Not merged\./)).not.toBeNull();
+    expect(screen.queryByText(/alias gap/i)).toBeNull();
     // Copying the `possible` arm would inherit its confirm link — offering a merge the ENGINE has
     // already refused, because the two cards disagree on the institution.
     expect(screen.queryByRole("link")).toBeNull();
@@ -391,7 +402,7 @@ describe("#100 item 7 — the served alias-gap flag reaches the surface", () => 
 
     const { container } = renderFlags(finance.trustFlags);
     expect(container.querySelectorAll('[class*="trustDot"]')).toHaveLength(2);
-    expect(screen.getByText(/alias gap/i)).not.toBeNull();
+    expect(screen.getByText(/Same last-4 under another bank name/)).not.toBeNull();
     expect(screen.getByText(/Kept apart/)).not.toBeNull();
   });
 
@@ -416,7 +427,7 @@ describe("#100 item 7 — the served alias-gap flag reaches the surface", () => 
       expect(finance.trustFlags).toHaveLength(2);
 
       const { container } = renderFlags(finance.trustFlags);
-      expect(screen.getAllByText(/alias gap/i)).toHaveLength(2);
+      expect(screen.getAllByText(/Same last-4 under another bank name/)).toHaveLength(2);
       expect(container.querySelectorAll('[class*="trustDot"]')).toHaveLength(2);
 
       const messages = warn.mock.calls.map((c) => c.map(String).join(" ")).join("\n");

@@ -24,13 +24,13 @@ describe("MergeQuestion — the evidence and the answer", () => {
     expect(screen.getByText(/Is this the same account/)).not.toBeNull();
   });
 
-  it("confirm and keep-separate fire their handlers", () => {
+  it("confirm and decide-later fire their handlers", () => {
     const onConfirm = vi.fn();
     const onKeep = vi.fn();
     render(<MergeQuestion sides={[sides[0], sides[1]]} onConfirm={onConfirm} onKeepSeparate={onKeep} />);
     fireEvent.click(screen.getByRole("button", { name: /the same account/i }));
     expect(onConfirm).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: /Keep them separate/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Decide later" }));
     expect(onKeep).toHaveBeenCalledTimes(1);
   });
 
@@ -44,5 +44,42 @@ describe("MergeQuestion — the evidence and the answer", () => {
     render(<MergeQuestion sides={null} onConfirm={vi.fn()} onKeepSeparate={vi.fn()} />);
     expect(screen.getByText(/Nothing to confirm/)).not.toBeNull();
     expect(screen.queryByText(/Is this the same account/)).toBeNull();
+  });
+});
+
+// ── a-console-that-says-less, false statements 1 and 2 ──────────────────────────────────────────
+//
+// The block promised two things the code does not do. No page reverses a merge (the client has only
+// `confirmDedupMerge`; the server's DELETE of a confirmation has no caller), and the second button
+// only navigates away, so nothing stores a "keep them separate" answer and the question comes back.
+describe("MergeQuestion — it promises nothing the code does not do", () => {
+  it("says neither 'reversible' nor 'stays answered', and its second button is 'Decide later'", () => {
+    // MUTATION: restore "Either answer is reversible, from the account's own page." or "Answer once
+    // and it stays answered." or the "Keep them separate" label → RED.
+    const { container } = render(
+      <MergeQuestion sides={[sides[0], sides[1]]} onConfirm={vi.fn()} onKeepSeparate={vi.fn()} />,
+    );
+    const text = container.textContent ?? "";
+    expect(text).not.toMatch(/reversible|undo/i);
+    expect(text).not.toMatch(/stays answered|answer once/i);
+    expect(screen.queryByRole("button", { name: /keep them separate/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Decide later" })).toBeTruthy();
+  });
+
+  it("keeps the one rule that protects the person: Postern will not merge on its own (truth 33)", () => {
+    // MUTATION: delete the explain line → RED.
+    render(<MergeQuestion sides={[sides[0], sides[1]]} onConfirm={vi.fn()} onKeepSeparate={vi.fn()} />);
+    expect(
+      screen.getByText(
+        "The institution and currency agree. One provider gives no last-4, so Postern will not merge on its own.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("a pair that no longer waits gives no guess about why", () => {
+    // MUTATION: restore "— it may already be merged, or the flag cleared on its own." → RED.
+    const { container } = render(<MergeQuestion sides={null} onConfirm={vi.fn()} onKeepSeparate={vi.fn()} />);
+    expect(screen.getByText("This pair no longer waits for a decision.")).toBeTruthy();
+    expect(container.textContent).not.toMatch(/may already|cleared on its own/);
   });
 });

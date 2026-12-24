@@ -36,11 +36,12 @@ describe("CAN ACT — the block is present, honest, and never 'none' (#58)", () 
     );
     // The block exists (shipping it blank is the sin — a silent lane implies "nothing to act on").
     expect(screen.getByText("Can act")).not.toBeNull();
-    // It states the limit as a whole sentence, and ends where the person can act.
+    // It starts where the person can act, and says the data is not at fault (cut list 4.1: the
+    // "build from before…" apology became the next step). MUTATION: restore the old 30-word sentence
+    // → RED on the exact text.
     expect(
-      screen.getByText(/build from before it could list what agents can do here/i),
+      screen.getByText("Update the gate to list what agents can do here. Your data is unaffected."),
     ).not.toBeNull();
-    expect(container.textContent).toMatch(/update the gate/i);
     // …and NEVER the claim "none".
     expect(screen.queryByText("none")).toBeNull();
     // #106 §2c — and never the wire's own vocabulary, which is what this lane used to print verbatim
@@ -53,8 +54,10 @@ describe("CAN ACT — the block is present, honest, and never 'none' (#58)", () 
     const { container } = render(
       <AgentsBand readAgents={[]} narrowing={noNarrow} actions={{ kind: "readonly" }} />,
     );
-    // The whole fact in one sentence: the gate answered, and its list here is empty.
-    expect(screen.getByText(/Read-only\. No actions are exposed/)).not.toBeNull();
+    // The whole fact, short: the gate answered, and its list here is empty. What a grant covers is
+    // the band gloss's to say, once ("granted at the domain level — read and act together").
+    expect(screen.getByText("Read-only. No actions here.")).not.toBeNull();
+    expect(container.textContent).not.toMatch(/a granted sector still only reads/);
     expect(screen.queryByText("none")).toBeNull();
     // #106 §2c — the footnote `actions: [ ]` is deleted: the wire's notation as a caption, saying
     // nothing the sentence above had not, in a form only we can read.
@@ -123,15 +126,17 @@ describe("CAN ACT — a TRIMMED catalog says so, and offers the narrowing that f
     expect(screen.getByText("showing 2")).not.toBeNull();
   });
 
-  it("a trimmed catalog states that whole groups may be missing", () => {
+  it("a trimmed catalog states where it stopped and in what order — so groups may be missing", () => {
+    // "in id order" is the fact that tells a reader whole trailing groups can be gone; the narrowing
+    // control below it is the next step. MUTATION: drop "in id order" → RED.
     render(<AgentsBand readAgents={[]} narrowing={noNarrow} actions={trimmed} />);
-    expect(screen.getByText(/whole groups after the last one above may be missing/i)).not.toBeNull();
+    expect(screen.getByText("…and more. The list stops at 2, in id order.")).not.toBeNull();
   });
 
   it("an UNtrimmed catalog says none of that — the notice is conditional, not furniture", () => {
     // Without this, hardcoding the truncation notice would pass every assertion above.
     const { container } = render(<AgentsBand readAgents={[]} narrowing={noNarrow} actions={TWO} />);
-    expect(container.textContent).not.toMatch(/may be missing/i);
+    expect(container.textContent).not.toMatch(/may be missing|list stops at/i);
     expect(container.textContent).not.toMatch(/showing 2/);
     // …and no narrowing control is drawn when nothing was cut and nothing is narrowed.
     expect(screen.queryByRole("textbox")).toBeNull();

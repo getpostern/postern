@@ -58,7 +58,9 @@ export const SECTOR_COVERAGE: Record<Sector, CoverageObject[]> = {
     { object: "finance.transaction", label: "Transactions", sub: "" },
     { object: "finance.holding", label: "Holdings", sub: "" },
   ],
-  mail: [{ object: "mail", label: "Envelopes", sub: "sender · subject · snippet — bodies stay at the source" }],
+  // No sub: the lens says "Envelopes only. Bodies and attachments stay at the source." once, under
+  // THE SOURCES; a second copy on the same screen was the cut list's P2 (a-console-that-says-less).
+  mail: [{ object: "mail", label: "Envelopes", sub: "" }],
   calendar: [{ object: "calendar", label: "Events", sub: "" }],
   contacts: [{ object: "contacts", label: "Contacts", sub: "" }],
   health: [
@@ -66,7 +68,7 @@ export const SECTOR_COVERAGE: Record<Sector, CoverageObject[]> = {
     { object: "health.workout", label: "Workouts", sub: "" },
     { object: "health.sleep_session", label: "Sleep sessions", sub: "" },
   ],
-  home: [{ object: "home", label: "Entities", sub: "the live state of every device" }],
+  home: [{ object: "home", label: "Entities", sub: "live state" }],
 };
 
 /**
@@ -75,9 +77,8 @@ export const SECTOR_COVERAGE: Record<Sector, CoverageObject[]> = {
  * truths about how the connector stores, not content.
  */
 export function footprintGloss(sector: Sector): string {
-  return sector === "mail"
-    ? "cached as metadata — a recency window"
-    : "cached in full — a bounded source";
+  // "a recency window" and "a bounded source" were our design words, not the reader's.
+  return sector === "mail" ? "recent envelopes only" : "cached in full";
 }
 
 // `INSPECT_COLUMN_HINTS` USED TO LIVE HERE AND IS DELETED (#107 §2, operator ruling). It was a
@@ -93,10 +94,10 @@ export function footprintGloss(sector: Sector): string {
 // were about the SURFACE, not the source: "column names are not a teaser for anything — they are
 // furniture that a person cannot act on."
 
-/** The INSPECT-teaser supporting line — the same "raw cache, for verification not analysis" copy the
- *  artboards carry (this is the gateway-not-dashboard framing #64 leads with). */
-export const INSPECT_SUB =
-  "The raw cache — for verification, not analysis. Every row cached, exactly as the source served it.";
+/** The INSPECT-teaser supporting line. It said "The raw cache — for verification, not analysis." —
+ *  a creed said six times across the lens and the inspector (a-console-that-says-less, cut list
+ *  4.1). What the inspector is FOR, in the reader's words, is enough. */
+export const INSPECT_SUB = "Check any row against what the source sent.";
 
 /**
  * A connection's transport descriptor for the sources-row cadence cell and the masthead caption —
@@ -173,8 +174,9 @@ export function composeVerdict(input: {
 }): string {
   const { connectionCount, providerCount, agentCount, unhealthy } = input;
 
+  // No sentence for an empty sector: the zero state beneath it says so.
   if (connectionCount === 0) {
-    return "Nothing is connected here yet.";
+    return "";
   }
 
   const conn = `${count(connectionCount)} connection${connectionCount === 1 ? "" : "s"}`;
@@ -200,7 +202,8 @@ export function composeVerdict(input: {
     return `${lead} Everything else is flowing — ${conn}${behind}${read}.`;
   }
 
-  return `${conn}${behind}, all flowing${read} — nothing needs you.`;
+  // No "— nothing needs you": "all flowing" says it.
+  return `${conn}${behind}${read} · all flowing.`;
 }
 
 /**
@@ -290,7 +293,8 @@ export function summarizeSectorSync(
     if (values.every((v) => v.ran === false)) {
       return {
         tone: "ok",
-        message: `${sectorName} is event-driven — these sources push to Postern; there is nothing to pull.`,
+        // No stream-health word: a `ran: false` answer does not say whether the stream is up.
+        message: `${sectorName} sources push to Postern — nothing to pull.`,
       };
     }
     const upserted = values.reduce((n, v) => n + (v.upserted ?? 0), 0);

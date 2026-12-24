@@ -135,9 +135,11 @@ function SourceRow({ row }: { row: SourceRowVM }): JSX.Element {
   );
 }
 
-/** The row freshness cell: an exception BADGE (the served word) wins; otherwise a live push stream
- *  reads "streaming" and a poll/webhook connection reads its last-heard clock. All from the SERVED
- *  display — nothing here compares a timestamp. */
+/** The row freshness cell: an exception BADGE (the served word) wins; otherwise the one clock, for
+ *  every mode. A connected push stream used to read "streaming" here — a healthy word in the clock's
+ *  slot, the shape the grammar's hard ban 2 was written against ("live", "streaming" and
+ *  "Delivering" were each shown for something that was down). A healthy row shows its last time.
+ *  All from the SERVED display — nothing here compares a timestamp. */
 function RowFreshness({ display, clock }: { display: FreshnessDisplay; clock: string }): JSX.Element {
   if (display.label != null) {
     return (
@@ -145,9 +147,6 @@ function RowFreshness({ display, clock }: { display: FreshnessDisplay; clock: st
         {display.label}
       </span>
     );
-  }
-  if (display.nextLine === "Instant — connected") {
-    return <span className={styles.freshClock}>streaming</span>;
   }
   return <span className={styles.freshClock}>{clock}</span>;
 }
@@ -216,9 +215,9 @@ function TrustRow({ flag }: { flag: TrustFlag }): JSX.Element {
     return (
       <div className={styles.trustRow}>
         <span className={styles.trustDotIdle} aria-hidden="true" />
+        {/* "likely an alias gap" was our diagnosis, not a fact the reader can use. */}
         <span className={styles.trustTextFaded}>
-          {flag.institution} · Shares a last-4 with a differently-named institution — likely an alias
-          gap; both serve un-merged
+          {flag.institution} · Same last-4 under another bank name. Not merged.
         </span>
       </div>
     );
@@ -237,8 +236,7 @@ function TrustRow({ flag }: { flag: TrustFlag }): JSX.Element {
     <div className={styles.trustRow}>
       <span className={styles.trustDotIdle} aria-hidden="true" />
       <span className={styles.trustTextFaded}>
-        {flag.institution} · Merge held — a {flag.reason} conflict developed; the accounts serve
-        separately
+        {flag.institution} · Merge held: {flag.reason} conflict. Served separately.
       </span>
     </div>
   );

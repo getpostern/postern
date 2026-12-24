@@ -161,10 +161,9 @@ function ActLane({
           </div>
         ))}
         {actions.truncated ? (
-          <p className={styles.actMore}>
-            …and more. The gate stopped at {n}, and the list is cut in id order — so whole groups after
-            the last one above may be missing entirely.
-          </p>
+          // "in id order" is what tells the reader whole groups can be missing; the narrowing
+          // control right below is the next step.
+          <p className={styles.actMore}>…and more. The list stops at {n}, in id order.</p>
         ) : null}
       </div>
     );
@@ -177,10 +176,8 @@ function ActLane({
     // sentence that would have to overclaim to be plain is better not said here.
   } else if (actions.kind === "narrowed-empty") {
     body = (
-      <p className={styles.actReadonly}>
-        Nothing here is called “{actions.narrow}”. That is an answer about what you asked for, not
-        about what this domain can do.
-      </p>
+      // A fact about the filter, and "Show everything again" sits beside it.
+      <p className={styles.actReadonly}>Nothing here is called “{actions.narrow}”.</p>
     );
   } else if (actions.kind === "readonly") {
     // A real, served, empty catalog: the five read-only sectors. The body carries the whole fact —
@@ -188,9 +185,8 @@ function ActLane({
     // `actions: [ ]`, is gone (#106 §2c). It was the wire's own notation as a caption: it told a person
     // nothing the sentence above it had not already said, in a form only we can read.
     body = (
-      <p className={styles.actReadonly}>
-        Read-only. No actions are exposed — a granted sector still only reads here.
-      </p>
+      // What a grant covers is the band gloss's to say ("read and act together").
+      <p className={styles.actReadonly}>Read-only. No actions here.</p>
     );
   } else if (actions.kind === "not-served") {
     // This gateway is older than the catalog route — a real state mid-deploy, and it must be SAID
@@ -202,17 +198,16 @@ function ActLane({
     // peek, deliberately: one gate, one explanation for an old build.
     body = (
       <p className={styles.actReadonly}>
-        This gate is running a build from before it could list what agents can do here. Nothing is
-        wrong with your data — update the gate and this will fill in.
+        Update the gate to list what agents can do here. Your data is unaffected.
       </p>
     );
   } else if (actions.kind === "error") {
     // An outage is NOT an absent capability (notserved.test.ts's whole distinction).
-    body = <p className={styles.actReadonly}>The list of what agents can do here could not be read.</p>;
+    body = <p className={styles.actReadonly}>The actions could not be read.</p>;
     foot = actions.message != null ? <p className={styles.actFoot}>{actions.message}</p> : null;
   } else {
     // loading — claims nothing at all about the sector.
-    body = <p className={styles.laneEmpty}>Reading what agents can do here…</p>;
+    body = <p className={styles.laneEmpty}>Reading the actions…</p>;
   }
 
   // The narrowing is offered exactly when it can change the answer: the cap trimmed the list, or a
