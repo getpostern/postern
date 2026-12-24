@@ -163,10 +163,15 @@ afterEach(async () => {
 });
 
 describe("events/list", () => {
-  it("lists one type with its schemas: by poll, push and webhook to a caller with a key; by poll and push to the operator", async () => {
+  it("lists two types with their schemas, changes.matched first: by poll, push and webhook to a caller with a key; by poll and push to the operator; connections.health by poll and push to both", async () => {
+    const { HEALTH_INPUT_SCHEMA, HEALTH_PAYLOAD_SCHEMA } = await import("../wake/health-event.js");
     const local = await resolveLocal();
     resolved = local;
-    expect(((await handlers().get("events/list")!({}, requestCtx(1).ctx)).events as { delivery: string[] }[])[0].delivery).toEqual(["poll", "push"]);
+    const forOperator = (await handlers().get("events/list")!({}, requestCtx(1).ctx)).events as { name: string; delivery: string[] }[];
+    expect(forOperator.map((e) => [e.name, e.delivery])).toEqual([
+      ["changes.matched", ["poll", "push"]],
+      ["connections.health", ["poll", "push"]],
+    ]);
     resolved = ctxOf("lister", ["mail"]);
     const r = await handlers().get("events/list")!({}, requestCtx(1).ctx);
     expect(r).toEqual({
@@ -177,6 +182,13 @@ describe("events/list", () => {
           delivery: ["poll", "push", "webhook"],
           inputSchema: events.WAKE_INPUT_SCHEMA,
           payloadSchema: events.WAKE_PAYLOAD_SCHEMA,
+        },
+        {
+          name: "connections.health",
+          description: events.HEALTH_EVENT_DESCRIPTION,
+          delivery: ["poll", "push"],
+          inputSchema: HEALTH_INPUT_SCHEMA,
+          payloadSchema: HEALTH_PAYLOAD_SCHEMA,
         },
       ],
     });
