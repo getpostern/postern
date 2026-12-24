@@ -161,8 +161,10 @@ describe("#61 — `hasMore: undefined` is NOT `false` (the trap that would misre
   it("the reason is written for the person and says what it does NOT mean", () => {
     // #106: "the published read schema is on the bearer-gated agent mirror" is the anti-pattern. No
     // header name, no route, no version talk — and, load-bearing, it refuses the end-of-history reading
-    // out loud rather than leaving the reader to assume it.
-    expect(LEDGER_NO_PAGING_REASON).toMatch(/not the same as having reached the end/i);
+    // out loud ("does not say if any exist") rather than leaving the reader to assume it.
+    // MUTATION: "Older entries can’t be loaded here." alone, or "There are no older entries." → RED.
+    expect(LEDGER_NO_PAGING_REASON).toMatch(/does not say if any exist/i);
+    expect(LEDGER_NO_PAGING_REASON).not.toMatch(/\bno older entries\b|\bthe end\b/i);
     expect(LEDGER_NO_PAGING_REASON).not.toMatch(/x-postern|header|\/api\/|cursor|keyset|gateway/i);
   });
 });
@@ -226,7 +228,7 @@ describe("#61 part 1 — the sector filter offers the contract, and admits what 
     // guessable from the control — so the one oversight surface says it rather than implying it is
     // showing everything.
     const note = sectorFilterCaveat("finance");
-    expect(note).toMatch(/belonged to no sector/i);
+    expect(note).toMatch(/calls outside any sector/i);
     expect(note).toMatch(/still recorded/i);
   });
 
@@ -417,48 +419,39 @@ describe("#78 — the ledger export is a CSV of exactly the rows it is given", (
 describe("#78/#61 — the export note derives from the served reach and promises nothing else", () => {
   it("reach 'end' is the STRONGEST honest claim — the caveat shrinks to the truth", () => {
     // This is the shrink the pager earns: the walk has been served an end, so the file really is every
-    // matching entry. "as of this read" stays, because the audit writer is async by invariant and a call
-    // in flight is legitimately not in the file yet.
-    const note = ledgerExportNote({ shown: 1043, reach: "end" });
-    expect(note).toContain("1,043 entries"); // through `count`, so never "1043"
-    expect(note).toContain("every one these filters match");
-    expect(note).toContain("as of this read");
+    // matching entry. "as of now" stays, because the audit writer is async by invariant and a call in
+    // flight is legitimately not in the file yet.
+    const note = ledgerExportNote({ reach: "end" });
+    expect(note).toContain("every match");
+    expect(note).toContain("as of now");
     // The retired dead-end sentence must not come back: older entries CAN be reached now.
     expect(note).not.toMatch(/cannot be reached/);
     expect(note).not.toContain("Load more");
   });
 
   it("reach 'more' points at the pager and claims nothing beyond what is loaded", () => {
-    const note = ledgerExportNote({ shown: 100, reach: "more" });
-    expect(note).toContain("100 entries");
-    expect(note).toContain("nothing beyond what is loaded");
+    const note = ledgerExportNote({ reach: "more" });
+    expect(note).toContain("this view");
     expect(note).toContain("Load more");
     // It must NOT claim the filters' whole match — older matching rows exist and are not in the file.
-    expect(note).not.toContain("every one these filters match");
+    expect(note).not.toContain("every match");
   });
 
   it("reach 'unknown' claims NEITHER completeness nor more — the gate did not say", () => {
-    // The `undefined` half of the trap, at the export seam: a file that claimed to be "every one these
-    // filters match" here would be an audit artefact asserting something no one knows.
-    const note = ledgerExportNote({ shown: 100, reach: "unknown" });
-    expect(note).toContain("100 entries");
-    expect(note).toMatch(/did not say whether anything older exists/);
-    expect(note).toMatch(/cannot claim to be all of them/);
-    expect(note).not.toContain("every one these filters match");
+    // The `undefined` half of the trap, at the export seam: a file that claimed to be "every match"
+    // here would be an audit artefact asserting something no one knows. The reason line above the
+    // note already says the gate did not tell.
+    const note = ledgerExportNote({ reach: "unknown" });
+    expect(note).toContain("this view");
+    expect(note).not.toContain("every match");
     expect(note).not.toContain("Load more");
   });
 
-  it("an exactly-full page that is the END no longer tells you to load more", () => {
-    // The old note was computed from `shown === limit`, so 100-of-100-and-done printed "Load more first
-    // to take more of the trail with you" — advice for a button that would return nothing.
-    const note = ledgerExportNote({ shown: AUDIT_LIMIT_DEFAULT, reach: "end" });
-    expect(note).not.toContain("Load more");
-    expect(note).toContain("every one these filters match");
-  });
-
-  it("one entry is one entry (#92 — the 'feeds 1 banks' rule)", () => {
-    expect(ledgerExportNote({ shown: 1, reach: "end" })).toContain("1 entry,");
-    expect(ledgerExportNote({ shown: 2, reach: "end" })).toContain("2 entries,");
+  it("the note never repeats the count: the count line beside the button says it", () => {
+    // MUTATION: put "{n} entries" back into any branch → RED (cut list 4.5: said once per screen).
+    for (const reach of ["end", "more", "unknown"] as const) {
+      expect(ledgerExportNote({ reach }), reach).not.toMatch(/\d/);
+    }
   });
 });
 

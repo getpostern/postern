@@ -3,7 +3,7 @@
 // renderer over these.
 
 import { AUDIT_LIMIT_DEFAULT, SECTORS, type AuditPage, type AuditRow } from "../../api/types";
-import { humanize, plural } from "../../api/format";
+import { humanize } from "../../api/format";
 
 /**
  * The THREE decision states (#78). The audit's `decision` is only ever `allow | deny` — but an
@@ -76,7 +76,7 @@ export const SECTOR_FILTERS: { value: string; label: string }[] = [
  */
 export function sectorFilterCaveat(sector: string): string | null {
   if (!sector) return null;
-  return "One sector at a time also leaves out every call that belonged to no sector — an agent asking what the gate holds, or a handshake the gate refused. Those are still recorded; they just cannot match a sector.";
+  return "This filter hides calls outside any sector. They are still recorded.";
 }
 
 /**
@@ -233,17 +233,16 @@ export type LedgerReach =
   | { kind: "unknown"; reason: string };
 
 /**
- * No has-more header at all. Written for the person: it says what cannot be done, why, and — the load
- * -bearing half — what it does NOT mean. "The gateway predates the keyset cursor" is the #106
+ * No has-more header at all. Written for the person: it says what cannot be done and — the load
+ * -bearing half — that it is NOT the end: "does not say if any exist" refuses the end-of-history
+ * reading without explaining the wire. "The gateway predates the keyset cursor" is the #106
  * anti-pattern; so is naming the header.
  */
-export const LEDGER_NO_PAGING_REASON =
-  "Older entries cannot be asked for here: this gate hands over the ledger without a place to carry on from, so there is nowhere to continue. That is not the same as having reached the end — nothing on this page can tell you whether there are older entries or not.";
+export const LEDGER_NO_PAGING_REASON = "Older entries can’t be loaded here. This gate does not say if any exist.";
 
 /** has-more said yes and no cursor came with it. A different sentence, because it is a different fact:
  *  here the gate HAS said older entries exist. */
-export const LEDGER_NO_CURSOR_REASON =
-  "This gate says there are older entries but did not say where to carry on from, so they cannot be asked for here.";
+export const LEDGER_NO_CURSOR_REASON = "Older entries exist, but this gate gave no way to load them.";
 
 /**
  * THE derivation, and the only place `undefined` is separated from `false`. Three traps live in these
@@ -373,10 +372,8 @@ export function ledgerExportFilename(now: Date = new Date()): string {
 
 /** What the ledger knows about its own reach, as the page computes it. */
 export interface LedgerExportScope {
-  /** Rows currently rendered — exactly what the file will hold. */
-  shown: number;
   /**
-   * The SERVED reach of the loaded view (`ledgerReach`), never an inference from `shown`.
+   * The SERVED reach of the loaded view (`ledgerReach`), never an inference from a row count.
    *
    * This used to be two booleans derived from `rows.length === limit` — the signal `src/core/query.ts`
    * names as the wrong one. An exactly-full FINAL page therefore printed "load more first to take more
@@ -389,22 +386,16 @@ export interface LedgerExportScope {
  * The sentence printed beside the export button — what the file WILL contain, said before the click.
  *
  * The export itself does NOT grow a second mechanism: it is still exactly the rows on screen, because
- * an export that quietly re-read the trail is the #74 complaint. What changed is that the pager can now
- * reach the end, so the caveat SHRINKS to the truth as the reader walks — and at `end` it disappears
- * into the strongest honest claim, which the ladder could never earn.
+ * an export that quietly re-read the trail is the #74 complaint. The count is not repeated here: the
+ * count line beside the button already says "showing {n}" (a-console-that-says-less, cut list 4.5).
  *
- * It never claims completeness without "as of this read": the audit writer is async by invariant, so a
- * call in flight is legitimately not in the file yet.
+ *  · `more`    the view stops where the loaded pages stop, and Load more is the way to widen it.
+ *  · `unknown` the reason line above already says the gate did not tell; the file claims nothing more.
+ *  · `end`     the strongest honest claim, and never without "as of now": the audit writer is async
+ *              by invariant, so a call in flight is legitimately not in the file yet.
  */
 export function ledgerExportNote(scope: LedgerExportScope): string {
-  // `plural` (not a hand-rolled ternary) so "1 entry" never reads "1 entries" — the #92 rule.
-  const n = plural(scope.shown, "entry", "entries");
-  if (scope.reach === "more") {
-    return `The file is this view exactly — ${n}, and nothing beyond what is loaded. Load more first to take more of the trail with you.`;
-  }
-  if (scope.reach === "unknown") {
-    // Neither "all of them" nor "there is more" — the gate did not say, and the file must not either.
-    return `The file is this view exactly — ${n}. This gate did not say whether anything older exists, so the file cannot claim to be all of them.`;
-  }
-  return `The file is this view exactly — ${n}, every one these filters match as of this read.`;
+  if (scope.reach === "more") return "Exports this view. Load more to include older entries.";
+  if (scope.reach === "unknown") return "Exports this view.";
+  return "Exports every match, as of now.";
 }

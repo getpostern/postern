@@ -55,7 +55,8 @@ export function LedgerDetail({ row, onClose }: { row: AuditRow; onClose: () => v
         <span className={styles.label}>Time</span>
         <span className={`${styles.value} ${styles.mono}`}>{fullTime(row.created_at)}</span>
 
-        <span className={styles.label}>Agent</span>
+        {/* "Who", the table's own header (#106): the person's own calls carry no agent. */}
+        <span className={styles.label}>Who</span>
         <span className={`${styles.value} ${styles.mono}`}>{row.agent_id ?? "—"}</span>
 
         <span className={styles.label}>Tool</span>

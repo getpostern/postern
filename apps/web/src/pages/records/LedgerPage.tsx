@@ -256,12 +256,27 @@ export function LedgerPage(): JSX.Element {
     },
   ];
 
-  const emptyNode = isError ? undefined : (
+  // Back to the whole trail in one move. The filters are the whole query key, so this starts a fresh
+  // walk from the newest page, exactly as changing any one of them does.
+  const clearFilters = () => {
+    setAgent("");
+    setTool("");
+    setSector("");
+    setDecision("all");
+    setSince("any");
+  };
+
+  // An empty filtered view says so and offers the way back; it quotes no total, because this route
+  // serves none (cut list 4.5: the second sentence was a note to the author, not the reader).
+  const emptyNode = isError ? undefined : filtersActive ? (
     <span className={styles.ceiling}>
-      {filtersActive
-        ? "No entries match these filters. The trail has no total to quote — say what you searched, not what you assume."
-        : "Nothing has come through the gate yet. Every read and action will be recorded here."}
+      No entries match these filters.{" "}
+      <button type="button" className={styles.loadMore} onClick={clearFilters}>
+        Clear filters
+      </button>
     </span>
+  ) : (
+    <span className={styles.ceiling}>Nothing has come through the gate yet.</span>
   );
 
   return (
@@ -269,7 +284,7 @@ export function LedgerPage(): JSX.Element {
       <Masthead
         kicker="The gate"
         verdict="The ledger"
-        sub="Every read and action, recorded off the hot path. The only oversight — detective, never preventive. Nothing here blocked anything at the door; everything here is remembered."
+        sub="Every read and action, recorded after the answer goes out. Nothing here blocked anything at the door; everything here is remembered."
       />
 
       <div className={styles.filterBar}>
@@ -387,7 +402,7 @@ export function LedgerPage(): JSX.Element {
           {/* What the FILE will hold, said where the person clicks — and wired to the button by
               `aria-describedby` so a screen-reader user is told it too, not only a sighted one. */}
           <p id="ledger-export-note" className={styles.exportNote}>
-            {ledgerExportNote({ shown: list.length, reach: reach.kind })}
+            {ledgerExportNote({ reach: reach.kind })}
           </p>
         </div>
       ) : null}
