@@ -57,23 +57,43 @@ Every agent client that speaks the new revision with a package older than Poster
 
 The evidence held. Before the change, each of the four methods with the envelope and `Mcp-Method` and without `Mcp-Name` got 400, `-32020`, "the body carries params.name="changes.matched" but the required Mcp-Name header is absent", and no audit line. The server and client packages at 2.5.0 have no Events rows in their header table; 2.6.0 has the four.
 
-**The design.** `forgiveEventName` in `src/mcp/http.ts`. On the stateless path it runs only once `checkBearer` has returned a context and the batch bound has passed, and before `packageSaysModern`. It writes `Mcp-Name` into the request's headers, which the era decision and the package's entry both read, so both see the same value. It writes only when all of these hold: no `Mcp-Name` is present (an empty one counts as present); the body is a single message; its method is one of the four, from Postern's own list; it carries the envelope claim; and `params.name` is a string that UTF-8 can carry. The value is `=?base64?…?=` of the name's UTF-8 bytes, and the package decodes it to exactly that name. That holds for a name that itself looks like the sentinel too: written plain, the package would decode it to a different name. With the claim, a message that is not `initialize` is never legacy, so the session edge never sees the header. The package reads `Mcp-Name` for nothing but its comparison with the body, and the handler reads the same `params.name`. The tests compare the answer and the audit lines with those of the same call with the header, byte for byte.
+**The design.** `forgiveEventName` in `src/mcp/http.ts`. On the stateless path it runs only once `checkBearer` has returned a context and the batch bound has passed, and before `packageSaysModern`. It writes `Mcp-Name` into the request's headers, which the era decision and the package's entry both read, so both see the same value. It writes only when all of these hold:
+
+- no `Mcp-Name` is present (an empty one counts as present);
+- the body is a single message, it carries the envelope claim, and its method is one of the four, from Postern's own list;
+- `params.name` is a string of at most 1 KiB of UTF-8 (the bound, below);
+- decoding the header as the package does (Base64, then UTF-8 with a fatal decoder that drops a leading byte-order mark) gives back exactly the name.
+
+The value is `=?base64?…?=` of the name's UTF-8 bytes. The last rule leaves out exactly two kinds of name: one with a lone surrogate, which UTF-8 cannot carry, and one that begins with U+FEFF, which the package's decoder would drop. So every header Postern writes decodes to exactly the body's name. That holds for a name that itself looks like the sentinel too: written plain, the package would decode it to a different name. A scratch fuzz of 200,000 random names against the package's own validator (not committed) found no written header that it refused, and a committed test sends 1,500 random names through the real edge.
+
+With the claim, a message that is not `initialize` is never legacy, so the session edge never sees the header. The package reads `Mcp-Name` for nothing but its comparison with the body, and the handler reads the same `params.name`. The tests compare the answer and the audit lines with those of the same call with the header, byte for byte.
+
+**The bound** is 1 KiB of UTF-8, so the header written is at most 1,379 characters. Every event that Postern serves has a name under 20 characters. Node refuses a request whose headers together pass 16 KiB (its default limit), so a real `Mcp-Name` header is always far shorter than that. A name within the bound is one a real header could carry beside the other headers of a request. A longer name is left alone and refused exactly as before: 400, `-32020`, "the required Mcp-Name header is absent". Without the bound, a name of about 3.4 MB or more (inside the 4 MiB body cap) became a header that Node never limits, since it is written in-process, and the package's Base64 check of it overflowed the stack: 500, with no log and no audit line.
 
 **Rejected.** Forgiving by the package's own table: it is not exported, it grows, and it would forgive `tools/call` and the others. Writing a safe name plain, as the package's client does: an extra branch for no gain. Writing the header after the era decision: the package's two reads would then see different headers. Driving the package's building blocks to skip its header rung: a second implementation of its entry. Answering the four methods before the package: that skips its other rules.
 
 **A batch.** It is not forgiven. An Events call in a batch is refused whole by the package, as before, with the header or without: 400, `-32600`, "JSON-RPC batches may not contain requests for protocol revision 2026-07-28 or later". No header is written, and nothing in the batch runs.
 
-**Still refused before Postern's handler, with no audit line.** For a caller with a valid key, every other rule of the package, on these methods as on any other:
+**Still refused before Postern's handler, with no audit line.** Three groups, each for its own reason.
+
+The package refuses these for a caller with a valid key, on these methods as on any other:
 
 - no `MCP-Protocol-Version` header, or no `Mcp-Method` header;
 - an `Mcp-Method` that disagrees with the body;
 - an `Mcp-Name` that disagrees, is empty, or carries a broken sentinel;
-- a name that no header can carry (a lone surrogate);
+- a name that Postern leaves alone: one with a lone surrogate, one that begins with U+FEFF, or one past the bound (400, `-32020`, "absent", as before the change);
 - an incomplete or malformed envelope, a modern header without the envelope, or a revision that the edge does not serve;
-- the wrong content type, or a batch;
+- the wrong content type (415);
+- a batch of at most 100 messages that holds a message of the new revision (400, `-32600`);
 - params that do not match the handler's schema (`-32602`, in band), such as `events/subscribe` without `delivery`.
 
-They cannot be audited from the handler, because the handler never runs. The package decides them inside its entry, which Postern calls once and which answers only with bytes. It gives Postern no hook between its checks and the handler. Postern could audit them only by running the package's checks again (a second judge of the same rules) or by reading the package's answer: the HTTP status marks the header and envelope refusals, but not the in-band schema ones. That is a new audit source on the public edge, and this change does not build it. For a caller without a valid key, the 401 is audited as `mcp_request`, as before: throttled, and only when a token was sent or the bridge is on.
+They cannot be audited from the handler, because the handler never runs. The package decides them inside its entry, which Postern calls once and which answers only with bytes. It gives Postern no hook between its checks and the handler. Postern could audit them only by running the package's checks again (a second judge of the same rules) or by reading the package's answer: the HTTP status marks the header and envelope refusals, but not the in-band schema ones.
+
+Postern's own edge refuses one shape after the bearer check: a batch of more than 100 messages (400, `-32600`, "Batch must not exceed 100 messages"), before anything of the package runs. Here the key is known and Postern writes the answer itself, so it could be audited. It is not, on any method, as before this change.
+
+Postern's own edge also refuses two shapes before the bearer check, where no key is known yet: a body that is not JSON, and a body over 4 MiB. Each gets Postern's own 500 (`-32603`, "Internal error"). There is no caller to name in an audit line, and the work done before the bearer check is kept to the minimum (ADR 0045 decision 8).
+
+Auditing any of these would be a new audit source on the public edge, and this change does not build one. For a caller without a valid key, the 401 is audited as `mcp_request`, as before: throttled, and only when a token was sent or the bridge is on.
 
 **stdio** has no headers and runs no code of `src/mcp/http.ts`, so this change does not affect it. All four methods reach Postern's handler there and are audited (`src/mcp/http.stateless-event-name.test.ts`, "stdio has no headers and is not affected").
 
