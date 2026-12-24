@@ -507,7 +507,7 @@ function DetailBody({
                 nothing syncs until the answer is the pill's caption. What stays is the question, its
                 two answers, and the cost of the wrong one (ADR 0043 §4). */}
             <div className={styles.sharedCredText}>
-              Another Google account? Press Resume as another account. Same account? Disconnect one, or
+              Another Google account: press Resume as another account. Same account: disconnect one, or
               an agent sees each item twice.
             </div>
           </div>

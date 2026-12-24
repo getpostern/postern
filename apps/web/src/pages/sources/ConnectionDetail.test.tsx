@@ -629,7 +629,7 @@ describe("a paused Google connection that the other Google path also reads asks 
     // label says what reads it and the pill that it is paused; the text is the question and its answers.
     expect(
       screen.getByText(
-        "Another Google account? Press Resume as another account. Same account? Disconnect one, or an agent sees each item twice.",
+        "Another Google account: press Resume as another account. Same account: disconnect one, or an agent sees each item twice.",
       ),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
@@ -678,7 +678,7 @@ describe("a paused Google connection that the other Google path also reads asks 
     h.all = [h.detail as ConnectorStatus, signIn("calendar")];
     renderDetail();
     expect(screen.getByText("Also read by Google sign-in")).toBeTruthy();
-    expect(screen.getByText(/^Another Google account\? Press Resume as another account\./)).toBeTruthy();
+    expect(screen.getByText(/^Another Google account: press Resume as another account\./)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
   });
 
