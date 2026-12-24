@@ -379,7 +379,7 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByText(/resumes on its own/)).toBeNull();
     // Said once, by the banner; the line under the buttons that said it again is gone.
-    expect(byWholeText("Its credential is gone. Re-add Gmail from Add a source to start a new connection.")).toHaveLength(1);
+    expect(byWholeText("Its credential is gone. Re-add Google (app password) from Add a source to start a new connection.")).toHaveLength(1);
     expect(screen.queryByText(/Syncing will not resume/)).toBeNull();
   });
 
@@ -421,9 +421,9 @@ describe("a REMOVED connection never promises a recovery it cannot make (#96 §6
     h.detail = revoked();
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText("Gmail · Mail was removed.")).toBeTruthy();
+    expect(screen.getByText("Google (app password) · Mail was removed.")).toBeTruthy();
     expect(screen.queryByText(/needs you/)).toBeNull();
-    expect(byWholeText("Its credential is gone. Re-add Gmail from Add a source to start a new connection.")).toHaveLength(1);
+    expect(byWholeText("Its credential is gone. Re-add Google (app password) from Add a source to start a new connection.")).toHaveLength(1);
     expect(screen.getByRole("link", { name: "Add a source" }).getAttribute("href")).toBe("/connect");
   });
 
@@ -625,7 +625,7 @@ describe("a paused Google connection that the other Google path also reads asks 
     h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
     h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
     renderDetail();
-    expect(screen.getByText("Also read by an app password")).toBeTruthy();
+    expect(screen.getByText("Also read by Google (app password)")).toBeTruthy();
     // Truth 12 of the cut list: the same account by both paths gives every item twice, so it asks. The
     // label says what reads it and the pill that it is paused; the text is the question and its answers.
     expect(
@@ -678,7 +678,7 @@ describe("a paused Google connection that the other Google path also reads asks 
     h.detail = detail({ connectionId: "c1", provider: "gmail", sector: "calendar", status: "paused", credentialId: "cred-gm" });
     h.all = [h.detail as ConnectorStatus, signIn("calendar")];
     renderDetail();
-    expect(screen.getByText("Also read by Google sign-in")).toBeTruthy();
+    expect(screen.getByText("Also read by Google (sign-in)")).toBeTruthy();
     expect(screen.getByText(/^Another Google account: press Resume as another account\./)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Resume as another account" })).toBeTruthy();
   });
@@ -742,7 +742,7 @@ describe("a paused Google connection that the other Google path also reads asks 
     );
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     expect(
-      await screen.findByText("Google sign-in also reads Calendar here. Answer the question on this page first."),
+      await screen.findByText("Google (sign-in) also reads Calendar here. Answer the question on this page first."),
     ).toBeTruthy();
     expect(document.body.textContent).not.toContain("anotherAccount");
   });
@@ -751,14 +751,14 @@ describe("a paused Google connection that the other Google path also reads asks 
     h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "active", credentialId: "cred-g" });
     h.all = [h.detail as ConnectorStatus, appPassword("calendar")];
     renderDetail();
-    expect(screen.queryByText("Also read by an app password")).toBeNull();
+    expect(screen.queryByText("Also read by Google (app password)")).toBeNull();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
     cleanup();
 
     h.detail = detail({ connectionId: "c1", provider: "google", sector: "calendar", status: "paused", credentialId: "cred-g" });
     h.all = [h.detail as ConnectorStatus, appPassword("contacts")];
     renderDetail();
-    expect(screen.queryByText("Also read by an app password")).toBeNull();
+    expect(screen.queryByText("Also read by Google (app password)")).toBeNull();
     expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
     cleanup();
 
@@ -790,12 +790,12 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     h.detail = detail({ provider: "gmail", status: "error", freshness: fresh("error", { error: failing(), alarm: true }) });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText("Gmail · Mail is not syncing.")).toBeTruthy(); // loud, not "needs you"
+    expect(screen.getByText("Google (app password) · Mail is not syncing.")).toBeTruthy(); // loud, not "needs you"
     expect(screen.queryByText(/needs you/)).toBeNull();
     expect(screen.queryByText(/Do what the message says/)).toBeNull();
     expect(screen.queryByText(/Nothing to reconnect/)).toBeNull();
     const [note] = byWholeText(
-      /^Last synced .+ ago\. Postern does not know why and tries again\. A changed password or withdrawn consent can cause this\. If so, connect Gmail again from Add a source\.$/,
+      /^Last synced .+ ago\. Postern does not know why and tries again\. A changed password or withdrawn consent can cause this\. If so, connect Google \(app password\) again from Add a source\.$/,
     );
     expect(note).toBeTruthy();
     expect(Math.max(...sentenceLengths(note.textContent ?? ""))).toBeLessThanOrEqual(14);
@@ -815,8 +815,8 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText("Gmail · Mail needs you.")).toBeTruthy();
-    expect(byWholeText(/^Do what the message says\. If the sign-in changed, re-add Gmail from Add a source\. Why\?/)).toHaveLength(1);
+    expect(screen.getByText("Google (app password) · Mail needs you.")).toBeTruthy();
+    expect(byWholeText(/^Do what the message says\. If the sign-in changed, re-add Google \(app password\) from Add a source\. Why\?/)).toHaveLength(1);
     expect(screen.getByText(/^A refused sign-in is retried once a day\./)).toBeTruthy();
     expect(screen.queryByText(/Postern does not know why/)).toBeNull();
     expect(screen.getByText("on hold")).toBeTruthy();
@@ -896,10 +896,10 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     h.detail = detail({ provider: "gmail", freshness: fresh("stale", { error: failing({ message: "gmail: calendar server returned 503" }), alarm: true }) });
     h.all = [{ ...h.detail } as ConnectorStatus];
     renderDetail();
-    expect(screen.getByText("Gmail · Mail is not syncing.")).toBeTruthy();
+    expect(screen.getByText("Google (app password) · Mail is not syncing.")).toBeTruthy();
     expect((screen.getByRole("button", { name: "Sync now" }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByText(/Syncing is held until/)).toBeNull();
-    expect(screen.queryByText(/re-add Gmail/i)).toBeNull();
+    expect(screen.queryByText(/re-add Google/i)).toBeNull();
   });
 
   it("a loud connection no attempt of which failed (overdue) says Postern does not know why, and offers connecting again", () => {
@@ -915,7 +915,7 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     // Not retried: the same four facts without "and tries again".
     const [note] = byWholeText(/^Last synced .+ ago\. Postern does not know why\. A changed password/);
     expect(note).toBeTruthy();
-    expect(note.textContent).toMatch(/connect Gmail again from Add a source\.$/);
+    expect(note.textContent).toMatch(/connect Google \(app password\) again from Add a source\.$/);
     expect(note.textContent).not.toMatch(/tries again/);
     expect(screen.queryByText(/Nothing to reconnect/)).toBeNull();
   });

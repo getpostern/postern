@@ -313,7 +313,7 @@ function DetailBody({
       // page instead, which the refreshed list now shows.
       if (e instanceof RestError && codeOf(e) === "read_by_both_paths") {
         refresh();
-        const other = c.provider === "google" ? "A Google app password" : "Google sign-in";
+        const other = providerDisplay(c.provider === "google" ? "gmail" : "google");
         toast.show({ tone: "error", message: `${other} also reads ${sectorLabel} here. Answer the question on this page first.` });
         return;
       }
@@ -502,7 +502,7 @@ function DetailBody({
         <div className={styles.sharedCred}>
           <div className={styles.sharedCredBody}>
             <div className={styles.sharedCredLabel}>
-              {heldBy === "gmail" ? "Also read by an app password" : "Also read by Google sign-in"}
+              Also read by {providerDisplay(heldBy)}
             </div>
             {/* One text for both sides. "Paused" and "also reads" are the label above and the pill; that
                 nothing syncs until the answer is the pill's caption. What stays is the question, its

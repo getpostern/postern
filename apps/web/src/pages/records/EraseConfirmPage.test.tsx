@@ -308,6 +308,24 @@ describe("the erase names what happens to a Plaid bank, for the scope chosen", (
   });
 });
 
+// ── One name per thing (fix round F6) ─────────────────────────────────────────────────────────────
+// The picker said "Gmail" while the connect screens said "Google". It names each connection as Sources
+// does, and the two Google ways stay apart. MUTATION: put `gmail: "Gmail"` back in api/format.ts → RED.
+describe("the erase picker names a Google connection as Sources does", () => {
+  it("Google (app password) and Google (sign-in), never Gmail", async () => {
+    vi.mocked(api.listConnectors).mockResolvedValue([
+      { ...conn, connectionId: "conn_gmail001", provider: "gmail", sector: "calendar" },
+      { ...conn, connectionId: "conn_google01", provider: "google", sector: "calendar" },
+    ]);
+    renderErase();
+    const picker = (await screen.findByLabelText("Which connection to erase")) as HTMLSelectElement;
+    const labels = [...picker.options].map((o) => o.textContent);
+    expect(labels).toContain("Google (app password) — Calendar · conn_gma");
+    expect(labels).toContain("Google (sign-in) — Calendar · conn_goo");
+    expect(picker.textContent).not.toMatch(/Gmail/);
+  });
+});
+
 // ── A removed connection (fix round F1) ──────────────────────────────────────────────────────────
 //
 // The picker lists revoked connections (their rows stay until erased). A revoke nulls the

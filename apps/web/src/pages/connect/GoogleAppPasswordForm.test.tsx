@@ -218,7 +218,7 @@ describe("a pasted password with spaces is sent without them", () => {
     renderAt("/connect/gmail", routes);
     fill();
     fireEvent.click(screen.getByRole("button", { name: CTA }));
-    expect(await screen.findByText("Google connected: Mail, Calendar and Contacts.")).toBeTruthy();
+    expect(await screen.findByText("Google (app password) connected: Mail, Calendar and Contacts.")).toBeTruthy();
     expect(screen.getByText("Sources page")).toBeTruthy();
   });
 });
@@ -374,6 +374,10 @@ describe("'use the stored password' sends no password", () => {
     );
     renderAt("/connect/gmail", routes);
     const add = await screen.findByRole("button", { name: "Add calendar and contacts" });
+    // Fix round F6: the connection is named as Sources names it, never "Gmail". MUTATION: restore
+    // "Your Gmail connection’s app password…" → RED.
+    expect(screen.getByText(/^Your Google \(app password\) connection can also read calendar and contacts\. No new password needed\.$/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Gmail/);
     // Something typed in the other form must still not travel with this action.
     fill();
     fireEvent.click(add);
@@ -383,7 +387,7 @@ describe("'use the stored password' sends no password", () => {
     expect(sent).not.toContain(COMPACT);
     expect(sent).not.toContain("appPassword");
     expect(sent).not.toContain(ADDRESS);
-    expect(await screen.findByText("Google connected: Calendar and Contacts.")).toBeTruthy();
+    expect(await screen.findByText("Google (app password) connected: Calendar and Contacts.")).toBeTruthy();
   });
 
   it("offers only what the stored password does not read yet, and nothing once it reads all three", async () => {
@@ -771,6 +775,6 @@ describe("B1: after 'Add contacts', a paused calendar is shown paused", () => {
     );
     renderAt("/connect/gmail", routes);
     fireEvent.click(await screen.findByRole("button", { name: "Add contacts" }));
-    expect(await screen.findByText("Google connected: Contacts.")).toBeTruthy();
+    expect(await screen.findByText("Google (app password) connected: Contacts.")).toBeTruthy();
   });
 });

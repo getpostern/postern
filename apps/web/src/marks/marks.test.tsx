@@ -263,6 +263,10 @@ describe("accessibility belongs to the component, not to the page", () => {
     expect(renderToStaticMarkup(<ProviderTile provider="homeassistant" />)).toContain(
       'aria-label="Home Assistant"',
     );
+    // Fix round F6: the mail glyph names the brand, as the Google glyph does; the way is in the text
+    // beside it. MUTATION: name it "Gmail" again → RED.
+    expect(renderToStaticMarkup(<ProviderTile provider="gmail" />)).toContain('aria-label="Google"');
+    expect(renderToStaticMarkup(<ProviderTile provider="google" />)).toContain('aria-label="Google"');
   });
 
   it("a specimen is aria-hidden — it only ever appears beside its sector's name", () => {

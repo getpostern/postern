@@ -186,6 +186,17 @@ describe("humanize — one rule, plus an explicit brand table", () => {
     expect(humanize("apple")).not.toBe(humanize("apple_health"));
   });
 
+  // Fix round F6: one thing had two names — the connect screens said "Google", Sources and the erase
+  // picker said "Gmail". A Google connection is "Google", whichever way it was made, and the way follows,
+  // because both ways can stand side by side. MUTATION: put `gmail: "Gmail"` back → RED; name both
+  // "Google" → RED (the two ways could no longer be told apart).
+  it("names a Google connection Google, with its way, so the two ways stay apart", () => {
+    expect(humanize("gmail")).toBe("Google (app password)");
+    expect(humanize("google")).toBe("Google (sign-in)");
+    expect(humanize("gmail")).not.toBe(humanize("google"));
+    for (const p of ["gmail", "google"]) expect(humanize(p)).toMatch(/^Google \(/);
+  });
+
   it("spells Home Assistant the same from the WIRE value and from the MARK id (#95 item 2)", () => {
     // The one provider whose served value (`home_assistant`, src/connectors/homeassistant.ts) and
     // whose locked-plate mark id (`homeassistant`) are different strings. Five production sites call

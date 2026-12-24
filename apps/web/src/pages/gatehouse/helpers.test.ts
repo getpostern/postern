@@ -257,6 +257,13 @@ describe("groupSectorSources — a glance card is not an unbounded list (#100 it
     expect(byName).toEqual({ plaid: 14, simplefin: 1 });
   });
 
+  // Fix round F6: both Google ways can hold one sector (the second starts paused). Home's card names
+  // each as Sources does, so the two rows can be told apart. MUTATION: name both "Google" → RED.
+  it("the two Google ways are two rows with two names", () => {
+    const { groups } = groupSectorSources([at("gmail", 0), at("google", 0, "paused")]);
+    expect(groups.map((g) => g.name).sort()).toEqual(["Google (app password)", "Google (sign-in)"]);
+  });
+
   it("the broken provider survives the cap", () => {
     // Alphabetically LAST and the only one in trouble: a slice-before-sort keeps a, b, c and drops
     // exactly the row the operator needs. A cap that can hide the broken source is worse than none.

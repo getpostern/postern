@@ -62,7 +62,8 @@ const PROVIDER_SUB: Record<string, string> = {
   microsoft: "own app · oauth",
   google: "own app · oauth",
   // One Google app password reads mail over IMAP and calendar + contacts over CalDAV/CardDAV (ADR 0043).
-  gmail: "app-password · imap + dav",
+  // The custody word is in the name ("Google (app password)", api/format.ts), so it is not said twice.
+  gmail: "imap + dav",
   plaid: "own app · finance",
   simplefin: "static token · finance",
   whoop: "own app · oauth · health",

@@ -130,7 +130,13 @@ const HUMANIZED: Record<string, string> = {
   apple: "iCloud",
   icloud: "iCloud",
   whoop: "WHOOP",
-  gmail: "Gmail",
+  // ONE NAME FOR A GOOGLE CONNECTION (a-console-that-says-less, fix round F6). The connect screens
+  // call the account "Google", and Sources said "Gmail" for the same thing. A Google connection is
+  // "Google", whichever way it was made, and its way follows in parentheses, because the two ways
+  // can stand side by side (both may hold calendar and contacts; the second starts paused). The keys
+  // are unchanged: `gmail` is the app-password connection, `google` the sign-in one (ADR 0043).
+  gmail: "Google (app password)",
+  google: "Google (sign-in)",
   oauth: "OAuth",
   mcp: "MCP",
   imap: "IMAP",

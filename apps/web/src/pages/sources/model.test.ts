@@ -658,6 +658,15 @@ describe("provider vocabulary", () => {
     expect(providerSub("apple")).toBe("app-password · imap + dav");
   });
 
+  // Fix round F6: a Google connection's name carries its way ("Google (app password)"), so the sub-line
+  // under it does not say the way a second time. MUTATION: put "app-password · " back on gmail → RED.
+  it("names a Google connection with its way, and says the way once", () => {
+    expect(providerDisplay("gmail")).toBe("Google (app password)");
+    expect(providerDisplay("google")).toBe("Google (sign-in)");
+    expect(providerSub("gmail")).toBe("imap + dav");
+    expect(providerSub("gmail")).not.toMatch(/app.password/);
+  });
+
   // "byo" is jargon; the person registers the app themselves. MUTATION: put "byo app" back on any
   // provider → red.
   it("says 'own app', never 'byo app'", () => {
@@ -754,7 +763,7 @@ describe("the Sources masthead says 'needs you' only when the person must act", 
     );
     expect(s.needsYou).toBe(1);
     expect(s.notSyncing).toBe(1);
-    expect(s.sentence).toBe("Gmail is not syncing. Microsoft needs you.");
+    expect(s.sentence).toBe("Google (app password) is not syncing. Microsoft needs you.");
   });
 
   it("a credential wholly down that Postern tries again is not 'held'", () => {

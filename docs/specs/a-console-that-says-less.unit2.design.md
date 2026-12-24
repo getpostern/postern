@@ -59,6 +59,12 @@ The Apple Health screen, once an endpoint is minted, also links the remote-acces
 ## 5. What this unit does not do
 
 - No route, no redirect, no API call, no data shape, no colour, no new mark. The Gmail envelope mark leaves the connect pages; Sources keeps drawing it.
-- It does not rename the `gmail` provider anywhere outside `pages/connect`. Sources still names those connections "Gmail" (`api/format.ts`); that is reported, not changed here.
+- It does not rename the `gmail` provider anywhere outside `pages/connect`. Sources still names those connections "Gmail" (`api/format.ts`); that is reported, not changed here. (Superseded by the fix round: see section 6.)
 - It does not remove Microsoft's disabled client-secret field: it is the plate's form, and its ghost text is the one place the screen says no secret is needed.
 - It does not touch the docs site. The history line ("when this was written") leaves the Console; README, SETUP and the agent setup contract keep it.
+
+## 6. One name for a Google connection (fix round, F6)
+
+The rule: **a Google connection is "Google", whichever way it was made, and its way follows in parentheses: "Google (app password)" for a `gmail` connection, "Google (sign-in)" for a `google` one.** The way is always said, because the two ways can stand side by side: both can hold calendar and contacts, and the second starts paused. Where the subject is the Google account rather than a connection (the Add-a-source tile, the two connect screens' mastheads, "Google refused it", "Google does not promise…"), the word is "Google" alone and the screen's sub-line names the way, as section 1 set.
+
+It lives in one place, the brand table of `api/format.ts`, so every surface that names a provider gets it: Sources (group heads, the masthead sentence, the revoke confirm and toast), the connection detail (title, crumb, banner, the held label, the resume refusal), the erase picker, Home (the sector card and the attention band), the lens, the inspector's source cell and the record drill, and the OAuth return toast. On the app-password screen, the toast and the stored-password line name the connection the same way. The Sources sub-line for an app-password connection drops "app-password ·", since the name says it. The mail glyph keeps its drawing and is named "Google", like the Google glyph; the text beside it carries the way. No provider key, route or wire value changes.

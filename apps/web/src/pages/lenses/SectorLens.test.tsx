@@ -402,6 +402,22 @@ describe("the sources band shows the one clock for every healthy row", () => {
   });
 });
 
+// Fix round F6: the lens named a Google connection "Gmail" while the connect screens said "Google".
+// Both Google ways can hold one sector, so each row carries its way. MUTATION: put `gmail: "Gmail"`
+// back in api/format.ts, or name both "Google" → RED.
+describe("the sources band names a Google connection as Sources does", () => {
+  it("two Google ways in one sector are two named rows", async () => {
+    mockApi([
+      conn({ connectionId: "gm1", provider: "gmail", sector: "calendar", freshness: fresh("ok") }),
+      conn({ connectionId: "go1", provider: "google", sector: "calendar", status: "paused", freshness: fresh("paused") }),
+    ]);
+    renderLens("calendar");
+    expect(await screen.findByText("Google (app password)")).toBeTruthy();
+    expect(screen.getByText("Google (sign-in)")).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Gmail/);
+  });
+});
+
 describe("a failed connections read on the lens", () => {
   it("says the read failed and that it retries, never that the gate is not answering", async () => {
     // Any failed read lands here — a 403 from the Host guard, a 500 — so "The gate isn't answering"
