@@ -179,6 +179,39 @@ function couldBeModern(req: IncomingMessage, body: unknown): boolean {
 }
 
 /**
+ * The four Events methods whose body names an event in `params.name`. Postern's own list, never the package's
+ * header table: no other method's name header is ever forgiven.
+ */
+const EVENT_NAME_METHODS: ReadonlySet<string> = new Set(["events/poll", "events/stream", "events/subscribe", "events/unsubscribe"]);
+
+/**
+ * AN EVENTS CALL WITHOUT ITS NAME HEADER (docs/specs/an-events-call-without-its-name-header.md). The package
+ * refuses a request of the new revision whose body names something the `Mcp-Name` header must mirror when the
+ * header is absent (400, -32020), before Postern's handler runs. Its table of such methods has the four Events
+ * methods from 2.6.0 (2.5.0 has none of them), so a client on an older package sends them without the header,
+ * correct by its own table. For exactly that case Postern writes the header from the body's own `params.name`:
+ *  - only these four methods, only a single message that carries the envelope claim, and only when the request has
+ *    no `Mcp-Name` at all. A header that is present, even empty, is the package's to judge, as before;
+ *  - the value is the Base64 sentinel of the name's UTF-8 bytes, which the package decodes to exactly that name,
+ *    whatever characters it holds (a sentinel-shaped name too). A name that UTF-8 cannot carry (a lone surrogate)
+ *    is left alone and refused as before: no header can carry it;
+ *  - it runs after the bearer check and before the era decision, so both of the package's reads of this request
+ *    (`packageSaysModern`, then its entry) see the same headers. A single message with the claim whose method is not
+ *    `initialize` is never legacy by the package's rule, so the session edge never receives the header.
+ * The handler reads the same `params.name` and validates it, and the package reads the header for nothing but this
+ * comparison: the call reaches nothing that the same call with the header would not.
+ */
+function forgiveEventName(req: IncomingMessage, body: unknown): void {
+  if (req.headers["mcp-name"] !== undefined) return;
+  if (!isPlainObject(body) || typeof body.method !== "string" || !EVENT_NAME_METHODS.has(body.method) || !hasClaim(body)) return;
+  const name = (body.params as Record<string, unknown>).name; // a plain object: the claim is in its `_meta`
+  if (typeof name !== "string") return; // nothing to mirror: the package does not look for a header then
+  const bytes = Buffer.from(name, "utf8");
+  if (bytes.toString("utf8") !== name) return;
+  req.headers["mcp-name"] = `=?base64?${bytes.toString("base64")}?=`;
+}
+
+/**
  * The package's own era decision (`isLegacyRequest`, the same code its entry routes with), for a request
  * Postern has ALREADY authorized. A request it calls legacy after all (an `initialize` whose envelope names
  * a legacy revision, an all-legacy batch sent with the modern header) goes to the session edge.
@@ -666,6 +699,7 @@ export function startHttpEdge(opts: {
               rpcError(res, 400, -32600, `Invalid Request: Batch must not exceed ${MAX_BATCH} messages`);
               return;
             }
+            forgiveEventName(req, body); // authorized only, and before both of the package's reads
             if (await packageSaysModern(req, body)) {
               await serveStateless(req, res, body, checked.ctx);
               return;
