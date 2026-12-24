@@ -1238,9 +1238,12 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
     const wakeKey = `${key}\u0000${JSON.stringify([HEALTH_EVENT_NAME, a.sectors ?? "*", a.intervalSeconds])}`;
     const recent = recentWakes.get(wakeKey);
     if (recent !== undefined && Date.now() - recent < a.intervalSeconds * timing.secondMs) lastSentAt = recent;
+    // The cursor of the last frame written: a check that leaves `pos` elsewhere writes it at once (ADR 0047 decision 8).
+    let told: string | null = null;
 
     const write = (method: string, p: Record<string, unknown>): void => {
       if (done) return;
+      if (typeof p.cursor === "string") told = p.cursor;
       chain = chain
         .then(() => sctx.mcpReq.notify({ method, params: { ...p, _meta: meta } }))
         .catch(() => finish("client"));
@@ -1381,6 +1384,9 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
       } finally {
         checking = false;
       }
+      // A look that narrowed the position (or a read that moved it with nothing to tell) is written now, not at the
+      // next heartbeat: a client that keeps the last frame's cursor keeps this one. The same text writes nothing.
+      if (pos !== told) write("notifications/events/heartbeat", { cursor: pos });
       if (checkAgain) {
         checkAgain = false;
         schedule(0);
@@ -1403,6 +1409,12 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
       requestId,
     });
 
+    // What the position owes that lists nothing (a baseline of sectors that all deliver) moves it before `active`,
+    // so that the first frame carries the position the stream keeps.
+    if (owed && owed.entries.length === 0) {
+      pos = owed.cursor;
+      owed = null;
+    }
     // The first frame: where the stream starts, and whether the position given could not be continued.
     write("notifications/events/active", { cursor: pos, truncated, heartbeatMs });
     if (owed && owed.entries.length > 0) {
@@ -1414,8 +1426,6 @@ async function healthStream(deps: EventsDeps, params: StreamParams, sctx: Server
         waitingId = healthEventIdOf(a, owed);
         lastNewAt = waitingSince = Date.now();
       }
-    } else if (owed) {
-      pos = owed.cursor;
     }
     if (signal.aborted) finish("client");
     if (early.end) finish(early.end);

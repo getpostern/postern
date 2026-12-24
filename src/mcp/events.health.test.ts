@@ -436,6 +436,27 @@ describe("connections.health by stream", () => {
     expect(askMock).not.toHaveBeenCalled();
     expect(events.openStreamCount()).toBe(0);
   });
+
+  // MUTATION: the narrowed position waits for the next heartbeat (or every look writes a frame, or `active` carries
+  // the position from before the baseline) → red.
+  it("a look that narrows the position writes it at once; a look that leaves it as it is writes nothing", async () => {
+    record("c-1", "mail", "delivering");
+    const s = await open({ arguments: { intervalSeconds: 10 } });
+    // Two looks, nothing narrowed and nothing to tell: no frame after `active`, which carries the position kept.
+    await vi.advanceTimersByTimeAsync(2 * CHECK);
+    expect(methods(s.frames)).toEqual(["active"]);
+    expect(positions.get(s.frames[0].params.cursor as string)?.answered).toEqual(["calendar", "mail"]);
+    // Calendar is taken away, and the stream looks at once (as after endAgentSessions), well before its heartbeat.
+    resolved = ctxOf("a", ["mail"]);
+    events.recheckAgentStreams("u-1", "a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(methods(s.frames)).toEqual(["active", "heartbeat"]);
+    expect(positions.get(s.frames[1].params.cursor as string)?.answered).toEqual(["mail"]);
+    // Looks that keep that position write nothing more.
+    await vi.advanceTimersByTimeAsync(2 * CHECK);
+    expect(methods(s.frames)).toEqual(["active", "heartbeat"]);
+    s.abort();
+  });
 });
 
 describe("what an agent reads about connections.health", () => {
