@@ -216,7 +216,9 @@ describe("the words of a request (wakeUpModel)", () => {
     expect(HOW_WAKE_UPS_WORK).toContain("counts and a position");
     expect(all).not.toMatch(/only counts/);
     // The pace is the agent's, and a change is seen only when a source syncs: nothing claims real time.
-    expect(HOW_WAKE_UPS_WORK).toContain("Changes are told after a sync, at its pace: 10 s to a day.");
+    expect(HOW_WAKE_UPS_WORK).toContain("Wake-ups go after a sync, at the agent’s pace: 10 s to a day.");
+    // …and later while the agent's address fails: docs/SETUP.md §6 does not say it, so the fold must.
+    expect(HOW_WAKE_UPS_WORK).toContain("A failing address is retried later.");
     expect(all).not.toMatch(/real[- ]?time|instant/i);
     // The health wake-up's limit, word for word (truth 2 of the cut list's section 5).
     expect(HOW_WAKE_UPS_WORK).toContain("A health wake-up names the connection and one state word. It never carries the source’s name, the account or the error.");

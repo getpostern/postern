@@ -26,13 +26,16 @@ export const HEALTH_ASKS = "the health of its connections";
  *   - the agent then reads with its own key, under the grant you gave it;
  *   - a change is only seen when a source syncs, and told at the agent's interval, 10 s to a day
  *     (src/wake/event.ts INTERVAL_SECONDS): nothing here is real time (ADR 0046);
+ *   - a callback that fails is tried again later (src/wake/queue.ts), so a failing address delays it too —
+ *     docs/SETUP.md §6 does not say so yet, so this fold must;
  *   - a health wake-up names the connection and one of six words, and never the source's name, the account
  *     or the error (ADR 0047): that sentence is kept word for word.
  * At most 60 words, no sentence over 14 (the cut list's rules 2 and 4). What moved out of the old help lives in
- * docs/SETUP.md §6 ("Postern tells; it does not act", the full list of what a wake-up says, pause and resume).
+ * docs/SETUP.md §6 ("Postern tells; it does not act", the full list of what a wake-up says, pause and resume),
+ * and how each request is delivered is its own row ("Delivered by": an origin, or a stream it holds open).
  */
 export const HOW_WAKE_UPS_WORK =
-  "Your gate sends counts and a position to the agent’s address or stream. The agent reads the changes with its key, only what you allow. Changes are told after a sync, at its pace: 10 s to a day. A health wake-up names the connection and one state word. It never carries the source’s name, the account or the error.";
+  "A wake-up carries counts and a position. The agent reads the changes with its key, only what you allow. Wake-ups go after a sync, at the agent’s pace: 10 s to a day. A failing address is retried later. A health wake-up names the connection and one state word. It never carries the source’s name, the account or the error.";
 
 /**
  * What the list of streams can know, said beside it (design note §19). A stream lives in the memory of the ONE
