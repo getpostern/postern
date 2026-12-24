@@ -132,7 +132,7 @@ export function __setStreamTimingForTests(t: Partial<typeof DEFAULT_TIMING> | nu
  * a source still delivers.
  */
 export const SILENCE_SENTENCE =
-  "No change can mean that a source stopped delivering: ask for connections.health, or read describe_context, before you trust silence.";
+  "No change can mean that a source stopped delivering: read describe_context, or ask for connections.health where your client can, before you trust silence.";
 
 export const WAKE_EVENT_DESCRIPTION =
   "A wake-up says that changes you asked about were recorded: how many (`data.count`), of which `kinds`, in " +
@@ -206,11 +206,12 @@ export const HEALTH_EVENT_DESCRIPTION =
   "paused it); removed (the person removed it; describe_context no longer lists it). A wake-up carries no names, " +
   "accounts, providers or errors: read describe_context for them. `data.baseline` names the sectors that this " +
   "wake-up is the baseline for: for those, it lists every connection that is not delivering, so a connection of " +
-  "them that it does not list is delivering. The first wake-up after you start is the baseline for the sectors " +
-  "you follow, and so is the first one for a sector given back to your key after a look without it; otherwise a " +
-  "wake-up lists each connection whose word changed, once, with its word now. Keep the `cursor` of your last " +
-  "poll answer or stream frame, and give it back. `truncated: true` on a poll answer or on a stream's `active`: " +
-  "your position could not be continued, and the next wake-up is the baseline. A wake-up without data: call " +
+  "them that it does not list is delivering. A start owes you the baseline for the sectors you follow, and so " +
+  "does a sector given back to your key after a look without it. When a connection of those sectors is not " +
+  "delivering, the next wake-up is that baseline; when every one is delivering, no wake-up is sent for it. " +
+  "Every other wake-up lists each connection whose word changed, once, with its word now. Keep the `cursor` of " +
+  "your last poll answer or stream frame, and give it back. `truncated: true` on a poll answer or on a stream's " +
+  "`active`: your position could not be continued, and you are owed the baseline again. A wake-up without data: call " +
   "describe_context. Silence means that nothing changed only up to a bound: Postern tells that a source stopped " +
   "once describe_context has shown it loud for as long as it waits for that kind of source (a poll source that " +
   "fails or is overdue: its own cadence and retries; a stream: five minutes down), then within about a minute " +

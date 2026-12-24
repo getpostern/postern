@@ -492,7 +492,10 @@ describe("what an agent reads about connections.health", () => {
     expect(d).toContain("follow describe_context's rule for asking the person");
     expect(d).not.toMatch(/must act|ask (them|the person) to/);
     expect(d).toContain("carries no names, accounts, providers or errors");
-    expect(d).toContain("The first wake-up after you start is the baseline for the sectors you follow");
+    expect(d).toContain("A start owes you the baseline for the sectors you follow");
+    // A start whose sectors all deliver gets no wake-up: the text says so, and does not promise one.
+    expect(d).toContain("when every one is delivering, no wake-up is sent for it");
+    expect(d).not.toContain("The first wake-up after you start");
     expect(d).toContain("a sector given back to your key after a look without it");
     expect(d).toContain("Keep the `cursor` of your last poll answer or stream frame, and give it back");
     expect(d).toContain("A wake-up without data: call describe_context");
@@ -504,7 +507,8 @@ describe("what an agent reads about connections.health", () => {
       expect(t.endsWith(` ${events.SILENCE_SENTENCE}`)).toBe(true);
       expect(t.split(events.SILENCE_SENTENCE)).toHaveLength(2);
     }
-    expect(events.SILENCE_SENTENCE).toBe("No change can mean that a source stopped delivering: ask for connections.health, or read describe_context, before you trust silence.");
+    // True for a client of an older revision too, which cannot ask for an event: describe_context first.
+    expect(events.SILENCE_SENTENCE).toBe("No change can mean that a source stopped delivering: read describe_context, or ask for connections.health where your client can, before you trust silence.");
   });
 
   // MUTATION: the rule stated on error.needs_person and action_required alone (a dead bank link is not a case of it),
@@ -528,7 +532,9 @@ describe("what an agent reads about connections.health", () => {
       expect(healthWordOf(facts({ finance: itemStanding("plaid", item), paused: true }), now), `${item}, paused`).toBe("paused");
     }
     expect(healthWordOf(facts({ tone: "person" }), now)).toBe("needs_person");
-    // The texts that send an agent to the rule state no second one.
+    // The texts that send an agent to the rule state no second one; describe_context names the event, once.
     expect(events.HEALTH_EVENT_DESCRIPTION).toContain("follow describe_context's rule for asking the person");
+    expect(d.split("connections.health")).toHaveLength(2);
+    expect(d).toContain("where your client can, ask for the event connections.health to be told when this word changes");
   });
 });
