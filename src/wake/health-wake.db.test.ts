@@ -355,6 +355,53 @@ describe.skipIf(!HAS_DB)("an accepted wake-up never undoes a look's narrowing", 
   }, 120_000);
 });
 
+describe.skipIf(!HAS_DB)("a look never writes an old position back", () => {
+  // MUTATION: a look's write without its compare-and-set → red (the accepted words told twice).
+  it("an acceptance that lands while a narrowing look runs is kept: the accepted wake-up is told once", async () => {
+    const u = await seeds.user();
+    const g = await seeds.grant(u, ["mail", "calendar"]);
+    const m = await seeds.conn(u, "mail");
+    await record();
+    const id = await save(g.key, HEALTH, { intervalSeconds: 10 }, "race");
+    const clock = new Clock();
+    for (let i = 0; i < 3; i++) await clock.step();
+    script.set(m, "stopped");
+    await record();
+    for (let i = 0; i < 5 && (await queuedFor(id)).length === 0; i++) {
+      clock.t += 5_000;
+      await tick(clock.at());
+    }
+    expect((await queuedFor(id)).length).toBe(1);
+    // The next tick reads the key without calendar, so its look narrows the position it read. While it asks its one
+    // statement per user, calendar is given back and the sender accepts the queued wake-up (its last look sees
+    // calendar granted). The look must not then write its older, narrowed position over the accepted one.
+    await setSectors(g.id, ["mail"]);
+    clock.t += 5_000;
+    const now = clock.at();
+    const realQuery = pool.query.bind(pool);
+    let fired = false;
+    (pool as unknown as { query: unknown }).query = async (...a: unknown[]) => {
+      if (!fired && typeof a[0] === "string" && a[0].includes("json_object_agg(t.sector, t.top)")) {
+        fired = true;
+        (pool as unknown as { query: unknown }).query = realQuery;
+        await setSectors(g.id, ["mail", "calendar"]);
+        await sendDue(now);
+      }
+      return (realQuery as (...x: unknown[]) => unknown)(...a);
+    };
+    try {
+      await tick(now);
+    } finally {
+      (pool as unknown as { query: unknown }).query = realQuery;
+    }
+    expect(fired).toBe(true);
+    const accepted = parsed(bodiesAt("race")[0]).cursor;
+    expect((await requestRow(id)).position).toBe(accepted);
+    for (let i = 0; i < 4; i++) await clock.step();
+    expect(bodiesAt("race")).toHaveLength(1);
+  }, 60_000);
+});
+
 describe.skipIf(!HAS_DB)("another user and another sector move nothing for a saved health request", () => {
   /** Remove a connector and prune its health row at once: the horizon of its own user and sector moves. */
   async function removeAndPrune(connectorId: string): Promise<void> {
@@ -397,6 +444,102 @@ describe.skipIf(!HAS_DB)("another user and another sector move nothing for a sav
     expect(horizons.some((h) => h.user_id === b && h.sector === "mail" && BigInt(h.place) > BigInt(mark))).toBe(true); // not vacuous
     expect(horizons.some((h) => h.user_id === a && h.sector === "calendar")).toBe(true);
   }, 120_000);
+});
+
+describe.skipIf(!HAS_DB)("the health tick's own rules", () => {
+  /** A saved health request of a key with mail, past its baseline (which lists nothing), on its own clock. */
+  async function quiet(args: Record<string, unknown>, path: string) {
+    const u = await seeds.user();
+    const g = await seeds.grant(u, ["mail"]);
+    const m = await seeds.conn(u, "mail");
+    await record();
+    const id = await save(g.key, HEALTH, args, path);
+    const clock = new Clock();
+    for (let i = 0; i < 3; i++) await clock.step();
+    expect(bodiesAt(path)).toHaveLength(0);
+    // MUTATION: set the last match at a look that told nothing → red. Its baseline listed nothing: nothing matched.
+    expect((await pool.query(`select last_match_at from wake_requests where id = $1`, [id])).rows[0].last_match_at).toBeNull();
+    return { u, g, m, id, clock };
+  }
+  const rowState = async (id: string) =>
+    JSON.stringify((await pool.query(`select position, examined_to, examined_at, waiting_since, last_match_at, last_sent_at from wake_requests where id = $1`, [id])).rows[0]);
+
+  // MUTATION: told at the first look (settled always) → red.
+  it("a change is told at the look after it is first seen, not at that look", async () => {
+    const { m, clock } = await quiet({ intervalSeconds: 10 }, "burst");
+    script.set(m, "stopped");
+    await record();
+    await clock.step();
+    expect(bodiesAt("burst")).toHaveLength(0);
+    await clock.step();
+    expect(bodiesAt("burst").map((b) => listed(parsed(b), [m]))).toEqual([[[m, "stopped"]]]);
+  }, 60_000);
+
+  // MUTATION: no interval between two wake-ups (spaced always) → red.
+  it("never sooner than the interval after the last wake-up", async () => {
+    const { m, clock } = await quiet({ intervalSeconds: 60 }, "interval");
+    script.set(m, "stopped");
+    await record();
+    await clock.until(() => bodiesAt("interval").length === 1);
+    script.set(m, "delivering");
+    await record();
+    for (let i = 0; i < 6; i++) await clock.step(); // 30 s: settled, not spaced
+    expect(bodiesAt("interval")).toHaveLength(1);
+    await clock.until(() => bodiesAt("interval").length === 2, 12);
+    expect(listed(parsed(bodiesAt("interval")[1]), [m])).toEqual([[m, "delivering"]]);
+  }, 60_000);
+
+  // MUTATION: the back-off after a round given up is ignored → red.
+  it("waits out the back-off of a round given up", async () => {
+    const { m, id, clock } = await quiet({ intervalSeconds: 10 }, "backoff");
+    await pool.query(`update wake_requests set next_round_at = $2 where id = $1`, [id, new Date(clock.t + 3_600_000)]);
+    script.set(m, "stopped");
+    await record();
+    for (let i = 0; i < 4; i++) await clock.step();
+    expect(await queuedFor(id)).toEqual([]);
+    expect(bodiesAt("backoff")).toHaveLength(0);
+    await pool.query(`update wake_requests set next_round_at = null where id = $1`, [id]);
+    await clock.until(() => bodiesAt("backoff").length === 1);
+  }, 60_000);
+
+  // MUTATION: a look that changes nothing writes the row anyway → red.
+  it("a look that narrows nothing, sees nothing new and changes no wait writes nothing", async () => {
+    const { id, clock } = await quiet({ intervalSeconds: 10 }, "idle");
+    const before = await rowState(id);
+    for (let i = 0; i < 3; i++) await clock.step();
+    expect(await rowState(id)).toBe(before);
+  }, 60_000);
+
+  // MUTATION: a paused request is looked at (the tick queues for it, and only the sender's pause check hides it) → red.
+  it("a paused request is not looked at: nothing is queued for it and its row does not move", async () => {
+    const { u, m, id, clock } = await quiet({ intervalSeconds: 10 }, "paused");
+    await pauseWakeUp(u, id);
+    const before = await rowState(id);
+    script.set(m, "stopped");
+    await record();
+    for (let i = 0; i < 3; i++) {
+      clock.t += 5_000;
+      await tick(clock.at());
+      expect(await queuedFor(id)).toEqual([]);
+    }
+    expect(await rowState(id)).toBe(before);
+  }, 60_000);
+
+  // MUTATION: where a saved request starts ignores the cursor given, or never says truncated → red.
+  it("a saved request starts from the cursor given, narrowed by a look; a cursor that cannot be continued is said truncated and owes the baseline", async () => {
+    const u = await seeds.user();
+    const g = await seeds.grant(u, ["mail"]);
+    await seeds.conn(u, "mail");
+    await record();
+    const start = await rpc(base, g.key, "events/poll", { name: HEALTH, arguments: {}, cursor: null });
+    const kept = (await rpc(base, g.key, "events/poll", { name: HEALTH, arguments: {}, cursor: start.result!.cursor })).result!.cursor as string;
+    const fromKept = await rpc(base, g.key, "events/subscribe", { name: HEALTH, arguments: {}, cursor: kept, delivery: { mode: "webhook", url: hookUrl("from-kept"), secret: fakeSecret("kept") } });
+    expect(fromKept.result).toMatchObject({ cursor: kept, truncated: false });
+    expect((await requestRow(fromKept.result!.id as string)).position).toBe(kept);
+    const fromJunk = await rpc(base, g.key, "events/subscribe", { name: HEALTH, arguments: {}, cursor: "x".repeat(76), delivery: { mode: "webhook", url: hookUrl("from-junk"), secret: fakeSecret("junk") } });
+    expect(fromJunk.result).toMatchObject({ truncated: true });
+    expect(decodeHealthCursor((await requestRow(fromJunk.result!.id as string)).position, u)?.answered).toEqual([]); // owes the baseline
+  }, 60_000);
 });
 
 // ── Nothing but the four facts ──────────────────────────────────────────────────────────────────────
@@ -544,6 +687,7 @@ describe.skipIf(!HAS_DB)("erase, grants and ends act on health requests as on ch
       ["sectorsTextHealth", HEALTH, `{"sectors":"mail","intervalSeconds":10}`],
       ["sectorsTextChanges", CHANGES, `{"sectors":"mail","intervalSeconds":10}`],
       ["sectorsNumberChanges", CHANGES, `{"sectors":[1],"intervalSeconds":10}`],
+      ["sectorsEmptyHealth", HEALTH, `{"sectors":[],"intervalSeconds":10}`],
     ];
     for (const [tag, name, args] of shapes) {
       await pool.query(

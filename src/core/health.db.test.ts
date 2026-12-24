@@ -808,4 +808,19 @@ describe.skipIf(!HAS_DB)("a wake-up lists exactly what the read returns", () => 
     const changed = healthOccurrence(args, await health.readHealth(ctx, { cursor }))!;
     expect(changed.eventId).not.toBe(first.eventId);
   });
+
+  // MUTATION: the cheap question forgets the rule for a position ahead of every place handed out → red.
+  it("a position ahead of every place handed out is something to tell (a reset), by the cheap question and by the read", async () => {
+    const ctx = all(U1, ["mail"]);
+    await connector(U1, "mail");
+    await run();
+    const kept = await settled(ctx, ["mail"]);
+    const p = health.decodeHealthCursor(kept, U1)!;
+    const handed = (await pool.query(`select last_value::text as v from connection_health_place`)).rows[0].v as string;
+    const ahead = health.encodeHealthCursor({ ...p, mark: (BigInt(handed) + 1000n).toString() }, U1);
+    expect((await health.healthChangedAfter(ctx, { cursor: ahead, sectors: ["mail"] })).changed).toBe(true);
+    expect((await health.readHealth(ctx, { cursor: ahead, sectors: ["mail"] })).reset).toBe(true);
+    expect((await health.healthChangedAfter(ctx, { cursor: kept, sectors: ["mail"] })).changed).toBe(false);
+  });
 });
+

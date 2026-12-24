@@ -218,7 +218,8 @@ export const HEALTH_EVENT_DESCRIPTION =
   "fails or is overdue: its own cadence and retries; a stream: five minutes down), then within about a minute " +
   "(two after Postern starts), and never sooner than your interval after your last wake-up; a source that sends " +
   "when it wants is told quiet only after two days. Postern cannot tell you that Postern itself stopped: watch " +
-  "your poll or your stream fail. Arguments, all optional: `sectors` (default: every sector you are granted at " +
+  "your poll or your stream fail. Told only through a callback address, you get no such sign: poll now and then, or " +
+  "read describe_context, to check. Arguments, all optional: `sectors` (default: every sector you are granted at " +
   `each look) and \`intervalSeconds\` (at most one wake-up per this many seconds, ${INTERVAL_SECONDS.min} to ` +
   `${INTERVAL_SECONDS.max}, default ${INTERVAL_SECONDS.default}). A poll answer carries at most one wake-up; ask ` +
   "again after `nextPollMs`. A stream ends after an hour at most: open it again with its cursor.";

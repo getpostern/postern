@@ -772,8 +772,8 @@ create table if not exists wake_requests (
   secret_ref        text not null,
   prev_secret_ref   text,                        -- the secret before the last rotation, also signing until prev_secret_until
   prev_secret_until timestamptz,
-  position          text not null,               -- a get_changes cursor: where the next wake-up starts
-  examined_to       text not null,               -- a get_changes cursor: how far the matcher has looked
+  position          text not null,               -- its event's position (a get_changes cursor, or a health position): where the next wake-up starts; written only by src/wake/position.ts
+  examined_to       text not null,               -- the same kind of position: how far the tick has looked
   examined_at       timestamptz,                 -- when examined_to was last written
   waiting_since     timestamptz,                 -- the first match not yet told
   last_match_at     timestamptz,

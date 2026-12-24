@@ -65,5 +65,9 @@ export async function narrowQueuedPositions(q: Queryable, w: Omit<PositionWrite,
  * queueing). Inside the caller's transaction, which deletes the delivery.
  */
 export async function storeAcceptedPosition(q: Queryable, w: PositionWrite): Promise<void> {
-  await q.query(`update wake_requests set position = $3 where id = $1 and life = $2::uuid`, [w.id, w.life, w.to]);
+  // A compare-and-set, as every write here: against the position read under the row's lock, so that a tick's look
+  // that read the row before this acceptance cannot then write its older position back (its own set compares too).
+  const now = await q.query(`select position from wake_requests where id = $1 and life = $2::uuid for update`, [w.id, w.life]);
+  if (now.rows.length === 0) return;
+  await q.query(`update wake_requests set position = $3 where id = $1 and life = $2::uuid and position = $4`, [w.id, w.life, w.to, now.rows[0].position]);
 }

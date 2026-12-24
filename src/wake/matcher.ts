@@ -272,7 +272,7 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
         list.map((l) => ({ ctx: l.ctx, sectors: l.sectors, cursors: [l.row.position, l.row.examined_to] })),
       );
     } catch {
-      faulted("a user's look at health");
+      faultedHealth("a user's look at health");
       continue;
     }
     for (const [i, l] of list.entries()) {
@@ -293,7 +293,7 @@ async function tickLocked(now: Date): Promise<Omit<TickResult, "ran">> {
 function storedArgumentsReadable(stored: unknown): boolean {
   if (stored === null || typeof stored !== "object" || Array.isArray(stored)) return false;
   const sectors = (stored as { sectors?: unknown }).sectors;
-  return sectors === undefined || sectors === null || (Array.isArray(sectors) && sectors.every((x) => typeof x === "string"));
+  return sectors === undefined || sectors === null || (Array.isArray(sectors) && sectors.length > 0 && sectors.every((x) => typeof x === "string"));
 }
 
 /** Store a look's position for a request (src/wake/position.ts: the one writer), from the position the tick read. */
@@ -307,10 +307,15 @@ function storedHealthArgs(stored: unknown): unknown {
   return Object.fromEntries(Object.entries(stored as Record<string, unknown>).filter(([, v]) => v !== null));
 }
 
-/** The end a refusal of a health request's look gives it, or null for a failure that may pass. */
-function healthEndOf(e: unknown): EndReason | null {
+/**
+ * The end a failure of a health request's look gives it: only a refusal of the request itself (its key no longer
+ * holds its sectors, or this build refuses its stored arguments). Anything else, a database error included, is a
+ * fault of Postern, not of the request: it stays (a schema of another build during an upgrade must not end every
+ * saved request), and the tick goes on to the next one.
+ */
+export function healthEndOf(e: unknown): EndReason | null {
   if (e instanceof AccessDenied) return "sector";
-  if (isInvalid(e)) return "invalid";
+  if (e instanceof QueryValidationError) return "invalid";
   return null;
 }
 
@@ -319,7 +324,7 @@ async function decideHealth(row: Row, ctx: AuthContext, sectors: string[] | unde
   if ("error" in a) {
     const reason = healthEndOf(a.error);
     if (reason) await endRequest(row.id, reason, now);
-    else throw a.error;
+    else faultedHealth("a health request's look");
     return false;
   }
   const [atPosition, atExamined] = a.looks;
@@ -344,7 +349,7 @@ async function decideHealth(row: Row, ctx: AuthContext, sectors: string[] | unde
     } catch (e) {
       const reason = healthEndOf(e);
       if (reason) await endRequest(row.id, reason, now);
-      else throw e;
+      else faultedHealth("a health request's read");
       return false;
     }
   }
@@ -352,10 +357,8 @@ async function decideHealth(row: Row, ctx: AuthContext, sectors: string[] | unde
   if (position === row.position && examined === row.examined_to && sameWait && !fresh) return false; // an idle look writes nothing
   if (position !== row.position) await looked(pool, row, position);
   await pool.query(
-    `update wake_requests set examined_to = $2, examined_at = $3, waiting_since = $4,
-                              last_match_at = case when $5 then $3::timestamptz else last_match_at end
-      where id = $1 and life = $6::uuid`,
-    [row.id, examined, now, waitingSince, fresh && owed, row.life],
+    `update wake_requests set examined_to = $2, examined_at = $3, waiting_since = $4 where id = $1 and life = $5::uuid`,
+    [row.id, examined, now, waitingSince, row.life],
   );
   return false;
 }
@@ -398,7 +401,7 @@ async function enqueueHealth(
       // The position kept is the narrowed one until the receiver accepts; then it moves to the read's.
       if (position !== row.position) await looked(q, row, position);
       await q.query(
-        `update wake_requests set examined_to = $2, examined_at = $3, last_sent_at = $3, last_match_at = coalesce(last_match_at, $3), waiting_since = null
+        `update wake_requests set examined_to = $2, examined_at = $3, last_sent_at = $3, last_match_at = $3, waiting_since = null
           where id = $1`,
         [row.id, examined, now],
       );
@@ -420,6 +423,21 @@ function isInvalid(e: unknown): boolean {
   const code = (e as { code?: unknown } | null)?.code;
   // 22: Postgres refused a value as data; 42: a name it does not know (a condition a later build no longer has).
   return typeof code === "string" && (code.startsWith("22") || code.startsWith("42"));
+}
+
+/** The last time each health fault was logged: a fault that lasts (a schema of another build) is said every 10 minutes, not at every tick. */
+const healthFaultLogged = new Map<string, number>();
+export const HEALTH_FAULT_LOG_MS = 10 * 60_000;
+/** Test seam: forget when each health fault was last logged. */
+export function __resetHealthFaultsForTests(): void {
+  healthFaultLogged.clear();
+}
+export function faultedHealth(what: string): void {
+  const at = performance.now();
+  const last = healthFaultLogged.get(what);
+  if (last !== undefined && at - last < HEALTH_FAULT_LOG_MS) return;
+  healthFaultLogged.set(what, at);
+  faulted(what);
 }
 
 function faulted(what: string): void {

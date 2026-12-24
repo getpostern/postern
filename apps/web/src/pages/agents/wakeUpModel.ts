@@ -31,7 +31,7 @@ export const WAKE_UPS_HELP = [
 
 /** What the two actions do, said once under the list. */
 export const WAKE_UPS_ACTIONS_NOTE =
-  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose (about the health of its connections: each connection whose word changed, once, with its word now); a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. End closes a stream and tells the agent why. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
+  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose (about the health of its connections: from where it stopped, what it has not been told yet); a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. End closes a stream and tells the agent why. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
 
 /**
  * What the list of streams can know, said beside it (design note §19). A stream lives in the memory of the ONE
@@ -76,7 +76,7 @@ export function removedToast(agentId: string): string {
 export function resumedToast(r: Pick<WakeUpRequest, "agentId" | "suspended" | "name">): string {
   if (r.suspended) return `Resumed. It stays suspended until ${r.agentId} renews it.`;
   return isHealth(r)
-    ? `Resumed. ${r.agentId} is told, once for each connection, the health that changed while it was paused.`
+    ? `Resumed. ${r.agentId} is told, from where it stopped, the health it has not been told yet.`
     : `Resumed. ${r.agentId} is told about what matched while it was paused.`;
 }
 

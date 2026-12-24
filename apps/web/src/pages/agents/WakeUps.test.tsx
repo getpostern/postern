@@ -559,9 +559,9 @@ describe("a request or a stream about the health of its connections (connections
   });
 
   // MUTATION: a health request resumed with the changes request's sentence → red.
-  it("a resume says exactly what is told: once for each connection, the health that changed while it was paused", () => {
+  it("a resume says what is told: from where it stopped, the health it has not been told yet", () => {
     expect(resumedToast({ agentId: "study-helper", suspended: false, name: "connections.health" })).toBe(
-      "Resumed. study-helper is told, once for each connection, the health that changed while it was paused.",
+      "Resumed. study-helper is told, from where it stopped, the health it has not been told yet.",
     );
     expect(resumedToast({ agentId: "study-helper", suspended: false, name: "changes.matched" })).toBe("Resumed. study-helper is told about what matched while it was paused.");
     expect(resumedToast({ agentId: "study-helper", suspended: true, name: "connections.health" })).toBe("Resumed. It stays suspended until study-helper renews it.");

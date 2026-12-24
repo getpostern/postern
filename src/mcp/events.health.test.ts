@@ -509,6 +509,8 @@ describe("what an agent reads about connections.health", () => {
     expect(d).toContain("A wake-up without data: call describe_context");
     expect(d).toMatch(/Silence means that nothing changed only up to a bound: .*own cadence and retries.*five minutes down.*within about a minute.*your interval.*only after two days/);
     expect(d).toContain("Postern cannot tell you that Postern itself stopped: watch your poll or your stream fail");
+    // MUTATION: leave out the clause for an agent told only by callback → red.
+    expect(d).toContain("Told only through a callback address, you get no such sign: poll now and then, or read describe_context, to check.");
     // The sentence on silence, once, at the end of the two texts that tell of changes.
     const { GET_CHANGES_DESCRIPTION } = await import("./server.js");
     for (const t of [events.WAKE_EVENT_DESCRIPTION, GET_CHANGES_DESCRIPTION]) {
