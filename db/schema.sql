@@ -77,7 +77,7 @@ create table if not exists provider_credentials (
   external_item_id        text,                        -- Plaid Item id (0007) — per-Item keying; NULL for every non-Plaid provider
   item_error_code         text,                        -- Plaid /item/get error_code (0007); null = healthy
   consent_expiration_time timestamptz,                 -- Plaid consent clock (0007); pollable re-consent deadline
-  item_status             text,                        -- Plaid classified health (0007): ok | action_required | transient | dead
+  item_status             text,                        -- Plaid classified health (0007): ok | action_required | transient | dead; or removed (an erase removed the Item and Plaid confirmed)
   granted_scopes  text[] not null default '{}',
   status          text not null default 'active',     -- active | needs_reauth | revoked
   expires_at      timestamptz,

@@ -37,6 +37,7 @@ import type {
   CreateConnectorResult,
   DisconnectResult,
   EraseBody,
+  EraseResult,
   FinanceBankSummary,
   FinanceDedupCandidate,
   FinanceDedupConfirmation,
@@ -59,6 +60,7 @@ import type {
   FetchLiveResult,
   SchemaResult,
   Sector,
+  VaultKeyStatus,
   WakeUpRemoved,
   WakeUpRequest,
   WakeUps,
@@ -117,7 +119,7 @@ export interface PlaidHostedLinkResult {
 
 /** Per-Item connection health (the error-state machine), surfaced so the Console can offer a
  *  "Reconnect" affordance on `action_required`. */
-export type PlaidHealthStatus = "ok" | "action_required" | "transient" | "dead";
+export type PlaidHealthStatus = "ok" | "action_required" | "transient" | "dead" | "removed";
 
 /** One bank exchanged + connected behind a hosted-link session (one per Plaid Item). */
 export interface PlaidConnectedItem {
@@ -355,7 +357,11 @@ export interface RestClient {
   setSyncInterval(connectionId: string, intervalSec: number | null): Promise<{ ok: true }>;
   revokeCredential(credentialId: string): Promise<RevokeCredentialResult>;
   /** Hard-disconnect a connection (#18). `confirmToken` is a fat-finger guard — echo the connectionId. */
-  disconnectConnection(connectionId: string, confirmToken: string): Promise<DisconnectResult>;
+  disconnectConnection(
+    connectionId: string,
+    confirmToken: string,
+    opts?: { removeEvenIfStillLinked?: boolean },
+  ): Promise<DisconnectResult>;
   /** Remove a revoked agent grant (#24). Gated server-side to already-revoked agents. */
   deleteAgent(agentId: string): Promise<{ ok: true }>;
   // onboarding
@@ -452,7 +458,11 @@ export interface RestClient {
   setPrivateOrigins(origins: string[]): Promise<{ origins: string[] }>;
 
   // data-control (Phase-2 flows; design-aware in U0)
-  erase(body: EraseBody): Promise<unknown>;
+  erase(body: EraseBody): Promise<EraseResult>;
+  /** Where the vault key lives and whether its backup is acknowledged. Never the key. */
+  vaultKeyStatus(): Promise<VaultKeyStatus>;
+  /** The person's statement that they hold a copy; `keyPath` is the path they were shown. */
+  acknowledgeVaultKey(keyPath: string): Promise<VaultKeyStatus>;
   /** The whole bundle. `signal` ends the request when the caller stops waiting for it. */
   exportBundle(signal?: AbortSignal): Promise<unknown>;
   // audit / health
@@ -577,8 +587,11 @@ export const api: RestClient = {
   revokeCredential(credentialId) {
     return request<RevokeCredentialResult>("POST", `/api/credentials/${seg(credentialId)}/revoke`);
   },
-  disconnectConnection(connectionId, confirmToken) {
-    return request<DisconnectResult>("DELETE", `/api/connectors/${seg(connectionId)}`, { confirmToken });
+  disconnectConnection(connectionId, confirmToken, opts) {
+    return request<DisconnectResult>("DELETE", `/api/connectors/${seg(connectionId)}`, {
+      confirmToken,
+      ...(opts?.removeEvenIfStillLinked ? { removeEvenIfStillLinked: true } : {}),
+    });
   },
 
   // ── onboarding ──
@@ -713,8 +726,14 @@ export const api: RestClient = {
   },
 
   // ── data-control (Phase-2) ──
+  vaultKeyStatus() {
+    return request<VaultKeyStatus>("GET", "/api/vault-key");
+  },
+  acknowledgeVaultKey(keyPath) {
+    return request<VaultKeyStatus>("POST", "/api/vault-key/acknowledge", { confirm: keyPath });
+  },
   erase(body) {
-    return request<unknown>("POST", "/api/erase", body);
+    return request<EraseResult>("POST", "/api/erase", body);
   },
   exportBundle(signal) {
     return request<unknown>("GET", "/api/export", undefined, signal);

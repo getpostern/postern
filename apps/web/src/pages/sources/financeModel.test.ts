@@ -94,10 +94,14 @@ describe("plaidBankRows", () => {
     expect(JSON.stringify(row)).not.toContain("consent ok");
   });
 
-  it("a lapsed Item reads 'consent lapsed' (seal) and asks for Reconnect (#73 broken row)", () => {
+  // after-an-erase-a-bank-is-told-truly.md, Acceptance 5 (review S2): the server serves action_required for a lapsed
+  // consent, a consent that ends within days, a login to renew and unknown codes, and the banks view serves no
+  // reason. So the row says "needs you", never "consent lapsed". MUTATION: say "consent lapsed" for it again → red.
+  it("an Item that asks for re-approval reads 'needs you' (seal) and asks for Reconnect (#73 broken row)", () => {
     const banks = [bank({ health: "action_required" })];
     const [row] = plaidBankRows(banks, [plaidConn()]);
-    expect(row.consent).toEqual({ text: "consent lapsed", alarm: true });
+    expect(row.consent).toEqual({ text: "needs you", alarm: true });
+    expect(JSON.stringify(row)).not.toContain("consent lapsed");
     expect(row.lastHeard.alarm).toBe(true);
     expect(row.needsReconnect).toBe(true);
   });
@@ -131,8 +135,9 @@ describe("plaidBankRows", () => {
   it.each([
     ["ok", "every 2h · poll", false] as const,
     ["unknown", "every 2h · poll", false] as const,
-    ["action_required", "consent lapsed", true] as const,
-    ["error", "consent lapsed", true] as const,
+    ["action_required", "needs you", true] as const,
+    // MUTATION: consentCell says "consent lapsed" for `error` again (a link that is gone, a removed connection) → red.
+    ["error", "needs you", true] as const,
   ])("health=%s puts %o in the cadence lane", (health, text, isAlarm) => {
     const [row] = plaidBankRows([bank({ health })], [plaidConn()]);
     expect(row.cadence).toEqual({ text, alarm: isAlarm });
@@ -170,7 +175,7 @@ describe("plaidBankRows", () => {
     const healthy = plaidBankRows([bank({ health: "ok" })], [plaidConn()])[0];
     expect(lapsed.needsReconnect).toBe(true);
     // and the lapse displaces the schedule in the cadence lane, which is where it is drawn
-    expect(lapsed.cadence).toEqual({ text: "consent lapsed", alarm: true });
+    expect(lapsed.cadence).toEqual({ text: "needs you", alarm: true });
     expect(healthy.needsReconnect).toBe(false);
   });
 
@@ -403,7 +408,7 @@ describe("the Plaid lane is one row per (connection × institution), not per car
       [plaidConn()],
     );
     expect(rows).toHaveLength(1);
-    expect(rows[0].consent).toEqual({ text: "consent lapsed", alarm: true });
+    expect(rows[0].consent).toEqual({ text: "needs you", alarm: true });
     expect(rows[0].needsReconnect).toBe(true);
   });
 
@@ -459,14 +464,14 @@ describe("a failing bank is not syncing, and asks for no reconnect", () => {
     expect(row.lastHeard.alarm).toBe(true);
     expect(row.needsReconnect).toBe(false);
     const [lapsed] = plaidBankRows([bank({ health: "action_required" })], [plaidConn()]);
-    expect(lapsed.cadence.text).toBe("consent lapsed");
+    expect(lapsed.cadence.text).toBe("needs you");
     expect(lapsed.needsReconnect).toBe(true);
   });
 
   it("a card that merged with a failing connector does not hide a lapse, and is not hidden by an ok one", () => {
     const failing = bank({ health: "failing", bankKey: "k-a" });
     const lapsed = bank({ health: "action_required", bankKey: "k-b" });
-    expect(plaidBankRows([failing, lapsed], [plaidConn()])[0].cadence.text).toBe("consent lapsed");
+    expect(plaidBankRows([failing, lapsed], [plaidConn()])[0].cadence.text).toBe("needs you");
     expect(plaidBankRows([bank({ health: "ok", bankKey: "k-c" }), failing], [plaidConn()])[0].cadence.text).toBe("not syncing");
   });
 });

@@ -24,7 +24,7 @@ export { STREAM_DWELL_MS };
  * left out on purpose (passed as 'active', calm, and not needing the person), because a failed run is the tuple's
  * to judge (loud, or the person must act), never the Item's. So:
  * `action_required` (a login or consent to renew, a consent that ends within days) and `error` (a dead Item: a
- * fresh link) for Plaid; `ok` or `unknown` otherwise.
+ * fresh link; or an Item that Postern removed at Plaid) for Plaid; `ok` or `unknown` otherwise.
  */
 export function itemStanding(provider: string, itemStatus: string | null): FinanceHealth {
   return financeHealth({ provider, status: "active", itemStatus, alarm: false, needsPerson: false });
@@ -152,7 +152,9 @@ export function healthFactsOf(row: WordRow, tuple: Freshness, now: Date): Health
   }
   return {
     removed: row.status === "revoked",
-    paused: row.status === "paused",
+    // A paused bank whose link is gone is told as the tuple tells it (the person must act), not as paused:
+    // resuming it cannot bring it back.
+    paused: row.status === "paused" && tuple.error?.link_gone !== true,
     tone,
     loud,
     failureBoundMs: farMs,

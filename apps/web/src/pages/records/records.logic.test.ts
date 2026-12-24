@@ -37,6 +37,7 @@ import {
   sinceParam,
 } from "./ledger";
 import {
+  ERASE_FINISH_LATER,
   ERASE_NO_UNDO,
   ERASE_PLAID_ALL,
   ERASE_PLAID_ONE,
@@ -44,14 +45,18 @@ import {
   ERASE_PUSHED_ONE,
   ERASE_REMOVED_ALL,
   ERASE_REMOVED_ONE,
+  ERASE_STILL_LINKED,
+  ERASE_STILL_LINKED_PAUSED,
   ERASE_STREAM_ALL,
   ERASE_STREAM_ONE,
   ERASE_TOKEN,
   ERASE_UNSEEN_ONE,
+  bankOutcomeLine,
   eraseBodyFrom,
   eraseConsequence,
   eraseReach,
   eraseTargetReady,
+  erasedLine,
   type EraseReach,
 } from "./erase";
 import { providerKindLine } from "./settings";
@@ -469,24 +474,57 @@ describe("#78 — the export filename mirrors the bundle download's convention",
   });
 });
 
-describe("#74 — erase scope → body always carries the typed guard, only the scope's own target", () => {
-  it("connection scope sends connectionId (never sector)", () => {
+// The wire's `confirm` is the token the SERVER checks (src/rest/erase-routes.ts): the connection id, the
+// sector, or ERASE-ALL. It used to be the word the person types, which the server refused with a 400, so no
+// erase from the Console ever ran (after-an-erase-a-bank-is-told-truly.design.md).
+// MUTATION: send `confirm: ERASE_TOKEN` again → every cell below goes RED.
+describe("#74 — erase scope → body carries the server's own token, and only the scope's own target", () => {
+  it("connection scope sends connectionId (never sector), and echoes it as the token", () => {
     const b = eraseBodyFrom("connection", { connectionId: "conn_1", sector: "mail" });
-    expect(b).toEqual({ scope: "connection", confirm: "ERASE", connectionId: "conn_1" });
+    expect(b).toEqual({ scope: "connection", confirm: "conn_1", connectionId: "conn_1" });
     expect(b.sector).toBeUndefined();
   });
 
-  it("sector scope sends sector (never connectionId)", () => {
+  it("sector scope sends sector (never connectionId), and echoes it as the token", () => {
     const b = eraseBodyFrom("sector", { connectionId: "conn_1", sector: "finance" });
-    expect(b).toEqual({ scope: "sector", confirm: "ERASE", sector: "finance" });
+    expect(b).toEqual({ scope: "sector", confirm: "finance", sector: "finance" });
   });
 
-  it("all scope sends neither target", () => {
-    expect(eraseBodyFrom("all", {})).toEqual({ scope: "all", confirm: "ERASE" });
+  it("all scope sends neither target, and the server's ERASE-ALL", () => {
+    expect(eraseBodyFrom("all", {})).toEqual({ scope: "all", confirm: "ERASE-ALL" });
   });
 
-  it("the confirm token is the literal fat-finger guard", () => {
+  it("the typed guard is the literal ERASE, and it never rides the wire", () => {
     expect(ERASE_TOKEN).toBe("ERASE");
+    for (const b of [eraseBodyFrom("all", {}), eraseBodyFrom("sector", { sector: "mail" }), eraseBodyFrom("connection", { connectionId: "c" })]) {
+      expect(b.confirm).not.toBe(ERASE_TOKEN);
+    }
+  });
+});
+
+// After the act, the answer says what Plaid did, bank by bank (after-an-erase-a-bank-is-told-truly.md, 6).
+describe("the erase result: each bank is told whether Plaid unlinked it", () => {
+  const ok = { connectionId: "11111111-aaaa-4bbb-8ccc-000000000001", institution: "Example Bank", unlinked: true };
+  const not = { connectionId: "22222222-aaaa-4bbb-8ccc-000000000002", institution: null, unlinked: false };
+
+  // MUTATION: bankOutcomeLine says "unlinked" whatever the answer → RED.
+  it("unlinked only when the server says Plaid confirmed; otherwise it says Plaid did not confirm", () => {
+    expect(bankOutcomeLine(ok)).toBe("Example Bank: unlinked at Plaid.");
+    expect(bankOutcomeLine(not)).toBe("Plaid bank · 22222222: Plaid did not confirm the unlink.");
+    expect(bankOutcomeLine(not)).not.toMatch(/\bunlinked\b/);
+  });
+
+  it("the rows count, and the warning under a bank still linked, say what is true either way", () => {
+    expect(erasedLine(1)).toBe("Erased. 1 cached row is gone.");
+    expect(erasedLine(1204)).toBe("Erased. 1,204 cached rows are gone.");
+    expect(ERASE_STILL_LINKED).toMatch(/may still be linked/);
+    expect(ERASE_STILL_LINKED).toMatch(/fills again at its next sync/);
+  });
+
+  it("no sentence of the result runs past 14 words", () => {
+    for (const t of [erasedLine(12), bankOutcomeLine(ok), bankOutcomeLine(not), ERASE_STILL_LINKED, ERASE_STILL_LINKED_PAUSED, ERASE_FINISH_LATER]) {
+      for (const sentence of t.split(/(?<=\.)\s+/)) expect(sentence.split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(14);
+    }
   });
 });
 
@@ -661,8 +699,8 @@ describe("erase consequence copy states the real blast radius and that erase ≠
     expect(mixed.blast).toMatch(/The rest read their source again at their next sync\./);
   });
 
-  // The server does not check that Plaid confirmed the removal (N4). So no sentence may state the
-  // removal as done; each says what Postern asks, what follows IF it happened, and how to tell.
+  // Before the act nothing is known of Plaid's answer. So no sentence may state the removal as done; each
+  // says what Postern asks, what follows IF it happened, and how to tell. The result says what happened.
   // MUTATION: "Plaid unlinks this bank." or "Plaid banks are unlinked at Plaid." → RED.
   it("the Plaid sentences are true whether or not Plaid confirmed", () => {
     for (const t of [ERASE_PLAID_ONE, ERASE_PLAID_ALL]) {

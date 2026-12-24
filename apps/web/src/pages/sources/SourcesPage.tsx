@@ -80,20 +80,24 @@ function HeardCell({ cell }: { cell: Cell }): JSX.Element {
 function ManageCell({
   connectionId,
   reconnect = false,
+  linkGone = false,
 }: {
   connectionId: string;
   reconnect?: boolean;
+  /** A bank link removed at Plaid (served `link_gone`): it asks for the person, but nothing reconnects it. */
+  linkGone?: boolean;
 }): JSX.Element {
   // reconnect_kind is not served (#89/#73): a broken row's "Reconnect →" cannot know the custody
   // flow, so it navigates to the connection's own page (the "Manage this connection →" fallback)
-  // rather than guessing.
+  // rather than guessing. A link that is gone keeps the emphasis but says "Manage →": its page leads to
+  // adding the bank again, and "Reconnect" would name an act that cannot work.
   return (
     <div className={styles.colManage}>
       <Link
         to={`/sources/${encodeURIComponent(connectionId)}`}
         className={`${styles.manageLink} ${reconnect ? styles.manageStrong : ""}`}
       >
-        {reconnect ? "Reconnect →" : "Manage →"}
+        {reconnect && !linkGone ? "Reconnect →" : "Manage →"}
       </Link>
     </div>
   );
@@ -244,7 +248,7 @@ function BankRow({ bank }: { bank: PlaidBankRow }): JSX.Element {
       {/* The bank's own inherited schedule — displaced only by a consent lapse (§18.2). */}
       <CadenceCell cell={bank.cadence} />
       <HeardCell cell={bank.lastHeard} />
-      <ManageCell connectionId={bank.connectionId} reconnect={bank.needsReconnect} />
+      <ManageCell connectionId={bank.connectionId} reconnect={bank.needsReconnect} linkGone={bank.linkGone} />
     </div>
   );
 }

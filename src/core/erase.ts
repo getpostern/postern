@@ -25,7 +25,9 @@
 // way and runs again leaves no entry behind.
 
 import { pool } from "../db.js";
-import { allDomainTables, tablesForSector, type DomainTableRef } from "./schema.js";
+import { allDomainTables, tablesForSector, UNION_SOID_PREFIX, type DomainTableRef } from "./schema.js";
+import { institutionsLabel } from "./context.js";
+import { ITEM_REMOVED } from "./freshness.js";
 import { reconcileFinance } from "./finance-dedup.js";
 import { forgetChanges, type ForgetScope } from "../changes/forget.js";
 import { resetFirstLoad } from "../changes/first-load.js";
@@ -41,39 +43,65 @@ import type { AuthContext } from "../auth/index.js";
 
 export type EraseScope = "connection" | "sector" | "all";
 
+/** What happened at Plaid to one bank in an erase's scope. Carries no token and no account detail. */
+export interface PlaidUnlinkOutcome {
+  /** connectors.id of the bank. */
+  connectionId: string;
+  /** The bank's name, read before its rows went (describe_context's label rule); null when none was cached. */
+  institution: string | null;
+  /**
+   * True only when Plaid confirmed that the bank link is gone: now (removePlaidItem), or at an earlier erase
+   * (the credential already reads ITEM_REMOVED, and Plaid is not asked again). False: Plaid did not confirm,
+   * so the link may still be live and billed; the bank keeps its link and fills again at its next sync.
+   */
+  unlinked: boolean;
+  /** True when the link was already gone before this erase (ITEM_REMOVED): Plaid was not asked again. */
+  alreadyUnlinked: boolean;
+}
+
 /**
- * Stop (Plaid /item/remove) every Plaid Item matched by `where` BEFORE its rows are wiped — billing
+ * Ask Plaid to remove (/item/remove) every Plaid Item matched by `where` BEFORE its rows are wiped — billing
  * safety (wave 13): an erase that leaves the Item live keeps the paid Production subscription running.
- * Best-effort: removePlaidItem swallows per-Item failures and the whole step is try/caught, so a
- * billing-stop hiccup NEVER blocks the destructive erase. `where`/values select connectors⋈credentials.
+ * `where`/values select connectors⋈credentials.
  *
- * Plaid is SPECIAL among providers here: /item/remove INVALIDATES the access_token upstream, so a
- * post-erase re-sync of an erased Plaid connection CANNOT just resume — it needs a brand-new (NOT
- * update-mode) Link, because the Item itself is gone. (Every other provider's credential survives an
- * erase and re-syncs as-is.) So right after the removals we stamp the kept credentials item_status='dead'
- * — erase keeps credential rows, and 'dead' is exactly the Console/describe_context cue "this needs a
- * fresh Link", never a stale 'ok'. Best-effort, inside the same try — never block the erase on it.
+ * Plaid is SPECIAL among providers here: /item/remove INVALIDATES the access_token upstream, so a removed
+ * Item can never sync again — it needs a brand-new (NOT update-mode) Link. (Every other provider's
+ * credential survives an erase and re-syncs as-is.) So each credential whose removal Plaid CONFIRMED is
+ * stamped ITEM_REMOVED, the cue the one freshness derivation turns into "the link is gone" for the Console
+ * and describe_context alike. A removal Plaid did not confirm stamps nothing: the bank keeps its link, its
+ * token and its status, and the answer says so, bank by bank (after-an-erase-a-bank-is-told-truly.md).
+ *
+ * A failure AT PLAID never blocks the erase (removePlaidItem never throws). A failure of this database is
+ * not caught: it stops the erase before any row goes, and running it again finishes, since an Item that is
+ * already gone answers ITEM_NOT_FOUND, which counts as confirmed. A revoked connection, or a credential with
+ * no token, is left out: Postern can never unlink it, so it is never offered a retry that cannot work.
  */
-async function stopPlaidItems(where: string, values: unknown[], userId: string): Promise<void> {
-  try {
-    const res = await pool.query(
-      `select pc.secret_ref from connectors c join provider_credentials pc on pc.id = c.credential_id
-        where c.provider = 'plaid' and ${where}`,
-      values,
-    );
-    for (const r of res.rows) await removePlaidItem((r.secret_ref ?? null) as string | null, userId);
-    // The removed Items' access tokens are now dead upstream → mark the (kept) credentials so a future
-    // re-sync prompts a FRESH Link rather than silently failing against an invalidated token.
-    await pool.query(
-      `update provider_credentials pc
-          set item_status = 'dead'
-         from connectors c
-        where c.credential_id = pc.id and c.provider = 'plaid' and ${where}`,
-      values,
-    );
-  } catch {
-    // best-effort billing stop + status stamp — never block the erase over it.
+async function stopPlaidItems(where: string, values: unknown[], userId: string): Promise<PlaidUnlinkOutcome[]> {
+  const res = await pool.query(
+    `select c.id, pc.id as credential_id, pc.secret_ref, pc.item_status,
+            (select array_agg(distinct btrim(fa.institution_name))
+               from finance_accounts fa
+              where fa.connection_id = c.id and fa.user_id = c.user_id and fa.deleted_at is null
+                and fa.source_object_id not like $${values.length + 1} and btrim(fa.institution_name) <> '') as names
+       from connectors c join provider_credentials pc on pc.id = c.credential_id
+      where c.provider = 'plaid' and c.status <> 'revoked' and pc.secret_ref is not null and ${where}
+      order by c.created_at, c.id`,
+    [...values, `${UNION_SOID_PREFIX}%`],
+  );
+  const out: PlaidUnlinkOutcome[] = [];
+  for (const r of res.rows) {
+    const institution = institutionsLabel((r.names as string[] | null) ?? []);
+    const already = r.item_status === ITEM_REMOVED;
+    const unlinked = already || (await removePlaidItem(r.secret_ref as string, userId));
+    if (unlinked && !already) {
+      await pool.query(
+        `update provider_credentials set item_status = $1, item_error_code = null where id = $2 and user_id = $3`,
+        [ITEM_REMOVED, r.credential_id, userId],
+      );
+    }
+    out.push({ connectionId: r.id as string, institution, unlinked, alreadyUnlinked: already });
   }
+  return out;
 }
 
 export interface EraseResult {
@@ -82,6 +110,8 @@ export interface EraseResult {
   deleted: Record<string, number>;
   /** Sum of all per-table counts (the authoritative "how many rows left"). */
   total: number;
+  /** One entry per Plaid bank in scope: whether Plaid confirmed that its link is gone. Empty when none. */
+  plaid: PlaidUnlinkOutcome[];
 }
 
 /** A v4-shaped uuid (the connectors.id form). A non-uuid id is "unknown" (404), never a bad-uuid 500. */
@@ -104,6 +134,8 @@ export async function eraseData(
 ): Promise<EraseResult> {
   const deleted: Record<string, number> = {};
   let total = 0;
+  // What Plaid answered for each bank in scope (stopPlaidItems), carried to the person.
+  let plaid: PlaidUnlinkOutcome[] = [];
   // Whether this erase could have touched finance rows → re-reconcile the synthetic-union after (#34b).
   let touchedFinance = false;
 
@@ -149,7 +181,7 @@ export async function eraseData(
       if ((owns.rows[0].sector as string) === "finance") touchedFinance = true;
       forget = { kind: "connection", connectionId, sector: owns.rows[0].sector as string };
       // Plaid billing safety: stop this Item upstream BEFORE dropping its rows (no-op for non-Plaid).
-      await stopPlaidItems("c.id = $1 and c.user_id = $2", [connectionId, ctx.userId], ctx.userId);
+      plaid = await stopPlaidItems("c.id = $1 and c.user_id = $2", [connectionId, ctx.userId], ctx.userId);
       // The connection's rows live only in its sector's table(s); the rest return 0 (omitted).
       for (const t of allDomainTables()) {
         await wipe(t.table, "connection_id = $1 and user_id = $2", [connectionId, ctx.userId]);
@@ -164,15 +196,17 @@ export async function eraseData(
       }
       let tables: DomainTableRef[];
       try {
-        tables = tablesForSector(sector); // prefix-match; throws on an unknown sector
+        tables = tablesForSector(sector); // a WHOLE sector name only; throws on anything else ("finance.transactions" too)
       } catch {
         throw new QueryValidationError(`unknown sector: ${sector}`);
       }
       forget = { kind: "sector", sector: tables[0].sector };
-      // Plaid billing safety: when erasing the finance sector, stop every Plaid Item upstream first.
-      if (sector.split(".")[0] === "finance") {
+      // Plaid billing safety: when erasing the WHOLE finance sector, stop every Plaid Item upstream first. Only a
+      // whole sector reaches here (tablesForSector refuses a dotted name), so an erase never unlinks a bank whose
+      // rows it does not all delete.
+      if (tables[0].sector === "finance") {
         touchedFinance = true;
-        await stopPlaidItems("c.user_id = $1", [ctx.userId], ctx.userId);
+        plaid = await stopPlaidItems("c.user_id = $1", [ctx.userId], ctx.userId);
       }
       for (const t of tables) {
         await wipe(t.table, "user_id = $1", [ctx.userId]);
@@ -184,7 +218,7 @@ export async function eraseData(
       touchedFinance = true;
       forget = { kind: "all" };
       // Plaid billing safety: stop every Plaid Item upstream BEFORE wiping all of the user's data.
-      await stopPlaidItems("c.user_id = $1", [ctx.userId], ctx.userId);
+      plaid = await stopPlaidItems("c.user_id = $1", [ctx.userId], ctx.userId);
       for (const t of allDomainTables()) {
         await wipe(t.table, "user_id = $1", [ctx.userId]);
       }
@@ -213,5 +247,5 @@ export async function eraseData(
   // (and running it again finishes the job).
   if (forget) await forgetChanges(pool, ctx.userId, forget);
 
-  return { scope: opts.scope, deleted, total };
+  return { scope: opts.scope, deleted, total, plaid };
 }

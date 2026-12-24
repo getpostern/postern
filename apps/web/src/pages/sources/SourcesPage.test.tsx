@@ -136,6 +136,28 @@ describe("SourcesPage", () => {
     expect(screen.getByText("Fidelity")).toBeTruthy();
   });
 
+  // after-an-erase-a-bank-is-told-truly.md. MUTATION: ManageCell ignores linkGone → the gone bank's row says
+  // "Reconnect →", an act that cannot work → red.
+  it("a bank whose link is gone says Manage →, never Reconnect →, and still needs you", () => {
+    const gone = fresh("error", {
+      alarm: true,
+      error: { message: "the bank link was removed at Plaid", since: null, retrying: false, needs_person: true, link_gone: true },
+    });
+    h.connectors = [conn({ connectionId: "plaid-gone", provider: "plaid", sector: "finance", status: "active", freshness: gone })];
+    h.banks = [
+      {
+        institution: "Example Bank", mask: null, bankKey: "conn:plaid-gone", dedupGroupId: null,
+        providers: [{ provider: "plaid", connectionId: "plaid-gone", itemStatus: "removed", lastSyncedAt: null }],
+        accountCount: 0, health: "error", unmergedDuplicate: false, classConflict: false,
+      },
+    ];
+    renderPage();
+    expect(screen.queryByRole("link", { name: /Reconnect/ })).toBeNull();
+    const links = screen.getAllByRole("link", { name: /Manage/ }).map((l) => l.getAttribute("href"));
+    expect(links).toContain("/sources/plaid-gone");
+    expect(screen.getAllByText("needs you").length).toBeGreaterThan(0);
+  });
+
   it("a lapsed Plaid bank asks to Reconnect but the link falls back to Manage (#73 — never guesses the flow)", () => {
     h.connectors = [conn({ connectionId: "plaid-chase", provider: "plaid", sector: "finance", status: "error", freshness: fresh("error") })];
     h.banks = [
@@ -148,7 +170,8 @@ describe("SourcesPage", () => {
     renderPage();
     const link = screen.getByRole("link", { name: /Reconnect/ });
     expect(link.getAttribute("href")).toBe("/sources/plaid-chase");
-    expect(screen.getByText("consent lapsed")).toBeTruthy();
+    expect(screen.getByText("needs you")).toBeTruthy();
+    expect(screen.queryByText("consent lapsed")).toBeNull();
   });
 
   it("a healthy Plaid bank's CADENCE cell holds a schedule, never 'consent ok'", () => {

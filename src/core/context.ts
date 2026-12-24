@@ -51,6 +51,8 @@ export interface FreshnessRow {
   activated_at?: unknown;
   /** The database's clock when the row was read (FRESHNESS_COLS). */
   db_now?: Date | string | null;
+  /** provider_credentials.item_status, when the reader joins it: a bank whose link is gone (src/core/freshness.ts). */
+  item_status?: string | null;
 }
 
 /**
@@ -556,8 +558,11 @@ async function fetchLiveSync(ctx: AuthContext, sector: string): Promise<FetchLiv
 
   // Per-connection POST-sync freshness: re-read the SAME rows by id (never by status — a sync that
   // just failed flips its row to 'error', and dropping it here would re-create the vanishing lie).
+  // The credential's Item standing rides along: a bank whose link is gone says so here as everywhere else.
   const post = await pool.query(
-    `select ${FRESHNESS_COLS} from connectors c where c.id = any($1) and c.user_id = $2`,
+    `select ${FRESHNESS_COLS},
+            (select pc.item_status from provider_credentials pc where pc.id = c.credential_id) as item_status
+       from connectors c where c.id = any($1) and c.user_id = $2`,
     [conns.rows.map((r) => (r as FreshnessRow).id), ctx.userId],
   );
   const connections: FetchLiveConnection[] = [];

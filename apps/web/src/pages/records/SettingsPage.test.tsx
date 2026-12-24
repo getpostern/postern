@@ -154,7 +154,11 @@ async function settled() {
   await screen.findAllByText("configured");
 }
 
+/** A key Postern keeps in a file, not yet acknowledged: what a fresh Docker install serves. */
+const KEY_FILE_UNACKNOWLEDGED = { custody: "file" as const, keyPath: "/app/.pci/master.key", keyExists: true, backupAcknowledged: false };
+
 beforeEach(() => {
+  vi.spyOn(api, "vaultKeyStatus").mockResolvedValue(KEY_FILE_UNACKNOWLEDGED);
   vi.spyOn(api, "oauthAppStatus").mockResolvedValue({ configured: true, clientId: "cid", confidential: true });
   vi.spyOn(api, "plaidAppStatus").mockResolvedValue({ configured: true, clientId: "cid", env: "production" });
   vi.spyOn(api, "getExposure").mockResolvedValue(OFF);
@@ -1082,18 +1086,80 @@ describe("the reach table: open when strangers can reach the gate, folded when i
   });
 });
 
-// False statement 6: no screen said where the vault key lives. The Back up row does now, from
-// SECURITY.md (the Docker volume, `docker compose down -v` destroys it and every sealed credential)
-// and docs/SETUP.md (the volume is `pci_master_key`).
-// MUTATION: drop the sentence from the Back up row → RED.
-describe("the Back up row says where the master key lives and what destroys it", () => {
-  it("names the volume and the command, beside what cannot be re-synced", async () => {
+// False statement 6: no screen said where the vault key lives. The Vault key row does, from SECURITY.md (the
+// Docker volume, `docker compose down -v` destroys it and every sealed credential) and docs/SETUP.md (the volume
+// is `pci_master_key`). It moved from the Back up row (after-an-erase-a-bank-is-told-truly.md, Part 2): the row
+// says it only for a key Postern keeps in a file, because it is false for a key the person manages.
+// MUTATION: drop the sentence from the Vault key row → RED.
+describe("the Vault key row says where the master key lives and what destroys it", () => {
+  it("names the volume and the command; the Back up row keeps what cannot be re-synced, and says the key's place no more", async () => {
     renderSettings();
     await settled();
-    const row = screen.getByText("Back up now").closest("div")!.parentElement as HTMLElement;
+    const row = (await screen.findByText("Vault key")).closest("div")!.parentElement as HTMLElement;
     const text = row.textContent ?? "";
     expect(text).toContain("In Docker, the master key lives in the pci_master_key volume.");
     expect(text).toContain("docker compose down -v destroys it, and every stored credential with it.");
-    expect(text).toMatch(/Only the key and Apple Health data cannot be re-synced\./);
+    const backup = (screen.getByText("Back up now").closest("div")!.parentElement as HTMLElement).textContent ?? "";
+    expect(backup).toMatch(/Only the key and Apple Health data cannot be re-synced\./);
+    expect(backup).not.toContain("pci_master_key");
+  });
+});
+
+// The boot banner ends "Then acknowledge in the Console once you have a copy". This is where (ADR 0033).
+describe("the Vault key row: the state in plain view, and a deliberate acknowledgement", () => {
+  /** The whole row: its text column and its button. */
+  const vaultRow = async () => (await screen.findByText("Vault key")).parentElement!.parentElement as HTMLElement;
+
+  // MUTATION: fold the warning, or show the acknowledged text while not acknowledged → RED.
+  it("not acknowledged: the warning, the path and the documented copy are in view, never folded", async () => {
+    renderSettings();
+    const row = await vaultRow();
+    const warn = await within(row).findByText("Not acknowledged as backed up. Without this key, no stored credential opens.");
+    expect(warn.closest("[hidden]")).toBeNull();
+    expect(within(row).getAllByText("/app/.pci/master.key").length).toBeGreaterThan(0);
+    expect(row.textContent).toContain(
+      "docker compose exec -T app cat '/app/.pci/master.key' > master.key && chmod 600 master.key && wc -c < master.key",
+    );
+    expect(row.textContent).toContain("The last command must print 32. Anything else is not the key.");
+    for (const t of [warn.textContent ?? ""]) {
+      for (const sentence of t.split(/(?<=\.)\s+/)) expect(sentence.split(/\s+/).length).toBeLessThanOrEqual(14);
+    }
+  });
+
+  // Review N1. MUTATION: put the path into the command unquoted → a path with a quote or `$(…)` changes the
+  // command the person runs → RED.
+  it("the copy command holds the path as one quoted word, whatever it contains", async () => {
+    const odd = "/srv/it's $(touch x)/master.key";
+    vi.mocked(api.vaultKeyStatus).mockResolvedValue({ ...KEY_FILE_UNACKNOWLEDGED, keyPath: odd });
+    renderSettings();
+    const row = await vaultRow();
+    await within(row).findByText(/Not acknowledged as backed up/);
+    expect(row.textContent).toContain(`cat '/srv/it'\\''s $(touch x)/master.key' > master.key`);
+  });
+
+  // MUTATION: acknowledge on the first click (no confirm), or send another path → RED.
+  it("Acknowledge… opens a confirm that says Postern cannot check the copy; only its own button acknowledges", async () => {
+    const ack = vi
+      .spyOn(api, "acknowledgeVaultKey")
+      .mockResolvedValue({ ...KEY_FILE_UNACKNOWLEDGED, backupAcknowledged: true });
+    renderSettings();
+    const row = await vaultRow();
+    fireEvent.click(await within(row).findByRole("button", { name: "Acknowledge…" }));
+    expect(ack).not.toHaveBeenCalled();
+    expect(screen.getByText("Postern cannot check your copy. The boot warning stops for this key.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "I have a copy" }));
+    await waitFor(() => expect(ack).toHaveBeenCalledWith("/app/.pci/master.key"));
+    expect(await within(row).findByText("Acknowledged as backed up. Postern cannot check the copy.")).toBeTruthy();
+    expect(within(row).queryByRole("button", { name: "Acknowledge…" })).toBeNull();
+  });
+
+  // MUTATION: show the file row (path, volume, Acknowledge…) for a key the person manages → RED.
+  it("a key the person manages: says so, with no path, no volume sentence and nothing to acknowledge", async () => {
+    vi.mocked(api.vaultKeyStatus).mockResolvedValue({ custody: "env", keyPath: null, keyExists: true, backupAcknowledged: true });
+    renderSettings();
+    const row = await vaultRow();
+    expect(await within(row).findByText(/You manage this key yourself, in PCI_MASTER_KEY\./)).toBeTruthy();
+    expect(row.textContent).not.toContain("pci_master_key");
+    expect(within(row).queryByRole("button", { name: "Acknowledge…" })).toBeNull();
   });
 });

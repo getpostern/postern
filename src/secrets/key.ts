@@ -7,6 +7,7 @@
 import {
   mkdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
   existsSync,
   chmodSync,
@@ -254,9 +255,48 @@ function ackMarkerPath(keyPath: string): string {
 }
 
 /**
+ * The marker's line naming the key FILE it was written for: its inode. Never the key's bytes. Not the device
+ * number too: a mount can be given another device number at a restart, and that would ask again for a key
+ * that did not change. The change-time check below covers a file that only reuses the number.
+ */
+const KEY_FILE_LINE = /^key-file (\d+)$/m;
+
+/**
+ * Does the marker beside the key acknowledge THE KEY FILE THAT IS THERE (ADR 0033, addendum 2026-12-24)? An
+ * acknowledgement is for one key: a new key at the same path (regenerated, swapped in, written by a rotation or
+ * a restore) must not read as backed up. Two facts of the file system decide it, neither derived from the key:
+ *  - the marker is not older than the key file's last change (its ctime, which no tool sets back: writing,
+ *    replacing, renaming in, copying over with preserved times, chmod — each moves it), so a marker written
+ *    before this key existed counts for nothing. `touch <keyPath>.backed-up` still works for the key there;
+ *  - when the marker names a key file (acknowledgeVaultKey writes its inode), it must be this one.
+ * A key that only looks new (chmod'd, restored) is asked about again: that errs toward asking.
+ */
+function acknowledgesKeyHere(keyPath: string): boolean {
+  const marker = ackMarkerPath(keyPath);
+  let key: ReturnType<typeof statSync>;
+  let mark: ReturnType<typeof statSync>;
+  try {
+    key = statSync(keyPath, { bigint: true });
+    mark = statSync(marker, { bigint: true });
+  } catch {
+    return false; // no key, or no marker
+  }
+  if (mark.mtimeNs < key.ctimeNs) return false;
+  let named: RegExpExecArray | null = null;
+  try {
+    named = KEY_FILE_LINE.exec(readFileSync(marker, "utf8"));
+  } catch {
+    return false;
+  }
+  return named === null || BigInt(named[1]) === key.ino;
+}
+
+/**
  * Pure: reads config + fs only. NEVER generates a key, never touches the DB, never logs.
  * `config.masterKey !== undefined` is sufficient — config.ts normalises "" to undefined, so a
  * compose-delivered `PCI_MASTER_KEY=""` reads as "no self-managed key", not as an empty one.
+ * `backupAcknowledged` is true only for an acknowledgement of the key file now at the path
+ * (acknowledgesKeyHere); a marker left from an earlier key does not count.
  */
 export function vaultKeyStatus(): VaultKeyStatus {
   if (config.masterKey !== undefined) {
@@ -267,19 +307,26 @@ export function vaultKeyStatus(): VaultKeyStatus {
     custody: "file",
     keyPath,
     keyExists: existsSync(keyPath),
-    backupAcknowledged: existsSync(ackMarkerPath(keyPath)),
+    backupAcknowledged: acknowledgesKeyHere(keyPath),
   };
 }
 
 /**
- * Record that the operator has a copy of the gateway-managed key. Idempotent (re-acknowledging just
- * re-stamps the marker). No-op when custody === 'env' — an operator-managed key has nothing for the
- * gateway to acknowledge. Writes only a timestamp: never the key, never a fingerprint of it.
+ * Record that the operator has a copy of the gateway-managed key now at the path. Idempotent (re-acknowledging
+ * just re-stamps the marker). No-op when custody === 'env' — an operator-managed key has nothing for the
+ * gateway to acknowledge, and when there is no key file. Writes a timestamp and the key FILE's inode
+ * (which file, so a different key at the path does not inherit it): never the key, never a fingerprint of it.
  */
 export function acknowledgeVaultKey(): void {
   const status = vaultKeyStatus();
   if (status.custody === "env" || status.keyPath === null) return;
-  writeKeyFile(ackMarkerPath(status.keyPath), new Date().toISOString() + "\n");
+  let file: { ino: bigint };
+  try {
+    file = statSync(status.keyPath, { bigint: true });
+  } catch {
+    return; // no key file: nothing to acknowledge
+  }
+  writeKeyFile(ackMarkerPath(status.keyPath), `${new Date().toISOString()}\nkey-file ${file.ino}\n`);
 }
 
 /**
