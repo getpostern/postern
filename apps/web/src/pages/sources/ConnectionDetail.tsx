@@ -482,7 +482,7 @@ function DetailBody({
                 Do what the message says. If the sign-in changed, re-add {providerName} from{" "}
                 <Link to="/connect">Add a source</Link>.
                 <FoldedNote about="why Postern cannot reconnect it">
-                  Postern cannot tell which sign-in this source used, so it cannot start one for you.
+                  Postern cannot tell which sign-in this source used, so it cannot start one.
                 </FoldedNote>
               </>
             )

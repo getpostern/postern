@@ -836,7 +836,7 @@ describe("only a failure that needs the person asks them to reconnect", () => {
     expect(why.getAttribute("aria-expanded")).toBe("false");
     const proof = document.getElementById(why.getAttribute("aria-controls") ?? "")!;
     expect(proof.hidden).toBe(true);
-    expect(proof.textContent).toBe("Postern cannot tell which sign-in this source used, so it cannot start one for you.");
+    expect(proof.textContent).toBe("Postern cannot tell which sign-in this source used, so it cannot start one.");
     fireEvent.click(why);
     expect(why.getAttribute("aria-expanded")).toBe("true");
     expect(proof.hidden).toBe(false);
