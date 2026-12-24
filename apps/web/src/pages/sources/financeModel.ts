@@ -56,6 +56,9 @@ export interface PlaidBankRow {
   lastHeard: { text: string; alarm: boolean };
   /** true → the row's action is "Reconnect →" (seal), else "Manage →". */
   needsReconnect: boolean;
+  /** The row's own connector serves `link_gone` (a bank link removed at Plaid): nothing renews it, so the row
+   *  never says "Reconnect"; its page leads to adding the bank again (after-an-erase-a-bank-is-told-truly.md). */
+  linkGone: boolean;
 }
 
 // A local OTHER_PROVIDER_NAME table — `{ simplefin: "SimpleFIN", plaid: "Plaid" }` — sat here and was
@@ -206,6 +209,7 @@ export function plaidBankRows(
       consent,
       lastHeard: { text: ago(fold.provider.lastSyncedAt), alarm: consent?.alarm ?? false },
       needsReconnect: asksReconnect(health),
+      linkGone: connector.freshness?.error?.link_gone === true,
     });
   }
   return rows;
