@@ -1,6 +1,6 @@
-// ConnectRecipes — #101 item 1 and item 2: the remote block must be a COMPLETE, pasteable
-// `mcpServers` config object, and the stdio column must state its unavailability instead of showing
-// a dead `transport: stdio` tag.
+// ConnectRecipes — #101 item 1: the remote block must be a COMPLETE, pasteable `mcpServers` config
+// object. And since a-console-that-says-less: the endpoint shows on load, the recipes sit behind a
+// "Show recipes" toggle, and there is no stdio column (a way the running gate cannot offer is not drawn).
 //
 // Two of these are mutation-proven by hand (see docs/specs/notes/connect-an-agent.md): EX-R2 goes
 // red on the pre-#101 shape, EX-R3 goes red the moment the rendered text and the copied text stop
@@ -15,7 +15,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "../../api/client";
-import { EXPOSURE_UNANSWERED } from "../../api/exposure";
+import { EXPOSURE_UNANSWERED, NO_MCP_ENDPOINT, NO_MCP_ENDPOINT_FIX } from "../../api/exposure";
 import type { ExposureStatus } from "../../api/types";
 import { ToastProvider } from "../../kit";
 import { ConnectRecipes, remoteConfigJson } from "./ConnectRecipes";
@@ -43,6 +43,11 @@ function exposure(over: Partial<ExposureStatus> = {}): ExposureStatus {
 }
 
 const writeText = vi.fn(() => Promise.resolve());
+
+/** The recipes are a layout toggle, closed on load: open them before reading a column. */
+function openRecipes(): void {
+  fireEvent.click(screen.getByRole("button", { name: "Show recipes" }));
+}
 
 function ui(node: ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -78,6 +83,7 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
   // the served address is :9191 and no build-time guess can know that.
   it("renders the endpoint it was given, not a hardcoded localhost", async () => {
     const { unmount } = ui(<ConnectRecipes endpoint={U} />);
+    openRecipes();
 
     expect(screen.getByText("MCP endpoint")).toBeTruthy();
     expect(screen.getByText(U)).toBeTruthy(); // the endpoint card carries exactly the given URL
@@ -90,6 +96,7 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
     // …and with no prop the address is the one the GATEWAY reports — in the card AND in the recipe.
     ui(<ConnectRecipes />);
     expect(await screen.findByText(SERVED)).toBeTruthy();
+    openRecipes();
     const served = screen.getByRole("region", { name: "Remote · bearer" });
     expect(served.querySelector("pre code")?.textContent).toContain(SERVED);
   });
@@ -99,6 +106,7 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
   it("the recipe hands over the address this gateway serves", async () => {
     ui(<ConnectRecipes />);
     await screen.findByText(SERVED);
+    openRecipes();
 
     const expected = remoteConfigJson(SERVED);
     const remote = screen.getByRole("region", { name: "Remote · bearer" });
@@ -110,11 +118,16 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
 
   // MUTATION: fall back to a literal address when `localEndpoint` is null → RED. A pasteable config
   // carrying a guessed URL is worse than none: it looks right and silently does not work.
-  it("a gateway with no MCP edge offers no recipe rather than a guessed one", async () => {
+  // MUTATION: render the absence in the recipe column too → RED: it is said once per view, under the
+  // endpoint, and the other slot shows a dash (a-console-that-says-less design note §2).
+  it("a gateway with no MCP edge offers no recipe rather than a guessed one, and says why once", async () => {
     vi.mocked(api.getExposure).mockResolvedValue(exposure({ localEndpoint: null }));
     ui(<ConnectRecipes />);
 
-    expect(await screen.findAllByText(/isn’t serving MCP/)).not.toHaveLength(0);
+    expect(await screen.findByText(`${NO_MCP_ENDPOINT} ${NO_MCP_ENDPOINT_FIX}`)).toBeTruthy();
+    openRecipes();
+    expect((document.body.textContent ?? "").split(NO_MCP_ENDPOINT)).toHaveLength(2);
+    expect(within(screen.getByRole("region", { name: "Remote · bearer" })).getByText("—")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
     expect(screen.queryByRole("button", { name: /keyless/i })).toBeNull();
     expect(document.body.textContent ?? "").not.toMatch(/localhost/);
@@ -129,11 +142,15 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
     vi.mocked(api.getExposure).mockRejectedValue(new Error("Failed to fetch"));
     ui(<ConnectRecipes />);
 
-    expect(await screen.findAllByText(EXPOSURE_UNANSWERED)).not.toHaveLength(0);
+    expect(await screen.findByText(EXPOSURE_UNANSWERED)).toBeTruthy();
+    openRecipes();
+    // Once per view: the recipe column shows a dash, not the sentence again.
+    expect(screen.getAllByText(EXPOSURE_UNANSWERED)).toHaveLength(1);
+    expect(within(screen.getByRole("region", { name: "Remote · bearer" })).getByText("—")).toBeTruthy();
     const body = document.body.textContent ?? "";
-    // Retargeted with the copy (#106: "isn't running an MCP edge" → "isn't serving MCP"). A negative
-    // assertion against a phrase no longer in the app passes forever and guards nothing.
-    expect(body).not.toMatch(/isn’t serving MCP/);
+    // Retargeted with the copy (the shared NO_MCP_ENDPOINT now). A negative assertion against a phrase
+    // no longer in the app passes forever and guards nothing.
+    expect(body).not.toContain(NO_MCP_ENDPOINT);
     expect(body).not.toMatch(/MCP_HTTP_PORT/);
     // No recipe either — a pasteable config with no URL in it is not a recipe.
     expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
@@ -158,6 +175,7 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
   // EX-R3 — the classic split where the tested pure function is not the rendered/copied text.
   it("what the page shows is exactly what the Copy button writes", () => {
     ui(<ConnectRecipes endpoint={U} />);
+    openRecipes();
     const expected = remoteConfigJson(U);
 
     const remote = screen.getByRole("region", { name: "Remote · bearer" });
@@ -186,27 +204,55 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
   // file this sentence names, and Claude Code's `.mcp.json` is made to be committed.
   it("says the config file stays on this machine, and names no project file as the destination", () => {
     ui(<ConnectRecipes endpoint={U} />);
+    openRecipes();
     const text = screen.getByRole("region", { name: "Remote · bearer" }).textContent ?? "";
 
-    expect(text).toContain("that file must stay on this machine: never one you commit or push");
+    expect(text).toContain("Put your key where marked, then restart the agent. Never commit or push that file.");
     expect(text).toContain("For Claude Code, use claude mcp add, not a project's .mcp.json");
     // The only mention of the project file is the one that says not to use it.
     expect(text.split(".mcp.json").length - 1).toBe(text.split("not a project's .mcp.json").length - 1);
   });
 
-  // EX-R5 — catches a fabricated `docker compose exec …` recipe, or the dead tag coming back.
-  it("the stdio column offers no command and routes to the remote recipe", () => {
+  // EX-R5 — the gateway serving this Console owns its stdin, so no stdio recipe can work from here. A column
+  // that offered stdio and took it back was a control that cannot act (a-console-that-says-less, Acceptance 8).
+  // MUTATION: restore the "Local · stdio" column, or a fabricated `docker compose exec …` recipe → RED.
+  it("offers no stdio column: a way the running gate cannot give is not drawn", () => {
     ui(<ConnectRecipes endpoint={U} />);
-    const local = screen.getByRole("region", { name: "Local · stdio" });
+    openRecipes();
 
-    expect(within(local).queryByRole("button")).toBeNull();
-    expect(local.textContent).toMatch(/Remote · bearer/);
-    expect(local.textContent).not.toMatch(/docker|npx|npm |command|transport: stdio/);
+    expect(screen.queryByRole("region", { name: /stdio/i })).toBeNull();
+    expect(document.body.textContent ?? "").not.toMatch(/stdio|docker|npx|npm |transport:/i);
+    expect(screen.getAllByRole("region").map((r) => r.getAttribute("aria-label"))).toEqual(["Connect an agent", "Remote · bearer", HOSTED_COLUMN]);
+  });
+
+  // The recipes are a layout toggle, not a fold: a plain button with aria-expanded, closed on load, and the
+  // endpoint with its Copy outside it, on the first view.
+  // MUTATION (each → RED): start it open; drop `aria-expanded`; make the second click a no-op; put the endpoint
+  // inside the toggled part.
+  it("the endpoint shows on load; the recipes open and close on a toggle that says its state", () => {
+    ui(<ConnectRecipes endpoint={U} />);
+    const toggle = screen.getByRole("button", { name: "Show recipes" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("region", { name: "Remote · bearer" })).toBeNull();
+    expect(screen.queryByRole("region", { name: HOSTED_COLUMN })).toBeNull();
+    expect(screen.getByText(U)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toBe("Hide recipes");
+    expect(screen.getByRole("region", { name: "Remote · bearer" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: HOSTED_COLUMN })).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("region", { name: "Remote · bearer" })).toBeNull();
   });
 
   // EX-R6 — catches deleting the constraint from the choice point, leaving it only on the next page.
   it("names the 443 constraint in the hosted column, where the target is chosen", () => {
     ui(<ConnectRecipes endpoint={U} />);
+    openRecipes();
     const hosted = screen.getByRole("region", { name: HOSTED_COLUMN });
 
     expect(hosted.textContent).toMatch(/port 443/);
@@ -224,6 +270,7 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
    */
   it("the hosted column names BOTH hosted clients — it is where the target is chosen", () => {
     ui(<ConnectRecipes endpoint={U} />);
+    openRecipes();
     const hosted = screen.getByRole("region", { name: HOSTED_COLUMN });
 
     expect(within(hosted).getByText(HOSTED_COLUMN)).toBeTruthy();
@@ -235,6 +282,7 @@ describe("ConnectRecipes — the pasteable remote recipe (#101)", () => {
   // not edit. Pin the single-occurrence anchors here so the break is caught in the owned file.
   it("keeps the single-occurrence anchors agents.render.test.tsx depends on", () => {
     ui(<ConnectRecipes endpoint={U} />);
+    openRecipes();
 
     expect(screen.getAllByText(/Bearer <your-agent-key>/)).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: /keyless/i })).toHaveLength(1);

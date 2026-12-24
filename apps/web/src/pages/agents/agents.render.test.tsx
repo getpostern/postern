@@ -78,7 +78,7 @@ vi.mock("../../api/client", async (importOriginal) => {
 
 import { NotServedError } from "../../api/client";
 import { EXPOSURE_UNANSWERED } from "../../api/exposure";
-import { PASSAGE_LOWER_BOUND_NOTE, PASSAGE_NOT_REPORTED } from "./helpers";
+import { PASSAGE_FLOOR, PASSAGE_FLOOR_WHY, PASSAGE_NOT_REPORTED, REVOKE_BLAST_RADIUS } from "./helpers";
 import { ToastProvider } from "../../kit";
 import { AgentsPage } from "./AgentsPage";
 import { MintKeyPage } from "./MintKeyPage";
@@ -215,18 +215,20 @@ describe("AgentsPage register", () => {
 
   /** The times are a LOWER BOUND, and the column says which way it can be wrong. Without this the
    *  Console shows a revoke-grade number and implies certainty the invariant denies it.
-   *  MUTATION: delete the footnote → RED. */
-  it("prints the lower-bound caveat once under the column, not in every cell", () => {
+   *  MUTATION: delete the footnote, or its fold → RED. */
+  it("prints the lower-bound caveat once under the column, not in every cell, with its cause folded", () => {
     H.agents = [agent({ agentId: "busy", last_seen_at: new Date().toISOString() })];
     ui(<AgentsPage />);
-    const note = screen.getByText(/Passage is what the ledger wrote down/);
-    expect(note.textContent).toMatch(/quieter here than it really was, never busier/);
+    const note = screen.getByText(PASSAGE_FLOOR);
+    const why = within(note).getByRole("button", { name: "Why? passage is a floor" });
+    expect(why.getAttribute("aria-expanded")).toBe("false");
+    expect(document.getElementById(why.getAttribute("aria-controls") ?? "")?.textContent).toBe(PASSAGE_FLOOR_WHY);
   });
 
   it("does not qualify a column that isn't there — no caveat on the empty register", () => {
     H.agents = [];
     ui(<AgentsPage />);
-    expect(screen.queryByText(/Passage is what the ledger wrote down/)).toBeNull();
+    expect(screen.queryByText(/Passage is a floor/)).toBeNull();
     expect(screen.getByText("No keys issued yet")).toBeTruthy();
   });
 
@@ -241,6 +243,53 @@ describe("AgentsPage register", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByRole("button", { name: "Revoke the key" })).toBeTruthy();
     expect(confirmSpy).not.toHaveBeenCalled();
+  });
+
+  /**
+   * What Revoke ends is said ONCE, in full, in its confirm (a-console-that-says-less, Acceptance 3). It used to
+   * be said in the masthead, the Mint form, the hosted recipe and both toasts as well — and none of those could
+   * carry every clause, so each was a weaker copy of the one that matters.
+   *
+   * MUTATION (each → RED): restore the masthead's "Revoke kills a key…", the toast's "every token derived from
+   * it died too", or the recipe's "Revoke kills the derived tokens too".
+   */
+  it("says what Revoke ends in its confirm, and nowhere else on the page", async () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    M.revokeAgent.mockResolvedValue({ agentId: "myclaw" });
+    ui(<AgentsPage />, ["/agents"]);
+    fireEvent.click(screen.getByRole("button", { name: "Show recipes" }));
+    const before = document.body.textContent ?? "";
+    expect(before).not.toMatch(/Revoke kills|derived|dies with it|died too|tokens? .*(stop|die)/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(within(screen.getByRole("dialog")).getByText(REVOKE_BLAST_RADIUS)).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke the key" }));
+    expect(await screen.findByText("myclaw revoked.")).toBeTruthy();
+  });
+
+  /**
+   * /agents does one job first: the register, then the wake-ups list, then the endpoint — and the recipes stay
+   * folded until asked for (a-console-that-says-less, Acceptance 8).
+   *
+   * MUTATION (each → RED): move ConnectRecipes above the register; start the recipes open; make the toggle a
+   * button without `aria-expanded`.
+   */
+  it("puts the register first, then the wake-ups, then the endpoint with its recipes closed", () => {
+    H.agents = [agent({ agentId: "myclaw" })];
+    ui(<AgentsPage />, ["/agents"]);
+    const order = ["The register", "Wake-ups", "Connect an agent"].map((name) => screen.getByRole("region", { name }));
+    for (let i = 1; i < order.length; i++) {
+      expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+    const toggle = screen.getByRole("button", { name: "Show recipes" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("region", { name: "Remote · bearer" })).toBeNull();
+    // The endpoint and its Copy are on the first view.
+    expect(within(order[2]).getByText(SERVED_ENDPOINT)).toBeTruthy();
+    expect(within(order[2]).getByRole("button", { name: "Copy" })).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Hide recipes" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("region", { name: "Remote · bearer" })).toBeTruthy();
   });
 });
 
@@ -294,7 +343,7 @@ describe("the Wake-ups section on both agent pages (design note §17)", () => {
     expect(H.wakeUpsAsked).toEqual(expect.arrayContaining(["myclaw"]));
     expect(H.wakeUpsAsked).not.toContain(undefined);
     expect(within(section).getByText("https://hooks.example.com")).toBeTruthy();
-    expect(within(section).getByRole("link", { name: /every agent asked/ }).getAttribute("href")).toBe("/agents#wake-ups");
+    expect(within(section).getByRole("link", { name: "All wake-ups →" }).getAttribute("href")).toBe("/agents#wake-ups");
   });
 });
 
@@ -512,10 +561,10 @@ describe("AgentDetailPage", () => {
   it("qualifies the detail readout in the same words as the register", () => {
     H.agents = [agent({ agentId: "myclaw", last_seen_at: new Date().toISOString() })];
     detail("myclaw");
-    expect(screen.getByText(PASSAGE_LOWER_BOUND_NOTE)).toBeTruthy();
+    expect(screen.getByText(PASSAGE_FLOOR)).toBeTruthy();
     cleanup();
     ui(<AgentsPage />);
-    expect(screen.getByText(PASSAGE_LOWER_BOUND_NOTE)).toBeTruthy();
+    expect(screen.getByText(PASSAGE_FLOOR)).toBeTruthy();
   });
 
   /** The chips are a single-select CONTROL now, so the state they carry is `aria-pressed` — the same
@@ -634,6 +683,7 @@ describe("ReadActNote — the action count, and what truncation does to it", () 
 describe("ConnectRecipes — one endpoint, any harness (#71)", () => {
   it("the remote recipe is DECOUPLED from any secret (a placeholder key) and copy is marked keyless", () => {
     ui(<ConnectRecipes />);
+    fireEvent.click(screen.getByRole("button", { name: "Show recipes" }));
     // A real streamable-http config a reader can copy WITHOUT minting — the bearer is a placeholder.
     expect(screen.getByText(/Bearer <your-agent-key>/)).toBeTruthy();
     expect(screen.getByRole("button", { name: /keyless/i })).toBeTruthy();

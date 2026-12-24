@@ -21,7 +21,7 @@ import { useAgents, useAudit, useInvalidateAgents } from "../../api/hooks";
 import { ago } from "../../api/format";
 import { SECTORS, isSector, type Agent, type AuditRow, type Sector } from "../../api/types";
 import { SectionRule } from "../../shell";
-import { ConfirmBar, ZeroState, useToast } from "../../kit";
+import { ConfirmBar, FoldedNote, ZeroState, useToast } from "../../kit";
 import { SectorToggle, GrantChip } from "./SectorToggle";
 import { ReadActNote } from "./ReadActNote";
 import { ConfirmOverlay } from "./ConfirmOverlay";
@@ -29,7 +29,8 @@ import { WakeUpsSection } from "./WakeUps";
 import type { MintPreset } from "./AgentsPage";
 import {
   EXPIRY_OPTIONS,
-  PASSAGE_LOWER_BOUND_NOTE,
+  PASSAGE_FLOOR,
+  PASSAGE_FLOOR_WHY,
   PASSAGE_NOT_REPORTED,
   REMOVE_BLAST_RADIUS,
   REVOKE_BLAST_RADIUS,
@@ -335,7 +336,10 @@ export function AgentDetailPage(): JSX.Element {
         {/* The caveat that qualifies the readout above it — printed once, beside the value, in the same
             words the register uses. Audit is fire-and-forget by invariant, so this is a floor rather
             than a measurement, and the direction is the safe one for a revoke decision. */}
-        <p className={styles.hint}>{PASSAGE_LOWER_BOUND_NOTE}</p>
+        <p className={styles.hint}>
+          {PASSAGE_FLOOR}
+          <FoldedNote about="passage is a floor">{PASSAGE_FLOOR_WHY}</FoldedNote>
+        </p>
 
         {/* #80 in-place expiry edit — LIVE. `patchAgent`'s `expiresInDays` is tri-state, so all three
             meanings are reachable from here: Never sends explicit `null`, a preset sends the number,

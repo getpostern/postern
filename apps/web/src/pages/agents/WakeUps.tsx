@@ -12,8 +12,13 @@
 //   - The delivery is an ORIGIN. The full callback address can carry the receiver's token, so the gateway
 //     never sends it, and nothing here could show it.
 //   - Open streams are the ones THIS gateway process holds (design note §19): a stream lives in the memory of
-//     the one process that serves it. The section says so beside the list (`STREAMS_SCOPE`), so that the list
-//     never reads as every stream there is.
+//     the one process that serves it. The whole gate's list says so under it (`STREAMS_SCOPE`), and the empty
+//     line is scoped the same way, so that the list never reads as every stream there is.
+//   - A healthy request shows its last delivery time and no word; only Failing, Suspended and Paused are said.
+//
+// The list comes first (a-console-that-says-less, Acceptance 8). The mechanism is ONE fold, "How wake-ups
+// work", the same on both views; one agent's page draws its list and that fold, not the help again. What Remove
+// and End end, and that an agent can ask again, is said in their confirms.
 
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -23,19 +28,19 @@ import { useInvalidateWakeUps, useWakeUps } from "../../api/hooks";
 import { useTick } from "../../api/format";
 import type { WakeUpRequest, WakeUpStream } from "../../api/types";
 import { SectionRule } from "../../shell";
-import { ConfirmBar, LedgerTable, useToast, type LedgerColumn } from "../../kit";
+import { ConfirmBar, FoldedNote, LedgerTable, useToast, type LedgerColumn } from "../../kit";
 import { GrantChip } from "./SectorToggle";
 import { ConfirmOverlay } from "./ConfirmOverlay";
 import { errMsg } from "./helpers";
 import {
   HEALTH_ASKS,
   HEALTH_EVENT,
+  HOW_WAKE_UPS_WORK,
   NO_WAKE_UPS,
   REMOVE_BLAST,
   STATE_WORD,
   STREAMS_SCOPE,
-  WAKE_UPS_ACTIONS_NOTE,
-  WAKE_UPS_HELP,
+  STREAMS_WHY,
   deliveryWords,
   detailLines,
   endStreamBlast,
@@ -92,10 +97,11 @@ function AsksFor({ args, name }: { args: Record<string, unknown>; name?: string 
 }
 
 function Delivery({ r }: { r: WakeUpRequest }): JSX.Element {
+  const how = deliveryWords(r);
   return (
     <span className={styles.stack}>
       <span className={styles.origin}>{r.delivery.origin}</span>
-      <span className={styles.sub}>{deliveryWords(r)}</span>
+      {how !== null ? <span className={styles.sub}>{how}</span> : null}
     </span>
   );
 }
@@ -109,16 +115,20 @@ function Activity({ r }: { r: WakeUpRequest }): JSX.Element {
   );
 }
 
+/** The state: a dot and a word only for what needs the person's eye; a healthy request shows only its end. */
 function State({ r }: { r: WakeUpRequest }): JSX.Element {
   const state = stateOf(r);
+  const detail = stateDetail(r);
   const ends = endsWords(r);
   return (
     <span className={styles.stack}>
-      <span className={styles.state}>
-        <span className={styles.dot} data-state={state} aria-hidden="true" />
-        <span className={styles.stateWord}>{STATE_WORD[state]}</span>
-      </span>
-      <span className={styles.sub}>{stateDetail(r)}</span>
+      {state !== "delivering" ? (
+        <span className={styles.state}>
+          <span className={styles.dot} data-state={state} aria-hidden="true" />
+          <span className={styles.stateWord}>{STATE_WORD[state]}</span>
+        </span>
+      ) : null}
+      {detail !== null ? <span className={styles.sub}>{detail}</span> : null}
       <span className={styles.sub} data-soon={ends.soon || undefined}>
         {ends.text}
       </span>
@@ -145,14 +155,11 @@ function StreamActivity({ s }: { s: WakeUpStream }): JSX.Element {
   );
 }
 
+/** A stream's state is its two times. It is listed only while this process holds it, so "Open" said nothing more. */
 function StreamState({ s }: { s: WakeUpStream }): JSX.Element {
   const [opened, ends] = streamTimesWords(s);
   return (
     <span className={styles.stack}>
-      <span className={styles.state}>
-        <span className={styles.dot} data-state="delivering" aria-hidden="true" />
-        <span className={styles.stateWord}>Open</span>
-      </span>
       <span className={styles.sub}>{opened}</span>
       <span className={styles.sub}>{ends}</span>
     </span>
@@ -283,39 +290,49 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
     ...(q.data?.streams ?? []).map((s): Row => ({ kind: "stream", s })),
   ];
 
+  // The fold that says which streams the list cannot show. On the empty line it is the proof of that line's
+  // scope ("in this gateway process"); under a list it sits on the scope line itself.
+  const streamsWhy = <FoldedNote about="which streams are listed">{STREAMS_WHY}</FoldedNote>;
+  const loaded = q.data !== undefined;
+
   return (
     <section className={styles.section} aria-label="Wake-ups" id={agentId === undefined ? "wake-ups" : undefined} tabIndex={-1}>
       <SectionRule label="Wake-ups" gloss="never the content" />
-      <div className={styles.help}>
-        {WAKE_UPS_HELP.map((line) => (
-          <p key={line} className={styles.helpLine}>
-            {line}
-          </p>
-        ))}
-      </div>
 
-      {q.isError && q.data === undefined ? (
+      {q.isError && !loaded ? (
         <div className={styles.loadError}>
           <p>Couldn't load the wake-ups — {errMsg(q.error)}</p>
           <button type="button" className={styles.retryBtn} onClick={() => void q.refetch()}>
             Retry
           </button>
         </div>
+      ) : loaded && rows.length === 0 ? (
+        // Nothing asked: one line, not a table of column heads over nothing.
+        <p className={styles.hint}>
+          {agentId === undefined ? NO_WAKE_UPS : noWakeUpsFor(agentId)}
+          {streamsWhy}
+        </p>
       ) : (
         <LedgerTable<Row>
           columns={columns}
           rows={rows}
           rowKey={(x) => (x.kind === "request" ? `request:${x.r.id}` : `stream:${x.s.id}`)}
-          loading={q.isLoading}
-          empty={<p className={styles.hint}>{agentId === undefined ? NO_WAKE_UPS : noWakeUpsFor(agentId)}</p>}
+          loading={!loaded}
         />
       )}
 
-      {rows.length > 0 ? <p className={styles.hint}>{WAKE_UPS_ACTIONS_NOTE}</p> : null}
-      {q.data !== undefined ? <p className={styles.hint}>{STREAMS_SCOPE}</p> : null}
+      {agentId === undefined && rows.length > 0 ? (
+        <p className={styles.hint}>
+          {STREAMS_SCOPE}
+          {streamsWhy}
+        </p>
+      ) : null}
+      <p className={styles.hint}>
+        <FoldedNote label="How wake-ups work">{HOW_WAKE_UPS_WORK}</FoldedNote>
+      </p>
       {agentId !== undefined ? (
         <Link className={styles.allLink} to="/agents#wake-ups">
-          See what every agent asked to be told →
+          All wake-ups →
         </Link>
       ) : null}
 

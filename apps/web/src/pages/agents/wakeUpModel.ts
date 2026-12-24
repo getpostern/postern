@@ -19,34 +19,47 @@ export const isHealth = (x: { name?: string }): boolean => x.name === HEALTH_EVE
 export const HEALTH_ASKS = "the health of its connections";
 
 /**
- * The help text above the list. Addressed to "you", plain and short, and true: a wake-up carries counts and a
- * position, never your data; the gate tells and does not act; nothing is real time.
+ * "How wake-ups work" — the section's ONE fold (a-console-that-says-less, cut list 4.4). The section used to
+ * print about 330 words of help before and after its list, on both agent pages; the list now comes first and
+ * the mechanism folds here, closed on load. Each sentence is true for every request the list can show:
+ *   - a wake-up carries counts and a position, never the content (the section gloss says "never the content");
+ *   - the agent then reads with its own key, under the grant you gave it;
+ *   - a change is only seen when a source syncs, and told at the agent's interval, 10 s to a day
+ *     (src/wake/event.ts INTERVAL_SECONDS): nothing here is real time (ADR 0046);
+ *   - a health wake-up names the connection and one of six words, and never the source's name, the account
+ *     or the error (ADR 0047): that sentence is kept word for word.
+ * At most 60 words, no sentence over 14 (the cut list's rules 2 and 4). What moved out of the old help lives in
+ * docs/SETUP.md §6 ("Postern tells; it does not act", the full list of what a wake-up says, pause and resume).
  */
-export const WAKE_UPS_HELP = [
-  "An agent can ask your gate to tell it when something it reads has changed. Your gate then calls an address the agent named, or tells it on a stream the agent holds open.",
-  "A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when, with a position to read from. It never carries their content. The agent reads the changes with its own key, and sees only what you allow. Your gate tells; it does not act.",
-  "Your gate sees a change when it syncs a source, then tells at the pace the agent chose, from every ten seconds to once a day, and later while the agent’s address fails. It is not real time.",
-  "An agent can also ask to be told when one of your sources stops delivering, needs you, or delivers again. That wake-up names the connection and one word for its state. It never carries the source’s name, the account or the error.",
-] as const;
-
-/** What the two actions do, said once under the list. */
-export const WAKE_UPS_ACTIONS_NOTE =
-  "Pause stops the calls and keeps the request. When you resume, the agent is told about what matched in the meantime, at the pace it chose (about the health of its connections: from where it stopped, what it has not been told yet); a suspended request stays suspended until the agent renews it. Remove ends the request now, and your gate tries to tell the agent that it ended. End closes a stream and tells the agent why. An agent can ask again: to stop it for good, revoke its key or take the sector away.";
+export const HOW_WAKE_UPS_WORK =
+  "Your gate sends counts and a position to the agent’s address or stream. The agent reads the changes with its key, only what you allow. Changes are told after a sync, at its pace: 10 s to a day. A health wake-up names the connection and one state word. It never carries the source’s name, the account or the error.";
 
 /**
  * What the list of streams can know, said beside it (design note §19). A stream lives in the memory of the ONE
  * Postern process that holds it, and this Console talks to one process: the list must never claim to be all.
+ * The claim stays on the line; which streams are missing, and how they end, fold under it (`STREAMS_WHY`).
  */
-export const STREAMS_SCOPE =
-  "Open streams are shown only when this gateway process holds them. A stream that another Postern process holds is not shown here: one an agent started over stdio, or one held by a second server. Revoking the agent’s key ends such a stream within five seconds. A stream over stdio has no key: it ends when the agent closes it, when that process stops, or after an hour.";
+export const STREAMS_SCOPE = "Lists only streams this gateway process holds.";
 
-/** Ending a stream, for the confirm and the toast. The agent can open another, as it can ask again after a removal. */
+/**
+ * The streams the list cannot show, and how each ends. A keyed stream is checked every 5 s, so revoking its key
+ * ends it within 5 s wherever it is held (src/mcp/events.ts); a stdio stream has no key, and its lifetime is an
+ * hour (`DEFAULT_TIMING.lifetimeMs`). docs/SETUP.md §6 says the rest but not yet "after an hour".
+ */
+export const STREAMS_WHY =
+  "Streams another process holds are not listed: stdio ones, or a second server’s. Revoking a key ends that key’s streams within 5 s. A stdio stream has no key. It ends when the agent closes it, its process stops, or after an hour.";
+
+/**
+ * Ending a stream, for the confirm. The agent can open another, as it can ask again after a removal, so the
+ * confirm says how to stop it for good: over stdio there is no key, so only closing the agent does.
+ */
 export function endStreamBlast(s: Pick<WakeUpStream, "via">): string {
   return s.via === "local"
-    ? "The stream ends now, and the agent is told why. It can open a new one: over stdio there is no key to revoke, so close the agent to stop it for good."
-    : "The stream ends now, and the agent is told why. It can open a new one: to stop it for good, revoke its key or take the sector away.";
+    ? "It ends now; the agent is told why and can open another. To stop it for good, close the agent."
+    : "It ends now; the agent is told why and can open another. To stop it for good, revoke its key or take the sector away.";
 }
-export const endedToast = (agentId: string): string => `Ended. ${agentId}’s stream is closed; the agent can open a new one.`;
+/** The toast after an End. The confirm just said the agent can open another, so this does not say it again. */
+export const endedToast = (agentId: string): string => `Ended ${agentId}’s stream.`;
 
 /** How a stream reaches its agent: held open by it, through its key, a sign-in, or stdio (no key). */
 export function streamDeliveryWords(s: Pick<WakeUpStream, "via">): string {
@@ -59,25 +72,31 @@ export function streamMatchWords(s: WakeUpStream, now: Date = new Date()): strin
   return s.lastMatchAt ? `matched ${ago(s.lastMatchAt, now)}` : "no match yet";
 }
 export function streamTimesWords(s: WakeUpStream, now: Date = new Date()): [string, string] {
-  return [`opened ${ago(s.openedAt, now)}`, `ends ${ago(s.endsAt, now)} at the latest; the agent may open it again`];
+  return [`opened ${ago(s.openedAt, now)}`, `ends ${ago(s.endsAt, now)} at the latest`];
 }
 
-/** The empty list, for the whole gate and for one agent. */
-export const NO_WAKE_UPS = "No agent has asked to be told about a change or about a source’s health.";
-export const noWakeUpsFor = (agentId: string): string => `${agentId} has not asked to be told about a change or about a source’s health.`;
+/**
+ * The empty list, for the whole gate and for one agent. Scoped to what the list can see: every saved request is
+ * listed, but only the streams of this gateway process are (`STREAMS_SCOPE`), so "no agent has asked" would be
+ * false while a stdio agent, or a second server, holds a stream.
+ */
+export const NO_WAKE_UPS = "No agent has a saved wake-up request or a stream in this gateway process.";
+export const noWakeUpsFor = (agentId: string): string => `${agentId} has no saved wake-up request and no stream in this gateway process.`;
 
-/** The words of a removal, for the confirm and the toasts. Postern TRIES to tell: an address may not answer. */
+/**
+ * The words of a removal, for the confirm. Postern TRIES to tell: an address may not answer. Removing does not stop
+ * the agent asking again, so the confirm says what does: the same two ends as an End's confirm (ADR 0046).
+ */
 export const REMOVE_BLAST =
-  "The request ends now, and a wake-up that waits is not sent. Your gate tries to tell the agent’s address that it ended, and deletes its secrets once that is done. The agent can ask again.";
+  "It ends now; a waiting wake-up is not sent. Your gate tries to tell the agent, then deletes its secrets. The agent can ask again. To stop it for good, revoke its key or take the sector away.";
+/** The toast after a removal. It claims nothing about the agent hearing: the confirm said the gate only tries. */
 export function removedToast(agentId: string): string {
-  return `Removed. ${agentId} gets no more wake-ups from this request; your gate tries to tell it that the request ended.`;
+  return `Removed. ${agentId} gets no more wake-ups from this request.`;
 }
 /** A resume says what happens next: a suspended request stays suspended until its agent renews it. */
 export function resumedToast(r: Pick<WakeUpRequest, "agentId" | "suspended" | "name">): string {
   if (r.suspended) return `Resumed. It stays suspended until ${r.agentId} renews it.`;
-  return isHealth(r)
-    ? `Resumed. ${r.agentId} is told, from where it stopped, the health it has not been told yet.`
-    : `Resumed. ${r.agentId} is told about what matched while it was paused.`;
+  return isHealth(r) ? `Resumed. ${r.agentId} is told the health changes it missed.` : `Resumed. ${r.agentId} is told what matched while paused.`;
 }
 
 /** The sectors line: the granted-sector chips the page already draws, or the words for "all of them". */
@@ -88,13 +107,13 @@ export function sectorsOf(args: Record<string, unknown>): { all: true } | { all:
   return { all: false, sectors: names.filter(isSector), other: names.filter((x) => !isSector(x)) };
 }
 
-/** "at most one wake-up every 10 s" — the interval the agent chose, in the units a person reads. */
+/** "every 10 s at most" — the interval the agent chose, in the units a person reads. */
 export function intervalWords(seconds: unknown): string | null {
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return null;
   const s = Math.round(seconds);
   const unit =
     s % 86_400 === 0 ? `${s / 86_400} ${s === 86_400 ? "day" : "days"}` : s % 3600 === 0 ? `${s / 3600} h` : s % 60 === 0 ? `${s / 60} min` : `${s} s`;
-  return `at most one wake-up every ${unit}`;
+  return `every ${unit} at most`;
 }
 
 /** The kinds of change, as the agent named them; none named is every kind. */
@@ -216,25 +235,30 @@ export function stateOf(r: WakeUpRequest): WakeState {
   return "delivering";
 }
 
-export const STATE_WORD: Record<WakeState, string> = {
-  delivering: "Delivering",
+/**
+ * The word for a state that needs the person's eye, and only for those. A healthy request has NO word: it shows
+ * its last delivery time in the Last column, and nothing else (the cut list's ruling under its section 3, the
+ * freshness grammar's hard ban 2). A healthy word is a claim about now that the list, read every few seconds,
+ * cannot back; a time says only what happened, and that is all the list knows.
+ */
+export const STATE_WORD: Record<Exclude<WakeState, "delivering">, string> = {
   failing: "Failing",
   suspended: "Suspended",
   paused: "Paused",
 };
 
-/** The line under the state word: why, and since when. */
-export function stateDetail(r: WakeUpRequest, now: Date = new Date()): string {
+/** The line under the state word: why, and since when. A healthy request has neither word nor line: null. */
+export function stateDetail(r: WakeUpRequest, now: Date = new Date()): string | null {
   const failure = r.failing?.category ? FAILURE_WORDS[r.failing.category] : "its calls fail";
   switch (stateOf(r)) {
     case "paused":
       return `by you, ${ago(r.pausedAt, now)}${r.suspended ? " · also suspended" : ""}`;
     case "suspended":
-      return `${failure}, since ${ago(r.failing?.since ?? null, now)} · it resumes when the agent renews it`;
+      return `${failure}, since ${ago(r.failing?.since ?? null, now)} · until the agent renews it`;
     case "failing":
       return `${failure}, since ${ago(r.failing?.since ?? null, now)} · tried again later`;
     case "delivering":
-      return r.lastDeliveryAt ? "calls are accepted" : "no wake-up sent yet";
+      return null;
   }
 }
 
@@ -243,7 +267,7 @@ export const ENDS_SOON_MS = 86_400_000;
 
 export function endsWords(r: WakeUpRequest, now: Date = new Date()): { text: string; soon: boolean } {
   const left = Date.parse(r.expiresAt) - now.getTime();
-  return { text: `ends ${ago(r.expiresAt, now)} unless the agent renews it`, soon: Number.isFinite(left) && left < ENDS_SOON_MS };
+  return { text: `ends ${ago(r.expiresAt, now)} unless renewed`, soon: Number.isFinite(left) && left < ENDS_SOON_MS };
 }
 
 /** The last match and the last accepted wake-up, or that none has happened yet. */
@@ -254,7 +278,10 @@ export function lastDeliveryWords(r: WakeUpRequest, now: Date = new Date()): str
   return r.lastDeliveryAt ? `delivered ${ago(r.lastDeliveryAt, now)}` : "nothing delivered yet";
 }
 
-/** How it is delivered: a call to the origin (never the path), saved with a key or through a sign-in. */
-export function deliveryWords(r: WakeUpRequest): string {
-  return r.via === "sign-in" ? "a call to this origin · saved through a sign-in" : "a call to this origin";
+/**
+ * How it was saved, under its origin: only a sign-in is worth a line. "a call to this origin" said what the column
+ * head ("Delivered by") and the origin above it already say. null: saved with the agent's key, nothing to add.
+ */
+export function deliveryWords(r: WakeUpRequest): string | null {
+  return r.via === "sign-in" ? "saved through a sign-in" : null;
 }
