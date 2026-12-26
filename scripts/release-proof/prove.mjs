@@ -140,6 +140,7 @@ function makeCtx(a, { needPorts = true } = {}) {
     registry: null,
   };
   ctx.bundle = bundleOf(ctx.tgz, work);
+  active = ctx;
   for (const d of [ctx.fakeHome, ...ctx.cwds]) mkdirSync(d, { recursive: true, mode: 0o700 });
   return ctx;
 }
@@ -212,8 +213,17 @@ async function install(
   const npmUsed = (await run(cmd, [...pre, "--version"], { cwd: dir })).stdout.trim();
   const tree = proveTree(ctx, pkgDir, global ? null : dir);
   let linksMissing = null;
-  if (ignoreScripts || Number(npmUsed.split(".")[0]) >= 12)
+  if (ignoreScripts || Number(npmUsed.split(".")[0]) >= 12) {
     linksMissing = proveNoInstallScriptRan(tree.platformDir);
+    if (linksMissing === 0) {
+      say(
+        "this system's database package needs no links: a run with scripts off proves here no more than a run",
+      );
+      say(
+        "with them. Acceptance 16 is proven by the Linux runs, whose package makes 14 links in its script.",
+      );
+    }
+  }
   if (readOnly) {
     execFileSync("chmod", ["-R", "a-w", pkgDir]);
     ctx.readOnly.push(pkgDir);
@@ -710,31 +720,33 @@ async function proveWrongKey(ctx, inst, backupFile) {
   check(existsSync(keyFile), "the restore wrote no vault key");
   writeFileSync(keyFile, randomBytes(32), { mode: 0o600 });
   ctx.homes.add(home);
+  // The start must fail (the vault gate refuses before the gateway serves), and status must then say,
+  // by its exit code and its JSON, that nothing runs. A word in a log proves nothing: a normal boot
+  // names the vault too.
   const r = await postern(ctx, inst, ["start", "--home", home]);
-  let healthy = false;
-  for (let i = 0; i < 20 && !healthy; i++) {
-    const s = await status(ctx, inst, home);
-    healthy = s.code === EXIT.running && s.report.healthy === true;
-    if (!healthy) await sleep(500);
-  }
-  check(!healthy, "a home with the wrong vault key came up healthy");
+  check(r.code !== 0, `a start with the wrong vault key exited ${r.code}; it must fail`);
+  const s = await waitFor(
+    "status to say that the refused home does not run",
+    async () => {
+      const st = await status(ctx, inst, home);
+      return st.code === EXIT.notRunning && st.report.running === false ? st : null;
+    },
+    30_000,
+    500,
+  );
+  check(s.report.healthy !== true, "status calls the refused home healthy");
+  await waitFor(
+    "nothing of the refused home to run",
+    async () => (await processes()).every((p) => !p.args.includes(home)),
+    20_000,
+  );
   const logs = path.join(home, "logs");
   const logText = existsSync(logs)
     ? readdirSync(logs)
         .map((f) => readFileSync(path.join(logs, f), "utf8"))
         .join("\n")
     : "";
-  check(
-    /vault/i.test(r.stdout + r.stderr + logText),
-    "the refusal does not name the vault key, in the output or the logs",
-  );
-  await postern(ctx, inst, ["stop", "--home", home]);
-  await waitFor(
-    "nothing of the refused home to run",
-    async () => (await processes()).every((p) => !p.args.includes(home)),
-    20_000,
-  );
-  return { startExit: r.code };
+  return { startExit: r.code, logNamesTheGate: /VaultKeyError|did_not_open|no_key/.test(logText) };
 }
 
 // ── the other proofs ──────────────────────────────────────────────────────────────────────────────
@@ -1006,7 +1018,7 @@ async function containerMove(ctx, a) {
 // ── cleanup and the end ───────────────────────────────────────────────────────────────────────────
 
 async function cleanup(ctx) {
-  if (!ctx) return;
+  if (!ctx) return 0;
   for (const home of ctx.homes) {
     const bin = [...readdirSync(ctx.work)]
       .map((d) => [
@@ -1054,6 +1066,24 @@ async function finalChecks(ctx) {
   });
 }
 
+/** The context of this run, for a cleanup on a signal. */
+let active = null;
+let cleaning = false;
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+  ["SIGHUP", 129],
+]) {
+  process.on(signal, () => {
+    if (cleaning) return;
+    cleaning = true;
+    say(`${signal}: stopping what this proof started`);
+    cleanup(active)
+      .catch((e) => say(`cleanup failed: ${e.message}`))
+      .finally(() => process.exit(code));
+  });
+}
+
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   const a = parseArgs(rest, { flags: ["global", "read-only", "ignore-scripts", "with-container", "build"] });
@@ -1098,8 +1128,11 @@ async function main() {
         `unknown command '${cmd ?? ""}'; read the header of ${path.relative(process.cwd(), fileURLToPath(import.meta.url))}`,
       );
     }
-    await cleanup(ctx);
+    // The check that nothing is left runs BEFORE the cleanup, which would otherwise have removed what it
+    // looks for; and the cleanup must then find nothing to stop.
     if (cmd !== "root-refusal") await finalChecks(ctx);
+    const left = await cleanup(ctx);
+    check(left === 0, `the cleanup had to stop ${left} process(es) that the proof left running`);
     ok = true;
   } catch (e) {
     error = e instanceof ProofError ? e.message : e.stack;

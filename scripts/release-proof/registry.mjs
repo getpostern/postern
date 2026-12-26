@@ -1,4 +1,4 @@
-/* global Buffer */
+/* global Buffer, fetch */
 // SPDX-License-Identifier: Apache-2.0
 //
 // A registry of one package, on 127.0.0.1, for the release proof.
@@ -7,15 +7,18 @@
 // person does (`npm install -g postern`, `npx postern`), by name from a registry, and not by a path.
 // npm treats a path differently: on 26 December 2026 an install of the tarball by its path ignored the
 // npm-shrinkwrap.json that the package then carried, which a registry install took. (The package now
-// bundles its dependencies instead; see pack.mjs.) Every other request goes on to the public
-// registry, which is what a person's npm reaches. npm sends them here because it rewrites the public
-// registry's tarball addresses to the configured registry; npm 12 refuses a tarball address of another
-// host than the configured registry (EALLOWREMOTE), so that rewrite must stay on.
+// bundles its dependencies instead; see pack.mjs.) Every other request is fetched from the public
+// registry and answered here, byte for byte: npm rewrites the public registry's tarball addresses to the
+// configured registry, so those come here too. It answers them itself rather than with a redirect:
+// npm 12 refuses a tarball address of another host than the configured registry (EALLOWREMOTE), and
+// npm 11.3 and 11.5 turned a redirect to the public registry into https://127.0.0.1 and then dropped
+// the database package of the system without a word.
 
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { Readable } from "node:stream";
 
 const UPSTREAM = "https://registry.npmjs.org";
 
@@ -52,8 +55,24 @@ export async function startRegistry(tgz) {
       res.end(bytes);
       return;
     }
-    res.writeHead(302, { location: UPSTREAM + req.url });
-    res.end();
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+    fetch(UPSTREAM + req.url, { method: req.method, headers: { accept: req.headers.accept ?? "*/*" } })
+      .then((up) => {
+        // fetch has already undone any content-encoding, so only the type is passed on.
+        res.writeHead(up.status, {
+          "content-type": up.headers.get("content-type") ?? "application/octet-stream",
+        });
+        if (up.body && req.method === "GET") Readable.fromWeb(up.body).pipe(res);
+        else res.end();
+      })
+      .catch(() => {
+        res.writeHead(502);
+        res.end();
+      });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   return {
