@@ -24,6 +24,7 @@ import { request } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { segmentGuard } from "./segments.fixtures.js";
 import { fileURLToPath } from "node:url";
 
 const PKG = `@embedded-postgres/${process.platform}-${process.arch}`;
@@ -201,7 +202,11 @@ describe.skipIf(SKIP)(`backup and restore through the command (skipped when ${wh
   let whileRunning = "";
   let whileStopped = "";
 
+  // Shared memory of a hard-killed Postgres is taken back at the end (segments.fixtures.ts).
+  let guard: ReturnType<typeof segmentGuard> | null = null;
+
   beforeAll(async () => {
+    guard = segmentGuard();
     const parent = process.env.POSTERN_TEST_HOME_BASE || tmpdir();
     mkdirSync(parent, { recursive: true });
     // The real path: the command settles its home on it, and the processes show it (macOS: /var is a link).
@@ -210,11 +215,15 @@ describe.skipIf(SKIP)(`backup and restore through the command (skipped when ${wh
     mkdirSync(cwd);
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     if (!base) return;
     for (const h of homes) postern(["stop"], h);
     for (const h of homes) for (const pid of servers(h)) process.kill(pid, "SIGKILL");
-    rmSync(base, { recursive: true, force: true });
+    try {
+      await guard?.finish();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("backs up while Postern runs, and while it is stopped (the database runs for the call only)", async () => {

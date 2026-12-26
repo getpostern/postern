@@ -21,6 +21,7 @@ import { request } from "node:http";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { segmentGuard } from "./segments.fixtures.js";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -135,18 +136,26 @@ describe.skipIf(SKIP)("the correctness review, run for real", () => {
       database: "pci",
     });
 
+  // Shared memory of a hard-killed Postgres is taken back at the end (segments.fixtures.ts).
+  let guard: ReturnType<typeof segmentGuard> | null = null;
+
   beforeAll(() => {
+    guard = segmentGuard();
     const parent = process.env.POSTERN_TEST_HOME_BASE || tmpdir();
     mkdirSync(parent, { recursive: true });
     // The real path: the command settles its home on it, and the processes show it (macOS: /var is a link).
     base = realpathSync(mkdtempSync(path.join(parent, "owc-cr-")));
   });
-  afterAll(() => {
+  afterAll(async () => {
     if (!base) return;
     for (const c of children) c.kill("SIGKILL");
     for (const h of homes) postern(["stop"], h.root);
     for (const h of homes) for (const pid of servers(h)) process.kill(pid, "SIGKILL");
-    rmSync(base, { recursive: true, force: true });
+    try {
+      await guard?.finish();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("the cluster is UTF8 with ICU, on UTC, its socket 0700, and round-trips non-ASCII text and a jsonb escape", async () => {

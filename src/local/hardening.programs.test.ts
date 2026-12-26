@@ -20,6 +20,7 @@ import { request } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { segmentGuard } from "./segments.fixtures.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const PKG = `@embedded-postgres/${process.platform}-${process.arch}`;
@@ -85,7 +86,11 @@ describe.skipIf(SKIP)("what reaches the processes of an install", () => {
     });
   }
 
+  // Shared memory of a hard-killed Postgres is taken back at the end (segments.fixtures.ts).
+  let guard: ReturnType<typeof segmentGuard> | null = null;
+
   beforeAll(async () => {
+    guard = segmentGuard();
     const parent = process.env.POSTERN_TEST_HOME_BASE || tmpdir();
     mkdirSync(parent, { recursive: true });
     // The real path: the command settles its home on it, and the processes show it (macOS: /var is a link).
@@ -106,10 +111,14 @@ describe.skipIf(SKIP)("what reaches the processes of an install", () => {
     );
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     if (!root) return;
     postern(["stop"]);
-    rmSync(base, { recursive: true, force: true });
+    try {
+      await guard?.finish();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("the shell's NODE_OPTIONS, TLS and database driver variables never reach the supervisor", () => {

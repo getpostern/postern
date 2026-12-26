@@ -25,6 +25,7 @@ import { createServer } from "node:net";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { segmentGuard } from "./segments.fixtures.js";
 import { fileURLToPath } from "node:url";
 
 const PKG = `@embedded-postgres/${process.platform}-${process.arch}`;
@@ -171,7 +172,11 @@ describe.skipIf(SKIP)(`the life of one install (skipped when ${why})`, () => {
   const agentRead = async (): Promise<number> =>
     (await call("GET", "/api/context", { Authorization: `Bearer ${agentKey}` })).status;
 
+  // Shared memory of a hard-killed Postgres is taken back at the end (segments.fixtures.ts).
+  let guard: ReturnType<typeof segmentGuard> | null = null;
+
   beforeAll(async () => {
+    guard = segmentGuard();
     const parent = process.env.POSTERN_TEST_HOME_BASE || tmpdir();
     mkdirSync(parent, { recursive: true });
     // The real path: the command settles its home on it, and the processes show it (macOS: /var is a link).
@@ -189,7 +194,7 @@ describe.skipIf(SKIP)(`the life of one install (skipped when ${why})`, () => {
     });
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     if (!root) return;
     postern(["stop"], cwdA);
     for (const o of others) o.kill("SIGKILL");
@@ -200,7 +205,11 @@ describe.skipIf(SKIP)(`the life of one install (skipped when ${why})`, () => {
         // gone
       }
     }
-    if (!process.env.POSTERN_TEST_KEEP) rmSync(base, { recursive: true, force: true });
+    try {
+      await guard?.finish();
+    } finally {
+      if (!process.env.POSTERN_TEST_KEEP) rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("starts with one command, and a start from another working folder is the same install and changes nothing", async () => {
