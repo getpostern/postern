@@ -240,6 +240,8 @@ describe.skipIf(!HAS_DB)("verifyVaultKey (real pool + real AEAD)", () => {
     expect(msg).toContain("postern restore");
     expect(msg).not.toContain("pci_master_key");
     expect(msg).not.toContain("down -v");
+    // MUTATION: give the refusal the image's words on this install → red.
+    expect(msg).not.toMatch(/docker|compose|volume|container/i);
   });
 
   it("the failure message carries no key bytes, plaintext, ciphertext or AAD", async () => {

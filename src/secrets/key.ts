@@ -221,12 +221,22 @@ function writeKeyFile(path: string, data: Buffer | string): void {
   chmodSync(path, 0o600); // writeFile's mode only applies on create; enforce on a pre-existing file too
 }
 
+/** How this gateway was installed, as far as the process knows: the npm install, the container image, or neither. */
+export type InstallKind = "npm" | "image" | null;
+
 /**
- * True inside an install made with the one command: its supervisor (src/local/supervisor.ts) sets
- * POSTERN_INSTALL=npm. Words that name the Docker volume would send that person to the wrong place.
+ * The supervisor of the npm install (src/local/settings.ts gatewayEnv) sets POSTERN_INSTALL=npm; the Dockerfile
+ * sets POSTERN_INSTALL=image. Anything else (a run from a checkout) is null: neither set of words is known true.
+ * The vault key's banners, its boot refusal and the Console's Vault key row choose their words by it.
  */
+export function installKind(): InstallKind {
+  const v = process.env.POSTERN_INSTALL;
+  return v === "npm" || v === "image" ? v : null;
+}
+
+/** True inside the npm install. Words that name the Docker volume would send that person to the wrong place. */
 function onNpmPath(): boolean {
-  return process.env.POSTERN_INSTALL === "npm";
+  return installKind() === "npm";
 }
 
 let notified = false;
