@@ -37,7 +37,9 @@
 # LEFTOVERS: each run writes its own pid into its folder. At start, a folder of an earlier run whose
 # pid is no longer alive is cleaned: its server is stopped, but only after its postmaster.pid names a
 # live process whose command line is a `postgres` of that very folder (a stale pid may belong to
-# another program after a reboot), and then the folder is removed.
+# another program after a reboot), and then the folder is removed. A link is never followed: an entry
+# that is a link, or that does not resolve to a folder of this user right in the temporary folder, is
+# left alone.
 #
 # Usage:
 #   scripts/test-db-bundled.sh                         # whole suite
@@ -78,8 +80,11 @@ TMPROOT="${TMPROOT%/}"
 # ── LEFTOVERS of a run that was killed ───────────────────────────────────────────────────────────
 reap_one() { # reap_one <folder>
   local dir="" owner="" pm="" args=""
-  [ -O "$1" ] || return 0                                 # never touch another user's folder
+  # Never follow a link: a link named like a folder of ours would make `rm -rf` remove its target.
+  [ -L "$1" ] && return 0
+  [ -d "$1" ] && [ -O "$1" ] || return 0                  # a real folder, and this user's own
   dir="$(cd "$1" && pwd -P)" || return 0                  # the server names its folder resolved
+  [ "$(dirname "$dir")" = "$TMPROOT_REAL" ] || return 0   # …and it is still where the glob found it
   owner="$(cat "$dir/owner.pid" 2>/dev/null || true)"
   if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then return 0; fi   # its run is still going
   if [ -f "$dir/data/postmaster.pid" ]; then
@@ -95,7 +100,8 @@ reap_one() { # reap_one <folder>
   fi
   rm -rf "$dir"
 }
-for old in "$TMPROOT/$PREFIX".*; do [ -d "$old" ] && reap_one "$old"; done
+TMPROOT_REAL="$(cd "$TMPROOT" && pwd -P)"
+for old in "$TMPROOT/$PREFIX".*; do reap_one "$old"; done
 
 # ── the cluster ──────────────────────────────────────────────────────────────────────────────────
 umask 077
@@ -182,9 +188,11 @@ ADMIN_URL="postgres://$ROLE:$PASSWORD@socket.invalid:$PORT/postgres?host=$SOCK"
 TEST_URL="postgres://$ROLE:$PASSWORD@socket.invalid:$PORT/$DB?host=$SOCK"
 
 # ── c) the server we reached is the one this run made; then the one database ─────────────────────
-node --input-type=module -e "
+# The address, which holds the password, goes in the environment, not on the command line (`ps`).
+ADMIN_URL="$ADMIN_URL" node --input-type=module -e "
   import pg from 'pg';
-  const [url, data, db] = process.argv.slice(1);
+  const url = process.env.ADMIN_URL;
+  const [data, db] = process.argv.slice(1);
   const c = new pg.Client({ connectionString: url });
   await c.connect();
   const r = await c.query(\"select current_setting('data_directory') as d, current_setting('listen_addresses') as l, current_setting('TimeZone') as tz, current_setting('server_encoding') as enc\");
@@ -194,7 +202,7 @@ node --input-type=module -e "
   await c.query('create database ' + db);
   await c.end();
   console.error('==> ' + db + ' on a socket-only Postgres of the npm package (' + enc + ', ' + tz + ')');
-" "$ADMIN_URL" "$DATA" "$DB"
+" "$DATA" "$DB"
 
 DATABASE_URL="$TEST_URL" npm run --silent migrate
 

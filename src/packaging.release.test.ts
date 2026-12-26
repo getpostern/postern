@@ -298,9 +298,11 @@ describe("package identity and license", () => {
     // Acceptance 16: it works when no install script runs, so it must not need one of its own.
     const scripts = pkg.scripts as Record<string, string>;
     for (const s of ["preinstall", "install", "postinstall"]) expect(scripts[s]).toBeUndefined();
-    // The tarball is built fresh by this hook (src/packaging.pack.test.ts proves what it does; this
-    // only pins that npm runs it).
-    expect(scripts.prepack).toBe("node scripts/release-proof/pack-hooks.mjs prepack");
+    // A pack in the checkout is refused: it would bundle the checkout's node_modules, where build tools
+    // and install scripts run. The one way to pack is scripts/release-proof/pack.mjs, which installs the
+    // bundle in a folder of its own (src/packaging.pack.test.ts proves what it makes).
+    expect(scripts.prepack).toBe("node scripts/release-proof/pack.mjs --refuse");
+    expect(scripts["pack:release"]).toBe("node scripts/release-proof/pack.mjs");
   });
 
   it("the image does not carry the npm package's database programs", () => {

@@ -7,7 +7,7 @@
 // person does (`npm install -g postern`, `npx postern`), by name from a registry, and not by a path.
 // npm treats a path differently: on 26 December 2026 an install of the tarball by its path ignored the
 // npm-shrinkwrap.json that the package then carried, which a registry install took. (The package now
-// bundles its dependencies instead; see pack-hooks.mjs.) Every other request goes on to the public
+// bundles its dependencies instead; see pack.mjs.) Every other request goes on to the public
 // registry, which is what a person's npm reaches. npm sends them here because it rewrites the public
 // registry's tarball addresses to the configured registry; npm 12 refuses a tarball address of another
 // host than the configured registry (EALLOWREMOTE), so that rewrite must stay on.

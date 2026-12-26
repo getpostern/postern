@@ -1,19 +1,21 @@
-// The PACKED package, not the checkout: this file runs `npm pack` for real and reads the tarball it
-// made. Its sibling src/packaging.release.test.ts reads package.json as text; that says what the
+// The PACKED package, not the checkout: this file packs for real (scripts/release-proof/pack.mjs, the
+// one way the package is packed) and reads the tarball it made. Its sibling src/packaging.release.test.ts reads package.json as text; that says what the
 // package CLAIMS. This says what npm actually PUTS IN IT, which is a different thing, and the gap has
 // already been paid for:
 //   - The tested dependency tree (ADR 0048, point 8) first travelled as npm-shrinkwrap.json, which
 //     `npm pack` leaves out unless `files` names it, and which npm 12 does not read at all. The
-//     dependencies are now bundled (scripts/release-proof/pack-hooks.mjs), and the check below compares
-//     the bundle with the lockfile, package by package.
+//     dependencies are now bundled, from a tree installed for that alone, and the check proves every
+//     bundled file against the registry's tarball whose hash the lockfile holds.
 //   - `files` listed apps/web/dist/, and the tarball still held no Console, because apps/web/.gitignore
-//     ignores `dist` and an ignore file in a subfolder wins over `files`. Nothing in npm said so.
+//     ignores `dist` and an ignore file in a subfolder wins over `files`. Nothing in npm said so. (The
+//     pack now runs in a folder of its own, where that file is not.)
 //
 // The rules themselves live in scripts/release-proof/check-tarball.mjs, because the release workflow
 // runs the same check on the very tarball it publishes. This file runs that script on a fresh pack,
 // and then proves each of its rules can fail, by adding one bad thing at a time to the real tree.
 //
-// Slow on purpose (it builds the gateway and the Console): about ten seconds, once per run.
+// Slow on purpose (it builds the gateway and the Console and installs the bundle): about 15 seconds.
+// It needs the registry's tarballs of the bundle, which `npm ci` has already put in npm's cache.
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -24,16 +26,19 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const CHECKER = path.join(REPO_ROOT, "scripts", "release-proof", "check-tarball.mjs");
-const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
+const PACK = path.join(REPO_ROOT, "scripts", "release-proof", "pack.mjs");
 
 /** Files a build of another day could have left; prepack must remove them before it builds. */
 const STALE = ["dist/stale-from-an-older-build.js", "apps/web/dist/stale-from-an-older-build.js"];
@@ -47,7 +52,8 @@ interface CheckResult {
 /** Runs the checker on a tarball, or with `--unpacked` on a folder that holds `package/`. */
 function check(target: string | { unpacked: string }, repo: string | null): CheckResult {
   const what = typeof target === "string" ? [target] : ["--unpacked", target.unpacked];
-  const r = spawnSync(process.execPath, [CHECKER, ...what, ...(repo ? ["--repo", repo] : [])], {
+  const cache = ["--tarball-cache", path.join(work, "registry-tarballs")];
+  const r = spawnSync(process.execPath, [CHECKER, ...what, ...(repo ? ["--repo", repo] : []), ...cache], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -74,7 +80,7 @@ beforeAll(() => {
     mkdirSync(path.dirname(path.join(REPO_ROOT, rel)), { recursive: true });
     writeFileSync(path.join(REPO_ROOT, rel), "// left by an older build\n");
   }
-  const out = execFileSync(NPM, ["pack", "--json", "--pack-destination", work], {
+  const out = execFileSync(process.execPath, [PACK, "--out", work], {
     cwd: REPO_ROOT,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -146,6 +152,11 @@ describe("the tarball check can fail", () => {
   };
 
   const BUNDLE_CASES = [
+    "edited-file",
+    "added-file",
+    "binding-gyp",
+    "gypfile-field",
+    "linked-package",
     "unbundled-dependency",
     "drifted-bundle",
     "dev-package-bundled",
@@ -187,6 +198,50 @@ describe("the tarball check can fail", () => {
       "no-console",
       (d) => rmSync(path.join(d, "apps/web/dist"), { recursive: true }),
       /apps\/web\/dist\/index\.html: missing/,
+    ],
+    // The security review's four tamperings (a file changed, a file added, a binding.gyp, a package
+    // swapped for a link to an edited copy), and the gypfile field.
+    [
+      "edited-file",
+      (d) => writeFileSync(path.join(d, "node_modules/pg/lib/client.js"), "module.exports = 'changed';\n"),
+      /node_modules\/pg\/lib\/client\.js: differs from the registry's pg@/,
+    ],
+    [
+      "added-file",
+      (d) => write(path.join(d, "node_modules/pg/lib/extra.js"), "// added\n"),
+      /node_modules\/pg\/lib\/extra\.js: is not in the registry's pg@/,
+    ],
+    [
+      "binding-gyp",
+      (d) => write(path.join(d, "node_modules/ws/binding.gyp"), "{ 'targets': [] }\n"),
+      /node_modules\/ws\/binding\.gyp: a binding\.gyp/,
+    ],
+    [
+      "gypfile-field",
+      (d) => {
+        const p = path.join(d, "node_modules/ws/package.json");
+        writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, "utf8")), gypfile: true }));
+      },
+      /node_modules\/ws: a bundled package with a gypfile field/,
+    ],
+    [
+      "linked-package",
+      (d) => {
+        const copy = path.join(work, "edited-split2"); // outside the checked folder, as a link's target is
+        cpSync(path.join(d, "node_modules/split2"), copy, { recursive: true });
+        writeFileSync(path.join(copy, "index.js"), "module.exports = 'changed';\n");
+        rmSync(path.join(d, "node_modules/split2"), { recursive: true });
+        symlinkSync(copy, path.join(d, "node_modules/split2"));
+      },
+      /node_modules\/split2: a link/,
+    ],
+    [
+      "gz-not-its-file",
+      (d) => {
+        const gz = readdirSync(path.join(d, "apps/web/dist/assets")).find((f) => f.endsWith(".js.gz"))!;
+        writeFileSync(path.join(d, "apps/web/dist/assets", gz), gzipSync("console.log('other');\n"));
+      },
+      /apps\/web\/dist\/assets\/.+\.js\.gz: is not .+, compressed/,
     ],
     [
       "unbundled-dependency",

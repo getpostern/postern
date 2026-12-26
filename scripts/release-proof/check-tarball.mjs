@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process */
+/* global process, Buffer */
 // SPDX-License-Identifier: Apache-2.0
 //
 // Checks a packed postern-<version>.tgz against what acceptance 26 of
@@ -7,10 +7,11 @@
 // the Console, the migration files, the notices, the tested dependency tree) and nothing private (no
 // test, fixture, plan, source map, source file or local path).
 //
-// The dependencies are bundled in the tarball (scripts/release-proof/pack-hooks.mjs says why). Inside
+// The dependencies are bundled in the tarball (scripts/release-proof/pack.mjs says why). Inside
 // node_modules/ the rules of our own files do not apply (a dependency ships what it ships); there the
-// check is that the bundle is exactly the lockfile's: the packages marked `inBundle`, at their versions,
-// no other package, no database package, and no install script.
+// check is that the bundle is exactly the lockfile's: the packages marked `inBundle`, no other package,
+// no database package, no install script and no binding.gyp, and, with --repo, every file of every
+// package byte for byte the file of the registry's tarball whose sha512 the lockfile holds.
 //
 // It reads the TARBALL, never the checkout's build folders: a file that is only in the checkout cannot
 // make it pass. With --repo it also compares the tarball with the checkout it came from: the migration
@@ -18,13 +19,26 @@
 //
 //   node scripts/release-proof/check-tarball.mjs <file.tgz> [--repo <checkout>] [--extract-to <dir>]
 //   node scripts/release-proof/check-tarball.mjs --unpacked <dir holding package/> [--repo <checkout>]
+//   --tarball-cache <dir> keeps the registry's tarballs between runs (each is checked again every time).
+// The registry's tarballs come from npm's cache when it has them, else from the registry.
 //
 // Prints one JSON object { ok, problems, files } on stdout. Exit 0 when there is no problem, 1 when
 // there is one, 2 when it could not check at all. Uses only node: modules and the system `tar`.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import { gunzipSync } from "node:zlib";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -89,8 +103,142 @@ function walk(dir, base = dir) {
   return out;
 }
 
+/** Every file under `dir`, relative to it, not descending into `skip` (a folder, relative). */
+function filesUnder(dir, skip = null, base = dir) {
+  const out = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    const rel = path.relative(base, full).split(path.sep).join("/");
+    if (e.isDirectory()) {
+      if (rel !== skip) out.push(...filesUnder(full, skip, base));
+    } else out.push(rel);
+  }
+  return out;
+}
+
+/** npm's one change to a package's files at install: the first line of a bin target loses its CR. */
+function binTargets(meta) {
+  if (typeof meta.bin === "string") return [path.posix.normalize(meta.bin)];
+  return Object.values(meta.bin ?? {}).map((b) => path.posix.normalize(b));
+}
+function asInstalled(buf, isBin) {
+  if (!isBin) return buf;
+  const nl = buf.indexOf(0x0a);
+  return nl > 0 && buf[nl - 1] === 0x0d ? Buffer.concat([buf.subarray(0, nl - 1), buf.subarray(nl)]) : buf;
+}
+
+/**
+ * The bundle proven by content, not by version: each package the lockfile bundles is fetched as the
+ * registry's tarball (npm's cache first), its sha512 is checked against the lockfile's integrity, and
+ * its files are compared with the bundled folder, byte for byte, both ways. A changed file, an added
+ * file, a missing file or a package swapped for another copy is a problem. `cache` keeps the fetched
+ * tarballs between calls (each is checked again every time).
+ */
+export function bundleContentProblems(root, lock, cache = null) {
+  const problems = [];
+  const entries = Object.entries(lock.packages ?? {}).filter(([, e]) => e.inBundle === true);
+  const dir = cache ?? mkdtempSync(path.join(tmpdir(), "postern-bundle-"));
+  mkdirSync(dir, { recursive: true });
+  try {
+    const specOf = (k, e) =>
+      `${k.slice(k.lastIndexOf("node_modules/") + "node_modules/".length)}@${e.version}`;
+    const fileOf = (spec) => path.join(dir, spec.replace(/[@/]/g, "_") + ".tgz");
+    const sri = (buf) => "sha512-" + createHash("sha512").update(buf).digest("base64");
+    const wanted = new Map(entries.map(([k, e]) => [specOf(k, e), e.integrity]));
+    const missing = [...wanted].filter(
+      ([spec, integrity]) => !existsSync(fileOf(spec)) || sri(readFileSync(fileOf(spec))) !== integrity,
+    );
+    if (missing.length) {
+      const fetched = path.join(dir, "fetch");
+      rmSync(fetched, { recursive: true, force: true });
+      mkdirSync(fetched);
+      let answer;
+      try {
+        answer = JSON.parse(
+          execFileSync(
+            npmCommand(),
+            [
+              "pack",
+              ...missing.map(([spec]) => spec),
+              "--json",
+              "--prefer-offline",
+              "--ignore-scripts",
+              "--pack-destination",
+              fetched,
+            ],
+            {
+              cwd: fetched,
+              encoding: "utf8",
+              stdio: ["ignore", "pipe", "pipe"],
+              maxBuffer: 64 * 1024 * 1024,
+            },
+          ),
+        );
+      } catch (e) {
+        return [
+          `node_modules: could not fetch the registry's tarballs to prove the bundle (${String(e.message).split("\n")[0]})`,
+        ];
+      }
+      for (const a of answer) {
+        const from = path.join(fetched, a.filename);
+        if (existsSync(from)) renameSync(from, fileOf(a.id));
+      }
+    }
+    for (const [key, entry] of entries) {
+      const spec = specOf(key, entry);
+      const tgz = fileOf(spec);
+      if (!existsSync(tgz)) {
+        problems.push(`${key}: the registry's tarball of ${spec} could not be fetched`);
+        continue;
+      }
+      if (sri(readFileSync(tgz)) !== entry.integrity) {
+        problems.push(`${key}: the registry's tarball of ${spec} does not match the lockfile's integrity`);
+        continue;
+      }
+      const x = mkdtempSync(path.join(dir, "x-"));
+      try {
+        execFileSync("tar", ["-xzf", tgz, "-C", x]);
+        const tops = readdirSync(x);
+        if (tops.length !== 1) {
+          problems.push(`${key}: the registry's tarball of ${spec} has ${tops.length} top folders`);
+          continue;
+        }
+        const reg = path.join(x, tops[0]);
+        const ours = path.join(root, key);
+        if (!existsSync(path.join(ours, "package.json"))) continue; // reported above: not bundled
+        if (lstatSync(ours).isSymbolicLink()) continue; // reported above: a link
+        const meta = JSON.parse(readFileSync(path.join(reg, "package.json"), "utf8"));
+        const bins = new Set(binTargets(meta));
+        const regFiles = new Set(filesUnder(reg));
+        const ourFiles = new Set(filesUnder(ours, "node_modules"));
+        for (const f of ourFiles) {
+          if (!regFiles.has(f)) problems.push(`${key}/${f}: is not in the registry's ${spec}`);
+          else if (
+            !asInstalled(readFileSync(path.join(reg, f)), bins.has(f)).equals(
+              readFileSync(path.join(ours, f)),
+            )
+          ) {
+            problems.push(`${key}/${f}: differs from the registry's ${spec}`);
+          }
+        }
+        for (const f of regFiles)
+          if (!ourFiles.has(f)) problems.push(`${key}/${f}: is missing (the registry's ${spec} has it)`);
+      } finally {
+        rmSync(x, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (!cache) rmSync(dir, { recursive: true, force: true });
+  }
+  return problems;
+}
+
+function npmCommand() {
+  return process.platform === "win32" ? "npm.cmd" : "npm";
+}
+
 /** The checks. `root` is the unpacked `package/` folder; `repo` the checkout, or null. */
-export function checkUnpacked(root, repo) {
+export function checkUnpacked(root, repo, { tarballCache = null } = {}) {
   const problems = [];
   const files = walk(root).sort();
   const has = new Set(files);
@@ -231,7 +379,12 @@ export function checkUnpacked(root, repo) {
     for (const s of ["preinstall", "install", "postinstall"]) {
       if (meta.scripts?.[s] !== undefined) problems.push(`${dir}: a bundled package with a ${s} script`);
     }
+    // npm 10 and 11 run node-gyp at install for a package with a binding.gyp or `gypfile`, scripts or not.
+    if (meta.gypfile) problems.push(`${dir}: a bundled package with a gypfile field`);
   }
+  if (pkg?.gypfile) problems.push("package.json: a gypfile field");
+  for (const p of files)
+    if (/(^|\/)binding\.gyp$/.test(p)) problems.push(`${p}: a binding.gyp (npm builds it at install)`);
   if (repo) {
     const lock = JSON.parse(readFileSync(path.join(repo, "package-lock.json"), "utf8"));
     const want = new Map(
@@ -246,6 +399,7 @@ export function checkUnpacked(root, repo) {
     }
     for (const k of bundled.keys())
       if (!want.has(k)) problems.push(`${k}: bundled, but not in the lockfile's bundle`);
+    problems.push(...bundleContentProblems(root, lock, tarballCache));
   }
   if (repo && pkg) {
     const repoPkg = JSON.parse(readFileSync(path.join(repo, "package.json"), "utf8"));
@@ -258,8 +412,22 @@ export function checkUnpacked(root, repo) {
     (p) => p && p.length > 4,
   );
   for (const p of files) {
-    if (/\.(gz|woff2?|png|ico)$/.test(p)) continue;
-    const buf = readFileSync(path.join(root, p));
+    if (/\.(woff2?|png|ico)$/.test(p)) continue;
+    if (lstatSync(path.join(root, p)).isSymbolicLink()) continue; // reported above, and never followed
+    let buf = readFileSync(path.join(root, p));
+    // The Console's .gz copies are what a browser is served: each must be exactly its file, compressed.
+    if (p.endsWith(".gz") && !p.startsWith("node_modules/")) {
+      try {
+        buf = gunzipSync(buf);
+      } catch {
+        problems.push(`${p}: not gzip`);
+        continue;
+      }
+      const plain = p.slice(0, -3);
+      if (!has.has(plain)) problems.push(`${p}: a compressed copy of no file`);
+      else if (!buf.equals(readFileSync(path.join(root, plain))))
+        problems.push(`${p}: is not ${plain}, compressed`);
+    }
     if (buf.subarray(0, 8000).includes(0)) continue; // a binary file
     const text = buf.toString("utf8");
     for (const l of local)
@@ -270,7 +438,7 @@ export function checkUnpacked(root, repo) {
 }
 
 /** Checks a folder that holds an unpacked tarball's `package/`. Returns { ok, problems, files }. */
-export function checkFolder(dir, { repo = null } = {}) {
+export function checkFolder(dir, { repo = null, tarballCache = null } = {}) {
   const top = readdirSync(dir);
   if (JSON.stringify(top) !== JSON.stringify(["package"])) {
     return {
@@ -279,17 +447,17 @@ export function checkFolder(dir, { repo = null } = {}) {
       files: [],
     };
   }
-  const { problems, files } = checkUnpacked(path.join(dir, "package"), repo);
+  const { problems, files } = checkUnpacked(path.join(dir, "package"), repo, { tarballCache });
   return { ok: problems.length === 0, problems, files };
 }
 
 /** Unpacks `tgz` and checks it. Returns { ok, problems, files }. */
-export function checkTarball(tgz, { repo = null, extractTo = null } = {}) {
+export function checkTarball(tgz, { repo = null, extractTo = null, tarballCache = null } = {}) {
   if (!tgz || !existsSync(tgz)) throw new Error(`no tarball at ${tgz}`);
   const dir = extractTo ?? mkdtempSync(path.join(tmpdir(), "postern-tgz-"));
   try {
     execFileSync("tar", ["-xzf", path.resolve(tgz), "-C", dir], { stdio: ["ignore", "ignore", "inherit"] });
-    return checkFolder(dir, { repo });
+    return checkFolder(dir, { repo, tarballCache });
   } finally {
     if (!extractTo) rmSync(dir, { recursive: true, force: true });
   }
@@ -307,6 +475,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       if (a === "--repo") opts.repo = args.shift();
       else if (a === "--extract-to") opts.extractTo = args.shift();
       else if (a === "--unpacked") unpacked = args.shift();
+      else if (a === "--tarball-cache") opts.tarballCache = args.shift();
       else if (!a.startsWith("--") && tgz === null) tgz = a;
       else throw new Error(`unknown argument ${a}`);
     }
