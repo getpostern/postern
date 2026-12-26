@@ -55,7 +55,7 @@ Each line guards against something that has actually destroyed data or published
 
    Postern checks these itself before it changes anything, and names what works instead. You check first so that you can tell the person before a large download.
 
-   **HUMAN — the cost and the choice, before any download.** Tell the person: the npm install downloads about 120 MB on a Mac (about 300 MB on disk) or about 23 MB on Linux (about 58 MB on disk), most of it the database programs, and an empty database adds about 70 MB. Then ask which way they want:
+   **HUMAN — the cost and the choice, before any download.** Tell the person: Postern itself is about 8 MB to download (about 35 MB on disk); its database programs add about 120 MB on a Mac (about 300 MB on disk) or about 23 MB on Linux (about 58 MB on disk); an empty database adds about 70 MB. Then ask which way they want:
    - **The npm install**, the default → Phase 1, the npm way.
    - **The container image**, if they already run Docker and prefer it, or if a check above failed for musl (Alpine) or for the root user → Phase 1, the container way.
    - **A Postgres of their own** that already runs: the npm install can use it in place of its own ([`docs/SETUP.md`](https://raw.githubusercontent.com/getpostern/postern/main/docs/SETUP.md) § Your own Postgres). That is their choice, never your default.
@@ -118,7 +118,7 @@ Each step must succeed before the next — never run the later ones after an ear
 npm install -g postern
 ```
 
-Use `npm install -g`, not `npx`. A copy run by `npx` lives in a cache that npm may clear, and Postern refuses to start at login from it. If npm refuses with a permission error (`EACCES`), the global folder belongs to the administrator. Do not use `sudo` yourself: hand the person `sudo npm install -g postern` to run in their own terminal (their password, their prompt), or let them choose a Node that their own user owns. Either way, Postern itself then runs as the person's user, never as root.
+Use `npm install -g`, not `npx`. A copy run by `npx` lives in a cache that npm may clear, and Postern refuses to start at login from it. Every copy works on the same home folder, so a Postern that an earlier `npx` started is seen, stopped and restarted by the installed copy. If npm refuses with a permission error (`EACCES`), the global folder belongs to the administrator. Do not use `sudo` yourself: hand the person `sudo npm install -g postern` to run in their own terminal (their password, their prompt), or let them choose a Node that their own user owns. Either way, Postern itself then runs as the person's user, never as root.
 
 **2. The ports — only if Phase 0 found one taken.** Postern reads its settings from one file, `settings.env` in the home folder, and from nothing else: an `export REST_PORT=…` in your shell changes nothing. Append the line; the `umask` makes a file that this command creates readable by this user alone:
 
@@ -136,11 +136,10 @@ Never add `DATABASE_URL` to that file on your own: it switches Postern to anothe
 postern start
 ```
 
-It must exit 0. The first start creates the database, which takes a few seconds, and it says how long each step should take while it runs. It ends by printing the Console address, the agent address and the folder that holds the data, and Postern then runs in the background. If Postern already runs, `postern start` prints the status, changes nothing, and exits 0 too.
+It must exit 0. The first start creates the database, which takes a few seconds, and it says how long each step should take while it runs. It ends by printing the Console address, the agent address and the home folder, and Postern then runs in the background. If Postern already runs, `postern start` prints the status, changes nothing, and exits 0 too.
 
-- **Exit 2:** Postern refused before it changed anything — the root user, a C library other than glibc, Windows, no database programs for this system, or a Node older than 22. Show the person the message as it is: it names what works instead. Do not work around it. For root, the answer is to run as the person's own user; for the others, the container way or the person's own Postgres.
-- **It says a port is taken:** step 2, then start again.
-- **Anything else:** show the person the output, and the newest file in the `logs/` folder of the home folder.
+- **Exit 2:** Postern refused before it changed anything, and its message says why. A port that is taken → step 2, then start again. A line of `settings.env` that it refuses → the message names the line; fix that line. The root user, a C library other than glibc, Windows, no database programs for this system, or a Node older than 22 → show the person the message as it is: it names what works instead. Do not work around it. For root, the answer is to run as the person's own user; for the others, the container way or the person's own Postgres.
+- **Exit 1:** it did not start, and it prints the end of its log. Show it to the person; the whole log is `logs/postern.log` in the home folder.
 
 **4. Verify — read the status, not a sentence.**
 
@@ -162,12 +161,12 @@ The JSON is one object with these fields:
 | `pid` | the process id of the running Postern, or `null` |
 | `version` | the installed version |
 | `runningVersion` | the version of the running process when it differs from `version` (after an update, before a restart); else `null` |
-| `console` | the Console address, for example `http://localhost:8787` |
-| `agent` | the agent address, for example `http://127.0.0.1:8788/mcp` |
+| `console` | the Console address, for example `http://localhost:8787`; `null` unless Postern runs and serves |
+| `agent` | the agent address, for example `http://127.0.0.1:8788/mcp`; `null` unless Postern runs and serves |
 | `home` | the home folder |
 | `data` | the database folder; `null` with the person's own Postgres |
 | `database` | `"bundled"` (Postern's own) or `"own"` (the person's `DATABASE_URL`) |
-| `healthy` | `true` when `/healthz` answered ok; `null` when Postern does not run |
+| `healthy` | `true` when `/healthz` answered ok; `false` when Postern runs but does not answer as healthy (yet); `null` when it does not run |
 | `autostart` | `"on"`, `"off"`, or `"broken"` (a login entry whose paths no longer exist) |
 
 Ready means exit 0, `"running": true` and `"healthy": true`. If `healthy` is not `true` yet, read the status again every 2 seconds; if it stays so for a minute, show the person the newest log file. From here on, use the `console` and `agent` addresses from this JSON, not 8787 and 8788 from memory.
@@ -176,7 +175,7 @@ Ready means exit 0, `"running": true` and `"healthy": true`. If `healthy` is not
 
 - **Where the data is:** the `home` folder. Everything is in it — the database, the settings and the vault key — and only their user can read it.
 - **The vault key cannot be replaced.** It is `vault/master.key` in that folder. Lose it, and every source must be connected again.
-- **The backup is a secret.** `postern backup` writes one file that holds the database and the vault key. Whoever has that file has every credential in it: they keep it off this machine, somewhere private. The guide is [`docs/runbooks/backup-restore.md`](https://raw.githubusercontent.com/getpostern/postern/main/docs/runbooks/backup-restore.md).
+- **The backup is a secret.** `postern backup` writes one file that holds the database and the vault key. Whoever has that file has every credential in it: they keep it off this machine, somewhere private. `settings.env` is not in it and is copied by hand. The guide is [`docs/runbooks/backup-restore.md`](https://raw.githubusercontent.com/getpostern/postern/main/docs/runbooks/backup-restore.md).
 
 **6. HUMAN — start at login?** Ask whether Postern should start by itself when they log in, and after a restart. It is their choice: it adds one login entry outside the home folder, and on a Linux server it may need an administrator. Only on yes:
 
@@ -184,11 +183,11 @@ Ready means exit 0, `"running": true` and `"healthy": true`. If `healthy` is not
 postern autostart on
 ```
 
-- **macOS:** a LaunchAgent. It starts at login, not at boot. On a Mac that nobody logs in to (a headless mini), tell the person that automatic login is a setting only they can turn on; without it, Postern waits for the first login.
-- **Linux:** a systemd user service. If the command prints an administrator line for "linger", hand that line to the person to run — do not run `sudo` yourself. Without it, Postern stops when they log out.
+- **macOS:** a LaunchAgent. It also starts Postern at once, if it does not run; after that, at login, not at boot. On a Mac that nobody logs in to (a headless mini), tell the person that automatic login is a setting only they can turn on; without it, Postern waits for the first login.
+- **Linux:** a systemd user service. It starts Postern at the next login or boot, not at once. If the command prints an administrator line for "linger", hand that line to the person to run — do not run `sudo` yourself. Without it, Postern stops when they log out.
 - It refuses on a Linux without systemd, and from an `npx` copy.
 
-Verify with `postern status --json`: `autostart` must read `"on"`. `"broken"` means the entry points at a Node or a package that is gone (a switch of Node version under a version manager does this): `postern autostart off`, then `postern autostart on`.
+Verify with `postern status --json`: `autostart` must read `"on"`. `"broken"` means the entry points at a Node or a package that is gone (a switch of Node version under a version manager does this): run `postern autostart on` again, which writes the entry anew. If a start at login was refused, `postern status` (without `--json`) says why; it is not tried again and again.
 
 Then go to [Get the person into the Console](#get-the-person-into-the-console).
 
@@ -550,14 +549,15 @@ This phase is strictly read-only. The complete list of calls you may make here: 
 | symptom | likely cause | fix |
 |---|---|---|
 | a `postern` command exits 2 | Postern refused before it changed anything: the root user, a C library other than glibc, Windows, no database programs for this system, or a Node older than 22 | show the person the message; it names what works. Root: run as the person's own user. The others: the container way, or the person's own Postgres |
-| `postern` says the database programs for this system are not installed | the package manager left out Postern's optional dependencies | run the reinstall line it gives; it names the two other ways too |
+| `postern` says the database programs for this system are not installed | the package manager left out Postern's optional dependencies | run the reinstall line it gives (`npm install -g postern`); it names the two other ways too |
 | `postern start` says a port is taken | 8787 or 8788 held by something else | Phase 1, the npm way, step 2 |
-| `postern status --json` exits 3 right after a start | the gateway stopped | the newest file in the home folder's `logs/`; show it to the person |
+| `postern status --json` exits 3 right after a start | the gateway stopped | `logs/postern.log` in the home folder; show it to the person. `postern status` without `--json` also says why a start at login was refused |
 | `npm install -g postern` fails with `EACCES` | the global folder belongs to the administrator | Phase 1, the npm way, step 1 — the person runs it, never you with `sudo` |
 | `postern autostart on` refuses to run from an `npx` copy | Postern ran from npx's cache | `npm install -g postern`, then `postern autostart on` again |
-| `autostart` reads `"broken"` | the login entry names a Node or a package path that is gone | `postern autostart off`, then `postern autostart on` |
+| `autostart` reads `"broken"` | the login entry names a Node or a package path that is gone | `postern autostart on` again: it writes the entry anew |
+| `postern run` refuses: `NODE_OPTIONS` is set | the shell exports `NODE_OPTIONS` | use `postern start`, which does not pass it on, or unset it for that command |
 | Postern stops when the person logs out of a Linux server | systemd's linger is off for their user | the person runs the administrator line that `postern autostart on` printed |
-| a setting exported in the shell has no effect | Postern reads only `settings.env` in the home folder | write it there, then `postern restart` |
+| a setting exported in the shell has no effect | Postern reads only `settings.env` in the home folder, and passes on from the shell only what a program needs to run (`PATH`, `HOME`, the user, the language and time zone, the temporary folder) | write it there, then `postern restart`. A proxy for provider calls is not supported |
 | `Cannot connect to the Docker daemon` | engine installed but not running | Docker Desktop: the person starts it. colima: `brew services start colima` — and on first boot, wait out the VM download (Phase 0) |
 | compose refuses: `set POSTGRES_PASSWORD in .env` | no `.env` | Phase 1, the container way, step 2 |
 | `docker compose up` fails: `port is already allocated` | 8787 or 8788 held by something else | set `REST_PORT` / `MCP_HTTP_PORT` in `.env`, re-run |

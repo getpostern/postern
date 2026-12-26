@@ -23,13 +23,15 @@ Postern's own commands make the backup and restore it. They need no Docker and n
 postern backup
 ```
 
-It works while Postern runs and while it is stopped. It writes one file, `postern-backup-<UTC time>.tar.gz`, that only your user can read. The file goes into the `backups` folder of the home folder; `--out <file>` names another file, and `--stdout` writes the archive to standard output.
+It works while Postern runs and while it is stopped. It writes one file, `postern-backup-<UTC time>.tar.gz`, into the `backups` folder of the home folder, and only your user can read it. `--out <file>` names another file; its folder must exist, and a backup never replaces a file that is there. `--stdout` writes the archive to standard output, and it is refused when that is a terminal. Sent to a file, the file is made readable by you alone. Sent into a pipe, Postern says to make the file at its end private (`umask 077` before, or `chmod 600` after). A refused backup writes nothing, but with `--stdout > file` the shell has already made an empty file: it is not a backup.
 
-**It is consistent, or it is not made.** The backup reads the whole database as one snapshot. In that snapshot it checks that the vault key opens the stored credentials. If the key does not open them, it refuses and writes nothing.
+**It is consistent, or it is not made.** The backup reads the whole database as one snapshot. In that snapshot it checks that the vault key opens the stored credentials. If the key does not open them, it refuses and writes nothing. Ctrl-C during a backup removes what was written so far and leaves nothing behind.
 
-**The file holds the vault key, so it is a secret.** It is as sensitive as every credential in it. Copy it off the machine, to a place that is private. A backup that stays in the home folder is lost with the machine, and it is deleted with the home folder.
+**The file holds the vault key, so it is a secret.** It is as sensitive as every credential in it, and the last line that the backup prints says so. Copy it off the machine, to a place that is private. A backup that stays in the home folder is lost with the machine, and it is deleted with the home folder.
 
-**If you hold the key yourself** (`PCI_MASTER_KEY` in `settings.env`), the archive does not hold it. It records that the key must come from that setting. Keep the value yourself, apart from the archive.
+**The settings file is not in the backup.** The backup says so too. Copy `settings.env` yourself, and keep that copy private as well: if a provider's app secret is set there (a `*_OAUTH_CLIENT_SECRET` or `PLAID_SECRET`), a restore without it has sign-ins that cannot renew.
+
+**If you hold the key yourself** (`PCI_MASTER_KEY` in `settings.env`), the archive does not hold it, and the backup says that the new install needs the same setting before its first start. Keep the value yourself, apart from the archive.
 
 Scheduling and off-box storage are yours to arrange: Postern ships no schedule and no remote target.
 
@@ -43,25 +45,30 @@ The format is the same on every system and chip. A backup made on a Mac restores
 
 ### Restore the npm install
 
-`postern restore` works only into a home folder that has no database yet, and only while Postern is stopped. It never writes over a data folder or a vault key. On a new machine:
+`postern restore` works only into a home folder that has no database yet, and only while Postern is stopped. The home folder may not exist yet: the restore makes it. It never writes over a data folder or a vault key. On a new machine:
 
 ```bash
 npm install -g postern                        # the version of the backup, or a newer one
 postern restore postern-backup-<stamp>.tar.gz
-postern start
 ```
 
 What `postern restore` does, in order:
 
-1. It checks that this version of Postern knows every database change in the backup. If it does not, it says to update Postern first, and changes nothing.
-2. It builds the database in a staging folder and loads the data into it.
-3. Only then does it move the database into place and write the key. A failure before this step leaves the home folder as it was.
+1. It reads what the backup holds. A backup made by a newer Postern is refused with the words "update Postern first", and nothing changes. A backup made by an older Postern is fine.
+2. It builds the database as the backup had it, in a staging folder, and loads the data into it.
+3. Only then does it move the database into place and write the key. A failure before this step, or a Ctrl-C, leaves the home folder as it was.
 
-At the start after it, Postern applies any newer database changes, and the vault gate checks the key. A wrong key is refused loudly, and Postern does not start ([ADR 0033](../specs/decisions/0033-vault-key-fail-closed-boot.md)).
+Then it says what the install now holds: where the vault key is, how many agent keys, OAuth clients and wake-up requests came with the backup, and whether the install is published to the internet. Read those lines. **A restore makes the backup file this whole install**: its data, its stored credentials, its agent keys and its published address. So restore only a backup that you made yourself.
+
+**Put your settings back before the first start.** The restore makes no `settings.env`. Copy the file from the old home into the new one (only your user may read it: `umask 077` first, or `chmod 600` after). If it is not there at the first start, Postern writes a file with comments only, and the settings you had are not used. Keep `REST_PORT` as it was, or the OAuth redirect address changes ([`../SETUP.md`](../SETUP.md) §3.2). If you hold the key yourself, `PCI_MASTER_KEY` must be in the file before the first start, or Postern refuses to start. Then:
+
+```bash
+postern start
+```
+
+At this start, Postern applies the database changes that are newer than the backup, and the vault gate checks the key. A wrong key is refused loudly, and Postern does not start ([ADR 0033](../specs/decisions/0033-vault-key-fail-closed-boot.md)).
 
 **If you already started Postern on that machine,** the restore refuses, because the home folder has a database. If you connected nothing there, stop it and move that home folder aside (`mv ~/.postern ~/.postern-unused`). Then restore, and delete the folder you moved only once the restored install works. Or restore into another home folder with `--home <folder>`.
-
-**The archive does not hold `settings.env`.** If you changed settings, put the same lines into `settings.env` in the new home folder before `postern start`. If the file is not there yet, create it with only your lines, readable by you alone (`umask 077` first). Keep `REST_PORT` as it was, or the OAuth redirect address changes ([`../SETUP.md`](../SETUP.md) §3.2). If you hold the key yourself, `PCI_MASTER_KEY` must be in the file before the first start.
 
 **Verify.** `postern status --json` must report `"running": true` and `"healthy": true`. Then do what [Verify](#verify--do-not-trust-a-clean-boot) says for the container install: in the Console, sync one connection now. That is the only end-to-end proof that the key and the data belong together. The note there about agents that follow changes is true here too.
 
@@ -71,34 +78,33 @@ At the start after it, Postern applies any newer database changes, and the vault
 
 ## Move from a container install to the npm install
 
-Your data, your credentials, your agent keys and grants, and your agents' wake-up requests all move. They are rows in the database, and the vault key travels in the archive. The new install can be on the same machine or on another one, of another system or chip.
+Your data, your credentials, your agent keys and grants, and your agents' wake-up requests all move. They are rows in the database, and the vault key travels in the archive. The new install can be on the same machine or on another one, of another system or chip. The release proof runs these steps from a container install to the npm install.
 
 1. **Update the container install** to the same version as the npm package that you will install: `docker compose pull`, then `docker compose up -d`, as [`../SETUP.md`](../SETUP.md) shows. An older image has no backup command.
-2. **Make the archive inside the container.** From the folder that holds your `docker-compose.yml`:
+2. **Stop the gateway**, so that it does not sync again and two installs never use your sources at the same time. The database keeps running. From the folder that holds your `docker-compose.yml`:
 
    ```bash
-   umask 077
-   docker compose exec -T app node dist/cli/main.js backup --stdout --env </dev/null > postern-move.tar.gz
+   docker compose stop app
    ```
 
-   It must exit 0; a refused backup leaves an empty file. `--env` takes the database address and the vault key from the container's own settings, so the key comes from the volume that the gateway reads, never from a stale copy on the host. `umask 077` makes the file readable by you alone, because it holds the key.
-3. **Stop the container install right away**, so that it does not sync again and two installs never use your sources at the same time:
+3. **Make the archive in a one-off container.** It reads the database address and the vault key that the gateway uses, so the key comes from the volume, never from a stale copy on the host. The file holds the vault key, so make it under a tight `umask`:
 
    ```bash
-   docker compose stop
+   ( umask 077; docker compose run --rm -T --entrypoint node app dist/cli/main.js backup --stdout --env </dev/null > postern-backup.tar.gz )
    ```
 
-   Leave its volumes alone. **Never `docker compose down -v`:** the volume holds the other copy of your vault key, and the stopped install is your way back.
-4. **Install and restore** on the machine that will run Postern. If that is another machine, copy the archive there in a private way, for example with `scp`.
+   It must exit 0; a refused backup leaves an empty file. `--env` works only inside the image: on an npm install, Postern refuses it.
+4. **Stop the rest of the container install:** `docker compose stop`. Leave its volumes alone. **Never `docker compose down -v`:** the volume holds the other copy of your vault key, and the stopped install is your way back.
+5. **Install and restore** on the machine that will run Postern. If that is another machine, copy the archive there in a private way, for example with `scp`.
 
    ```bash
    npm install -g postern
-   postern restore postern-move.tar.gz
+   postern restore postern-backup.tar.gz
    ```
 
-5. **Carry your settings over.** Put the lines that you set in `.env` into `settings.env` in the home folder, as [Restore the npm install](#restore-the-npm-install) says, except `POSTGRES_*` and `POSTERN_VERSION`. Keep `REST_PORT` and `MCP_HTTP_PORT` as they were. Then the OAuth redirect address and the agent address stay the same, and nothing changes at your providers or in your agents' settings.
-6. **Start and verify:** `postern start`, then the checks in [Restore the npm install](#restore-the-npm-install).
-7. **Keep the container install, stopped, until you are sure.** To go back, `postern stop`, then `docker compose start`. Remove the container install only after the new one has run for a while and you have a fresh `postern backup` off the machine.
+6. **Carry your settings over** before the first start. Put the lines that you set in `.env` into `settings.env` in the home folder, as [Restore the npm install](#restore-the-npm-install) says, except `POSTGRES_*` and `POSTERN_VERSION`, which Postern refuses there. Carry a provider's app secret too, if you set one in `.env`. Keep `REST_PORT` and `MCP_HTTP_PORT` as they were. Then the OAuth redirect address and the agent address stay the same, and nothing changes at your providers or in your agents' settings.
+7. **Start and verify:** `postern start`, then the checks in [Restore the npm install](#restore-the-npm-install).
+8. **Keep the container install, stopped, until you are sure.** To go back, `postern stop`, then `docker compose start`. Remove the container install only after the new one has run for a while and you have a fresh `postern backup` off the machine.
 
 ---
 

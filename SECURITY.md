@@ -18,6 +18,8 @@ Include what you would want to receive: the version or commit, the topology (loo
 
 Every design decision below follows from that line, and the line is drawn where it is because Postern is self-hosted personal software, not a multi-tenant service.
 
+**A machine with other user accounts is inside that line too.** On the npm install, only the person's user can read the home folder, and only that user can connect to the database. The Console port is different: it is a loopback port, and every user account on the same machine can reach a loopback port. The admin routes have no sign-in of their own (below), so another account on the machine can use them, mint an agent key, and read through it. This is the same for the container image, whose ports are published on loopback. So the conclusion is plain: do not run Postern on a machine whose other users you do not trust.
+
 ## What actually guards what
 
 ### The admin surface has no authentication. Reachability is the authorization.
