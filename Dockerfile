@@ -45,6 +45,11 @@ RUN cd apps/web && npm run build
 FROM node:22-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+# Which way Postern was installed. The command of the npm package (dist/cli/main.js) reads it: here,
+# in the image, `postern backup --env` may take the database address and the vault key from this
+# container's environment, which is how a container install moves to the npm one. The npm path sets
+# `npm` for its own gateway; the image is never that.
+ENV POSTERN_INSTALL=image
 
 # OCI image metadata. `source` is load-bearing, not decoration: GHCR links a package to its repository
 # through THIS label — without it the published package has no repo, defaults to private, and renders

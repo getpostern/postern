@@ -34,11 +34,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -140,6 +138,7 @@ function makeCtx(a, { needPorts = true } = {}) {
     readOnly: [],
     registry: null,
   };
+  ctx.bundle = bundleOf(ctx.tgz, work);
   for (const d of [ctx.fakeHome, ...ctx.cwds]) mkdirSync(d, { recursive: true, mode: 0o700 });
   return ctx;
 }
@@ -177,9 +176,11 @@ async function install(
   if (!existsSync(npmrc)) writeFileSync(npmrc, "");
   const [cmd, pre] = npmVersion ? ["npx", ["-y", `npm@${npmVersion}`]] : ["npm", []];
   const common = [
+    // npm sends the requests of every other package to this registry too, as resolved URLs of the
+    // public registry are rewritten to the configured one; registry.mjs sends them on. (npm 12 refuses
+    // a tarball URL of another host than the configured registry: EALLOWREMOTE.)
     "--registry",
     ctx.registry.url,
-    "--replace-registry-host=never",
     "--userconfig",
     npmrc,
     "--no-audit",
@@ -208,9 +209,10 @@ async function install(
   check(r.code === 0, `npm install exited ${r.code}: ${r.stderr.slice(-800)}`);
   check(existsSync(bin), `the install made no postern command at ${bin}`);
   const npmUsed = (await run(cmd, [...pre, "--version"], { cwd: dir })).stdout.trim();
-  const tree = proveTree(pkgDir, global ? null : dir);
+  const tree = proveTree(ctx, pkgDir, global ? null : dir);
   let linksMissing = null;
-  if (ignoreScripts || Number(npmUsed.split(".")[0]) >= 12) linksMissing = proveNoInstallScriptRan(pkgDir);
+  if (ignoreScripts || Number(npmUsed.split(".")[0]) >= 12)
+    linksMissing = proveNoInstallScriptRan(tree.platformDir);
   if (readOnly) {
     execFileSync("chmod", ["-R", "a-w", pkgDir]);
     ctx.readOnly.push(pkgDir);
@@ -234,45 +236,78 @@ async function install(
   };
 }
 
-/** The installed tree is the tested one: every runtime entry of the shipped shrinkwrap, at its version. */
-function proveTree(pkgDir, projectRoot) {
-  const sw = JSON.parse(readFileSync(path.join(pkgDir, "npm-shrinkwrap.json"), "utf8"));
-  let exact = 0;
-  for (const [key, entry] of Object.entries(sw.packages)) {
-    if (key === "") continue;
-    const at = path.join(pkgDir, key, "package.json");
-    if (!existsSync(at)) {
-      check(entry.optional === true, `the install lacks ${key}, which the shrinkwrap holds`);
-      continue;
+/** The packages under `base`/node_modules, as "node_modules/a", "node_modules/a/node_modules/@s/b", … */
+function packageRoots(base, prefix = "node_modules") {
+  const dir = path.join(base, prefix);
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const name of readdirSync(dir)) {
+    if (name.startsWith(".")) continue;
+    const names = name.startsWith("@")
+      ? readdirSync(path.join(dir, name)).map((n) => `${name}/${n}`)
+      : [name];
+    for (const n of names) {
+      const key = `${prefix}/${n}`;
+      if (!existsSync(path.join(base, key, "package.json"))) continue;
+      out.push(key, ...packageRoots(base, `${key}/node_modules`));
     }
-    const v = JSON.parse(readFileSync(at, "utf8")).version;
-    check(v === entry.version, `${key} is installed at ${v}; the tested tree holds ${entry.version}`);
-    exact += 1;
   }
-  const platforms = existsSync(path.join(pkgDir, "node_modules", "@embedded-postgres"))
-    ? readdirSync(path.join(pkgDir, "node_modules", "@embedded-postgres"))
-    : [];
-  check(
-    JSON.stringify(platforms) === JSON.stringify([`${process.platform}-${process.arch}`]),
-    `the database programs installed are ${JSON.stringify(platforms)}, expected only ${process.platform}-${process.arch}`,
+  return out;
+}
+
+/** The bundle the packed file carries: package folder -> version, read from the tarball itself. */
+function bundleOf(tgz, work) {
+  const dir = path.join(work, "tarball");
+  mkdirSync(dir, { recursive: true });
+  execFileSync("tar", ["-xzf", tgz, "-C", dir]);
+  const root = path.join(dir, "package");
+  return new Map(
+    packageRoots(root).map((k) => [
+      k,
+      JSON.parse(readFileSync(path.join(root, k, "package.json"), "utf8")).version,
+    ]),
   );
-  for (const dev of ["typescript", "vitest", "tsx", "eslint"]) {
-    for (const root of [pkgDir, projectRoot].filter(Boolean)) {
-      check(!existsSync(path.join(root, "node_modules", dev)), `a development package was installed: ${dev}`);
-    }
+}
+
+/**
+ * The installed tree is the tested one: every package the tarball bundles, at its version, and nothing
+ * else but the one database package of this system. npm 12 resolves afresh whatever it is not given,
+ * so an extra or a newer package here means the install did not take the bundle.
+ */
+function proveTree(ctx, pkgDir, projectRoot) {
+  check(ctx.bundle.size > 10, `the tarball bundles ${ctx.bundle.size} packages`); // guard
+  for (const [key, version] of ctx.bundle) {
+    const at = path.join(pkgDir, key, "package.json");
+    const v = existsSync(at) ? JSON.parse(readFileSync(at, "utf8")).version : "nothing";
+    check(v === version, `${key} is installed at ${v}; the tarball bundles ${version}`);
   }
-  return { exact };
+  const platform = `node_modules/@embedded-postgres/${process.platform}-${process.arch}`;
+  const extra = packageRoots(pkgDir).filter((k) => !ctx.bundle.has(k) && k !== platform);
+  check(extra.length === 0, `installed beside the bundle: ${extra.slice(0, 5).join(", ")}`);
+  if (projectRoot) {
+    const top = packageRoots(projectRoot).filter((k) => !k.startsWith("node_modules/postern/"));
+    const unexpected = top.filter((k) => k !== "node_modules/postern" && k !== platform);
+    check(
+      unexpected.length === 0,
+      `installed into the folder beside postern: ${unexpected.slice(0, 5).join(", ")}`,
+    );
+  }
+  const at = [pkgDir, projectRoot]
+    .filter(Boolean)
+    .map((b) => path.join(b, platform))
+    .filter((d) => existsSync(d));
+  check(at.length === 1, `the database package of this system is installed ${at.length} times`);
+  const others = [pkgDir, projectRoot]
+    .filter(Boolean)
+    .flatMap((b) => packageRoots(b))
+    .filter((k) => k.includes("@embedded-postgres/") && !k.endsWith(platform));
+  check(others.length === 0, `database packages of other systems were installed: ${others.join(", ")}`);
+  return { bundled: ctx.bundle.size, platformDir: at[0] };
 }
 
 /** With install scripts off, the Linux package's library links must really be absent. */
-function proveNoInstallScriptRan(pkgDir) {
-  const native = path.join(
-    pkgDir,
-    "node_modules",
-    "@embedded-postgres",
-    `${process.platform}-${process.arch}`,
-    "native",
-  );
+function proveNoInstallScriptRan(platformDir) {
+  const native = path.join(platformDir, "native");
   const map = JSON.parse(readFileSync(path.join(native, "pg-symlinks.json"), "utf8"));
   for (const { target } of map) {
     let present = true;
@@ -896,11 +931,17 @@ async function containerMove(ctx, a) {
         h.stdout.trim() === runningKeySha,
         "the one-off container does not see the service's vault key and database address",
       );
-      const fd = openSync(backupFile, "w", 0o600);
+      // The documented command, as a person's shell runs it: `( umask 077; docker compose … > file )`.
+      // The shell, not this script, creates the file, so the check below that it is 0600 is a check of
+      // the command as written in the runbook (the archive holds the vault key).
       const code = await new Promise((resolve, reject) => {
         const child = spawn(
-          "docker",
+          "sh",
           [
+            "-c",
+            'umask 077; f="$1"; shift; exec docker "$@" > "$f"',
+            "sh",
+            backupFile,
             ...compose,
             "run",
             "--rm",
@@ -913,14 +954,11 @@ async function containerMove(ctx, a) {
             "--stdout",
             "--env",
           ],
-          {
-            stdio: ["ignore", fd, "inherit"],
-          },
+          { stdio: ["ignore", "inherit", "inherit"] },
         );
         child.on("error", reject);
         child.on("exit", resolve);
       });
-      closeSync(fd);
       check(code === 0, `the backup in the container exited ${code}`);
       return proveBackupFile(backupFile, runningKeySha.split(" ")[0]);
     });
@@ -1076,8 +1114,8 @@ async function main() {
       null,
       2,
     ) + "\n",
+    () => process.exit(ok ? 0 : 1), // only once stdout is written (a pipe takes a large write in parts)
   );
-  process.exit(ok ? 0 : 1);
 }
 
 await main();
