@@ -22,7 +22,7 @@ import pg from "pg";
 import type { PosternHome } from "./seams.js";
 import { LocalRefusal, homeInternals } from "./home.js";
 import type { DbPrograms } from "./programs.js";
-import { realProc, sleep, waitGone, type ProcDeps } from "./proc.js";
+import { realProc, signalUntilGone, sleep, type ProcDeps } from "./proc.js";
 
 /** The number in the socket's name. There is no TCP port: listen_addresses is empty. */
 export const SOCKET_PORT = 54321;
@@ -80,6 +80,7 @@ export function clientFor(home: PosternHome, password: string, database = DB_NAM
     password,
     database,
     connectionTimeoutMillis: 3_000,
+    ssl: false, // a Unix socket; and an inherited PGSSLMODE must not change that
   });
 }
 
@@ -203,19 +204,21 @@ function isServerOf(cmd: string | null, dataDir: string): boolean {
   return cmd !== null && /(^|\/)postgres(\s|$)/.test(cmd) && cmd.includes(`-D ${dataDir}`);
 }
 
-async function stopVerified(pid: number): Promise<boolean> {
-  try {
-    process.kill(pid, "SIGINT"); // fast shutdown
-  } catch {
-    return true;
-  }
-  if (await waitGone(pid, 30_000)) return true;
-  try {
-    process.kill(pid, "SIGQUIT"); // immediate shutdown; the next start recovers
-  } catch {
-    return true;
-  }
-  return waitGone(pid, 10_000);
+/** Stop a server of `dataDir`: fast shutdown, then immediate. Its command line is checked before each signal. */
+function stopVerified(
+  pid: number,
+  dataDir: string,
+  proc: ProcDeps = realProc,
+  waits = { fast: 30_000, immediate: 10_000 },
+): Promise<boolean> {
+  return signalUntilGone(
+    pid,
+    [
+      { signal: "SIGINT", waitMs: waits.fast }, // fast shutdown
+      { signal: "SIGQUIT", waitMs: waits.immediate }, // immediate shutdown; the next start recovers
+    ],
+    () => isServerOf(proc.commandLine(pid), dataDir),
+  );
 }
 
 export type LeftOver = "none" | "stale-removed" | "left-over-stopped";
@@ -260,7 +263,7 @@ export async function clearLeftOver(
             `pid ${filePid}. Postern does not guess which to stop. Nothing was changed.`,
         );
       }
-      if (!(await stopVerified(filePid))) {
+      if (!(await stopVerified(filePid, dataDir, proc))) {
         throw new LocalRefusal(
           `The database server left over by an earlier run (pid ${filePid}) does not stop.`,
         );
@@ -282,7 +285,7 @@ export async function clearLeftOver(
     await sleep(250); // ours, starting or recovering: wait for it to answer
   }
   // A server of this data folder (verified by its command line) that never answered.
-  if (!(await stopVerified(filePid))) {
+  if (!(await stopVerified(filePid, dataDir, proc))) {
     throw new LocalRefusal(`The database server left over by an earlier run (pid ${filePid}) does not stop.`);
   }
   rmSync(pidFile, { force: true });
@@ -302,7 +305,7 @@ export async function clearRestoreLeftOver(home: PosternHome, proc: ProcDeps = r
   for (const dir of dirs) {
     const pid = lockFilePid(path.join(dir, "postmaster.pid"));
     if (pid !== null && proc.isAlive(pid) && isServerOf(proc.commandLine(pid), dir)) {
-      if (!(await stopVerified(pid))) {
+      if (!(await stopVerified(pid, dir, proc))) {
         throw new LocalRefusal(`The database server of an unfinished restore (pid ${pid}) does not stop.`);
       }
     }

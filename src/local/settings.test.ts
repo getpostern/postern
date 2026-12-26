@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
-import { parseSettings, gatewayEnv, SETTING_KEYS, REFUSED_KEYS } from "./settings.js";
+import { parseSettings, gatewayEnv, inheritedEnv, SETTING_KEYS, REFUSED_KEYS } from "./settings.js";
 import { LocalRefusal } from "./home.js";
 
 const decided = {
@@ -92,5 +92,46 @@ describe("the gateway's environment comes from settings.env, never from the shel
     expect(env.MCP_HTTP_PORT).toBe("8788");
     expect(env.REST_PORT).toBe("8787");
     expect(gatewayEnv({}, parseSettings("MCP_HTTP_PORT=0\n", "f"), decided).MCP_HTTP_PORT).toBe("0");
+  });
+});
+
+describe("what a process of this install inherits is an allow-list (security review, finding 1)", () => {
+  it("keeps what a program needs to run, and drops Node's, TLS, proxy and database driver variables", () => {
+    const shell = {
+      PATH: "/usr/bin",
+      HOME: "/home/someone",
+      USER: "someone",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "C.UTF-8",
+      TZ: "Europe/Paris",
+      TMPDIR: "/tmp/x",
+      NODE_OPTIONS: "--inspect=127.0.0.1:0",
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+      NODE_EXTRA_CA_CERTS: "/tmp/ca.pem",
+      HTTPS_PROXY: "http://proxy.example:3128",
+      PGSSLMODE: "require",
+      LD_PRELOAD: "/tmp/evil.so",
+      SOMETHING_ELSE: "x",
+    };
+    expect(inheritedEnv(shell)).toEqual({
+      PATH: "/usr/bin",
+      HOME: "/home/someone",
+      USER: "someone",
+      LANG: "en_US.UTF-8",
+      LC_ALL: "C.UTF-8",
+      TZ: "Europe/Paris",
+      TMPDIR: "/tmp/x",
+    });
+    const env = gatewayEnv(shell, { values: {}, databaseUrl: null }, decided);
+    for (const k of [
+      "NODE_OPTIONS",
+      "NODE_TLS_REJECT_UNAUTHORIZED",
+      "NODE_EXTRA_CA_CERTS",
+      "HTTPS_PROXY",
+      "PGSSLMODE",
+      "LD_PRELOAD",
+    ]) {
+      expect(env[k]).toBeUndefined();
+    }
   });
 });

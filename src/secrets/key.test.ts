@@ -207,6 +207,7 @@ describe("vaultKeyStatus / acknowledgeVaultKey / vaultBackupNotice (#97)", () =>
     const notice = mod.vaultBackupNotice() ?? "";
     for (const text of [errs.join(""), notice]) {
       expect(text).toContain("postern backup");
+      expect(text).toMatch(/off this\s*(│\s*)?machine/i); // a backup kept in the home goes with the home
       expect(text).toContain("home folder");
       expect(text).not.toContain("pci_master_key");
       expect(text).not.toContain("down -v");

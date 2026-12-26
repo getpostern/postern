@@ -46,6 +46,29 @@ export async function waitGone(pid: number, ms: number): Promise<boolean> {
   return !isAlive(pid);
 }
 
+/**
+ * Signal `pid` step by step until it is gone, and before EVERY signal ask again whether the number still
+ * names the process it named (`stillSame`): between two steps the process can exit and its number go to
+ * another program, which must never get the next signal. True when the process is gone (or the number no
+ * longer names it, which also means that it is gone).
+ */
+export async function signalUntilGone(
+  pid: number,
+  steps: { signal: NodeJS.Signals; waitMs: number }[],
+  stillSame: () => boolean,
+): Promise<boolean> {
+  for (const step of steps) {
+    if (!isAlive(pid) || !stillSame()) return true;
+    try {
+      process.kill(pid, step.signal);
+    } catch {
+      return !isAlive(pid);
+    }
+    if (await waitGone(pid, step.waitMs)) return true;
+  }
+  return !isAlive(pid) || !stillSame();
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

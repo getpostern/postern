@@ -146,36 +146,47 @@ export function writeSettingsTemplate(home: PosternHome): void {
 }
 
 /**
- * Inherited variables that would reach the gateway or the database driver if they were left in the
- * environment. Every one is removed before the gateway starts, whatever the shell held: the settings file is
- * the one place. `PG` covers the driver's own defaults (PGHOST, PGPASSWORD, PGSSLMODE …).
+ * The inherited variables that a process of this install keeps: what any program needs to run (where its
+ * programs and its home are, who runs it, its language, time zone and temporary folder), and nothing that
+ * changes WHAT runs. An allow-list, never a deny-list: NODE_OPTIONS loads code into the gateway and can open
+ * a debugger port, NODE_TLS_REJECT_UNAUTHORIZED and NODE_EXTRA_CA_CERTS change whom it trusts, the PG
+ * variables change how the database driver connects, and a start at login has none of them, so a start by
+ * hand must not have them either. Proxy variables are not kept: neither the image nor this path routes
+ * provider calls through a proxy today (Node's own fetch ignores them unless told otherwise), and a knob
+ * that reaches nothing is worse than none.
  */
-const STRIPPED_PREFIXES = [
-  "PCI_",
-  "MCP_",
-  "REST_",
-  "PLAID_",
-  "GOOGLE_OAUTH_",
-  "MICROSOFT_OAUTH_",
-  "WHOOP_OAUTH_",
-  "PG",
+export const INHERITED_KEYS = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "LANG",
+  "LANGUAGE",
+  "TZ",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
 ];
-const STRIPPED_KEYS = ["DATABASE_URL", "HA_URL", "POSTERN_INSTALL", "POSTERN_HOME"];
+
+/** The inherited environment, reduced to INHERITED_KEYS and the locale's LC_* variables. */
+export function inheritedEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && (INHERITED_KEYS.includes(k) || /^LC_[A-Z]+$/.test(k))) out[k] = v;
+  }
+  return out;
+}
 
 /**
- * The environment the gateway runs with: the inherited one without any gateway or driver variable, then the
- * settings, then what the command itself decides. Never a bind address: the code's default (127.0.0.1) holds.
+ * The environment the gateway runs with: the inherited one reduced to INHERITED_KEYS, then the settings, then
+ * what the command itself decides. Never a bind address: the code's default (127.0.0.1) holds.
  */
 export function gatewayEnv(
   inherited: NodeJS.ProcessEnv,
   settings: Settings,
   decided: { databaseUrl: string; vaultKeyFile: string },
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(inherited)) {
-    if (STRIPPED_KEYS.includes(k) || STRIPPED_PREFIXES.some((p) => k.startsWith(p))) continue;
-    env[k] = v;
-  }
+  const env = inheritedEnv(inherited);
   for (const [k, v] of Object.entries(settings.values)) env[k] = v;
   env.DATABASE_URL = decided.databaseUrl;
   env.PCI_MASTER_KEY_PATH = decided.vaultKeyFile;

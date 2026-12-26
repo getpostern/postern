@@ -32,7 +32,7 @@ function plant(info: Partial<LockInfo>): void {
     home: home.root,
     startedAt: BOOT + 60_000,
     version: "0.0.1",
-    argv1: "/opt/p/dist/cli/main.js",
+    cmdline: `node /opt/p/dist/cli/main.js run --home ${home.root}`,
     ...info,
   };
   writeFileSync(homeInternals(home).lockFile, JSON.stringify(full));
@@ -40,9 +40,9 @@ function plant(info: Partial<LockInfo>): void {
 
 describe("one install, one supervisor (plan, acceptance 6)", () => {
   it("a second take of a held lock learns the holder and changes nothing", () => {
-    const first = acquireLock(home, "run", "0.0.1");
+    const own = machine(process.pid, `node /opt/p/dist/cli/main.js run --home ${home.root}`);
+    const first = acquireLock(home, "run", "0.0.1", own);
     expect("lock" in first).toBe(true);
-    const own = machine(process.pid, `node ${process.argv[1]} run --home ${home.root}`);
     const second = acquireLock(home, "run", "0.0.1", own);
     expect("heldBy" in second && second.heldBy.pid).toBe(process.pid);
     expect(JSON.parse(readFileSync(homeInternals(home).lockFile, "utf8")).pid).toBe(process.pid);
@@ -66,17 +66,18 @@ describe("one install, one supervisor (plan, acceptance 6)", () => {
     expect(lockHolder(home, machine(9999, "anything"))).toBeNull();
   });
 
-  it("a live Postern of the same role for this home holds it; for another home it does not", () => {
+  it("only the exact command line that took the lock holds it: never a home whose path merely starts the same", () => {
     plant({});
-    expect(lockHolder(home, machine(4242, `node /opt/p/dist/cli/main.js run --home ${home.root}`))?.pid).toBe(
-      4242,
-    );
+    const line = `node /opt/p/dist/cli/main.js run --home ${home.root}`;
+    expect(lockHolder(home, machine(4242, line))?.pid).toBe(4242);
+    // The supervisor of another home whose path begins with this one's, and one with no --home at all.
+    expect(lockHolder(home, machine(4242, `${line}-test`))).toBeNull();
     expect(
-      lockHolder(home, machine(4242, "node /opt/p/dist/cli/main.js run --home /another/home")),
+      lockHolder(home, machine(4242, `node /opt/p/dist/cli/main.js run --home ${home.root} --x`)),
     ).toBeNull();
-    expect(lockHolder(home, machine(4242, "node /opt/p/dist/cli/main.js run"))?.pid).toBe(4242); // home from env
-    expect(
-      lockHolder(home, machine(4242, `node /opt/p/dist/cli/main.js backup --home ${home.root}`)),
-    ).toBeNull();
+    expect(lockHolder(home, machine(4242, "node /opt/p/dist/cli/main.js run"))).toBeNull();
+    // The same command line, from the lock of another home, does not hold this one.
+    plant({ home: `${home.root}-test` });
+    expect(lockHolder(home, machine(4242, line))).toBeNull();
   });
 });

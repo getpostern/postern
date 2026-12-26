@@ -1,18 +1,18 @@
 // The commands of `postern` (design note §2 "The command"; the surface is frozen in §5).
 
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { PosternHome } from "../local/seams.js";
 import { LocalRefusal, ensureHome, homeInternals } from "../local/home.js";
-import { acquireLock, lockHolder } from "../local/lock.js";
-import { platformFacts, preflight } from "../local/preflight.js";
-import { readSettings, writeSettingsTemplate, restPort, mcpPort } from "../local/settings.js";
+import { acquireLock, holdsHome, lockHolder } from "../local/lock.js";
+import { preflight, type PlatformFacts } from "../local/preflight.js";
+import { inheritedEnv, readSettings, writeSettingsTemplate, restPort, mcpPort } from "../local/settings.js";
 import { checkPorts } from "../local/ports.js";
 import { checkSocketPath, clearLeftOver, ensurePassword } from "../local/cluster.js";
 import { readRunState, type Phase } from "../local/runstate.js";
 import { healthz, statusLines, statusReport } from "../local/status.js";
-import { isAlive, sleep, waitGone } from "../local/proc.js";
+import { isAlive, signalUntilGone, sleep } from "../local/proc.js";
 import {
   autostartOff,
   autostartOn,
@@ -31,6 +31,28 @@ export interface Context {
   cliEntry: string;
   out: (line: string) => void;
   err: (line: string) => void;
+  /** The machine, for the refusals made before anything is written. */
+  facts: PlatformFacts;
+  /** Is stdout a terminal? A backup is never written to one. */
+  stdoutIsTTY: boolean;
+}
+
+/**
+ * The refusals every command that writes makes FIRST, before it creates or writes anything (plan,
+ * acceptance 19): the platform, Node, and, for the database that Postern brings, the C library and root.
+ */
+function preflightFor(ctx: Context): void {
+  preflight(ctx.facts, { bundled: readSettings(ctx.home).databaseUrl === null });
+}
+
+/** A command run as root on a home that belongs to another user would leave files of root's in it. */
+export function checkHomeOwner(home: PosternHome, facts: PlatformFacts): void {
+  if (facts.uid !== 0 || !existsSync(home.root)) return;
+  if (statSync(home.root).uid !== 0) {
+    throw new LocalRefusal(
+      `${home.root} belongs to another user. Run postern as that user, not as root. Nothing was changed.`,
+    );
+  }
 }
 
 /** How long a start may take before the command gives up waiting (a first start on a slow disk included). */
@@ -89,7 +111,7 @@ export async function start(ctx: Context): Promise<number> {
   const { home } = ctx;
   const settings = readSettings(home);
   const bundled = settings.databaseUrl === null;
-  preflight(platformFacts(), { bundled });
+  preflight(ctx.facts, { bundled });
   if (bundled) checkSocketPath(home);
 
   const holder = lockHolder(home);
@@ -120,7 +142,9 @@ export async function start(ctx: Context): Promise<number> {
     detached: true,
     stdio: ["ignore", fd, fd],
     cwd: home.root,
-    env: process.env,
+    // Only what a process needs to run (settings.ts, INHERITED_KEYS): never the shell's NODE_OPTIONS, TLS or
+    // database driver variables. A start at login has none of them, and a start by hand must be the same.
+    env: inheritedEnv(process.env),
   });
   closeSync(fd);
   let exited: number | null = null;
@@ -165,6 +189,7 @@ export async function start(ctx: Context): Promise<number> {
 
 export async function stop(ctx: Context): Promise<number> {
   const { home } = ctx;
+  preflightFor(ctx);
   const holder = lockHolder(home);
   if (holder && holder.role !== "run") {
     ctx.err(`Another Postern command (${holder.role}) works on ${home.root} now. Try again when it ends.`);
@@ -172,16 +197,16 @@ export async function stop(ctx: Context): Promise<number> {
   }
   if (holder) {
     ctx.out("Stopping Postern.");
-    process.kill(holder.pid, "SIGTERM");
-    if (!(await waitGone(holder.pid, 45_000))) {
-      ctx.err("It did not stop within 45 s; stopping it hard.");
-      try {
-        process.kill(holder.pid, "SIGKILL");
-      } catch {
-        // gone
-      }
-      await waitGone(holder.pid, 5_000);
-    }
+    // Before each signal the lock's process is checked again: its number must still name that supervisor.
+    const gone = await signalUntilGone(
+      holder.pid,
+      [
+        { signal: "SIGTERM", waitMs: 45_000 },
+        { signal: "SIGKILL", waitMs: 5_000 },
+      ],
+      () => holdsHome(holder, home),
+    );
+    if (!gone) ctx.err("It did not stop.");
   }
   // A database server whose supervisor is gone (a hard kill) is stopped too: stop leaves nothing running.
   let leftOver = false;
@@ -220,6 +245,7 @@ export function autostart(ctx: Context, mode: string | undefined): number {
     ctx.err("Say which: postern autostart on, or postern autostart off.");
     return 2;
   }
+  preflightFor(ctx);
   const outcome =
     mode === "on" ? autostartOn(ctx.home, autostartDeps(ctx)) : autostartOff(ctx.home, autostartDeps(ctx));
   for (const l of outcome.lines) ctx.out(l);
@@ -246,9 +272,23 @@ export async function backup(
   ctx: Context,
   opts: { out?: string; stdout: boolean; env: boolean },
 ): Promise<number> {
+  if (opts.env && process.env.POSTERN_INSTALL !== "image") {
+    throw new LocalRefusal(
+      "--env is for the container image: it backs up the database of DATABASE_URL with the vault key of that " +
+        "process. Here it would read whatever the shell holds. On an install made with npm, run: " +
+        "postern backup. Nothing was written.",
+    );
+  }
   const out = opts.stdout
     ? "-"
     : (opts.out ?? (opts.env ? "-" : path.join(ctx.home.backupDir, `postern-backup-${stamp()}.tar.gz`)));
+  if (out === "-" && ctx.stdoutIsTTY) {
+    throw new LocalRefusal(
+      "A backup is not written to a terminal. Send it to a file: postern backup --stdout > postern-backup.tar.gz. " +
+        "Nothing was written.",
+    );
+  }
+  if (!opts.env) preflightFor(ctx);
   const { runBackup, keyNotice } = await backupPart();
   const r = await runBackup(localRuntime, {
     home: opts.env ? null : ctx.home,
@@ -269,6 +309,7 @@ export async function restore(ctx: Context, file: string | undefined): Promise<n
     ctx.err("Say which backup: postern restore <file>");
     return 2;
   }
+  preflightFor(ctx); // before the backup part creates the home
   const { runRestore, keyNotice } = await backupPart();
   const r = await runRestore(localRuntime, { home: ctx.home, file: path.resolve(file) });
   ctx.err(`Restored ${r.tables} tables, ${r.rows} rows, made at migration ${r.backupMigrationHead}.`);

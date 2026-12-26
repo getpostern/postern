@@ -1,8 +1,18 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync, statSync, writeFileSync, chmodSync, existsSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  symlinkSync,
+  realpathSync,
+} from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import path from "node:path";
-import { resolveHome, ensureHome, LocalRefusal } from "./home.js";
+import { resolveHome, ensureHome, settleHome, LocalRefusal } from "./home.js";
 import { gatewayEnv } from "./settings.js";
 
 const cwd = process.cwd();
@@ -67,5 +77,60 @@ describe("ensureHome: only this user can read the home", () => {
     } finally {
       rmSync(path.dirname(root), { recursive: true, force: true });
     }
+  });
+});
+
+describe("settleHome: the real path, in a place no other user can change (security review, finding 4)", () => {
+  it("resolves a home given through a link to its real path, so the link cannot be swapped under it", () => {
+    const base = realpathSync(mkdtempSync(path.join(tmpdir(), "owc-settle-")));
+    try {
+      mkdirSync(path.join(base, "real"), { mode: 0o700 });
+      symlinkSync(path.join(base, "real"), path.join(base, "link"));
+      const settled = settleHome(resolveHome({ home: path.join(base, "link") }));
+      expect(settled.root).toBe(path.join(base, "real"));
+      expect(settled.socketDir).toBe(path.join(base, "real", "run"));
+      // A home that does not exist yet settles through its deepest folder that does.
+      expect(settleHome(resolveHome({ home: path.join(base, "link", "a", "b") })).root).toBe(
+        path.join(base, "real", "a", "b"),
+      );
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a home in a folder that others can write, unless that folder is sticky", () => {
+    const base = realpathSync(mkdtempSync(path.join(tmpdir(), "owc-settle-")));
+    try {
+      mkdirSync(path.join(base, "open"));
+      chmodSync(path.join(base, "open"), 0o777);
+      expect(() => settleHome(resolveHome({ home: path.join(base, "open", "h") }))).toThrow(
+        /others can write/,
+      );
+      chmodSync(path.join(base, "open"), 0o1777); // as /tmp: only an entry's owner may rename it
+      expect(settleHome(resolveHome({ home: path.join(base, "open", "h") })).root).toBe(
+        path.join(base, "open", "h"),
+      );
+      mkdirSync(path.join(base, "group"));
+      chmodSync(path.join(base, "group"), 0o770);
+      expect(() => settleHome(resolveHome({ home: path.join(base, "group", "h") }))).toThrow(LocalRefusal);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a home in a folder that belongs to another user", () => {
+    const base = realpathSync(mkdtempSync(path.join(tmpdir(), "owc-settle-")));
+    try {
+      // As seen by a user whose uid owns nothing here.
+      expect(() => settleHome(resolveHome({ home: path.join(base, "h") }), 4_000_000)).toThrow(
+        /another user/,
+      );
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a control character anywhere in the path", () => {
+    expect(() => settleHome(resolveHome({ home: "/srv/post\nern" }))).toThrow(/control character/);
   });
 });

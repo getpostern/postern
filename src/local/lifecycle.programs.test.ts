@@ -338,7 +338,14 @@ describe.skipIf(SKIP)(`the life of one install (skipped when ${why})`, () => {
     // What a reboot can leave: both lock files name a pid that is now another program's.
     writeFileSync(
       path.join(root, "run", "postern.lock"),
-      JSON.stringify({ pid, role: "run", home: root, startedAt: Date.now(), version: "0.0.1", argv1: MAIN }),
+      JSON.stringify({
+        pid,
+        role: "run",
+        home: root,
+        startedAt: Date.now(),
+        version: "0.0.1",
+        cmdline: `node ${MAIN} run --home ${root}`,
+      }),
     );
     writeFileSync(
       path.join(dataDir(), "postmaster.pid"),

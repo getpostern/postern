@@ -18,7 +18,14 @@ import { LocalRefusal, ensureHome } from "./home.js";
 import { acquireLock } from "./lock.js";
 import { platformFacts, preflight, type PlatformFacts } from "./preflight.js";
 import { locatePrograms, type ProgramsImporter } from "./programs.js";
-import { readSettings, writeSettingsTemplate, gatewayEnv, restPort, mcpPort } from "./settings.js";
+import {
+  inheritedEnv,
+  readSettings,
+  writeSettingsTemplate,
+  gatewayEnv,
+  restPort,
+  mcpPort,
+} from "./settings.js";
 import {
   BundledServer,
   bundledUrl,
@@ -71,6 +78,20 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
   const facts = opts.facts ?? platformFacts();
   const proc = opts.proc ?? realProc;
   const log = opts.log ?? defaultLog;
+
+  // A process loaded with the shell's NODE_OPTIONS already runs code that nobody asked for; refuse to go on.
+  // `start` never passes it (settings.ts, INHERITED_KEYS); a person who types `postern run` with it set is told.
+  if (process.env.NODE_OPTIONS) {
+    throw new LocalRefusal(
+      "postern run does not run with NODE_OPTIONS set: it would load code into the gateway. Unset it, or use " +
+        "postern start. Nothing was changed.",
+    );
+  }
+  process.umask(0o077);
+  // Only what a process needs to run, before the first database client (the PG variables) and long before
+  // the gateway (settings.ts, INHERITED_KEYS).
+  const kept = inheritedEnv(process.env);
+  for (const k of Object.keys(process.env)) if (!(k in kept)) delete process.env[k];
 
   // Refusals first, before anything is created (acceptance 19).
   const firstSettings = readSettings(home);

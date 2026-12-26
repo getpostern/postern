@@ -8,14 +8,14 @@
 // not reach initdb or the server.
 
 import {
-  existsSync,
+  chmodSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   symlinkSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import type { PosternHome } from "./seams.js";
@@ -73,10 +73,7 @@ export async function locatePrograms(
     TZ: "UTC",
   };
   if (facts.platform === "linux") {
-    env.LD_LIBRARY_PATH = ensureLibraryLinks(
-      pkgRoot,
-      path.join(homeInternals(home).runtimeDir, packageVersion, "lib"),
-    );
+    env.LD_LIBRARY_PATH = ensureLibraryLinks(pkgRoot, homeInternals(home).runtimeDir, packageVersion);
   }
   return {
     postgres: paths.postgres,
@@ -90,26 +87,44 @@ export async function locatePrograms(
 
 /**
  * Make, in a folder the user owns, a link to every library of the package plus the links its install script
- * would have made (pg-symlinks.json). Rebuilt when absent or incomplete; cheap (about 40 links).
+ * would have made (pg-symlinks.json): `<runtimeDir>/<packageVersion>/lib`. Made FROM NOTHING at every start
+ * (about 40 links, a millisecond): what LD_LIBRARY_PATH points at is loaded into Postgres, so nothing found
+ * there is trusted. A folder on the way that is a link, is not a folder, or is not this user's is removed
+ * first. Every link points into the installed package.
  */
-export function ensureLibraryLinks(pkgRoot: string, linksDir: string): string {
+export function ensureLibraryLinks(pkgRoot: string, runtimeDir: string, packageVersion: string): string {
   const libDir = path.join(pkgRoot, "native", "lib");
   const map = JSON.parse(readFileSync(path.join(pkgRoot, "native", "pg-symlinks.json"), "utf8")) as {
     source: string;
     target: string;
   }[];
-  const files = readdirSync(libDir).filter((f) => statSync(path.join(libDir, f)).isFile());
-  const wanted = new Set([...files, ...map.map((m) => path.basename(m.target))]);
-  const done = path.join(linksDir, ".complete");
-  if (existsSync(done) && readFileSync(done, "utf8") === String(wanted.size)) return linksDir;
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+  const versionDir = path.join(runtimeDir, packageVersion);
+  for (const dir of [runtimeDir, versionDir]) {
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      st = null;
+    }
+    if (st && (st.isSymbolicLink() || !st.isDirectory() || st.uid !== uid))
+      rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+  }
+  const linksDir = path.join(versionDir, "lib");
   rmSync(linksDir, { recursive: true, force: true });
-  mkdirSync(linksDir, { recursive: true, mode: 0o700 });
-  for (const f of files) symlinkSync(path.join(libDir, f), path.join(linksDir, f));
+  mkdirSync(linksDir, { mode: 0o700 });
+  for (const f of readdirSync(libDir)) {
+    if (statSync(path.join(libDir, f)).isFile()) symlinkSync(path.join(libDir, f), path.join(linksDir, f));
+  }
   for (const m of map) {
+    const source = path.resolve(pkgRoot, m.source);
+    if (!source.startsWith(pkgRoot + path.sep))
+      throw new Error(`a library link of ${pkgRoot} points outside it`);
     const target = path.join(linksDir, path.basename(m.target));
     rmSync(target, { force: true });
-    symlinkSync(path.resolve(pkgRoot, m.source), target);
+    symlinkSync(source, target);
   }
-  writeFileSync(done, String(wanted.size), { mode: 0o600 });
   return linksDir;
 }

@@ -1,0 +1,88 @@
+// The command's refusals that come before anything is written (security review, findings 8, 10, 11). Each
+// case runs the command's own function with the machine's facts given, so root is tested without root.
+
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import * as cmd from "./commands.js";
+import { LocalRefusal, resolveHome } from "../local/home.js";
+import type { PlatformFacts } from "../local/preflight.js";
+
+const me: PlatformFacts = {
+  platform: process.platform,
+  arch: process.arch,
+  uid: 1000,
+  glibc: "2.36",
+  nodeVersion: "22.12.0",
+};
+const root: PlatformFacts = { ...me, uid: 0 };
+
+let base: string;
+beforeEach(() => {
+  base = realpathSync(mkdtempSync(path.join(tmpdir(), "owc-cmd-")));
+});
+afterEach(() => {
+  rmSync(base, { recursive: true, force: true });
+  delete process.env.POSTERN_INSTALL;
+});
+
+function ctx(facts: PlatformFacts, home = path.join(base, "h"), stdoutIsTTY = false): cmd.Context {
+  return {
+    home: resolveHome({ home }),
+    version: "0.0.1",
+    cliEntry: "/x/main.js",
+    out: () => {},
+    err: () => {},
+    facts,
+    stdoutIsTTY,
+  };
+}
+
+describe("as root, nothing is created before the refusal", () => {
+  it("backup, restore, stop and autostart refuse root and leave no file (a home that did not exist stays absent)", async () => {
+    const c = ctx(root);
+    await expect(cmd.backup(c, { stdout: false, env: false })).rejects.toThrow(/root/);
+    await expect(cmd.restore(c, path.join(base, "some.tar.gz"))).rejects.toThrow(/root/);
+    await expect(cmd.stop(c)).rejects.toThrow(/root/);
+    expect(() => cmd.autostart(c, "on")).toThrow(/root/);
+    expect(existsSync(c.home.root)).toBe(false);
+  });
+
+  it("stop as root on an existing home writes no lock into it", async () => {
+    const c = ctx(root);
+    mkdirSync(path.join(c.home.root, "pg", "data"), { recursive: true });
+    writeFileSync(path.join(c.home.root, "pg", "data", "postmaster.pid"), "4242\n");
+    mkdirSync(c.home.socketDir, { recursive: true });
+    await expect(cmd.stop(c)).rejects.toThrow(LocalRefusal);
+    expect(readdirSync(c.home.socketDir)).toEqual([]);
+  });
+
+  it("any command as root on a home of another user is refused", () => {
+    const home = resolveHome({ home: base }); // this test's own user owns it
+    expect(() => cmd.checkHomeOwner(home, root)).toThrow(/belongs to another user/);
+    expect(() => cmd.checkHomeOwner(home, me)).not.toThrow();
+  });
+});
+
+describe("a backup goes only where it belongs", () => {
+  it("--env refuses outside the container image, and says what to run instead", async () => {
+    await expect(cmd.backup(ctx(me), { stdout: true, env: true })).rejects.toThrow(/postern backup/);
+    process.env.POSTERN_INSTALL = "npm";
+    await expect(cmd.backup(ctx(me), { stdout: true, env: true })).rejects.toThrow(LocalRefusal);
+  });
+
+  it("--stdout refuses a terminal", async () => {
+    await expect(
+      cmd.backup(ctx(me, path.join(base, "h"), true), { stdout: true, env: false }),
+    ).rejects.toThrow(/terminal/);
+  });
+});

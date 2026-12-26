@@ -239,7 +239,8 @@ function notifyGenerated(path: string): void {
     `Generated a vault key at ${path}. Back it up; or set PCI_MASTER_KEY to manage it yourself.\n` +
       (onNpmPath()
         ? `It lives in the Postern home folder: \`postern backup\` writes it into a backup with the ` +
-          `database, and deleting the home folder deletes it and makes every stored credential unopenable.\n`
+          `database (keep that file off this machine), and deleting the home folder deletes it and makes ` +
+          `every stored credential unopenable.\n`
         : `Under Docker this file lives in the \`pci_master_key\` volume: \`docker compose down -v\` ` +
           `deletes it and every stored credential becomes permanently unopenable.\n`),
   );
@@ -363,7 +364,8 @@ export function vaultBackupNotice(): string | null {
           "  │ permanently unopenable.",
           "  │",
           "  │ Do one of these now:",
-          "  │   * run `postern backup` and keep the file it writes somewhere safe, or",
+          "  │   * run `postern backup`, then copy the file it writes OFF this",
+          "  │     machine: it is written in the home folder, and goes with it, or",
         ]
       : [
           "  │ Under Docker that path lives INSIDE the `pci_master_key` volume.",

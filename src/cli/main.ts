@@ -12,7 +12,8 @@
 
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { LocalRefusal, resolveHome } from "../local/home.js";
+import { LocalRefusal, resolveHome, settleHome } from "../local/home.js";
+import { platformFacts } from "../local/preflight.js";
 import { packageVersion } from "../local/version.js";
 import * as cmd from "./commands.js";
 
@@ -81,16 +82,23 @@ export function isRefusal(e: unknown): e is Error {
 export async function cli(argv: string[]): Promise<number> {
   const out = (l: string): void => void process.stdout.write(l + "\n");
   const err = (l: string): void => void process.stderr.write(l + "\n");
+  // Every file this command or its children create is this user's alone (design note §2).
+  process.umask(0o077);
   try {
     const args = parseArgs(argv);
     if (args.command === "help") return (out(USAGE), 0);
     if (args.command === "version") return (out(packageVersion()), 0);
+    const facts = platformFacts();
+    const home = settleHome(resolveHome({ home: args.home }));
+    cmd.checkHomeOwner(home, facts);
     const ctx: cmd.Context = {
-      home: resolveHome({ home: args.home }),
+      home,
       version: packageVersion(),
       cliEntry: process.argv[1] ?? "",
       out,
       err,
+      facts,
+      stdoutIsTTY: process.stdout.isTTY === true,
     };
     switch (args.command) {
       case "start":

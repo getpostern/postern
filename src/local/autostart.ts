@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import type { PosternHome } from "./seams.js";
-import { LocalRefusal, homeInternals } from "./home.js";
+import { LocalRefusal, hasControlCharacter, homeInternals } from "./home.js";
 
 export const LAUNCHD_LABEL = "com.getpostern.postern";
 export const SYSTEMD_UNIT = "postern.service";
@@ -94,7 +94,16 @@ export function entryArguments(home: PosternHome, deps: AutostartDeps): string[]
         "then run: postern autostart on. Nothing was changed.",
     );
   }
-  return [stableNodePath(deps.execPath, deps.pathEnv), deps.cliEntry, "run", "--home", home.root];
+  const args = [stableNodePath(deps.execPath, deps.pathEnv), deps.cliEntry, "run", "--home", home.root];
+  for (const a of args) {
+    if (hasControlCharacter(a) || a !== a.trim()) {
+      throw new LocalRefusal(
+        `A path of the login entry holds a control character or starts or ends with a space (${JSON.stringify(a)}); ` +
+          `a service manager would read it as something else. Nothing was changed.`,
+      );
+    }
+  }
+  return args;
 }
 
 function xml(s: string): string {
@@ -140,8 +149,20 @@ ${args.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
 `;
 }
 
-/** systemd's quoting of one word of ExecStart: double quotes, with \ and " escaped, and % doubled. */
+/** A word of ExecStart= in systemd's quoting: double quotes with C-style escapes, `%%` for a percent sign
+ * (specifiers) and `$$` for a dollar sign (variable expansion). systemd.syntax(7), systemd.service(5). */
 function sdWord(s: string): string {
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%").replace(/\$/g, "$$$$")}"`;
+}
+
+/** A path for a setting that systemd does not unquote (WorkingDirectory=, StandardOutput=append:): only its
+ * specifiers are escaped. entryArguments refused control characters and surrounding spaces already. */
+function sdPath(s: string): string {
+  return s.replace(/%/g, "%%");
+}
+
+/** Environment= is unquoted like ExecStart= and takes specifiers, but expands no variables. */
+function sdAssignment(s: string): string {
   return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%")}"`;
 }
 
@@ -153,12 +174,12 @@ Description=Postern, the personal context gateway
 [Service]
 Type=simple
 ExecStart=${args.map(sdWord).join(" ")}
-WorkingDirectory=${sdWord(home.root)}
-Environment=${sdWord(`PATH=${servicePath(args[0])}`)}
+WorkingDirectory=${sdPath(home.root)}
+Environment=${sdAssignment(`PATH=${servicePath(args[0])}`)}
 Restart=on-failure
 RestartSec=5
-StandardOutput=append:${log}
-StandardError=append:${log}
+StandardOutput=append:${sdPath(log)}
+StandardError=append:${sdPath(log)}
 
 [Install]
 WantedBy=default.target
@@ -185,7 +206,10 @@ function entryWords(text: string, platform: NodeJS.Platform): string[] {
   }
   const line = /^ExecStart=(.*)$/m.exec(text)?.[1] ?? "";
   return [...line.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) =>
-    m[1].replace(/%%/g, "%").replace(/\\"/g, '"').replace(/\\\\/g, "\\"),
+    m[1]
+      .replace(/\$\$/g, "$")
+      .replace(/%%/g, "%")
+      .replace(/\\(["\\])/g, "$1"),
   );
 }
 

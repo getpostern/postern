@@ -4,9 +4,9 @@
 // A LOCK IS STALE, never trusted on its pid alone, when ANY of these holds:
 //   * the machine booted after it was written (a reboot ended every process it could name);
 //   * its pid is not alive;
-//   * its pid is alive but is not a Postern command of this role for this home (its command line must hold
-//     the script that took the lock, the role, and this home when it names one): after a reboot the number
-//     can belong to another program, which must never block a start (acceptance 7).
+//   * its pid is alive but its command line is not, exactly, the one the holder had when it took the lock:
+//     after a reboot the number can belong to another program, which must never block a start (acceptance 7),
+//     and a match by part of the line would take the supervisor of another home for this one's.
 // A stale lock is removed and the create is tried again. The holder of a valid lock is never signalled here.
 
 import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -22,8 +22,8 @@ export interface LockInfo {
   home: string;
   startedAt: number;
   version: string;
-  /** The script path of the command that holds the lock, as it was started (it is in its command line). */
-  argv1: string;
+  /** The holder's own command line, as `ps` printed it when it took the lock. Compared exactly. */
+  cmdline: string;
 }
 
 /** The slack allowed between the clock and the computed boot time. */
@@ -44,12 +44,8 @@ export function readLock(home: PosternHome): LockInfo | null {
 export function holdsHome(info: LockInfo, home: PosternHome, proc: ProcDeps = realProc): boolean {
   if (info.startedAt < proc.bootTimeMs() - BOOT_SLACK_MS) return false;
   if (!proc.isAlive(info.pid)) return false;
-  const cmd = proc.commandLine(info.pid);
-  if (cmd === null) return false;
-  if (typeof info.argv1 !== "string" || info.argv1 === "" || !cmd.includes(info.argv1)) return false;
-  if (!new RegExp(`(^|\\s)${info.role}(\\s|$)`).test(cmd)) return false;
-  // A command given --home names its home; one without it took the home from POSTERN_HOME or the default.
-  return !cmd.includes("--home ") || cmd.includes(`--home ${home.root}`);
+  if (info.home !== home.root || typeof info.cmdline !== "string" || info.cmdline === "") return false;
+  return proc.commandLine(info.pid) === info.cmdline;
 }
 
 /** The valid holder of the home's lock, or null when the home is free (a stale lock counts as free). */
@@ -77,7 +73,7 @@ export function acquireLock(
     home: home.root,
     startedAt: Date.now(),
     version,
-    argv1: process.argv[1] ?? "",
+    cmdline: proc.commandLine(process.pid) ?? "",
   };
   const text = JSON.stringify(info);
   for (let attempt = 0; attempt < 5; attempt++) {

@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { resolveHome, homeInternals, LocalRefusal } from "./home.js";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   autostartOn,
   autostartOff,
@@ -22,6 +23,8 @@ import {
   stableNodePath,
   LAUNCHD_LABEL,
   SYSTEMD_UNIT,
+  systemdUnit,
+  entryArguments,
   type AutostartDeps,
   type RunResult,
 } from "./autostart.js";
@@ -181,5 +184,53 @@ describe("Linux: a systemd user unit, and linger only by this command's act", ()
       autostartOn(home, deps("linux", { "systemctl --user show-environment": { code: 1 } })),
     ).toThrow(/no systemd user services/);
     expect(existsSync(path.join(base, "systemd-user"))).toBe(false);
+  });
+});
+
+describe("a home path that a service manager would misread (security review, finding 7)", () => {
+  it("escapes a dollar, a percent, a quote and a space by systemd's own rules", () => {
+    const odd = resolveHome({ home: path.join(base, 'a $HOME %h "q" b') });
+    mkdirSync(odd.root, { recursive: true });
+    const unit = systemdUnit(odd, entryArguments(odd, deps("linux")));
+    const exec = /^ExecStart=(.*)$/m.exec(unit)?.[1] ?? "";
+    // The home's own word, as written: the dollar doubled, the percent doubled, the quotes escaped.
+    expect(exec).toContain(String.raw`a $$HOME %%h \"q\" b"`);
+    expect(exec).not.toMatch(/(^|[^$])\$HOME/); // nothing left for systemd to expand
+    // WorkingDirectory= is not unquoted by systemd: a bare path, its specifiers escaped.
+    expect(unit).toContain(`WorkingDirectory=${odd.root.replace(/%/g, "%%")}\n`);
+    expect(unit).toMatch(/^StandardOutput=append:[^"\n]*%%h[^\n]*postern\.log$/m);
+    // …and it reads back as the very same home: the entry is "on" for it.
+    mkdirSync(path.join(base, "systemd-user"), { recursive: true });
+    writeFileSync(path.join(base, "systemd-user", SYSTEMD_UNIT), unit);
+    expect(autostartState(odd, deps("linux"))).toBe("on");
+  });
+
+  it("refuses a control character, or a leading or trailing space, in any word of the entry", () => {
+    const bad = resolveHome({ home: path.join(base, "line\nbreak") });
+    expect(() => entryArguments(bad, deps("linux"))).toThrow(LocalRefusal);
+    expect(() => entryArguments(bad, deps("darwin"))).toThrow(/control character/);
+    expect(() => entryArguments(resolveHome({ home: path.join(base, "trailing ") }), deps("linux"))).toThrow(
+      LocalRefusal,
+    );
+  });
+
+  it("is a unit that systemd-analyze accepts, where systemd is there to ask", () => {
+    const hasAnalyze = spawnSync("systemd-analyze", ["--version"], { encoding: "utf8" }).status === 0;
+    if (!hasAnalyze) return; // not on this system; the Linux release proof runs it
+    const odd = resolveHome({ home: path.join(base, "with space and %") });
+    mkdirSync(odd.root, { recursive: true });
+    // Real paths for ExecStart, which systemd-analyze checks: this Node and this test file.
+    const d = {
+      ...deps("linux"),
+      execPath: process.execPath,
+      pathEnv: path.dirname(process.execPath),
+      cliEntry: new URL(import.meta.url).pathname,
+    };
+    const file = path.join(base, SYSTEMD_UNIT);
+    writeFileSync(file, systemdUnit(odd, entryArguments(odd, d)));
+    execFileSync("systemd-analyze", ["--user", "verify", file], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
   });
 });
