@@ -508,14 +508,41 @@ describe.skipIf(!HAS_DB)("one writer: processes and takeover", () => {
 
   // Mutation: the writer's session settings not applied (a server-wide idle timeout would end the
   // session that holds the lock; without server keepalives a vanished host keeps it for hours).
-  it("the writer's own session has no idle timeout and server keepalives of about 25 s", async () => {
+  //
+  // The claim depends on the transport. Over TCP (the image, a person's own Postgres) the keepalives
+  // are live and read back as set. Over a Unix socket (the database the npm package starts, which has
+  // no TCP listener) Postgres has no keepalives to give: they read 0 whatever was asked, and a peer
+  // that dies closes the socket at once. There the test asks that the session really is a socket, that
+  // it has no idle timeout, and that the code still SET all four for its session (`source` is
+  // 'session' only for a value the session set itself), so the same code keeps them on TCP. Without
+  // that last check the socket branch would pass with the settings code deleted, because 0 is also
+  // the server's default idle timeout.
+  it("the writer's own session has no idle timeout and server keepalives of about 25 s (on TCP)", async () => {
     const conn = await makeConn(true);
     const p = await proc(conn, { states: [], registry: [], coreState: "RUNNING" });
-    const r = await connOf(p, conn).db!.query<{ idle: string; ka: string; n: string; i: string }>(
-      `select current_setting('idle_session_timeout') as idle, current_setting('tcp_keepalives_idle') as ka,
-              current_setting('tcp_keepalives_count') as n, current_setting('tcp_keepalives_interval') as i`,
+    const db = connOf(p, conn).db!;
+    const r = await db.query<{ socket: boolean; idle: string; ka: string; n: string; i: string }>(
+      `select inet_server_addr() is null as socket, current_setting('idle_session_timeout') as idle,
+              current_setting('tcp_keepalives_idle') as ka, current_setting('tcp_keepalives_count') as n,
+              current_setting('tcp_keepalives_interval') as i`,
     );
-    expect(r.rows[0]).toEqual({ idle: "0", ka: "10", n: "3", i: "5" });
+    const { socket, ...settings } = r.rows[0];
+    if (!socket) {
+      expect(settings).toEqual({ idle: "0", ka: "10", n: "3", i: "5" });
+      return;
+    }
+    expect(settings.idle).toBe("0");
+    const sources = await db.query<{ name: string; source: string }>(
+      `select name, source from pg_settings
+        where name in ('idle_session_timeout', 'tcp_keepalives_idle', 'tcp_keepalives_count', 'tcp_keepalives_interval')
+        order by name`,
+    );
+    expect(sources.rows).toEqual([
+      { name: "idle_session_timeout", source: "session" },
+      { name: "tcp_keepalives_count", source: "session" },
+      { name: "tcp_keepalives_idle", source: "session" },
+      { name: "tcp_keepalives_interval", source: "session" },
+    ]);
   });
 
   // Attack 13. Mutation: a failed open is not caught (the claim throws into the process).
