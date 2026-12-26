@@ -43,7 +43,7 @@ A person or an agent starts from a machine with a supported Node and nothing els
 6. **A second start does not become a second server.** While one Postern runs on a home folder, another start on the same folder says so and changes nothing. There are never two database servers on one data folder, and never two gateways polling the same sources.
 7. **After a hard kill of the gateway, the next start works with no help from the person,** whatever became of the database process. After a hard kill of the database, the gateway does not go on answering as healthy: it brings the database back or it stops loudly. After a reboot that left a stale lock file whose process id now belongs to another program, the start still works.
 8. **Status tells the truth, in a form an agent can read without parsing a sentence:** running or not, the version, the addresses, where the data is.
-9. **It can start at login and survive a reboot,** on macOS and on Linux, and that can be undone with one command. On a Linux server it keeps running after the person logs out.
+9. **It can start at login and survive a reboot,** on macOS and on Linux, and that can be undone with one command. On a Linux server it keeps running after the person logs out, once the system's setting for that is on (acceptance 18).
 10. **An update keeps the data.** A newer package on an existing home folder starts, applies its migrations as today, and keeps every credential readable. A start on a data folder of another Postgres major refuses with a clear message and does not touch the folder.
 
 **The home folder and the trust boundary**
@@ -58,14 +58,14 @@ A person or an agent starts from a machine with a supported Node and nothing els
 
 16. **It works when the package manager ran no install script of any dependency,** on macOS and on Linux.
 17. **It works when the installed files cannot be written by the user who runs them,** as after a global install by an administrator.
-18. **It changes nothing on the machine outside the home folder and the one login entry of acceptance 9.** It creates no user and no group.
+18. **It changes nothing on the machine outside the home folder and the one login entry of acceptance 9.** It creates no user and no group. One exception, on a Linux server: to keep running after logout, the system must be told to keep the user's services (systemd's "linger"), and that is a file outside the home folder. The person's own command to start at login may turn it on where the system allows it, says that it did, and its undo turns off only what it turned on. Where an administrator is needed, the command prints the one line to run and says what happens without it.
 19. **Where it cannot work, it says so before it changes anything, and names what does work:** as the root user on Linux, on a system with another C library, on a system for which no database programs exist, on an unsupported Node. An example that must still fail: a start as root must end with that message and with no data folder created.
 
 **Backup, restore, and moving**
 
 20. **A person can make a backup and restore it on another machine with documented commands** that need no Docker and no program that is not in the package. The other machine may be another supported system or chip: a person moves from a laptop to a small server. The backup holds the vault key and says that it is a secret. After a restore every stored credential opens. An example that must still fail: a restore with the wrong vault key is refused loudly, as today.
 21. **A backup taken while Postern runs is either consistent or refused.** It is never silently torn.
-22. **A person with a container install can move to this one** and keep their data, their credentials, their agent keys and their wake-up requests. The path is documented and was run once from a throwaway container install, with the run recorded in the design note. It is a path, not a product: no tool is required by this plan.
+22. **A person with a container install can move to this one** and keep their data, their credentials, their agent keys and their wake-up requests. The path is documented, and the release proof runs it from a throwaway container install. It is a path, not a product: no tool is required by this plan.
 
 **The release**
 

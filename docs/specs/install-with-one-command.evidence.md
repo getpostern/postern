@@ -48,7 +48,7 @@ Where the binaries come from: the Linux ones are built from the Postgres source 
 
 ## Not confirmed
 
-- The licence of two vendor extras inside the macOS package (`system_stats`, `plugin_debugger`). The package also holds two LGPL libraries (`libintl`, `libiconv`), linked dynamically by Postgres.
+- The licence of two vendor extras inside the macOS package (`system_stats`, `plugin_debugger`). The package also holds an LGPL library (`libiconv`), linked dynamically inside the Postgres program. The design note settled this point for the pinned version: one extra is under the PostgreSQL Licence, the other under Artistic-2.0, and Postern copies none of these files.
 - macOS on an Intel chip, and Linux x64 on real hardware.
 - Whether the macOS binaries are notarized. They ran without a prompt when installed by npm.
 
