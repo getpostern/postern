@@ -57,7 +57,7 @@ fail() { echo "test-db-bundled: $*" >&2; exit 1; }
 # ── refusals before anything is created ──────────────────────────────────────────────────────────
 [ "$(id -u)" != "0" ] || fail "REFUSED: Postgres does not run as the root user. Run this as a normal user."
 case "$DB" in pci|postgres|template0|template1) fail "REFUSED: '$DB' is not a disposable test database.";; esac
-printf '%s' "$DB" | grep -Eq '^[a-z0-9_]+_test$' || fail "REFUSED: database name '$DB' must end in _test."
+[[ "$DB" =~ ^[a-z0-9_]+_test$ ]] || fail "REFUSED: database name '$DB' must end in _test."
 
 # The platform package of this machine, found the way the product finds it: by import().
 PLATFORM="$(node -p 'process.platform + "-" + process.arch')"
@@ -77,7 +77,7 @@ TMPROOT="${TMPROOT%/}"
 
 # ── LEFTOVERS of a run that was killed ───────────────────────────────────────────────────────────
 reap_one() { # reap_one <folder>
-  local dir="" owner="" pm=""
+  local dir="" owner="" pm="" args=""
   [ -O "$1" ] || return 0                                 # never touch another user's folder
   dir="$(cd "$1" && pwd -P)" || return 0                  # the server names its folder resolved
   owner="$(cat "$dir/owner.pid" 2>/dev/null || true)"
@@ -86,7 +86,8 @@ reap_one() { # reap_one <folder>
     pm="$(sed -n 1p "$dir/data/postmaster.pid")"
     # Signal only a live postgres whose command line names this very folder. A pid that is dead, or
     # that now belongs to another program, means the server is gone: the folder can simply go.
-    if [ -n "$pm" ] && ps -ww -o args= -p "$pm" 2>/dev/null | grep -F -- "$dir/data" | grep -q postgres; then
+    args="$(ps -ww -o args= -p "$pm" 2>/dev/null || true)"
+    if [ -n "$pm" ] && [[ "$args" == *postgres* && "$args" == *"$dir/data"* ]]; then
       kill -INT "$pm" 2>/dev/null || true
       for _ in $(seq 1 50); do kill -0 "$pm" 2>/dev/null || break; sleep 0.1; done
       if kill -0 "$pm" 2>/dev/null; then echo "test-db-bundled: left $dir: its server $pm did not stop" >&2; return 0; fi
