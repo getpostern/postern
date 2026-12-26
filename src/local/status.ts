@@ -54,7 +54,7 @@ export async function statusReport(
 }
 
 /** The same report, in sentences, for a person. */
-export function statusLines(s: StatusReport, phase?: string): string[] {
+export function statusLines(s: StatusReport, phase?: string, homeHint = ""): string[] {
   const lines = [s.running ? `Postern is running (pid ${s.pid}).` : "Postern is not running."];
   if (s.running) {
     if (phase && phase !== "serving") lines.push(`It is ${phase.replace(/-/g, " ")}.`);
@@ -64,7 +64,7 @@ export function statusLines(s: StatusReport, phase?: string): string[] {
     if (s.agent) lines.push(`Agent:   ${s.agent}`);
     if (s.runningVersion) {
       lines.push(
-        `It runs version ${s.runningVersion}; version ${s.version} is installed. Run: postern restart`,
+        `It runs version ${s.runningVersion}; version ${s.version} is installed. Run: postern restart${homeHint}`,
       );
     }
   }

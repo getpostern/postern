@@ -208,6 +208,8 @@ describe.skipIf(SKIP)(`the life of one install (skipped when ${why})`, () => {
     const first = postern(["start"], cwdA);
     expect(first.out).toContain("Postern is running.");
     expect(first.code).toBe(0);
+    // Not the default home: every hint names it, or it would act on the default one.
+    expect(first.out).toContain(`postern stop --home ${root}`);
     expect(await healthz()).toBe(200);
     // A settings file written before the first start is kept as it was.
     expect(readFileSync(path.join(root, "settings.env"), "utf8")).toBe(settingsBefore);

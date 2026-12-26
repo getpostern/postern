@@ -56,6 +56,8 @@ export interface AutostartDeps {
   cliEntry: string;
   /** The real path of the default home (~/.postern), whose entry keeps the plain names. */
   defaultHomeRoot: string;
+  /** " --home <home>" when the home is not the default one, so that every hint acts on this home. */
+  homeHint?: string;
   run(cmd: string, args: string[]): RunResult;
 }
 
@@ -108,7 +110,7 @@ export function entryArguments(home: PosternHome, deps: AutostartDeps): string[]
     throw new LocalRefusal(
       "This copy of Postern runs from npx's temporary cache, which changes with each version and which npm " +
         "may clear: a login entry would one day point at nothing. Install it first: npm install -g postern, " +
-        "then run: postern autostart on. Nothing was changed.",
+        `then run: postern autostart on${deps.homeHint ?? ""}. Nothing was changed.`,
     );
   }
   const args = [stableNodePath(deps.execPath, deps.pathEnv), deps.cliEntry, "run", "--home", home.root];
@@ -275,14 +277,17 @@ export function autostartOn(home: PosternHome, deps: AutostartDeps): AutostartOu
         `launchctl refused the login entry: ${r.stderr.trim() || `code ${r.code}`}. Nothing was left.`,
       );
     }
-    lines.push(`Postern now starts when you log in (${file}).`, "Undo it with: postern autostart off");
+    lines.push(
+      `Postern now starts when you log in (${file}).`,
+      `Undo it with: postern autostart off${deps.homeHint ?? ""}`,
+    );
     return { lines };
   }
   const probe = deps.run("systemctl", ["--user", "show-environment"]);
   if (probe.code !== 0) {
     throw new LocalRefusal(
       "This system has no systemd user services, so Postern cannot start at login here. Start it yourself " +
-        "with: postern start. Nothing was changed.",
+        `with: postern start${deps.homeHint ?? ""}. Nothing was changed.`,
     );
   }
   mkdirSync(deps.systemdUserDir, { recursive: true });
@@ -309,7 +314,7 @@ export function autostartOn(home: PosternHome, deps: AutostartDeps): AutostartOu
         `home folder, and here it needs an administrator: sudo loginctl enable-linger ${deps.user}`,
     );
   }
-  lines.push("Undo it with: postern autostart off");
+  lines.push(`Undo it with: postern autostart off${deps.homeHint ?? ""}`);
   return { lines };
 }
 

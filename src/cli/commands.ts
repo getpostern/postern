@@ -1,7 +1,16 @@
 // The commands of `postern` (design note §2 "The command"; the surface is frozen in §5).
 
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import type { PosternHome } from "../local/seams.js";
 import { LocalRefusal, ensureHome, homeInternals } from "../local/home.js";
@@ -36,6 +45,16 @@ export interface Context {
   facts: PlatformFacts;
   /** Is stdout a terminal? A backup is never written to one. */
   stdoutIsTTY: boolean;
+  /**
+   * " --home <the home as the person gave it>" when the home is not the default one, else "". Every hint
+   * that names a command carries it: without it, the hint would act on the default home.
+   */
+  homeHint?: string;
+}
+
+/** A command for a hint, on this home. */
+function hint(ctx: Context, command: string): string {
+  return `postern ${command}${ctx.homeHint ?? ""}`;
 }
 
 /**
@@ -76,7 +95,7 @@ function runCommand(cmd: string, args: string[]): RunResult {
 }
 
 function autostartDeps(ctx: Context) {
-  return defaultAutostartDeps(ctx.cliEntry, runCommand);
+  return { ...defaultAutostartDeps(ctx.cliEntry, runCommand), homeHint: ctx.homeHint ?? "" };
 }
 
 /**
@@ -135,10 +154,13 @@ export async function start(ctx: Context): Promise<number> {
   }
   // The ports before anything is written: a refusal changes nothing.
   try {
-    await checkPorts([
-      { name: "the Console and admin routes", setting: "REST_PORT", port: restPort(settings) },
-      { name: "the agent edge", setting: "MCP_HTTP_PORT", port: mcpPort(settings) },
-    ]);
+    await checkPorts(
+      [
+        { name: "the Console and admin routes", setting: "REST_PORT", port: restPort(settings) },
+        { name: "the agent edge", setting: "MCP_HTTP_PORT", port: mcpPort(settings) },
+      ],
+      home.settingsFile,
+    );
   } catch (e) {
     // Two starts at the same instant: the ports are the other start's, which holds the home by now.
     const other = lockHolder(home);
@@ -184,7 +206,7 @@ export async function start(ctx: Context): Promise<number> {
         if (r.agent)
           ctx.out(`  Agent:   ${r.agent}  (an agent needs a key: mint one in the Console, Agents & keys)`);
         ctx.out(`  Home:    ${home.root}`);
-        ctx.out("  Stop it with: postern stop    Status: postern status");
+        ctx.out(`  Stop it with: ${hint(ctx, "stop")}    Status: ${hint(ctx, "status")}`);
         return 0;
       }
     }
@@ -249,7 +271,16 @@ export async function status(ctx: Context, json: boolean): Promise<number> {
   const r = await report(ctx);
   if (json) ctx.out(JSON.stringify(r));
   else {
-    for (const l of statusLines(r, r.running ? readRunState(ctx.home)?.phase : undefined)) ctx.out(l);
+    for (const l of statusLines(
+      r,
+      r.running ? readRunState(ctx.home)?.phase : undefined,
+      ctx.homeHint ?? "",
+    )) {
+      ctx.out(l);
+    }
+    if (!r.running && r.database === "bundled" && !existsSync(ctx.home.dataDir)) {
+      ctx.out(`No install is in this home yet: ${hint(ctx, "start")} makes one.`);
+    }
     if (!r.running && existsSync(refusalFile(ctx.home))) {
       const [when, ...why] = readFileSync(refusalFile(ctx.home), "utf8").trim().split("\n");
       ctx.out(`The last start at login was refused (${when}): ${why.join(" ")}`);
@@ -284,7 +315,7 @@ export function autostart(ctx: Context, mode: string | undefined, platform?: str
     return 0;
   }
   if (mode !== "on" && mode !== "off") {
-    ctx.err("Say which: postern autostart on, or postern autostart off.");
+    ctx.err(`Say which: ${hint(ctx, "autostart on")}, or ${hint(ctx, "autostart off")}.`);
     return 2;
   }
   preflightFor(ctx);
@@ -311,6 +342,34 @@ async function backupPart() {
 }
 
 export async function backup(
+  ctx: Context,
+  opts: { out?: string; stdout: boolean; env: boolean },
+): Promise<number> {
+  // A file that the shell made for --stdout (`> file`) is this user's alone before anything else happens,
+  // so that even an empty one left by a refusal is not readable by others.
+  const stdoutFile = opts.stdout && stdoutIsRegularFile();
+  if (stdoutFile) fchmodSync(1, 0o600);
+  try {
+    return await backupInner(ctx, opts);
+  } catch (e) {
+    if (stdoutFile && (e instanceof LocalRefusal || (e instanceof Error && e.name === "BackupRefused"))) {
+      ctx.err(
+        "Nothing was written to the file your shell made for the backup: it is empty and can be deleted.",
+      );
+    }
+    throw e;
+  }
+}
+
+function stdoutIsRegularFile(): boolean {
+  try {
+    return fstatSync(1).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function backupInner(
   ctx: Context,
   opts: { out?: string; stdout: boolean; env: boolean },
 ): Promise<number> {
@@ -345,7 +404,7 @@ export async function backup(
 
 export async function restore(ctx: Context, file: string | undefined): Promise<number> {
   if (!file) {
-    ctx.err("Say which backup: postern restore <file>");
+    ctx.err(`Say which backup: postern restore <file>${ctx.homeHint ?? ""}`);
     return 2;
   }
   preflightFor(ctx); // before the backup part creates the home
@@ -353,8 +412,12 @@ export async function restore(ctx: Context, file: string | undefined): Promise<n
   const r = await stoppable(ctx, (signal) =>
     part.restore(localRuntime, { home: ctx.home, file: path.resolve(file), signal }),
   );
-  ctx.err(`Restored ${r.tables} tables, ${r.rows} rows, made at migration ${r.backupMigrationHead}.`);
-  ctx.err("Start it with: postern start");
+  const report = part.restoreReport(r);
+  ctx.err(
+    `Restored ${r.tables} tables, ${r.rows} rows` +
+      (report ? `, from a backup that Postern ${report.madeBy} made on ${report.madeAt}.` : "."),
+  );
+  ctx.err(`Start it with: ${hint(ctx, "start")}`);
   for (const line of part.closingLines(r)) ctx.err(line); // what the install now holds, the trust line; the key line last
   return 0;
 }

@@ -223,10 +223,13 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
 
   try {
     setPhase("preparing");
-    await checkPorts([
-      { name: "the Console and admin routes", setting: "REST_PORT", port: state.restPort },
-      { name: "the agent edge", setting: "MCP_HTTP_PORT", port: state.mcpPort },
-    ]);
+    await checkPorts(
+      [
+        { name: "the Console and admin routes", setting: "REST_PORT", port: state.restPort },
+        { name: "the agent edge", setting: "MCP_HTTP_PORT", port: state.mcpPort },
+      ],
+      home.settingsFile,
+    );
 
     let url: string;
     if (bundled) {

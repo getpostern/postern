@@ -105,3 +105,23 @@ describe("under a service manager, a refusal does not loop (correctness review, 
     expect(lines.join("\n")).toMatch(/last start at login was refused.*REST_HOST/s);
   });
 });
+
+describe("hints that name a command keep the home (documentation review)", () => {
+  it("repeat --home as given when the home is not the default one, quoted where a shell needs it", async () => {
+    const { homeHintFor } = await import("./main.js");
+    const h = resolveHome({ home: "/srv/my home" });
+    expect(homeHintFor("/srv/my home", h, "/u/.postern")).toBe(" --home '/srv/my home'");
+    expect(homeHintFor("/srv/h", resolveHome({ home: "/srv/h" }), "/u/.postern")).toBe(" --home /srv/h");
+    expect(homeHintFor("/u/.postern", resolveHome({ home: "/u/.postern" }), "/u/.postern")).toBe("");
+    expect(homeHintFor(undefined, h, "/u/.postern")).toBe("");
+  });
+
+  it("status on a home with no install yet says so, with the hint for this home", async () => {
+    const lines: string[] = [];
+    const c = { ...ctx(me), homeHint: " --home /srv/h", out: (l: string) => lines.push(l) };
+    expect(await cmd.status(c, false)).toBe(3);
+    expect(lines.join("\n")).toContain(
+      "No install is in this home yet: postern start --home /srv/h makes one.",
+    );
+  });
+});

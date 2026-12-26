@@ -40,13 +40,17 @@ export async function portIsFree(port: number): Promise<boolean> {
   return true;
 }
 
-export async function checkPorts(ports: { name: string; setting: string; port: number }[]): Promise<void> {
+export async function checkPorts(
+  ports: { name: string; setting: string; port: number }[],
+  settingsFile: string,
+): Promise<void> {
   for (const p of ports) {
     if (p.port === 0) continue; // that edge is off
     if (!(await portIsFree(p.port))) {
       throw new LocalRefusal(
-        `Port ${p.port} on this machine's loopback (127.0.0.1 or [::1]) (${p.name}) is taken by another program. Set ${p.setting} to a free port ` +
-          `in settings.env of the Postern home folder, or stop that program. Nothing was changed.`,
+        `Port ${p.port} on this machine's loopback (127.0.0.1 or [::1]) (${p.name}) is taken by another program. ` +
+          `Set ${p.setting} to a free port in ${settingsFile}, one KEY=VALUE per line (you may create that file ` +
+          `by hand before the first start), or stop that program. Nothing was changed.`,
       );
     }
   }

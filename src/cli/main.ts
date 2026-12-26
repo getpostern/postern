@@ -13,6 +13,7 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { LocalRefusal, resolveHome, settleHome } from "../local/home.js";
+import type { PosternHome } from "../local/seams.js";
 import { platformFacts } from "../local/preflight.js";
 import { packageVersion } from "../local/version.js";
 import * as cmd from "./commands.js";
@@ -70,6 +71,25 @@ export function parseArgs(argv: string[]): ParsedArgs {
 }
 
 /**
+ * " --home <given>" for the hints of a command whose home is not the default one; "" for the default home.
+ * The home is repeated as the person gave it, quoted for a POSIX shell where it needs to be.
+ */
+export function homeHintFor(given: string | undefined, home: PosternHome, defaultRoot?: string): string {
+  if (given === undefined) return "";
+  let def = defaultRoot;
+  if (def === undefined) {
+    try {
+      def = settleHome(resolveHome({ env: {} })).root;
+    } catch {
+      def = resolveHome({ env: {} }).root;
+    }
+  }
+  if (home.root === def) return "";
+  const word = /^[A-Za-z0-9_@%+=:,./-]+$/.test(given) ? given : `'${given.replace(/'/g, "'\\''")}'`;
+  return ` --home ${word}`;
+}
+
+/**
  * A refusal made before anything changed, the command's own (LocalRefusal) or the backup part's
  * (BackupRefused, src/local/backup/errors.ts): exit 2. Every other error is a failure: exit 1. Checked by
  * name and code, not by class, so that the backup part is not loaded to check it.
@@ -92,6 +112,7 @@ export async function cli(argv: string[]): Promise<number> {
     const home = settleHome(resolveHome({ home: args.home }));
     cmd.checkHomeOwner(home, facts);
     const ctx: cmd.Context = {
+      homeHint: homeHintFor(args.home ?? (process.env.POSTERN_HOME || undefined), home),
       home,
       version: packageVersion(),
       cliEntry: process.argv[1] ?? "",

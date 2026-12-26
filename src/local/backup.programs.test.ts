@@ -16,6 +16,9 @@ import {
   statSync,
   writeFileSync,
   realpathSync,
+  openSync,
+  fchmodSync,
+  closeSync,
 } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
@@ -267,6 +270,24 @@ describe.skipIf(SKIP)(`backup and restore through the command (skipped when ${wh
     const refused = postern(["backup", "--stdout"], empty, "buffer");
     expect(refused.code, refused.out).toBe(2);
     expect((refused.stdout as Buffer).length).toBe(0);
+    // Into a file that the shell made (`> file`): the refusal says it is empty and can go, and it is 0600.
+    const shellFile = path.join(base, "made-by-the-shell.tar.gz");
+    const fd = openSync(shellFile, "w", 0o644);
+    fchmodSync(fd, 0o644);
+    const r2 = spawnSync(
+      process.execPath,
+      ["--import", TSX, MAIN, "backup", "--stdout", "--home", empty.root],
+      {
+        cwd,
+        stdio: ["ignore", fd, "pipe"],
+        encoding: "utf8",
+      },
+    );
+    closeSync(fd);
+    expect(r2.status).toBe(2);
+    expect(r2.stderr).toContain("it is empty and can be deleted");
+    expect(statSync(shellFile).size).toBe(0);
+    expect(statSync(shellFile).mode & 0o777).toBe(0o600);
   }, 180_000);
 
   it("restores into a second, empty home; there the sealed credential opens, the old row is back, the newer one is not", async () => {
@@ -274,6 +295,12 @@ describe.skipIf(SKIP)(`backup and restore through the command (skipped when ${wh
     const r = postern(["restore", whileRunning], second);
     expect(r.code, r.out).toBe(0);
     expect(r.stderr.trim().split("\n").at(-1)).toContain("The vault key is restored at");
+    // Which Postern made the backup, in words a person reads (not a migration number).
+    const version = (
+      JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }
+    ).version;
+    expect(r.stderr).toContain(`from a backup that Postern ${version} made on `);
+    expect(r.stderr).toContain(`Start it with: postern start --home ${second.root}`);
     expect(status(second)).toMatchObject({
       running: false,
       data: path.join(second.root, "pg", "data"),
