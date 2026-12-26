@@ -132,6 +132,8 @@ export interface FinanceConnectorRow {
   last_synced_at: string | null;
   item_status: string | null;
   external_item_id: string | null;
+  /** provider_credentials.institution_name: the name Plaid gave the Item (Plaid only; null otherwise). */
+  institution_name?: string | null;
 }
 
 /** A row is the SYNTHETIC enriched-union winner (not a real provider account). */
@@ -146,8 +148,13 @@ interface Group {
   rows: AccountRow[];
 }
 
-/** Display label for a finance connector that has cached ZERO accounts (no institution_name yet). */
+/**
+ * Display label for a finance connector that has cached ZERO accounts. A Plaid link is named by the name Plaid
+ * gave its Item (provider_credentials.institution_name, migration 0029) as soon as a sync has read it, so a
+ * linked bank never reads only "Plaid" once Plaid has said which bank it is.
+ */
 function connectorPlaceholderLabel(c: FinanceConnectorRow): string {
+  if (c.provider === "plaid" && c.institution_name != null && c.institution_name.trim() !== "") return c.institution_name.trim();
   if (c.provider === "plaid") return c.external_item_id ? "Plaid" : "Plaid (connecting…)";
   if (c.provider === "simplefin") return "SimpleFIN";
   const titled = c.provider
@@ -444,9 +451,9 @@ async function loadAccountRows(userId: string): Promise<AccountRow[]> {
 }
 
 /** Load EVERY finance connector (read-only) so a zero-account connector still surfaces + is manageable. */
-async function loadFinanceConnectors(userId: string): Promise<FinanceConnectorRow[]> {
+export async function loadFinanceConnectors(userId: string): Promise<FinanceConnectorRow[]> {
   const res = await pool.query(
-    `select ${FRESHNESS_COLS}, pc.item_status, pc.external_item_id
+    `select ${FRESHNESS_COLS}, pc.item_status, pc.external_item_id, pc.institution_name
        from connectors c
        left join provider_credentials pc on pc.id = c.credential_id
       where c.user_id = $1 and c.sector = 'finance'
@@ -466,6 +473,7 @@ async function loadFinanceConnectors(userId: string): Promise<FinanceConnectorRo
       last_synced_at: r.last_synced_at ? new Date(r.last_synced_at as string).toISOString() : null,
       item_status: (r.item_status as string | null) ?? null,
       external_item_id: (r.external_item_id as string | null) ?? null,
+      institution_name: (r.institution_name as string | null) ?? null,
     };
   });
 }

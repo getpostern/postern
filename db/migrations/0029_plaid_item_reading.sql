@@ -1,0 +1,11 @@
+-- 0029 — the name Plaid gives a bank link (docs/specs/a-brokerage-by-plaid-links-as-empty.design.md).
+--
+-- institution_name: the Item's institution as Plaid names it (/item/get `item.institution_name`, else
+-- /institutions/get_by_id). Written by the sync's health read, in the same statement as item_status; a read
+-- that gives no name never erases a known one. It names a bank that has no account yet, or none at all, so no
+-- surface labels a linked bank "Plaid" when Plaid has said which bank it is. Item metadata, beside item_status
+-- and external_item_id: not a derived fact, not in any domain row. NULL for every non-Plaid provider.
+--
+-- Additive + idempotent: one nullable column with no default, so no existing row is rewritten; links,
+-- accounts, transactions, holdings and cursors are untouched. Nothing is back-filled: the next sync fills it.
+alter table provider_credentials add column if not exists institution_name text;

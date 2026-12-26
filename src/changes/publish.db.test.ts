@@ -566,9 +566,11 @@ describe.skipIf(!HAS_DB)("finance publish: first loads", () => {
   });
 
   /**
-   * The real Plaid connector through the real runner. Only `fetch` is fake: it answers the three
+   * The real Plaid connector through the real runner. Only `fetch` is fake: it answers the four
    * endpoints a sync calls and refuses anything else, so no request can leave this process. `run` syncs
-   * once with one page that holds the given status.
+   * once with one page that holds the given status. /accounts/get (the account list since
+   * a-brokerage-by-plaid-links-as-empty; its shape: plaid.com/docs/api/accounts/) lists the account of the page
+   * about to be read, with the same balance, as Plaid's cached answer would.
    */
   async function plaidThroughRunner(mask: string) {
     process.env.PLAID_CLIENT_ID = "test-client-invented";
@@ -580,6 +582,7 @@ describe.skipIf(!HAS_DB)("finance publish: first loads", () => {
       const u = String(url);
       if (u.endsWith("/item/get")) return json({ item: { item_id: `item-invented-${mask}`, institution_id: "ins_invented_1" } });
       if (u.endsWith("/institutions/get_by_id")) return json({ institution: { name: "Example Bank" } });
+      if (u.endsWith("/accounts/get")) return json({ accounts: pages[0]?.accounts ?? [], item: {} });
       if (u.endsWith("/transactions/sync")) {
         const p = pages.shift();
         if (!p) return new Response(JSON.stringify({ error_code: "TEST_NO_PAGE" }), { status: 400 });

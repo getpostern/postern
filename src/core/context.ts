@@ -10,6 +10,7 @@ import { assertSector, ALL_SECTORS, type AuthContext } from "../auth/index.js";
 import { getConnector, syncConnection, maskError } from "../sync/index.js";
 import { resolveAccessToken } from "../oauth/refresh.js";
 import { timed } from "../obs/duration.js";
+import { plaidHoldingsFacts, type PlaidHoldingsFact } from "../connectors/plaid.js";
 
 /** Normalize a pg timestamp (Date | string | null) to an ISO string or null. */
 function toIso(v: unknown): string | null {
@@ -120,7 +121,13 @@ export type DescribeContextConnection = {
   label: string | null;
   last_synced_at: unknown;
   mode: "poll" | "push" | "on_demand" | null;
-  health: { status: string; consentExpiresAt: string | null } | null;
+  /**
+   * Plaid only (null otherwise): the Item's standing, and — present only when the link lists an investment
+   * account — `holdings`, whether its positions are read (plaidHoldingsFacts). `read: false` is a fact about
+   * the link, never an error: Postern does not read holdings through Plaid in this release, and `message` says
+   * what reads them.
+   */
+  health: { status: string; consentExpiresAt: string | null; holdings?: PlaidHoldingsFact } | null;
   freshness: Freshness;
   /**
    * The one word of this connection's health that a `connections.health` wake-up tells (ADR 0047):
@@ -299,7 +306,12 @@ async function describeContextInner(
   const connections: DescribeContextConnection[] = [];
   if (sectors.length > 0) {
     let rows: Array<
-      FreshnessRow & { item_status: string | null; consent_expiration_time: unknown; username: string | null }
+      FreshnessRow & {
+        item_status: string | null;
+        consent_expiration_time: unknown;
+        username: string | null;
+        institution_name: string | null;
+      }
     > = [];
     try {
       // Join the credential so a Plaid connection can carry its connection HEALTH (sub-unit B): a
@@ -307,7 +319,7 @@ async function describeContextInner(
       // and lies), so the agent needs item_status/consent to tell "action needed" from "no new data".
       const r = await pool.query(
         `select ${FRESHNESS_COLS},
-                pc.item_status, pc.consent_expiration_time, pc.username
+                pc.item_status, pc.consent_expiration_time, pc.username, pc.institution_name
            from connectors c
            join provider_credentials pc on pc.id = c.credential_id
           where c.user_id = $1 and c.status in ('active', 'error', 'syncing', 'paused')
@@ -324,13 +336,26 @@ async function describeContextInner(
     // connection is actually present. Everything else falls back to the credential username.
     const financeIds = rows.filter((r) => r.sector === "finance").map((r) => r.id);
     const labels = await institutionLabels(ctx.userId, financeIds);
+    // What each Plaid link holds of investments (one query, only when a Plaid connection is present). Best-effort
+    // like the labels: a fact beside the connection, never a reason to blank the list. A failed read is not
+    // silent: one line on stderr (the operator's log), with the masked error and no account detail, and the
+    // connections are then served without the fact.
+    const plaidIds = rows.filter((r) => r.provider === "plaid").map((r) => r.id);
+    const holdingsFacts = await plaidHoldingsFacts(ctx.userId, plaidIds).catch((err: unknown) => {
+      console.error(JSON.stringify({ label: "describeContext.plaidHoldingsFacts", failed: true, error: maskError(String(err)) }));
+      return new Map<string, PlaidHoldingsFact>();
+    });
     const loading = await historyLoading(
       ctx.userId,
       rows.map((r) => r.id),
     );
-    /** Deterministic fallback chain: cached institution name → credential username → null. */
-    const labelFor = (row: { id: string; username: string | null }): string | null =>
-      labels.get(row.id) ?? (row.username || null);
+    /**
+     * Deterministic fallback chain: the cached accounts' institution names → the name Plaid gave the Item
+     * (provider_credentials.institution_name, migration 0029: a bank with no account is still named) →
+     * credential username → null.
+     */
+    const labelFor = (row: { id: string; username: string | null; institution_name?: string | null }): string | null =>
+      labels.get(row.id) ?? institutionsLabel(row.institution_name ? [row.institution_name] : []) ?? (row.username || null);
     // Annotate each connection with its connector's declared sync mode (push|poll|on_demand) AND
     // the ONE server-derived freshness tuple (ADR 0023) so the agent self-serves the freshness
     // call from the server's word, never from raw timestamps. A provider with no registered
@@ -344,6 +369,7 @@ async function describeContextInner(
             ? {
                 status: row.item_status ?? "ok",
                 consentExpiresAt: toIso(row.consent_expiration_time),
+                ...(holdingsFacts.has(row.id) ? { holdings: holdingsFacts.get(row.id)! } : {}),
               }
             : null;
         connections.push({

@@ -263,6 +263,10 @@ function DetailBody({
   // The served `link_gone`: the bank link was removed at Plaid. Nothing renews it, so the page leads to adding
   // the bank again and offers no Reconnect, no Sync now and no "on hold" (after-an-erase-a-bank-is-told-truly).
   const linkGone = d.linkGone === true;
+  // The served `shares_no_accounts`: a Plaid link that shares no account at all. Plaid's reference does not show
+  // that its update mode shares an account such a link left out, so the page offers only what works for certain:
+  // disconnect it (it still carries Plaid's fee), and SimpleFIN for a brokerage.
+  const sharesNone = c.shares_no_accounts === true && needsPerson && !linkGone;
   const broken = isUnhealthy(d) || disconnected;
   // The served `error` state: the last run failed. Its Sync now stays live (see StateControls): when the
   // source refused the sign-in, Postern stops polling, and that click is the way back.
@@ -470,7 +474,7 @@ function DetailBody({
       {/* the broken banner (§1.5) — the banner owns the action; the section's copy is suppressed */}
       {broken || needsPerson ? (
         <AttentionBanner
-          cause={brokenCause(c, providerName, sectorLabel, disconnected, needsPerson, linkGone)}
+          cause={sharesNone ? "This bank link shares no accounts with Postern." : brokenCause(c, providerName, sectorLabel, disconnected, needsPerson, linkGone)}
           detail={d.caption || null}
           action={
             // A removed connection's credential is gone from the vault, so Plaid's hosted update
@@ -479,7 +483,9 @@ function DetailBody({
             // A link that is gone cannot be renewed: the one action that works is a new link.
             linkGone
               ? { label: "Add the bank again", onAct: () => navigate("/connect/plaid") }
-              : c.provider === "plaid" && !disconnected && needsPerson
+              : sharesNone
+                ? { label: "Disconnect", onAct: () => setConfirm("disconnect") }
+                : c.provider === "plaid" && !disconnected && needsPerson
                 ? { label: "Reconnect at Plaid", onAct: () => relinkMutation.mutate() }
                 : null
           }
@@ -493,6 +499,11 @@ function DetailBody({
             ) : linkGone ? (
               // The served complaint (the banner's detail) says why; this says what follows the new link.
               <>Then disconnect this entry. It cannot sync again.</>
+            ) : sharesNone ? (
+              <>
+                For a brokerage, connect it through SimpleFIN instead.{" "}
+                <Link to="/connect/simplefin">Connect SimpleFIN →</Link>
+              </>
             ) : !needsPerson ? (
               // when-a-source-goes-quiet.md, review B2: Postern does not know that the person must act,
               // and never claims there is nothing for them to do. What is true: it is not syncing, since
@@ -834,6 +845,24 @@ function PlaidMiddle({
             </div>
           ) : null}
         </div>
+
+        {/* A listed investment account whose holdings are not read: a fact about the link, said calmly, with what
+            reads them (served `holdings`, src/connectors/plaid.ts plaidHoldingsFacts). Not served: nothing said. */}
+        {c.holdings != null && !c.holdings.read ? (
+          <div className={styles.field}>
+            <div className={styles.fieldLabel}>Holdings</div>
+            <div className={styles.gloss}>
+              Investment accounts are listed without their holdings.{" "}
+              <Link className={styles.crumbLink} to="/connect/simplefin">
+                SimpleFIN reads the holdings it sends →
+              </Link>
+              <FoldedNote about="why holdings are not read here">
+                Postern does not read holdings through Plaid. Through SimpleFIN, it reads the holdings its Bridge
+                sends for an account.
+              </FoldedNote>
+            </div>
+          </div>
+        ) : null}
 
         <StateControls
           broken={broken}

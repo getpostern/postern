@@ -498,7 +498,9 @@ const PLAID: CardDef = {
     { label: "Secret", placeholder: "your Production secret", mono: true, secret: true, wire: "clientSecret" },
   ],
   cta: "Save & add a bank",
-  createsLine: "— read-only, and each bank you link becomes its own connection.",
+  // What a Plaid link reads, where the person decides to link (a-brokerage-by-plaid-links-as-empty): holdings
+  // through Plaid are not read in this release (src/connectors/plaid.ts HOLDINGS_GATE_READS_LISTED_ACCOUNTS).
+  createsLine: "— read-only: bank and card accounts with their transactions. No holdings.",
 };
 
 // ── Apple Health (on-device push) ──

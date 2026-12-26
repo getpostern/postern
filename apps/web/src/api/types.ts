@@ -257,6 +257,17 @@ export interface SetSyncWindowResult {
 export interface ConnectorDetail extends ConnectorStatus {
   /** credentialId is inherited from ConnectorStatus (served on both wires). */
   counts: Record<string, number>;
+  /**
+   * Plaid only: what the link holds of investments (src/connectors/plaid.ts plaidHoldingsFacts). null when it
+   * lists no investment account, or for another provider; absent on a gateway that predates it (not served —
+   * then nothing is said). `read: false` is a fact, never a fault: Postern does not read holdings through Plaid.
+   */
+  holdings?: { investment_accounts: number; read: boolean; message: string | null } | null;
+  /**
+   * Plaid only: the served complaint is that this link shares no account at all. The page then says so and
+   * offers only what works for certain (disconnect it; SimpleFIN for a brokerage). Absent: not served.
+   */
+  shares_no_accounts?: boolean;
 }
 
 /** DELETE /api/connectors/:id — connectionId-scoped hard disconnect (#18). */

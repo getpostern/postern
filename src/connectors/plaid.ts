@@ -6,13 +6,27 @@
 // |'holding' so the generic runner lands it in finance_accounts / finance_transactions /
 // finance_holdings (no runner change).
 //
+// ACCOUNTS (a-brokerage-by-plaid-links-as-empty): the account list is /accounts/get, read on every sync
+// (free, cached, every account the Item shares, of every type). /transactions/sync is still drained for
+// transactions and the cursor, but its `accounts` hold "Only accounts that have associated transactions"
+// and omit investment-type accounts (Plaid's reference), so they are never the list. An account is never
+// removed for being absent from an answer.
+//
 // HOLDINGS (#36, spec finance-holding): /investments/holdings/get is called ONLY for Items whose
-// fresh account snapshot (from the same sync's /transactions/sync drain) includes ≥1 investment-type
-// account — the per-Item billing gate (option a: the Holdings subscription starts per-Item on first
-// call, so un-invested Items never trigger it). Holdings are a SNAPSHOT, not an event stream: after a
-// COMPLETE enumeration the connector calls the shared reconcileObjectSnapshot fence (ADR 0004) so
-// positions absent from the fresh snapshot are tombstoned; a skipped/failed fetch NEVER reconciles
-// (a transient miss must never mass-tombstone real positions).
+// /transactions/sync answer (the same sync's drain) includes ≥1 `investment` account — the per-Item billing
+// gate (option a: the Holdings subscription starts per-Item on first call, so un-invested Items never
+// trigger it). Holdings are a SNAPSHOT, not an event stream: after a COMPLETE enumeration the connector
+// calls the shared reconcileObjectSnapshot fence (ADR 0004) so positions absent from the fresh snapshot are
+// tombstoned; a skipped/failed fetch NEVER reconciles (a transient miss must never mass-tombstone real
+// positions).
+//
+// HOLDINGS THROUGH PLAID ARE NOT READ IN THIS RELEASE (owner's decision, 26 Dec 2026; design note):
+// reading them adds Plaid's monthly Investments Holdings fee to a link, and another provider already
+// gives a brokerage's holdings. So no link is made or re-approved asking for Investments, and listing an
+// investment account never starts a holdings call: the call is made only where it was before this change
+// (issue #36's gate, read off the /transactions/sync answer), behind the one switch
+// HOLDINGS_GATE_READS_LISTED_ACCOUNTS, which is off. A listed investment account is served with the fact
+// that its holdings are not read (plaidHoldingsFacts).
 //
 // ONBOARDING (wave 13, grounded): the operator configures their own BYO Plaid app in the Console
 // (client_id + secret + env, vault-sealed via plaid_app), then connects banks through Plaid's HOSTED
@@ -30,6 +44,7 @@
 // credentials — NEVER logged. Every client failure throws a clean error carrying status (+ a non-secret
 // Plaid error_code at most), never token material.
 
+import { NEEDS_PERSON_SENTENCES } from "./types.js";
 import type {
   Connector,
   RawRecord,
@@ -394,6 +409,24 @@ export async function exchangePublicToken(
   return { accessToken: j.access_token, itemId: j.item_id };
 }
 
+/**
+ * /accounts/get — THE account list of an Item: every account the link shares, of every type. Plaid: "The
+ * /accounts/get endpoint can be used to retrieve a list of accounts associated with any linked Item." and
+ * "/accounts/get is free to use and retrieves cached information". Fails loud: a non-2xx throws plaidPost's
+ * secret-free error, and a 2xx without an `accounts` array throws too — a changed answer must never read as
+ * "this link shares no accounts" (the golden-fixture rule, a silent skip is how this fault hid).
+ */
+export async function accountsGet(accessToken: string): Promise<PlaidAccount[]> {
+  const j = await plaidPost<{ accounts?: unknown }>("/accounts/get", { access_token: accessToken }, "accounts_get");
+  if (!Array.isArray(j.accounts)) throw new Error("plaid accounts_get failed: the answer has no accounts list");
+  for (const a of j.accounts) {
+    if (a == null || typeof a !== "object" || typeof (a as { account_id?: unknown }).account_id !== "string") {
+      throw new Error("plaid accounts_get failed: an account has no account_id");
+    }
+  }
+  return j.accounts as PlaidAccount[];
+}
+
 /** One /transactions/sync page (added/modified/removed + next_cursor + has_more). */
 export async function transactionsSync(accessToken: string, cursor?: string): Promise<PlaidSyncPage> {
   const params: Record<string, unknown> = { access_token: accessToken };
@@ -422,6 +455,40 @@ export async function investmentsHoldingsGet(accessToken: string): Promise<Plaid
   );
   return { holdings: j.holdings ?? [], securities: j.securities ?? [] };
 }
+
+/**
+ * THE ONE SWITCH for holdings through Plaid (owner's decision, 26 Dec 2026: not in this release; design note,
+ * "Holdings through Plaid, later"). Reading holdings adds Plaid's monthly Investments Holdings fee to a link
+ * (plaid.com/docs/account/billing/: "calling /investments/holdings/get adds the Investments Holdings
+ * subscription"). OFF: the holdings call is made exactly where it was before this change — issue #36's gate,
+ * an `investment` account in the /transactions/sync answer, which Plaid's reference says it omits ("For
+ * example, `investment`-type accounts will be omitted."), so the call is not expected to fire at all. Listing an
+ * investment account from /accounts/get NEVER opens the gate while this is off. ON (a later unit, with a link
+ * that asks Plaid for Investments): the listed accounts open it.
+ */
+export const HOLDINGS_GATE_READS_LISTED_ACCOUNTS = false;
+
+/** An investment-type account: `investment`, or `brokerage`, its name in API versions 2018-05-22 and earlier. */
+export function isInvestmentAccount(a: { type?: string | null }): boolean {
+  const t = (a.type ?? "").toLowerCase();
+  return t === "investment" || t === "brokerage";
+}
+
+/**
+ * The complaint of a link that shares no account at all (SyncContext.needsPerson; plan acceptance 5): never
+ * told as healthy. Secret-free, no account detail. It names only what works for certain: disconnecting the
+ * link (an empty link still carries Plaid's Transactions fee), and SimpleFIN for a brokerage. Not "reconnect":
+ * Plaid's reference does not show that update mode shares an account a link made for transactions left out.
+ */
+export const PLAID_NO_ACCOUNTS_MESSAGE = NEEDS_PERSON_SENTENCES.plaidNoAccounts;
+
+/**
+ * The fact a Plaid link with an investment account is served with while its holdings are not read (plan
+ * acceptance 4 as decided): not an error and not an ask. It names what reads them: the SimpleFIN connector
+ * reads the holdings its Bridge sends with an account (src/connectors/simplefin.ts).
+ */
+export const PLAID_HOLDINGS_NOT_READ_MESSAGE =
+  "Postern lists this link's investment accounts without their holdings: it does not read holdings through Plaid. Connected through SimpleFIN, the holdings it sends are read.";
 
 /**
  * Per-Item BENIGN holdings skips (#36, grounded): the Item's institution doesn't support investments
@@ -454,6 +521,8 @@ export async function institutionsGet(institutionId: string): Promise<string | n
 /** The /item/get read: institution_id (enrichment) + the connection-health fields (sub-unit B). */
 export interface PlaidItemGet {
   institutionId: string | null;
+  /** item.institution_name (Plaid: "The name of the institution associated with the Item."), or null. */
+  institutionName: string | null;
   /** item.error.error_code on a 200, OR the top-level error_code on a non-2xx (e.g. a 429 quota). */
   errorCode: string | null;
   consentExpirationTime: string | null;
@@ -487,13 +556,15 @@ export async function itemGet(accessToken: string): Promise<PlaidItemGet> {
   }
   if (!resp.ok) {
     const code = typeof body.error_code === "string" ? (body.error_code as string) : null;
-    return { institutionId: null, errorCode: code, consentExpirationTime: null, updateType: null, httpStatus: resp.status };
+    return { institutionId: null, institutionName: null, errorCode: code, consentExpirationTime: null, updateType: null, httpStatus: resp.status };
   }
   const item = (body.item ?? {}) as Record<string, unknown>;
   const itemError = item.error as { error_code?: unknown } | null | undefined;
   const errorCode = itemError && typeof itemError.error_code === "string" ? (itemError.error_code as string) : null;
   return {
     institutionId: typeof item.institution_id === "string" ? (item.institution_id as string) : null,
+    institutionName:
+      typeof item.institution_name === "string" && item.institution_name !== "" ? (item.institution_name as string) : null,
     errorCode,
     consentExpirationTime:
       typeof item.consent_expiration_time === "string" ? (item.consent_expiration_time as string) : null,
@@ -552,6 +623,48 @@ export async function removePlaidItem(secretRef: string | null, userId: string):
   } catch (err) {
     return plaidConfirmsRemoval(err);
   }
+}
+
+/**
+ * What a Plaid link holds of investments, as served (plan acceptance 4, as decided): how many investment-type
+ * accounts it lists, and whether any of its holdings are read. While holdings through Plaid are not read
+ * (HOLDINGS_GATE_READS_LISTED_ACCOUNTS off) a link with an investment account is served `read: false` with
+ * PLAID_HOLDINGS_NOT_READ_MESSAGE: a fact about the link, never an error and never an ask. Derived at read time
+ * from the cached rows (nothing is stored); a merged (`union:`) row is not the link's own.
+ */
+export interface PlaidHoldingsFact {
+  investment_accounts: number;
+  /** Some live position of this link was read (only through the gate before this change; see the switch). */
+  read: boolean;
+  /** Set when read is false: why, and what reads them. */
+  message: string | null;
+}
+
+/** The holdings fact of each given connection that lists ≥1 investment-type account. One query; user-scoped. */
+export async function plaidHoldingsFacts(userId: string, connectionIds: string[]): Promise<Map<string, PlaidHoldingsFact>> {
+  const out = new Map<string, PlaidHoldingsFact>();
+  if (connectionIds.length === 0) return out;
+  const r = await pool.query<{ connection_id: string; investment_accounts: number; holdings: number }>(
+    `select a.connection_id,
+            count(*)::int as investment_accounts,
+            (select count(*)::int from finance_holdings h
+              where h.connection_id = a.connection_id and h.user_id = $1 and h.deleted_at is null
+                and h.source_object_id not like $3) as holdings
+       from finance_accounts a
+      where a.user_id = $1 and a.connection_id = any($2::uuid[]) and a.deleted_at is null
+        and a.source_object_id not like $3 and lower(a.account_type) in ('investment', 'brokerage')
+      group by a.connection_id`,
+    [userId, connectionIds, "union:%"],
+  );
+  for (const row of r.rows) {
+    const read = row.holdings > 0;
+    out.set(row.connection_id, {
+      investment_accounts: row.investment_accounts,
+      read,
+      message: read ? null : PLAID_HOLDINGS_NOT_READ_MESSAGE,
+    });
+  }
+  return out;
 }
 
 /** Mint a sandbox public_token with NO browser — tests only (the full server path, headless). */
@@ -668,23 +781,63 @@ function plaidDateToIso(date?: string | null, datetime?: string | null): string 
 
 /**
  * Persist a per-Item /item/get health read onto its credential row (sub-unit B): the classified status
- * + the raw error_code + the consent clock. Joined connector→credential so the connectionId suffices.
- * Best-effort by its callers (a failure must never break the sync). No secret material is written/logged.
+ * + the raw error_code + the consent clock, and the institution's name as Plaid gives it (migration 0029;
+ * a read that gives no name never erases a known one). Joined connector→credential so the connectionId
+ * suffices. Best-effort by its callers (a failure must never break the sync). No secret material is
+ * written/logged.
  *
  * Never over an Item that Postern removed at Plaid and Plaid confirmed (ITEM_REMOVED, written by an
  * erase): its token is void, and what Plaid answers for it later is not known from the code (an unknown
  * code reads `action_required`, which would offer an update-mode Reconnect that cannot work). Only a new
  * exchange of the same Item (exchangeAndStore) makes it live again.
  */
-async function persistItemHealth(connectionId: string, info: PlaidItemGet): Promise<void> {
+async function persistItemHealth(
+  connectionId: string,
+  info: PlaidItemGet,
+  knownName: string | null,
+  freshName: string | null,
+): Promise<void> {
   const status = classifyItemError(info.errorCode, info.consentExpirationTime);
+  // The name: the credential's own, once set, is never changed; else the name the link's accounts already
+  // carry; else a freshly read one. Never null over a known name (see sync(), THE BANK'S NAME).
   await pool.query(
     `update provider_credentials pc
-        set item_status = $2, item_error_code = $3, consent_expiration_time = $4
+        set item_status = $2, item_error_code = $3, consent_expiration_time = $4,
+            institution_name = coalesce(pc.institution_name, $6, $7)
        from connectors c
-      where c.id = $1 and c.credential_id = pc.id and pc.item_status is distinct from $5`,
-    [connectionId, status, info.errorCode, info.consentExpirationTime, ITEM_REMOVED],
+      where c.id = $1 and c.credential_id = pc.id and pc.user_id = c.user_id and pc.item_status is distinct from $5`,
+    [connectionId, status, info.errorCode, info.consentExpirationTime, ITEM_REMOVED, knownName, freshName],
   );
+}
+
+/**
+ * The names this link already carries: the credential's (migration 0029), else the first name its accounts
+ * carry (by source id, deterministic), and each account's own. A merged (`union:`) row is not the link's own.
+ * Best-effort: a failed read knows no name (the sync then reads one, as before this change).
+ */
+async function storedNames(connectionId: string): Promise<{ link: string | null; byAccount: Map<string, string> }> {
+  try {
+    const r = await pool.query<{ link_name: string | null; source_object_id: string | null; institution_name: string | null }>(
+      `select pc.institution_name as link_name, fa.source_object_id, fa.institution_name
+         from connectors c
+         join provider_credentials pc on pc.id = c.credential_id and pc.user_id = c.user_id
+         left join finance_accounts fa
+           on fa.connection_id = c.id and fa.user_id = c.user_id and fa.source_object_id not like 'union:%'
+          and fa.institution_name is not null and btrim(fa.institution_name) <> ''
+        where c.id = $1
+        order by fa.source_object_id`,
+      [connectionId],
+    );
+    const byAccount = new Map<string, string>();
+    for (const row of r.rows) {
+      if (row.source_object_id != null && row.institution_name != null) byAccount.set(row.source_object_id, row.institution_name);
+    }
+    const credential = r.rows[0]?.link_name;
+    const link = credential != null && credential.trim() !== "" ? credential : ([...byAccount.values()][0] ?? null);
+    return { link, byAccount };
+  } catch {
+    return { link: null, byAccount: new Map() };
+  }
 }
 
 // ── The connector ────────────────────────────────────────────────────────────────────────────────
@@ -712,15 +865,19 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
   readonly actions: ActionSpec[] = [];
 
   /**
-   * Pull the item's transactions via /transactions/sync's native cursor. ctx.secret is the item
-   * access_token; ctx.cursor is the last Plaid next_cursor (or undefined on first sync).
-   *   - Drain `has_more`, accumulating added+modified (deduped by transaction_id; modified wins) and
-   *     the accounts snapshot (deduped by account_id); capture the final next_cursor.
+   * One read of the Item. ctx.secret is the item access_token; ctx.cursor is the last Plaid next_cursor
+   * (or undefined on first sync).
+   *   - /item/get (health + the institution's name), then /accounts/get: THE account list, every type.
+   *   - Drain /transactions/sync's `has_more`, accumulating added+modified (deduped by transaction_id;
+   *     modified wins); capture the final next_cursor. Its `accounts` only add an account /accounts/get
+   *     did not list (never the list: investment-type accounts are omitted there).
    *   - `removed` is reconciled per id, LAST-WINS within the drain (Plaid can deliver the same id as
    *     added on one page and removed on a later one): a remove evicts the live txn and marks the
    *     id removed; a later add/modify un-marks it. Each surviving removed id yields a deletion
    *     record (deleted:true) that the runner tombstones (ADR 0004).
-   * Each record carries cursor=finalNextCursor; the runner advances connectors.cursor to it and the
+   *   - Holdings behind the investment-account gate (see the class header and below).
+   * Each record carries cursor=finalNextCursor, and the cursor is also kept for a run with no record
+   * (SyncContext.keepCursor), so a link that shares nothing new still stores where Plaid left it. The
    * idempotent upsert by (connection_id, source_object_id) makes a re-run a no-op.
    */
   async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
@@ -733,46 +890,67 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
 
     // Connection-health refresh (sub-unit B) + institution enrichment via ONE /item/get (reusing the
     // SAME read for both — pollItemHealth is the standalone health API; sync folds health into this
-    // combined call), BEST-EFFORT, BEFORE draining /transactions/sync. Persisting health UP FRONT means
-    // a broken Item is detected even when the subsequent /transactions/sync goes QUIET (empty arrays —
-    // indistinguishable from "no new data") or throws — so describe_context's health is honest and
-    // last_synced_at can't lie. Never breaks the sync (a health/enrichment failure is swallowed).
+    // combined call), BEST-EFFORT, BEFORE reading the Item's data. Persisting health UP FRONT means
+    // a broken Item is detected even when the subsequent reads go QUIET or throw — so describe_context's
+    // health is honest and last_synced_at can't lie. Never breaks the sync (a health/enrichment failure is
+    // swallowed). The persistItemHealth DB-write is in its OWN inner try/catch, SEPARATE from the network
+    // enrichment: the two are independent best-efforts.
     //
-    // The persistItemHealth DB-write is in its OWN inner try/catch, SEPARATE from the itemGet +
-    // institutionsGet network enrichment: a health-persist DB hiccup must NOT suppress institution
-    // enrichment (nor make the network-only unit path DB-dependent). The two are independent best-efforts.
-    let institutionName: string | null = null;
+    // THE BANK'S NAME, a KNOWN name first (every account is now written on every sync, and for Plaid the
+    // name is the only cross-provider merge key, so a changed name re-keys the merge and tells every account
+    // as changed): an account row that already carries a name keeps it, exactly; any other account takes the
+    // link's known name (the credential's, migration 0029; else the first name its accounts already carry).
+    // Only a link that has no name at all takes a freshly read one, in the order the name was read before
+    // this change: /institutions/get_by_id first, the Item's own `institution_name` as the fallback. A read
+    // that gives no name, or fails, never changes or erases a known one.
+    const stored = await storedNames(ctx.connectionId);
+    let freshName: string | null = null;
     try {
       const info = await itemGet(accessToken);
-      try {
-        await persistItemHealth(ctx.connectionId, info);
-      } catch {
-        // best-effort health persist — a DB hiccup here never blocks the enrichment below or the sync.
+      if (stored.link == null) {
+        freshName = (info.institutionId ? await institutionsGet(info.institutionId) : null) ?? info.institutionName;
       }
-      if (info.institutionId) institutionName = await institutionsGet(info.institutionId);
+      try {
+        await persistItemHealth(ctx.connectionId, info, stored.link, freshName);
+      } catch {
+        // best-effort health persist — a DB hiccup here never blocks the enrichment or the sync.
+      }
     } catch {
-      institutionName = null;
+      freshName = null;
     }
+    const institutionName = stored.link ?? freshName;
+
+    // THE account list. A failure here fails the sync: an account list that could not be read must never
+    // read as "this link shares no accounts" (accountsGet fails loud on a changed shape too).
+    const listed = await accountsGet(accessToken);
 
     const startCursor = ctx.cursor != null && ctx.cursor !== "" ? ctx.cursor : undefined;
-    const { accountsById, txnsById, removedSet, finalCursor, updateStatus } = await this.drain(accessToken, startCursor);
+    const { accountsById: drained, txnsById, removedSet, finalCursor, updateStatus } = await this.drain(accessToken, startCursor);
     // The record of changes (ADR 0042): Plaid loads an Item's history over several syncs after the first
     // one (often the first returns nothing at all). Until it says the history is complete, what arrives is
     // the Item's past, not news, so this run must not end the connection's first load.
     if (updateStatus != null && PLAID_HISTORY_STILL_LOADING.has(updateStatus)) ctx.historyStillLoading?.();
 
-    // ── Holdings (#36) — the per-Item billing gate (option a): call /investments/holdings/get ONLY
-    // when this Item's fresh account snapshot (from the drain above) includes ≥1 investment-type
-    // account, so un-invested Items never start the per-Item Holdings subscription. The three
-    // documented failure codes are BENIGN per-Item skips (no status=error, accounts+txns still sync,
-    // NO reconcile); any OTHER failure rethrows — a real error must fail the sync loudly, and a
-    // failed fetch must NEVER snapshot-reconcile (the mass-tombstone guard). The fetch runs BEFORE
-    // any yield so a hard failure aborts the cycle cleanly instead of half-landing it.
-    const hasInvestmentAccount = [...accountsById.values()].some(
-      (a) => (a.type ?? "").toLowerCase() === "investment",
-    );
+    // /accounts/get's answer wins; an account only the sync pages named (an answer /accounts/get no longer
+    // lists, e.g. a closed one) is still written as it was read before this change: never lost, never swept.
+    const accountsById = new Map<string, PlaidAccount>(listed.map((a) => [a.account_id, a]));
+    for (const [id, a] of drained) if (!accountsById.has(id)) accountsById.set(id, a);
+    const investmentAccounts = [...accountsById.values()].filter(isInvestmentAccount);
+
+    // ── Holdings (#36) — the per-Item billing gate (option a), under THE ONE SWITCH
+    // (HOLDINGS_GATE_READS_LISTED_ACCOUNTS, off: holdings through Plaid are not read in this release). Off, the
+    // gate is exactly the one before this change: an `investment` account in the /transactions/sync answer
+    // (which Plaid says omits them), never the listed accounts, so listing an investment account never starts
+    // the per-Item Holdings subscription. The three documented failure codes are BENIGN per-Item skips (no
+    // status=error, accounts+txns still sync, NO reconcile); any OTHER failure rethrows — a real error must fail
+    // the sync loudly, and a failed fetch must NEVER snapshot-reconcile (the mass-tombstone guard). A skip is not
+    // silent: the link's investment accounts are served with the fact that their holdings are not read
+    // (plaidHoldingsFacts). The fetch runs BEFORE any yield so a hard failure aborts the cycle cleanly.
+    const gateOpen = HOLDINGS_GATE_READS_LISTED_ACCOUNTS
+      ? investmentAccounts.length > 0
+      : [...drained.values()].some((a) => (a.type ?? "").toLowerCase() === "investment");
     let holdingsSnapshot: PlaidHoldingsSnapshot | null = null;
-    if (hasInvestmentAccount) {
+    if (gateOpen) {
       try {
         holdingsSnapshot = await investmentsHoldingsGet(accessToken);
       } catch (err) {
@@ -782,7 +960,7 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
     }
 
     for (const a of accountsById.values()) {
-      const raw: AccountRaw = { ...a, institution_name: institutionName };
+      const raw: AccountRaw = { ...a, institution_name: stored.byAccount.get(a.account_id) ?? institutionName };
       yield { object: "account", externalId: a.account_id, raw, cursor: finalCursor };
     }
     for (const t of txnsById.values()) {
@@ -805,6 +983,9 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
     for (const id of removedSet) {
       yield { object: "transaction", externalId: id, deleted: true, raw: { transaction_id: id }, cursor: finalCursor };
     }
+    // The position Plaid gave this run, also when no record carried it (a link with nothing new): what is
+    // stored then tells a quiet link from one that never got this far (Acceptance 7).
+    if (finalCursor !== "") ctx.keepCursor?.(finalCursor);
 
     // ── Holdings snapshot-tombstone reconcile (ADR 0004 / #36) — runs AFTER the final yield. The
     // runner CONSUMES each record as it is yielded but writes in batches, so "consumed" is not
@@ -813,18 +994,22 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
     // ingested_at ≥ syncStartedAt fence. Fires ONLY on:
     //   (a) a COMPLETE successful holdings enumeration — positions absent from the fresh snapshot
     //       are tombstoned; or
-    //   (b) a successful NON-EMPTY accounts snapshot whose gate evaluated FALSE (holdings fetch never
+    //   (b) a successful NON-EMPTY account list with NO investment-type account (holdings fetch never
     //       attempted): the Item genuinely has no investment accounts anymore, so any previously
     //       cached positions are gone — a truthful EMPTY-set reconcile (a no-op for Items that never
-    //       had investments).
-    // A benign skip, a thrown fetch, or a QUIET zero-account drain (a broken Item syncs as empty
-    // arrays — indistinguishable from data loss) reconciles NOTHING: a transient miss must never
-    // mass-tombstone real positions (HA's zero-state skip, applied here).
+    //       had investments). A link that lists an investment account whose holdings were not read
+    //       sweeps nothing: positions it holds from an earlier read stay as they were read.
+    // A holdings answer that read nothing, a thrown fetch, or a ZERO-account list reconciles NOTHING: a
+    // transient miss must never mass-tombstone real positions (HA's zero-state skip, applied here).
     if (holdingsSnapshot) {
       await reconcileObjectSnapshot(ctx.connectionId, "finance", "holding", holdingIds, syncStartedAt);
-    } else if (!hasInvestmentAccount && accountsById.size > 0) {
+    } else if (investmentAccounts.length === 0 && accountsById.size > 0) {
       await reconcileObjectSnapshot(ctx.connectionId, "finance", "holding", new Set<string>(), syncStartedAt);
     }
+
+    // ── A link that shares no account at all is never told as healthy (plan acceptance 5): the run is stored as
+    // a complaint the person must act on (SyncContext.needsPerson), with its cursor and its end time.
+    if (accountsById.size === 0) ctx.needsPerson = PLAID_NO_ACCOUNTS_MESSAGE;
   }
 
   /**
