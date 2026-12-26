@@ -77,11 +77,13 @@ export async function applyMigrations(opts: {
   dir: string;
   markApplied?: string;
   /**
-   * Apply only the pending files whose version is at or below this one; later files stay pending for the
-   * next run. The restore (src/local/backup) rebuilds a backup's schema with it before it loads the rows,
-   * so that the schema is the backup's and not this package's. The version must name a file in `dir`.
+   * Apply only the pending files whose version is in this set, in their usual order; every other file stays
+   * pending for the next run. A SET, not a ceiling: what is applied is decided by versions, so a file added
+   * later below the highest one (a reserved number filled in) must stay pending, exactly as for a store that
+   * is upgraded in place. The restore (src/local/backup) rebuilds a backup's schema with the backup's own
+   * set before it loads the rows. Every version must name a file in `dir`.
    */
-  through?: string;
+  only?: readonly string[];
   /**
    * Runs after the pending files, on the same client and STILL UNDER the advisory lock, so whatever it
    * changes at start-up is serialized with the migrations and with every other process starting at the
@@ -89,9 +91,9 @@ export async function applyMigrations(opts: {
    */
   afterApply?: (client: ClientBase) => Promise<void>;
 }): Promise<{ applied: string[]; alreadyAt: string[] }> {
-  const { client, dir, markApplied, through, afterApply } = opts;
-  if (markApplied != null && through != null) {
-    throw new Error("--mark-applied and through cannot be used together");
+  const { client, dir, markApplied, only, afterApply } = opts;
+  if (markApplied != null && only != null) {
+    throw new Error("--mark-applied and only cannot be used together");
   }
   await ensureMigrationsTable(client);
   await client.query("select pg_advisory_lock($1)", [ADVISORY_LOCK_KEY]);
@@ -132,19 +134,20 @@ export async function applyMigrations(opts: {
       return { applied: [target.version], alreadyAt: [] };
     }
 
-    // Fail closed on a target that is not a file here: "through 0031" in a package that ends at 0029 must
-    // not quietly mean "everything", nor a typo mean "nothing".
-    let last = Infinity;
-    if (through != null) {
-      const target = files.find((f) => f.version === through);
-      if (!target) throw new Error(`through: no migration with version "${through}" found in ${dir}`);
-      last = Number(target.version);
+    // Fail closed on a version that is not a file here: it must not quietly mean "skip it".
+    const wanted = only != null ? new Set(only) : null;
+    if (wanted) {
+      const known = new Set(files.map((f) => f.version));
+      const missing = [...wanted].filter((v) => !known.has(v));
+      if (missing.length > 0) {
+        throw new Error(`only: no migration with version "${missing.join('", "')}" found in ${dir}`);
+      }
     }
 
     const applied: string[] = [];
     const alreadyAt: string[] = [];
     for (const f of files) {
-      if (Number(f.version) > last) continue;
+      if (wanted && !wanted.has(f.version)) continue;
       if (appliedChecksums.has(f.version)) {
         alreadyAt.push(f.version);
         continue;

@@ -5,6 +5,11 @@
 
 import type { ClientBase } from "pg";
 
+// Three of these decide values, and the round trip shows each one red when it is dropped: datestyle (a
+// day-month date read month-day), intervalstyle (sql_standard's one leading sign read field by field) and
+// extra_float_digits (a float cut short). The others make the text the same from any machine (timezone,
+// bytea_output: their inputs read any form back exactly), or turn a silent difference into an error
+// (row_security), or name the encoding the archive is in (client_encoding, standard_conforming_strings).
 const PORTABLE = [
   "set datestyle = 'ISO, YMD'",
   "set intervalstyle = 'postgres'",
@@ -15,12 +20,26 @@ const PORTABLE = [
   "set standard_conforming_strings = on",
   // A row-level security policy would hide rows from COPY without a word; with this off it is an error.
   "set row_security = off",
-  "set statement_timeout = 0",
-  "set idle_in_transaction_session_timeout = 0",
 ];
 
 export async function setPortableSession(client: ClientBase): Promise<void> {
   for (const stmt of PORTABLE) await client.query(stmt);
+}
+
+/**
+ * Server-side bounds of one session, in milliseconds; 0 is no bound. `statementMs` bounds one statement
+ * (a COPY whose reader stopped reading is cancelled by it: measured, the session is then left idle in its
+ * aborted transaction, still holding its locks); `idleMs` then bounds the time idle inside a transaction
+ * AND outside one, after which the server ends the session and every lock it held goes with it.
+ */
+export async function setSessionBounds(
+  client: ClientBase,
+  bounds: { statementMs: number; idleMs: number },
+): Promise<void> {
+  const ms = (n: number): number => Math.max(0, Math.floor(n));
+  await client.query(`set statement_timeout = ${ms(bounds.statementMs)}`);
+  await client.query(`set idle_in_transaction_session_timeout = ${ms(bounds.idleMs)}`);
+  await client.query(`set idle_session_timeout = ${ms(bounds.idleMs)}`);
 }
 
 /** A quoted SQL identifier. Only names read from the catalog, or checked against it, are ever quoted. */

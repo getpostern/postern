@@ -1,17 +1,21 @@
-// The backup file: `manifest.json`, then `vault/master.key` when the backup holds the key, then one
-// `data/<table>.copy` per table in the manifest's order, as a ustar archive in gzip.
+// The backup file: `manifest.json`, then one `data/<table>.copy` per table in the manifest's order, then
+// `vault/master.key` when the backup holds the key, as a ustar archive in gzip. The key comes LAST so that a
+// backup interrupted while it writes its temporary file has, nearly always, not written the key yet.
 //
 // THE READER IS AN ATTACK SURFACE. A backup file can come from anywhere, and a restore runs it into a
 // person's home. So the reader:
 //   - accepts exactly those names, in exactly that order, each once; any other entry is a refusal;
 //   - accepts regular files only: no link, folder, device or extended header (tar.ts);
 //   - bounds every size before it reads it: the manifest, the key (exactly 32 bytes), each table (the size
-//     its manifest declared, under a ceiling), all tables together, and the zeros after the end;
+//     its manifest declared, under a ceiling), all tables together, and the zeros after the end. A table
+//     cannot run past its declared size: its header must declare exactly that size, and exactly that many
+//     bytes are read;
 //   - checks each table file against the length and the SHA-256 its manifest declared;
 //   - never builds a path from a name in the archive. A table's file in the staging folder is named by its
 //     position (t-<n>.copy), created exclusively (never through an existing file or link), mode 0600. The
 //     key never touches the disk here: it is returned in memory.
-// The caller owns the staging folder and removes it.
+// It reads in two steps (openArchive, then readRest), so that the caller can judge the manifest, and the
+// schema it describes, before one byte of table data is staged. The caller owns the staging folder.
 
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
@@ -57,23 +61,32 @@ export interface ArchiveTable {
   readonly bytes: number;
 }
 
-/** Writes the archive to `out` and resolves with the compressed size. Does not end `out` when `end` is false. */
+export interface WriteOptions {
+  /** Do not end `out` (stdout must stay open). */
+  readonly end?: boolean;
+  readonly signal?: AbortSignal;
+  /** Test seam: the compressed bytes written so far. */
+  readonly onProgress?: (bytes: number) => void;
+}
+
+/**
+ * Writes the archive to `out` and resolves with the compressed size. Every header is made before the first
+ * byte goes out, so an entry the format cannot hold is refused with nothing written.
+ */
 export async function writeArchive(
   out: Writable,
   parts: { manifest: Buffer; key: Buffer | null; tables: readonly ArchiveTable[]; mtimeSec: number },
-  opts: { end: boolean } = { end: true },
+  opts: WriteOptions = {},
 ): Promise<number> {
+  const manifestHeader = tarHeader(MANIFEST_NAME, parts.manifest.length, parts.mtimeSec);
+  const tableHeaders = parts.tables.map((t) => tarHeader(dataName(t.name), t.bytes, parts.mtimeSec));
+  const keyHeader = parts.key ? tarHeader(KEY_NAME, parts.key.length, parts.mtimeSec) : null;
   async function* entries(): AsyncGenerator<Buffer> {
-    yield tarHeader(MANIFEST_NAME, parts.manifest.length, parts.mtimeSec);
+    yield manifestHeader;
     yield parts.manifest;
     yield padding(parts.manifest.length);
-    if (parts.key) {
-      yield tarHeader(KEY_NAME, parts.key.length, parts.mtimeSec);
-      yield parts.key;
-      yield padding(parts.key.length);
-    }
-    for (const t of parts.tables) {
-      yield tarHeader(dataName(t.name), t.bytes, parts.mtimeSec);
+    for (const [i, t] of parts.tables.entries()) {
+      yield tableHeaders[i];
       let n = 0;
       for await (const chunk of createReadStream(t.file)) {
         n += (chunk as Buffer).length;
@@ -83,16 +96,25 @@ export async function writeArchive(
         throw new Error(`backup: the staged file of ${t.name} changed while it was archived`);
       yield padding(t.bytes);
     }
+    if (parts.key && keyHeader) {
+      yield keyHeader;
+      yield parts.key;
+      yield padding(parts.key.length);
+    }
     yield END_OF_ARCHIVE;
   }
   let compressed = 0;
   const count = new Transform({
     transform(chunk: Buffer, _enc: BufferEncoding, done: TransformCallback) {
       compressed += chunk.length;
+      opts.onProgress?.(compressed);
       done(null, chunk);
     },
   });
-  await pipeline(Readable.from(entries()), createGzip(), count, out, { end: opts.end });
+  await pipeline(Readable.from(entries()), createGzip(), count, out, {
+    end: opts.end ?? true,
+    signal: opts.signal,
+  });
   return compressed;
 }
 
@@ -158,21 +180,39 @@ async function expectEntry(
   return h.size;
 }
 
-/**
- * Reads and checks a backup file into `stagingDir` (which must exist, be empty and belong to the caller).
- * `onManifest` runs as soon as the manifest is read, before any data is unpacked: a refusal there costs
- * nothing.
- */
-export async function readArchive(
+function zlibRefusal(e: unknown): unknown {
+  // zlib's own errors (not gzip, cut short, a bad checksum) mean a damaged file, not a broken machine.
+  const code = (e as { code?: unknown }).code;
+  if (typeof code === "string" && code.startsWith("Z_")) {
+    return new BackupRefused("the backup file is damaged or is not a gzip archive. Nothing was restored.");
+  }
+  return e;
+}
+
+export interface ArchiveReader {
+  readonly manifest: Manifest;
+  /** Stages every table into `stagingDir` (existing, empty, the caller's) and reads the key and the end. */
+  readRest(stagingDir: string): Promise<{ key: Buffer | null; files: string[] }>;
+  /** Stops reading. Always call it. */
+  close(): Promise<void>;
+}
+
+/** Opens a backup file and reads and checks its manifest; no table data is read yet. */
+export async function openArchive(
   file: string,
-  stagingDir: string,
-  opts: { limits?: ArchiveLimits; onManifest?: (m: Manifest) => void } = {},
-): Promise<ReadArchive> {
+  opts: { limits?: ArchiveLimits; signal?: AbortSignal } = {},
+): Promise<ArchiveReader> {
   const limits = opts.limits ?? DEFAULT_LIMITS;
   const gunzip = createGunzip();
-  const feeding = pipeline(createReadStream(file), gunzip).catch((e: unknown) => e);
+  const feeding = pipeline(createReadStream(file), gunzip, { signal: opts.signal }).catch((e: unknown) => e);
   const r = new ByteReader(gunzip);
+  const close = async (): Promise<void> => {
+    gunzip.destroy();
+    await feeding;
+  };
+  let manifest: Manifest;
   try {
+    opts.signal?.throwIfAborted();
     const first = await r.read(BLOCK);
     if (isZeroBlock(first)) throw new BackupRefused("this is not a Postern backup: the archive is empty");
     const firstHeader = readTarHeader(first);
@@ -185,7 +225,7 @@ export async function readArchive(
         `refused: the manifest is ${manifestSize} bytes, more than ${limits.maxManifestBytes}`,
       );
     }
-    const manifest = parseManifest(await r.read(manifestSize));
+    manifest = parseManifest(await r.read(manifestSize));
     await skipPadding(r, manifestSize);
 
     let total = 0;
@@ -202,60 +242,86 @@ export async function readArchive(
         `refused: the backup's tables add up to ${total} bytes, more than ${limits.maxTotalBytes}`,
       );
     }
-    opts.onManifest?.(manifest);
-
-    let key: Buffer | null = null;
-    if (manifest.holdsVaultKey) {
-      await expectEntry(r, KEY_NAME, KEY_BYTES, KEY_BYTES);
-      key = await r.read(KEY_BYTES);
-      await skipPadding(r, KEY_BYTES);
-    }
-
-    const files: string[] = [];
-    for (const [i, t] of manifest.tables.entries()) {
-      await expectEntry(r, dataName(t.name), t.bytes, limits.maxEntryBytes);
-      const target = path.join(stagingDir, `t-${i}.copy`);
-      const hash = createHash("sha256");
-      const body = Readable.from(
-        (async function* () {
-          for await (const chunk of r.chunks(t.bytes)) {
-            hash.update(chunk);
-            yield chunk;
-          }
-        })(),
-      );
-      await pipeline(body, createWriteStream(target, { flags: "wx", mode: 0o600 }));
-      if (hash.digest("hex") !== t.sha256) {
-        throw new BackupRefused(`the archive is damaged: table ${t.name} does not match its manifest`);
-      }
-      files.push(target);
-      await skipPadding(r, t.bytes);
-    }
-
-    const end = await r.read(2 * BLOCK);
-    if (!isZeroBlock(end)) {
-      const h = isZeroBlock(end.subarray(0, BLOCK)) ? null : readTarHeader(end.subarray(0, BLOCK));
-      throw new BackupRefused(
-        h
-          ? `refused: the archive holds "${printable(h.name)}", which is not part of a Postern backup`
-          : "the archive is damaged: it does not end where its manifest says",
-      );
-    }
-    if (!(await r.restIsZero(limits.maxTrailingBytes))) {
-      throw new BackupRefused("refused: the archive goes on after its end");
-    }
-    const fed = await feeding;
-    if (fed instanceof Error) throw fed;
-    return { manifest, key, files };
   } catch (e) {
-    // zlib's own errors (not gzip, cut short, a bad checksum) mean a damaged file, not a broken machine.
-    const code = (e as { code?: unknown }).code;
-    if (typeof code === "string" && code.startsWith("Z_")) {
-      throw new BackupRefused("the backup file is damaged or is not a gzip archive. Nothing was restored.");
-    }
-    throw e;
+    await close();
+    throw zlibRefusal(e);
+  }
+
+  const m = manifest;
+  return {
+    manifest: m,
+    close,
+    async readRest(stagingDir: string) {
+      try {
+        const files: string[] = [];
+        for (const [i, t] of m.tables.entries()) {
+          opts.signal?.throwIfAborted();
+          await expectEntry(r, dataName(t.name), t.bytes, limits.maxEntryBytes);
+          const target = path.join(stagingDir, `t-${i}.copy`);
+          const hash = createHash("sha256");
+          const body = Readable.from(
+            (async function* () {
+              for await (const chunk of r.chunks(t.bytes)) {
+                hash.update(chunk);
+                yield chunk;
+              }
+            })(),
+          );
+          await pipeline(body, createWriteStream(target, { flags: "wx", mode: 0o600 }), {
+            signal: opts.signal,
+          });
+          if (hash.digest("hex") !== t.sha256) {
+            throw new BackupRefused(`the archive is damaged: table ${t.name} does not match its manifest`);
+          }
+          files.push(target);
+          await skipPadding(r, t.bytes);
+        }
+
+        let key: Buffer | null = null;
+        if (m.holdsVaultKey) {
+          await expectEntry(r, KEY_NAME, KEY_BYTES, KEY_BYTES);
+          key = await r.read(KEY_BYTES);
+          await skipPadding(r, KEY_BYTES);
+        }
+
+        const end = await r.read(2 * BLOCK);
+        if (!isZeroBlock(end)) {
+          const h = isZeroBlock(end.subarray(0, BLOCK)) ? null : readTarHeader(end.subarray(0, BLOCK));
+          throw new BackupRefused(
+            h
+              ? `refused: the archive holds "${printable(h.name)}", which is not part of a Postern backup`
+              : "the archive is damaged: it does not end where its manifest says",
+          );
+        }
+        if (!(await r.restIsZero(limits.maxTrailingBytes))) {
+          throw new BackupRefused("refused: the archive goes on after its end");
+        }
+        const fed = await feeding;
+        if (fed instanceof Error) throw fed;
+        return { key, files };
+      } catch (e) {
+        throw zlibRefusal(e);
+      }
+    },
+  };
+}
+
+/**
+ * Reads and checks a whole backup file into `stagingDir` (which must exist, be empty and belong to the
+ * caller). `onManifest` runs as soon as the manifest is read, before any data is unpacked: a refusal there
+ * costs nothing.
+ */
+export async function readArchive(
+  file: string,
+  stagingDir: string,
+  opts: { limits?: ArchiveLimits; onManifest?: (m: Manifest) => void; signal?: AbortSignal } = {},
+): Promise<ReadArchive> {
+  const reader = await openArchive(file, { limits: opts.limits, signal: opts.signal });
+  try {
+    opts.onManifest?.(reader.manifest);
+    const rest = await reader.readRest(stagingDir);
+    return { manifest: reader.manifest, ...rest };
   } finally {
-    gunzip.destroy();
-    await feeding;
+    await reader.close();
   }
 }

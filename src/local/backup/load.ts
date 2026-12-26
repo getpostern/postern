@@ -1,27 +1,43 @@
-// The restore's write into a fresh store: rebuild the backup's schema with the gateway's own migrator (up
-// to the backup's last migration, not this package's), check that it is the schema the backup describes,
-// then load every table in ONE transaction and check the rows against the manifest before it commits.
+// The restore's write into a fresh store, in two steps.
 //
-// The load runs with `session_replication_role = replica`, as pg_restore --disable-triggers does: no
-// trigger fires and no foreign key is checked while rows arrive, so the rows come back exactly as they
+// prepareSchema, BEFORE any table data is staged: rebuild the backup's schema with the gateway's own
+// migrator, applying exactly the backup's set of migrations (not this package's, and not "everything up to
+// the backup's highest": a migration this package added below that number stays pending, as it would for a
+// store upgraded in place, and the next start applies it), then check that the schema is the one the
+// manifest describes: the ledger, the tables, every column with its type, the sequences.
+//
+// loadTables: load every table in ONE transaction and check the loaded rows against the manifest before it
+// commits. The load runs with `session_replication_role = replica`, as pg_restore --disable-triggers does:
+// no trigger fires and no foreign key is checked while rows arrive, so the rows come back exactly as they
 // were, in any order of tables. Identity columns take the values in the file (COPY writes them as
-// OVERRIDING SYSTEM VALUE would); generated columns are not in the file and are computed again;
-// sequences are set to the values the backup read.
+// OVERRIDING SYSTEM VALUE would); generated columns are not in the file and are computed again (under the
+// target's collation; the shipped schema has no generated column); sequences are set to the values the
+// backup read.
 //
 // The record of changes after a restore must behave as after a pg_dump restore today: at the next start
 // the restore check (src/changes/capture.ts) sees that row 1 of change_log_meta no longer carries the
 // transaction id that row 2 witnessed, empties the record and starts a new generation. A load gives row 1
 // a new transaction id, but a fresh cluster counts transaction ids from the same start as the one that
 // made the backup, so the new id CAN equal the old one by chance. `moveRecordWitness` removes that chance.
+//
+// Every string of the manifest that reaches a message, and every message Postgres raises while it loads the
+// archive's rows (it quotes them), goes through `printable` (errors.ts).
 
 import { createReadStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import type { ClientBase } from "pg";
 import { from as copyFrom } from "pg-copy-streams";
 import { applyMigrations } from "../../db/migrate.js";
-import { BackupRefused } from "./errors.js";
-import { migrationHead, sortedMigrations, type Manifest } from "./manifest.js";
-import { listRelations, posternSchema, qi, setPortableSession, tableColumns } from "./session.js";
+import { BackupRefused, printable } from "./errors.js";
+import { sortedMigrations, type Manifest } from "./manifest.js";
+import {
+  listRelations,
+  posternSchema,
+  qi,
+  setPortableSession,
+  setSessionBounds,
+  tableColumns,
+} from "./session.js";
 
 /** Test seams only. */
 export interface LoadHooks {
@@ -29,12 +45,25 @@ export interface LoadHooks {
   afterTable?: (table: string, client: ClientBase) => Promise<void>;
 }
 
+/** What the restored install holds that gives someone access, so that the person can see what they got. */
+export interface RestoredAccess {
+  /** Agent keys that are not revoked. */
+  readonly agentKeys: number;
+  /** Clients registered with the OAuth bridge. */
+  readonly oauthClients: number;
+  /** Wake-up requests that have not ended. */
+  readonly wakeRequests: number;
+  /** The published address, sanitized; null when the install is not published. */
+  readonly publishedAddress: string | null;
+}
+
 export interface Loaded {
   readonly tables: number;
   readonly rows: number;
+  readonly access: RestoredAccess;
 }
 
-const list = (xs: readonly string[]): string => (xs.length ? xs.join(", ") : "none");
+const list = (xs: readonly string[]): string => (xs.length ? xs.map((x) => printable(x)).join(", ") : "none");
 
 function differs(what: string, backup: readonly string[], here: readonly string[]): BackupRefused | null {
   const a = new Set(backup);
@@ -71,15 +100,15 @@ export async function moveRecordWitness(client: ClientBase, schema: string): Pro
   return true;
 }
 
-export async function loadSnapshot(
+/** Rebuilds the backup's schema in the empty fresh store and checks it. Returns the schema's name. */
+export async function prepareSchema(
   client: ClientBase,
   manifest: Manifest,
-  files: readonly string[],
-  opts: { migrationsDir: string; hooks?: LoadHooks },
-): Promise<Loaded> {
-  if (files.length !== manifest.tables.length)
-    throw new Error("restore: one staged file per table is needed");
+  migrationsDir: string,
+): Promise<string> {
   await setPortableSession(client);
+  // A restore of a large install may take long, and nobody else waits for this fresh store.
+  await setSessionBounds(client, { statementMs: 0, idleMs: 0 });
 
   // A fresh store holds nothing. Anything else is not the store this restore was promised.
   const used = await client.query<{ n: number }>(
@@ -91,9 +120,7 @@ export async function loadSnapshot(
   );
   if (used.rows[0].n !== 0) throw new Error("restore: the fresh database is not empty");
 
-  // The schema: this package's migration files, up to the backup's last one.
-  const head = migrationHead(manifest);
-  await applyMigrations({ client, dir: opts.migrationsDir, through: head.version });
+  await applyMigrations({ client, dir: migrationsDir, only: manifest.migrations.map((m) => m.version) });
   const schema = await posternSchema(client);
   if (!schema) throw new Error("restore: the migrator made no schema_migrations table");
 
@@ -130,7 +157,56 @@ export async function loadSnapshot(
       );
     if (colRefusal) throw colRefusal;
   }
+  return schema;
+}
 
+/** A Postgres error raised by the archive's own rows: a refusal whose words are sanitized. */
+function loadRefusal(table: string, e: unknown): unknown {
+  const err = e as { code?: unknown; message?: unknown; name?: string };
+  if (err?.name === "AbortError") return e;
+  if (typeof err?.code === "string" && /^[0-9A-Z]{5}$/.test(err.code)) {
+    return new BackupRefused(
+      `restore refused: the rows of table ${table} in the backup do not load ` +
+        `(${printable(String(err.message ?? ""), 200)}). Nothing was restored.`,
+    );
+  }
+  return e;
+}
+
+async function relationExists(client: ClientBase, name: string): Promise<boolean> {
+  return (await client.query<{ ok: boolean }>("select to_regclass($1) is not null as ok", [name])).rows[0].ok;
+}
+
+async function count(client: ClientBase, schema: string, table: string, where: string): Promise<number> {
+  const name = `${qi(schema)}.${qi(table)}`;
+  if (!(await relationExists(client, name))) return 0;
+  return (await client.query<{ n: number }>(`select count(*)::int as n from ${name} where ${where}`)).rows[0]
+    .n;
+}
+
+async function restoredAccess(client: ClientBase, schema: string): Promise<RestoredAccess> {
+  const exposure = `${qi(schema)}.${qi("gateway_exposure")}`;
+  const url = (await relationExists(client, exposure))
+    ? ((await client.query<{ u: string }>(`select public_url as u from ${exposure} limit 1`)).rows[0]?.u ??
+      null)
+    : null;
+  return {
+    agentKeys: await count(client, schema, "agent_grants", "key_hash is not null and revoked_at is null"),
+    oauthClients: await count(client, schema, "oauth_bridge_clients", "true"),
+    wakeRequests: await count(client, schema, "wake_requests", "ended_at is null"),
+    publishedAddress: url === null ? null : printable(url, 200),
+  };
+}
+
+export async function loadTables(
+  client: ClientBase,
+  schema: string,
+  manifest: Manifest,
+  files: readonly string[],
+  opts: { hooks?: LoadHooks; signal?: AbortSignal } = {},
+): Promise<Loaded> {
+  if (files.length !== manifest.tables.length)
+    throw new Error("restore: one staged file per table is needed");
   await client.query("begin");
   try {
     await client.query("set local session_replication_role = replica");
@@ -140,12 +216,17 @@ export async function loadSnapshot(
     }
     let rows = 0;
     for (const [i, t] of manifest.tables.entries()) {
+      opts.signal?.throwIfAborted();
       const copy = client.query(
         copyFrom(
           `copy ${qi(schema)}.${qi(t.name)} (${t.columns.map((c) => qi(c.name)).join(", ")}) from stdin`,
         ),
       );
-      await pipeline(createReadStream(files[i]), copy);
+      try {
+        await pipeline(createReadStream(files[i]), copy, { signal: opts.signal });
+      } catch (e) {
+        throw loadRefusal(t.name, e);
+      }
       if (copy.rowCount !== t.rows) {
         throw new BackupRefused(
           `restore refused: the backup is damaged: table ${t.name} loaded ${copy.rowCount} rows and its ` +
@@ -163,8 +244,9 @@ export async function loadSnapshot(
       ]);
     }
     await moveRecordWitness(client, schema);
+    const access = await restoredAccess(client, schema);
     await client.query("commit");
-    return { tables: manifest.tables.length, rows };
+    return { tables: manifest.tables.length, rows, access };
   } catch (e) {
     await client.query("rollback").catch(() => {});
     throw e;

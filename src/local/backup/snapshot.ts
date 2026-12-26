@@ -14,6 +14,15 @@
 //      refusal.
 // Sequences are read last. They are not transactional, so a value read after the snapshot can be higher
 // than the rows need, never lower: a restored sequence never hands out a number a restored row holds.
+//
+// BOUNDED ON THE SERVER. The read holds the migrator's lock, so a backup that hangs (a suspended process,
+// a stuck disk) would delay every start of the gateway. The session therefore carries server-side bounds
+// (SNAPSHOT_BOUNDS): one statement may run 10 minutes (the COPY of the largest table of a large personal
+// install is seconds to a minute on a slow disk), and the session may sit idle 60 seconds, in a transaction
+// or out of one. Measured: a COPY whose reader stopped is cancelled by the first bound and the session then
+// idles in its aborted transaction, still holding its locks, until the second bound ends it. So a hung
+// backup loses its session and every lock within 11 minutes at most, and within 60 seconds when it hung
+// between statements.
 
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -26,18 +35,28 @@ import { ADVISORY_LOCK_KEY } from "../../db/migrate.js";
 import { BackupRefused } from "./errors.js";
 import type { MigrationManifest, SequenceManifest, TableManifest } from "./manifest.js";
 import { sortedMigrations } from "./manifest.js";
-import { listRelations, posternSchema, qi, setPortableSession, tableColumns } from "./session.js";
+import {
+  listRelations,
+  posternSchema,
+  qi,
+  setPortableSession,
+  setSessionBounds,
+  tableColumns,
+} from "./session.js";
 import { checkVault, vaultRefusal, type VaultKeys } from "./vault.js";
 
-/** Test seams only. Each runs inside the snapshot's transaction. */
+/** Test seams only. */
 export interface SnapshotHooks {
   /** After the tables are listed, before the transaction begins. */
   beforeLocks?: () => Promise<void>;
-  /** After the locks and the snapshot are taken, before any table is read. */
-  afterSnapshot?: () => Promise<void>;
+  /** After the locks and the snapshot are taken, before any table is read; on the backup's own client. */
+  afterSnapshot?: (client: ClientBase) => Promise<void>;
   /** After one table's file is complete. */
   afterTable?: (table: string) => Promise<void>;
 }
+
+/** The server-side bounds of the backup's session (see the header). */
+export const SNAPSHOT_BOUNDS = { statementMs: 10 * 60_000, idleMs: 60_000 } as const;
 
 export interface SnapshotOptions {
   /** A folder of the caller's, mode 0700. The table files are written into it as t-<n>.copy. */
@@ -45,6 +64,8 @@ export interface SnapshotOptions {
   readonly keys: VaultKeys;
   /** How long to wait for the table locks before refusing. */
   readonly lockTimeoutMs: number;
+  readonly bounds?: { statementMs: number; idleMs: number };
+  readonly signal?: AbortSignal;
   readonly hooks?: SnapshotHooks;
 }
 
@@ -78,6 +99,7 @@ const BUSY_MIGRATING =
 
 export async function takeSnapshot(client: ClientBase, opts: SnapshotOptions): Promise<Snapshot> {
   await setPortableSession(client);
+  await setSessionBounds(client, opts.bounds ?? SNAPSHOT_BOUNDS);
   const got = await client.query<{ ok: boolean }>("select pg_try_advisory_lock_shared($1) as ok", [
     ADVISORY_LOCK_KEY,
   ]);
@@ -122,7 +144,7 @@ export async function takeSnapshot(client: ClientBase, opts: SnapshotOptions): P
             "Nothing was written.",
         );
       }
-      await opts.hooks?.afterSnapshot?.();
+      await opts.hooks?.afterSnapshot?.(client);
 
       const server = (
         await client.query<{ version: string; encoding: string }>(
@@ -154,7 +176,10 @@ export async function takeSnapshot(client: ClientBase, opts: SnapshotOptions): P
           copyTo(`copy ${qi(schema)}.${qi(name)} (${columns.map((c) => qi(c.name)).join(", ")}) to stdout`),
         );
         const meter = new Meter();
-        await pipeline(copy, meter, createWriteStream(file, { flags: "wx", mode: 0o600 }));
+        opts.signal?.throwIfAborted();
+        await pipeline(copy, meter, createWriteStream(file, { flags: "wx", mode: 0o600 }), {
+          signal: opts.signal,
+        });
         tables.push({
           name,
           columns,

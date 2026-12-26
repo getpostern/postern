@@ -4,7 +4,7 @@
 // Postern's writer never makes (links, folders, extended headers, prefixes, bad sums).
 
 import { afterAll, describe, expect, it } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -110,7 +110,7 @@ function tar(entries: RawEntry[], tail: Buffer = Buffer.alloc(1024, 0)): Buffer 
 
 const json = (m: unknown): Buffer => Buffer.from(JSON.stringify(m), "utf8");
 
-/** The entries of a valid two-table archive with the key, which each test then spoils in one place. */
+/** The entries of a valid two-table archive with the key (last), which each test then spoils in one place. */
 function validEntries(
   m: Manifest = manifestFor([
     { name: "alpha", body: T1 },
@@ -119,9 +119,9 @@ function validEntries(
 ): RawEntry[] {
   return [
     { name: "manifest.json", body: json(m) },
-    { name: "vault/master.key", body: KEY },
     { name: "data/alpha.copy", body: T1 },
     { name: "data/beta.copy", body: T2 },
+    { name: "vault/master.key", body: KEY },
   ];
 }
 
@@ -215,6 +215,26 @@ describe("the backup archive: what the writer refuses to make", () => {
     ).rejects.toThrow(/changed while it was archived/);
   });
 
+  // Mutation: make each header only when its entry is reached (the manifest is then already out).
+  it("an entry the format cannot hold is refused before the first byte goes out", async () => {
+    const dir = scratch();
+    const f = path.join(dir, "a.copy");
+    writeFileSync(f, T1);
+    const sink = new PassThrough();
+    let bytes = 0;
+    sink.on("data", (c: Buffer) => (bytes += c.length));
+    await expect(
+      writeArchive(sink, {
+        // Large and incompressible, so that gzip would have sent bytes out before a late refusal.
+        manifest: randomBytes(512 * 1024),
+        key: KEY,
+        tables: [{ name: "alpha", file: f, bytes: USTAR_MAX_SIZE + 1 }],
+        mtimeSec: 0,
+      }),
+    ).rejects.toThrow(/larger than a backup archive can hold/);
+    expect(bytes).toBe(0);
+  });
+
   // Mutations: drop the size bound or the name check of tarHeader.
   it("an entry larger than ustar can say, and a name it cannot store", () => {
     expect(() => tarHeader("data/a.copy", USTAR_MAX_SIZE + 1, 0)).toThrow(
@@ -242,7 +262,7 @@ describe("the backup archive: what is refused", () => {
       "data/alpha.copy.x",
     ]) {
       const e = validEntries();
-      e[2] = { ...e[2], name };
+      e[1] = { ...e[1], name };
       expect(await refusal(e)).toMatch(/where "data\/alpha\.copy" belongs/);
     }
     expect(existsSync(path.join(tmpdir(), "escape.copy"))).toBe(false);
@@ -260,7 +280,7 @@ describe("the backup archive: what is refused", () => {
     ];
     for (const [type, want] of cases) {
       const e = validEntries();
-      e[2] = { ...e[2], type, linkname: type === "1" || type === "2" ? "/etc/passwd" : undefined };
+      e[1] = { ...e[1], type, linkname: type === "1" || type === "2" ? "/etc/passwd" : undefined };
       expect(await refusal(e)).toMatch(want);
     }
   });
@@ -268,21 +288,21 @@ describe("the backup archive: what is refused", () => {
   // Mutation: drop the link-name check.
   it("a regular file that names a link target", async () => {
     const e = validEntries();
-    e[2] = { ...e[2], linkname: "../outside" };
+    e[1] = { ...e[1], linkname: "../outside" };
     expect(await refusal(e)).toMatch(/names a link target/);
   });
 
   // Mutation: drop the prefix check (a prefix is how ustar spells a long or absolute path).
   it("a name prefix", async () => {
     const e = validEntries();
-    e[2] = { ...e[2], prefix: "/etc" };
+    e[1] = { ...e[1], prefix: "/etc" };
     expect(await refusal(e)).toMatch(/name prefix/);
   });
 
   // Mutation: skip the checksum comparison.
   it("a header whose checksum does not match", async () => {
     const e = validEntries();
-    e[3] = { ...e[3], badSum: true };
+    e[2] = { ...e[2], badSum: true };
     expect(await refusal(e)).toMatch(/checksum/);
   });
 
@@ -314,7 +334,7 @@ describe("the backup archive: what is refused", () => {
   it("an entry whose size is not the one its manifest declared", async () => {
     const e = validEntries();
     const longer = Buffer.concat([T1, Buffer.from("3\tx\t\\N\t{}\n")]);
-    e[2] = { ...e[2], body: longer };
+    e[1] = { ...e[1], body: longer };
     expect(await refusal(e)).toMatch(/data\/alpha\.copy" is \d+ bytes; its manifest says/);
   });
 
@@ -323,14 +343,14 @@ describe("the backup archive: what is refused", () => {
     const e = validEntries();
     const same = Buffer.from(T1);
     same[0] = "9".charCodeAt(0);
-    e[2] = { ...e[2], body: same };
+    e[1] = { ...e[1], body: same };
     expect(await refusal(e)).toMatch(/alpha does not match its manifest/);
   });
 
   // Mutation: accept a key of any size.
   it("a key that is not 32 bytes", async () => {
     const e = validEntries();
-    e[1] = { ...e[1], body: KEY.subarray(0, 31) };
+    e[3] = { ...e[3], body: KEY.subarray(0, 31) };
     expect(await refusal(e)).toMatch(
       /vault\/master\.key" is 31 bytes, more than|is 31 bytes; its manifest says 32/,
     );
@@ -346,10 +366,10 @@ describe("the backup archive: what is refused", () => {
       false,
     );
     const e = validEntries(noKey);
-    expect(await refusal(e)).toMatch(/holds "vault\/master\.key" where "data\/alpha\.copy" belongs/);
+    expect(await refusal(e)).toMatch(/holds "vault\/master\.key", which is not part of a Postern backup/);
     const missing = validEntries();
-    missing.splice(1, 1);
-    expect(await refusal(missing)).toMatch(/holds "data\/alpha\.copy" where "vault\/master\.key" belongs/);
+    missing.splice(3, 1);
+    expect(await refusal(missing)).toMatch(/ends before "vault\/master\.key"/);
   });
 
   // Mutation: stop reading after the last table.
@@ -372,14 +392,14 @@ describe("the backup archive: what is refused", () => {
     expect(await refusal([])).toMatch(/archive is empty/);
     // Cut inside the manifest, and cut inside the first table's data.
     const manifestBlocks = 512 + Math.ceil(entries[0].body.length / 512) * 512;
-    const insideData = manifestBlocks + 1024 + 512 + 10;
+    const insideData = manifestBlocks + 512 + 10;
     for (const at of [600, insideData]) {
       const cut = await readGz(gzipSync(whole.subarray(0, at)));
       expect(cut.ok).toBe(false);
       if (!cut.ok) expect(cut.e.message).toMatch(/ends in the middle of an entry/);
     }
     // The end blocks where a table belongs.
-    const early = entries.slice(0, 2);
+    const early = entries.slice(0, 1);
     expect(await refusal(early)).toMatch(/ends before "data\/alpha\.copy"/);
     // One zero block, then something that is not.
     const half = Buffer.concat([Buffer.alloc(512, 0), Buffer.alloc(512, 9)]);
@@ -406,7 +426,7 @@ describe("the backup archive: what is refused", () => {
   // Mutation: print the archive's names as they are.
   it("a name with control characters is never echoed raw", async () => {
     const e = validEntries();
-    e[2] = { ...e[2], name: "data/\x1b[2Jx.copy" };
+    e[1] = { ...e[1], name: "data/\x1b[2Jx.copy" };
     const msg = await refusal(e);
     expect(msg.includes("\x1b")).toBe(false);
     expect(msg).toMatch(/data\/\?\[2Jx\.copy/);
@@ -415,21 +435,21 @@ describe("the backup archive: what is refused", () => {
   // Mutation: accept any size text (parseInt reads a prefix and ignores the rest).
   it("a size field that is not an octal number", async () => {
     const e = validEntries();
-    e[3] = { ...e[3], rawSize: "2x\0" };
+    e[2] = { ...e[2], rawSize: "2x\0" };
     expect(await refusal(e)).toMatch(/size field is not a number/);
   });
 
   // Mutation: skip the padding without looking at it.
   it("padding that is not zero", async () => {
     const e = validEntries();
-    e[2] = { ...e[2], dirtyPad: true };
+    e[1] = { ...e[1], dirtyPad: true };
     expect(await refusal(e)).toMatch(/padding is not zero/);
   });
 
   // Mutation: drop the character check of the header's name.
   it("a name with characters Postern never writes", async () => {
     const e = validEntries();
-    e[2] = { ...e[2], name: "data/al pha.copy" };
+    e[1] = { ...e[1], name: "data/al pha.copy" };
     expect(await refusal(e)).toMatch(/has a name Postern never writes/);
   });
 

@@ -5,41 +5,52 @@
 //
 // A BACKUP is consistent or refused (snapshot.ts), holds the vault key when the key is a file, and says
 // in its manifest that it is a secret. It reads the install's database through the LocalRuntime, or, in
-// a container install (`home: null`, `fromEnvironment: true`), through that process's own DATABASE_URL and
-// vault key settings: the same code makes both, so a person can move from a container install to this one.
+// a container install (`home: null`, `fromEnvironment: true`, only inside the image), through that
+// process's own DATABASE_URL and vault key settings: the same code makes both, so a person can move from a
+// container install to this one. Every way out of a backup closes the store it opened.
 //
 // A RESTORE goes only into a home with no data folder, never over an existing key, and never leaves half
-// of itself behind: until the fresh store is committed into place, a failure leaves the home as it was.
-// The order is what makes that true:
+// of itself behind: until the fresh store is committed into place, a failure leaves no data folder and no
+// key. The order is what makes that true:
 //   1. cheap refusals (an own Postgres, a data folder already there);
-//   2. the archive read and checked into a staging folder inside the home (archive.ts), and its
-//      migrations checked against this package's: a backup of a newer schema asks to update Postern first;
-//   3. a different key already at the key path: refused, before anything is created;
-//   4. the fresh store: the backup's schema, the rows, every count checked against the manifest (load.ts);
-//   5. the key written (never over a key), then the store committed into place. If the commit fails, the
+//   2. the manifest read and judged (archive.ts): a backup of a newer schema asks to update Postern first,
+//      and declared sizes beyond the free space are refused, before anything is created;
+//   3. the fresh store, which holds the install's lock; under that lock, what an interrupted restore left
+//      is swept and this restore's staging folder is made;
+//   4. the backup's schema rebuilt and checked against the manifest BEFORE any table data is staged; then
+//      the tables staged, the key read (it is the last entry), a different key already there refused;
+//   5. the rows loaded, every count checked against the manifest (load.ts);
+//   6. the key written (never over a key), then the store committed into place. If the commit fails, the
 //      key this call wrote is removed again: it was written a moment ago and no data needs it.
-// The next start then applies this package's newer migrations, the restore check of the record of
+// The next start then applies this package's other migrations, the restore check of the record of
 // changes, and the vault gate, which refuses a wrong key loudly, as it does after any restore.
 //
-// Nothing here prints, logs or returns key bytes. stdout is never written except with the archive itself
-// (`out: "-"`): it may be the archive's only channel.
+// INTERRUPTIONS. Both take an AbortSignal; when it fires they stop, end their database session and remove
+// what they wrote, then reject with the signal's reason. A kill that runs no cleanup leaves files of this
+// module's own naming, which the next backup or restore in the same folder removes (files.ts).
+//
+// WHAT THE COMMAND PRINTS. Nothing here writes to stdout or stderr: stdout may be the archive's only
+// channel. The command prints, after a backup, SETTINGS_NOT_IN_BACKUP and then keyNotice(result) last;
+// after a restore, restoreReport(result).lines, SETTINGS_NOT_IN_BACKUP, then keyNotice(result) last.
+// closingLines(result) is that list. Text that came from an archive is sanitized before it reaches any of it.
+// Nothing here prints, logs or returns key bytes.
 
 import {
   chmodSync,
   createWriteStream,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
   rmdirSync,
+  rmSync,
+  statfsSync,
   statSync,
   unlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { config } from "../../config.js";
 import { migrationsDir, readMigrationFiles, type MigrationFile } from "../../db/migrate.js";
@@ -53,9 +64,19 @@ import type {
   RunBackup,
   RunRestore,
 } from "../seams.js";
-import { readArchive, writeArchive, type ArchiveLimits } from "./archive.js";
-import { BackupRefused } from "./errors.js";
-import { publishNoClobber, sameBytes, tempNameFor, writeVaultKey } from "./files.js";
+import { openArchive, writeArchive, type ArchiveLimits, type ArchiveReader } from "./archive.js";
+import { BackupRefused, printable } from "./errors.js";
+import {
+  makeStaging,
+  prepareStdout,
+  publishNoClobber,
+  sameBytes,
+  sweepStale,
+  tempName,
+  writeVaultKey,
+  type StdoutKind,
+} from "./files.js";
+import { loadTables, prepareSchema, type LoadHooks, type RestoredAccess } from "./load.js";
 import {
   describeIssues,
   FORMAT,
@@ -64,27 +85,42 @@ import {
   migrationHead,
   type Manifest,
 } from "./manifest.js";
-import { loadSnapshot, type LoadHooks } from "./load.js";
 import { takeSnapshot, type SnapshotHooks } from "./snapshot.js";
 import { resolveVaultKeys, type VaultKeys } from "./vault.js";
 
 export { BackupRefused } from "./errors.js";
 
-/** What the command line says after a backup that holds the vault key. */
+// ── what the command prints after a backup or a restore ─────────────────────────────────────────────────
+
+/** Said after a backup that holds the vault key. */
 export const BACKUP_HOLDS_KEY_WARNING =
   "This backup holds the vault key. Anyone who has the file can open every stored credential: keep it as " +
   "you keep a password, and delete copies you no longer need.";
 
+/** Said after every backup and every restore: what the archive does not carry, on purpose. */
+export const SETTINGS_NOT_IN_BACKUP =
+  "The settings file (settings.env) is not part of the backup: copy it to the new home by hand. Without " +
+  "the provider app secrets in it, the restored sign-ins cannot renew.";
+
+/** Said once after every restore. */
+export const RESTORE_TRUST =
+  "A restore makes the backup file this whole install: its data, its stored credentials, its agent keys " +
+  "and its published address. Restore only a backup that you made yourself.";
+
+const PIPE_ADVICE =
+  "The archive went into a pipe: make the file it ends in readable only by you (umask 077 before, or " +
+  "chmod 600 after).";
+
 /** "PCI_MASTER_KEY", or "PCI_MASTER_KEY and PCI_MASTER_KEY_ID=<id>" when the key has its own label. */
 function envKeyWords(envKeyId: string | null): string {
-  return envKeyId ? `PCI_MASTER_KEY and PCI_MASTER_KEY_ID=${envKeyId}` : "PCI_MASTER_KEY";
+  return envKeyId ? `PCI_MASTER_KEY and PCI_MASTER_KEY_ID=${printable(envKeyId)}` : "PCI_MASTER_KEY";
 }
 
-/** The last line the command prints after a backup or a restore: where the vault key is. */
 const keyLines = new WeakMap<object, string>();
+const reports = new WeakMap<object, RestoreReport>();
 
 /**
- * The line to print LAST after runBackup or runRestore: whether the vault key is in the backup, and, when
+ * The line to print LAST after a backup or a restore: whether the vault key is in the backup, and, when
  * it is not, that PCI_MASTER_KEY must be in the new install's settings.env before its first start. Never
  * key material. Empty for a result this module did not make.
  */
@@ -92,8 +128,42 @@ export function keyNotice(result: BackupResult | RestoreResult): string {
   return keyLines.get(result) ?? "";
 }
 
-/** How long a backup waits for a table lock that another session holds, before it refuses. */
-const LOCK_TIMEOUT_MS = 10_000;
+/** What a restored install holds that lets someone in, and the lines that say it. Sanitized. */
+export interface RestoreReport extends RestoredAccess {
+  readonly trust: string;
+  readonly lines: readonly string[];
+}
+
+/** The report of a restore this module made; null for any other result. */
+export function restoreReport(result: RestoreResult): RestoreReport | null {
+  return reports.get(result) ?? null;
+}
+
+/** Every line the command prints after the result line, in order; the key line is last. */
+export function closingLines(result: BackupResult | RestoreResult): string[] {
+  const report = reports.get(result);
+  return [...(report ? report.lines : []), SETTINGS_NOT_IN_BACKUP, keyNotice(result)].filter((l) => l !== "");
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function makeReport(access: RestoredAccess): RestoreReport {
+  return {
+    ...access,
+    trust: RESTORE_TRUST,
+    lines: [
+      RESTORE_TRUST,
+      `The install now holds ${plural(access.agentKeys, "agent key", "agent keys")}, ` +
+        `${plural(access.oauthClients, "OAuth client", "OAuth clients")} and ` +
+        `${plural(access.wakeRequests, "wake-up request", "wake-up requests")}. Check that you know each of them.`,
+      access.publishedAddress
+        ? `It is published at ${access.publishedAddress}.`
+        : "It is not published to the internet.",
+    ],
+  };
+}
 
 function packageVersion(): string {
   try {
@@ -123,14 +193,16 @@ function notice(holdsKey: boolean, keys: VaultKeys): string {
   return `PRIVATE. This file holds ${data}. It holds no vault key: none existed when it was made.`;
 }
 
-function backupKeyLine(holdsKey: boolean, keys: VaultKeys): string {
+function backupKeyLine(holdsKey: boolean, keys: VaultKeys, stdout: StdoutKind | null): string {
   const env =
     `The vault key is NOT in this backup: this install takes it from PCI_MASTER_KEY. Before the first start ` +
     `of the new install, set the same ${envKeyWords(keys.envKeyId)} in its settings.env.`;
+  let line: string;
   if (holdsKey)
-    return keys.custody === "env" ? `${BACKUP_HOLDS_KEY_WARNING} ${env}` : BACKUP_HOLDS_KEY_WARNING;
-  if (keys.custody === "env") return env;
-  return "This backup holds no vault key: none existed when it was made. The new install makes its own.";
+    line = keys.custody === "env" ? `${BACKUP_HOLDS_KEY_WARNING} ${env}` : BACKUP_HOLDS_KEY_WARNING;
+  else if (keys.custody === "env") line = env;
+  else line = "This backup holds no vault key: none existed when it was made. The new install makes its own.";
+  return stdout === "pipe" ? `${PIPE_ADVICE} ${line}` : line;
 }
 
 function restoreKeyLine(m: Manifest, home: PosternHome): string {
@@ -146,45 +218,69 @@ function restoreKeyLine(m: Manifest, home: PosternHome): string {
   return "This backup holds no vault key: Postern makes one at its first start.";
 }
 
+/** When the signal fired, its reason is the error, whatever the interrupted step threw. */
+function abortedOr(signal: AbortSignal | undefined, e: unknown): unknown {
+  return signal?.aborted ? (signal.reason ?? e) : e;
+}
+
 // ── backup ──────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The frozen options of RunBackup, plus a signal that stops the backup and removes what it wrote. */
+export interface BackupOptions {
+  readonly home: PosternHome | null;
+  readonly out: string | "-";
+  readonly fromEnvironment: boolean;
+  readonly signal?: AbortSignal;
+}
 
 /** Test seams only; runBackup passes none. */
 export interface BackupDeps {
+  /** A stream to write `out: "-"` to instead of process.stdout, and its fd (none: a pipe). */
   readonly stdout?: Writable;
+  readonly stdoutFd?: number;
+  readonly isTerminal?: (fd: number) => boolean;
   readonly lockTimeoutMs?: number;
+  readonly bounds?: { statementMs: number; idleMs: number };
   readonly hooks?: SnapshotHooks;
+  readonly onArchiveProgress?: (bytes: number) => void;
   readonly now?: () => Date;
 }
 
-interface Source {
-  readonly keys: VaultKeys;
-  readonly store: MaintenanceStore;
-}
+/** How long a backup waits for a table lock that another session holds, before it refuses. */
+const LOCK_TIMEOUT_MS = 10_000;
 
 /** The container install's own configuration: DATABASE_URL and the vault key settings of this process. */
-function environmentSource(): Source {
+function environmentKeys(): VaultKeys {
+  // The command line refuses --env outside the image; this is the second guard. On an npm install the
+  // process's environment is the shell's, and its key path is relative to the working folder.
+  if (process.env.POSTERN_INSTALL !== "image") {
+    throw new BackupRefused(
+      "backup refused: --env is for a container install and runs only inside its image. On this install, " +
+        "run postern backup without --env. Nothing was written.",
+    );
+  }
   if (!process.env.DATABASE_URL) {
     throw new BackupRefused(
       "backup refused: --env reads the database address from DATABASE_URL, and this process has none. " +
         "Run it inside the container of the install (docker compose exec app ...). Nothing was written.",
     );
   }
-  const keys = resolveVaultKeys({
+  return resolveVaultKeys({
     keyFile: path.resolve(config.secretsKeyPath),
     envKey: config.masterKey,
     envKeyId: config.masterKeyId,
   });
-  const store: MaintenanceStore = {
-    kind: "own",
-    async connect() {
-      const c = new pg.Client({ connectionString: config.databaseUrl });
-      await c.connect();
-      return c;
-    },
-    async close() {},
-  };
-  return { keys, store };
 }
+
+const environmentStore: MaintenanceStore = {
+  kind: "own",
+  async connect() {
+    const c = new pg.Client({ connectionString: config.databaseUrl });
+    await c.connect();
+    return c;
+  },
+  async close() {},
+};
 
 /** The archive's path, exactly as given (the command line names the file). Null: stdout. */
 function resolveOut(out: string, home: PosternHome | null): string | null {
@@ -206,9 +302,11 @@ function resolveOut(out: string, home: PosternHome | null): string | null {
 
 export async function backup(
   rt: LocalRuntime,
-  opts: { home: PosternHome | null; out: string | "-"; fromEnvironment: boolean },
+  opts: BackupOptions,
   deps: BackupDeps = {},
 ): Promise<BackupResult> {
+  const { signal } = opts;
+  signal?.throwIfAborted();
   if (opts.fromEnvironment && opts.home) {
     throw new BackupRefused(
       "--env takes the database and the vault key from this process's environment, not from a home.",
@@ -216,57 +314,75 @@ export async function backup(
   }
   if (!opts.fromEnvironment && !opts.home) throw new BackupRefused("a backup needs the home of an install.");
   const when = (deps.now ?? (() => new Date()))();
-  const outFile = resolveOut(opts.out, opts.home);
 
-  let source: Source;
-  if (opts.fromEnvironment) source = environmentSource();
+  // Before anything starts: stdout made safe or refused, the output path, the keys.
+  let stdoutKind: StdoutKind | null = null;
+  if (opts.out === "-") {
+    const fd = deps.stdoutFd ?? (deps.stdout ? null : 1);
+    stdoutKind = fd === null ? "pipe" : prepareStdout(fd, deps.isTerminal);
+  }
+  const outFile = resolveOut(opts.out, opts.home);
+  let keys: VaultKeys;
+  let home: PosternHome | null = null;
+  if (opts.fromEnvironment) keys = environmentKeys();
   else {
-    const home = opts.home as PosternHome;
+    home = opts.home as PosternHome;
     const settings = rt.readSettings(home);
-    // Resolve the keys before anything starts: a malformed key refuses with nothing done.
-    const keys = resolveVaultKeys({
+    keys = resolveVaultKeys({
       keyFile: home.vaultKeyFile,
       envKey: settings.values.PCI_MASTER_KEY,
       envKeyId: settings.values.PCI_MASTER_KEY_ID,
     });
-    source = { keys, store: await rt.openForBackup(home) };
   }
 
-  const stagingBase = outFile
-    ? path.dirname(outFile)
-    : opts.home && existsSync(opts.home.root)
-      ? opts.home.root
-      : tmpdir();
-  const staging = mkdtempSync(path.join(stagingBase, ".postern-backup-"));
+  const store = home ? await rt.openForBackup(home) : environmentStore;
+  let client: pg.Client | null = null;
+  let staging: string | null = null;
+  let tmp: string | null = null;
+  const onAbort = (): void => void client?.end().catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    const stagingBase = outFile
+      ? path.dirname(outFile)
+      : home && existsSync(home.root)
+        ? home.root
+        : tmpdir();
+    sweepStale(stagingBase, ["backupStaging", "archiveTemp"]);
+    staging = makeStaging(stagingBase, "backupStaging");
+
+    client = await store.connect();
+    // A session the server ends (the idle bound, a restart) must fail the next query, not crash the
+    // process from an unheard 'error' event before any cleanup runs.
+    client.on("error", () => {});
+    signal?.throwIfAborted();
     let snap;
     try {
-      const client = await source.store.connect();
-      try {
-        snap = await takeSnapshot(client, {
-          stagingDir: staging,
-          keys: source.keys,
-          lockTimeoutMs: deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS,
-          hooks: deps.hooks,
-        });
-      } finally {
-        await client.end().catch(() => {});
-      }
+      snap = await takeSnapshot(client, {
+        stagingDir: staging,
+        keys,
+        lockTimeoutMs: deps.lockTimeoutMs ?? LOCK_TIMEOUT_MS,
+        bounds: deps.bounds,
+        signal,
+        hooks: deps.hooks,
+      });
     } finally {
-      await source.store.close();
+      const c = client;
+      client = null;
+      await c.end().catch(() => {});
     }
+    await store.close(); // the read is done: the server and the lock are not needed while the file is written
 
-    const holdsVaultKey = source.keys.file !== null;
+    const holdsVaultKey = keys.file !== null;
     const manifest: Manifest = {
       format: FORMAT,
       formatVersion: FORMAT_VERSION,
       createdAt: when.toISOString(),
       postern: packageVersion(),
-      notice: notice(holdsVaultKey, source.keys),
+      notice: notice(holdsVaultKey, keys),
       holdsVaultKey,
       vaultKey: {
-        custody: source.keys.custody,
-        envKeyId: source.keys.envKeyId,
+        custody: keys.custody,
+        envKeyId: keys.envKeyId,
         keyIds: snap.vault.keyIds,
         sealedRows: snap.vault.sealedRows,
       },
@@ -284,87 +400,126 @@ export async function backup(
     }
     const parts = {
       manifest: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"),
-      key: source.keys.file,
+      key: keys.file,
       tables: snap.tables.map((t) => ({ name: t.name, file: t.file, bytes: t.bytes })),
       mtimeSec: Math.floor(when.getTime() / 1000),
     };
     const rows = snap.tables.reduce((n, t) => n + t.rows, 0);
+    const write = { signal, onProgress: deps.onArchiveProgress };
 
+    let result: BackupResult;
     if (!outFile) {
       const out = deps.stdout ?? process.stdout;
-      const bytes = await writeArchive(out, parts, { end: false });
+      const bytes = await writeArchive(out, parts, { ...write, end: false });
       // Hand every byte to the pipe before returning, so that an exit right after cannot cut the archive.
       await new Promise<void>((resolve, reject) => out.write("", (e) => (e ? reject(e) : resolve())));
-      const result: BackupResult = { file: "-", bytes, tables: snap.tables.length, rows, holdsVaultKey };
-      keyLines.set(result, backupKeyLine(holdsVaultKey, source.keys));
-      return result;
-    }
-
-    const tmp = tempNameFor(outFile);
-    try {
-      await writeArchive(createWriteStream(tmp, { flags: "wx", mode: 0o600, flush: true }), parts);
+      result = { file: "-", bytes, tables: snap.tables.length, rows, holdsVaultKey };
+    } else {
+      tmp = tempName(path.dirname(outFile), "archiveTemp");
+      await writeArchive(createWriteStream(tmp, { flags: "wx", mode: 0o600, flush: true }), parts, write);
       chmodSync(tmp, 0o600);
+      signal?.throwIfAborted();
       if (!publishNoClobber(tmp, outFile)) {
         throw new BackupRefused(
           `backup refused: ${outFile} appeared while the backup ran. Nothing was written.`,
         );
       }
-    } finally {
-      rmSync(tmp, { force: true });
+      tmp = null;
+      result = {
+        file: outFile,
+        bytes: statSync(outFile).size,
+        tables: snap.tables.length,
+        rows,
+        holdsVaultKey,
+      };
     }
-    const result: BackupResult = {
-      file: outFile,
-      bytes: statSync(outFile).size,
-      tables: snap.tables.length,
-      rows,
-      holdsVaultKey,
-    };
-    keyLines.set(result, backupKeyLine(holdsVaultKey, source.keys));
+    keyLines.set(result, backupKeyLine(holdsVaultKey, keys, stdoutKind));
     return result;
+  } catch (e) {
+    throw abortedOr(signal, e);
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    signal?.removeEventListener("abort", onAbort);
+    if (client) await (client as pg.Client).end().catch(() => {});
+    if (tmp) rmSync(tmp, { force: true });
+    if (staging) rmSync(staging, { recursive: true, force: true });
+    await store.close().catch(() => {}); // idempotent: every way out closes what was opened
   }
 }
 
 // ── restore ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The frozen options of RunRestore, plus a signal that stops the restore and removes what it wrote. */
+export interface RestoreOptions {
+  readonly home: PosternHome;
+  readonly file: string;
+  readonly signal?: AbortSignal;
+}
 
 /** Test seams only; runRestore passes none. */
 export interface RestoreDeps {
   readonly migrationsDir?: string;
   readonly limits?: ArchiveLimits;
   readonly hooks?: LoadHooks;
+  /** Free bytes of the volume that holds `dir`. */
+  readonly freeBytes?: (dir: string) => number;
 }
 
 const UPDATE_FIRST = "update Postern first";
+
+/** Space a restore keeps free beyond twice the declared table data (staged once, loaded once). */
+const SPACE_MARGIN = 256 * 1024 * 1024;
+
+function volumeFree(dir: string): number {
+  const s = statfsSync(dir);
+  return Number(s.bavail) * Number(s.bsize);
+}
 
 /** Every migration of the backup must be a migration of this package, byte for byte. */
 function checkMigrations(m: Manifest, pkg: readonly MigrationFile[]): void {
   const here = new Map(pkg.map((f) => [f.version, f]));
   for (const mig of m.migrations) {
     const f = here.get(mig.version);
+    const name = printable(`${mig.version}_${mig.name}`);
     if (!f) {
       throw new BackupRefused(
-        `${UPDATE_FIRST}: this backup was made by Postern ${m.postern}, whose schema has migration ` +
-          `${mig.version}_${mig.name}, and this Postern (${packageVersion()}) does not have it. Install a ` +
-          `Postern at least as new as the one that made the backup, then restore again. Nothing was restored.`,
+        `${UPDATE_FIRST}: this backup was made by Postern ${printable(m.postern)}, whose schema has migration ` +
+          `${name}, and this Postern (${packageVersion()}) does not have it. Install a Postern at least as ` +
+          `new as the one that made the backup, then restore again. Nothing was restored.`,
       );
     }
     if (f.checksum !== mig.checksum) {
       throw new BackupRefused(
-        `${UPDATE_FIRST}: migration ${mig.version}_${mig.name} of this backup is not the one in this Postern ` +
-          `(${packageVersion()}). Install the Postern that made the backup (${m.postern}) or a newer one, then ` +
-          `restore again. Nothing was restored.`,
+        `${UPDATE_FIRST}: migration ${name} of this backup is not the one in this Postern ` +
+          `(${packageVersion()}). Install the Postern that made the backup (${printable(m.postern)}) or a ` +
+          `newer one, then restore again. Nothing was restored.`,
       );
     }
   }
 }
 
+/** The staged copy and the loaded database both need room; refuse before either starts. */
+function checkSpace(home: PosternHome, m: Manifest, freeBytes: (dir: string) => number): void {
+  const declared = m.tables.reduce((n, t) => n + t.bytes, 0);
+  const need = 2 * declared + SPACE_MARGIN;
+  let dir = home.root;
+  while (!existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+  const free = freeBytes(dir);
+  if (free < need) {
+    throw new BackupRefused(
+      `restore refused: the backup declares ${declared} bytes of tables, and a restore needs about ${need} ` +
+        `bytes free where ${home.root} is (twice the data, and a margin); there are ${free}. Nothing was ` +
+        `restored.`,
+    );
+  }
+}
+
 export async function restore(
   rt: LocalRuntime,
-  opts: { home: PosternHome; file: string },
+  opts: RestoreOptions,
   deps: RestoreDeps = {},
 ): Promise<RestoreResult> {
-  const { home } = opts;
+  const { home, signal } = opts;
+  signal?.throwIfAborted();
   const file = path.resolve(opts.file);
   if (!existsSync(file) || !statSync(file).isFile()) {
     throw new BackupRefused(`restore refused: ${file} is not a backup file. Nothing was restored.`);
@@ -384,20 +539,35 @@ export async function restore(
   const dir = deps.migrationsDir ?? migrationsDir();
   const pkg = readMigrationFiles(dir);
 
-  const createdRoot = !existsSync(home.root);
-  if (createdRoot) mkdirSync(home.root, { recursive: true, mode: 0o700 });
-  const staging = mkdtempSync(path.join(home.root, ".restore-"));
+  const reader: ArchiveReader = await openArchive(file, { limits: deps.limits, signal });
   let fresh: FreshStore | null = null;
+  let client: pg.Client | null = null;
+  let staging: string | null = null;
   let wroteKey = false;
-  const vaultDirExisted = existsSync(path.dirname(home.vaultKeyFile));
+  let vaultDirExisted = true;
+  const onAbort = (): void => void client?.end().catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    const archive = await readArchive(file, staging, {
-      limits: deps.limits,
-      onManifest: (m) => checkMigrations(m, pkg),
-    });
+    const manifest = reader.manifest;
+    checkMigrations(manifest, pkg);
+    checkSpace(home, manifest, deps.freeBytes ?? volumeFree);
+
+    fresh = await rt.createFreshForRestore(home);
+    if (fresh.kind !== "bundled") throw new Error("restore: the fresh store is not a bundled database");
+    // Under the install's lock now: what an interrupted restore of this home left, then our own staging.
+    sweepStale(home.root, ["restoreStaging"]);
+    sweepStale(path.dirname(home.vaultKeyFile), ["keyTemp"]);
+    mkdirSync(home.root, { recursive: true, mode: 0o700 }); // the runtime made it; do not depend on that
+    staging = makeStaging(home.root, "restoreStaging");
+
+    client = await fresh.connect();
+    client.on("error", () => {}); // as in the backup: a lost session fails the next query
+    signal?.throwIfAborted();
+    const schema = await prepareSchema(client, manifest, dir);
+    const { key, files } = await reader.readRest(staging);
 
     const existingKey = existsSync(home.vaultKeyFile) ? readFileSync(home.vaultKeyFile) : null;
-    if (archive.key && existingKey && !sameBytes(existingKey, archive.key)) {
+    if (key && existingKey && !sameBytes(existingKey, key)) {
       throw new BackupRefused(
         `restore refused: a vault key already exists at ${home.vaultKeyFile}, and it is not the key in this ` +
           `backup. A restore never replaces a key. If no data of yours needs that key, move the file away ` +
@@ -405,20 +575,16 @@ export async function restore(
       );
     }
 
-    fresh = await rt.createFreshForRestore(home);
-    if (fresh.kind !== "bundled") throw new Error("restore: the fresh store is not a bundled database");
-    const client = await fresh.connect();
-    let loaded;
-    try {
-      loaded = await loadSnapshot(client, archive.manifest, archive.files, {
-        migrationsDir: dir,
-        hooks: deps.hooks,
-      });
-    } finally {
-      await client.end().catch(() => {});
-    }
+    const loaded = await loadTables(client, schema, manifest, files, { hooks: deps.hooks, signal });
+    const c = client;
+    client = null;
+    await c.end().catch(() => {});
 
-    if (archive.key && !existingKey) wroteKey = writeVaultKey(home.vaultKeyFile, archive.key);
+    // The key goes in place BEFORE the data: a crash between the two then leaves a key and no data (a
+    // restore again finds the same key and goes on), never data whose key is missing.
+    vaultDirExisted = existsSync(path.dirname(home.vaultKeyFile));
+    if (key && !existingKey) wroteKey = writeVaultKey(home.vaultKeyFile, key);
+    signal?.throwIfAborted();
     await fresh.commit();
     wroteKey = false; // committed: the key now belongs to the restored data
     await fresh.close();
@@ -426,9 +592,10 @@ export async function restore(
     const result: RestoreResult = {
       tables: loaded.tables,
       rows: loaded.rows,
-      backupMigrationHead: migrationHead(archive.manifest).version,
+      backupMigrationHead: migrationHead(manifest).version,
     };
-    keyLines.set(result, restoreKeyLine(archive.manifest, home));
+    keyLines.set(result, restoreKeyLine(manifest, home));
+    reports.set(result, makeReport(loaded.access));
     return result;
   } catch (e) {
     // Nothing half-restored: the key this call wrote goes again, and the fresh store is thrown away. Not
@@ -441,18 +608,13 @@ export async function restore(
         // gone already, or no longer empty
       }
     }
+    if (client) await (client as pg.Client).end().catch(() => {});
     if (fresh) await fresh.close().catch(() => {});
-    if (createdRoot) {
-      try {
-        rmSync(staging, { recursive: true, force: true });
-        rmdirSync(home.root); // only when it is empty again
-      } catch {
-        // something else lives there now
-      }
-    }
-    throw e;
+    throw abortedOr(signal, e);
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    signal?.removeEventListener("abort", onAbort);
+    await reader.close();
+    if (staging) rmSync(staging, { recursive: true, force: true });
   }
 }
 
