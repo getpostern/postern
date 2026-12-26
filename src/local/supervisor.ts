@@ -30,6 +30,7 @@ import {
   ensurePassword,
 } from "./cluster.js";
 import { checkPorts } from "./ports.js";
+import { checkVaultKeyAvailable, holdsLiveCredentials } from "./vault-check.js";
 import { clearRunState, writeRunState, type Phase, type RunState } from "./runstate.js";
 import { realProc, sleep, type ProcDeps } from "./proc.js";
 import { existsSync } from "node:fs";
@@ -162,6 +163,9 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
       url = settings.databaseUrl as string;
     }
     if (stopRequested) return (await cleanUp(), 0);
+
+    // Never a key that opens nothing (vault-check.ts): checked before the gateway can make one.
+    checkVaultKeyAvailable(home, settings, await holdsLiveCredentials(url));
 
     instance = await takeInstanceLock(url);
     if (!instance) {

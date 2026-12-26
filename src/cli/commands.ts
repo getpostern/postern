@@ -156,7 +156,7 @@ export async function start(ctx: Context): Promise<number> {
       }
       ctx.err("Postern did not start. The end of its log:");
       for (const l of logTail(logFile)) ctx.err(`  ${l}`);
-      return 1;
+      return exited === 2 ? 2 : 1; // a refusal made before anything changed keeps its code
     }
     await sleep(200);
   }
