@@ -91,11 +91,11 @@ tailscale serve status --json                             # the machine-checkabl
 
 > **Always pass `--bg`.** Without it the command runs in the foreground, holds the config for as long as the process lives, and gives you no prompt back — and a `Ctrl-C` is then the only thing standing between you and a config you did not read. `--bg` writes the config, prints, and returns.
 
-Then set the public origin, from the Console (**Settings → Remote access**) or, on a headless box, in `.env`, and restart the app so the bridge picks it up. The `.env` form:
+Then set the public origin, from the Console (**Settings → Remote access**) or, on a headless box, in `settings.env` in Postern's home folder, and restart Postern so the bridge picks it up. The `settings.env` form, one line in that file, then a restart:
 
 ```bash
 MCP_PUBLIC_URL=https://gateway.example-tailnet.ts.net    # PORT-LESS. Never :443.
-docker compose up -d app
+postern restart
 ```
 
 Port-less is the canonical origin form that vendors send, and the value is echoed verbatim in the OAuth discovery documents, where an exact string match decides whether the client proceeds.
@@ -104,7 +104,7 @@ Port-less is the canonical origin form that vendors send, and the value is echoe
 
 ```bash
 tailscale funnel --https=443 off      # 1. close the port
-# 2. stop publishing in the Console, or remove MCP_PUBLIC_URL from .env; then: docker compose up -d app
+# 2. stop publishing in the Console, or remove MCP_PUBLIC_URL from settings.env; then: postern restart
 ```
 
 Clearing the origin alone turns the bridge OFF while the port stays **public** — every bridge path then 404s to the whole internet. Closing the port alone leaves the bridge advertising an origin nothing can reach. Do both, then re-run `tailscale serve status --json` and confirm no `AllowFunnel` key remains.

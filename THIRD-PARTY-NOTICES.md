@@ -2,25 +2,24 @@
 
 Postern itself is licensed under the **Apache License, Version 2.0** — the full
 text is in [`LICENSE`](LICENSE). This file covers everything Postern *redistributes* that somebody
-else wrote: the vendored font binaries, and the npm packages that ride along in the published Docker
-image, in the npm package and in the built Console bundle.
+else wrote: the vendored font binaries, and the npm packages that ride along in the published npm
+package and in the built Console bundle.
 
-It also records the database programs that the npm package brings in as dependencies, with what they bundle and their licences. Postern does not redistribute those; [Database programs](#database-programs--the-npm-install-only) says why.
+It also records the database programs that the npm package brings in as dependencies, with what they bundle and their licences. Postern does not redistribute those; [Database programs](#database-programs) says why.
 
 Nothing here overrides or is overridden by `LICENSE`. Each component below stays under its own terms.
 
 ## What is actually redistributed
 
-Four artefacts leave this repository, and they carry different third-party payloads:
+Three artefacts leave this repository, and they carry different third-party payloads:
 
 | artefact | third-party content |
 |---|---|
 | the git repository | the six `.woff2` font binaries (committed); no vendored npm code — only `package-lock.json` references |
-| the Docker image | the fonts, the **53**-package production npm tree (with seven packages compiled into one of them, see below), the built Console bundle, and this file |
-| the npm package | the fonts, the **54**-package production npm tree bundled in its own `node_modules` (the image's 53, and `pg-cloudflare`), the built Console bundle, and this file. Its `dist/` is Postern's own code. It holds none of the database programs: npm fetches the one for the machine (below) |
+| the npm package | the fonts, the **54**-package production npm tree bundled in its own `node_modules` (with seven packages compiled into one of them, see below), the built Console bundle, and this file. Its `dist/` is Postern's own code. It holds none of the database programs: npm fetches the one for the machine (below) |
 | `apps/web/dist` (the Console bundle) | the fonts, plus **6** MIT packages compiled into the JS |
 
-Build-time tooling (TypeScript, Vite, ESLint, Vitest and their trees) is **not** redistributed: the runner stage installs with `npm ci --omit=dev --omit=optional`, so none of it exists in the image, and neither do the database programs of the npm install. It is surveyed below anyway, because it is resolved from the lockfile a reader of this repository will install.
+No container image is published any more: 0.1.4 was the last. Build-time tooling (TypeScript, Vite, ESLint, Vitest and their trees) is **not** redistributed: the release installs the bundled tree afresh from the lockfile with `npm ci --omit=dev --ignore-scripts` (`scripts/release-proof/pack.mjs`), so none of it is in the npm package. It is surveyed below anyway, because it is resolved from the lockfile a reader of this repository will install.
 
 ## Fonts (vendored binaries)
 
@@ -60,9 +59,9 @@ npm ls --omit=dev --omit=optional --all --parseable      # 54 paths: the package
 
 then read the `license` field of each resolved `package.json`.
 
-### Production tree — bundled in the npm package (54 packages), and in the Docker image (53)
+### Production tree — bundled in the npm package (54 packages)
 
-The npm package bundles all 54 in its own `node_modules`. The image installs with `--omit=optional`, which leaves out `pg-cloudflare` (MIT), an optional package that Node never loads: so the image holds 53, and 43 of them are MIT. The table counts the 54.
+The npm package bundles all 54 in its own `node_modules`, `pg-cloudflare` (MIT) among them: an optional package of `pg` that Node never loads.
 
 | licence | count |
 |---|---|
@@ -79,9 +78,9 @@ The tree grew by one on 2026-12-26: `pg-copy-streams` 7.0.0 (MIT, no dependencie
 
 Every one of the 54 carries its licence text in its own folder, except three that ship none: `pg-copy-streams`, `pg-types` and `pgpass`. Their texts are [below](#three-bundled-packages-that-ship-no-licence-file).
 
-### Code compiled into `@modelcontextprotocol/server` — ships in the image, inside that package's files
+### Code compiled into `@modelcontextprotocol/server` — ships in the npm package, inside that package's files
 
-The MCP server package (2.6.0) compiles seven other packages into its own `dist` files instead of depending on them. They are not entries in the tree above, their licence files are not in the image's `node_modules`, and the server package's own `LICENSE` does not carry their notices. So their notices are here, verbatim from each package's published tarball, and the `Dockerfile` copies this file into the image beside that code. The list was read from the `//#region` source paths in the package's `dist/*.mjs` files; read it again whenever the server package's version changes.
+The MCP server package (2.6.0) compiles seven other packages into its own `dist` files instead of depending on them. They are not entries in the tree above, their licence files are not in the bundled `node_modules`, and the server package's own `LICENSE` does not carry their notices. So their notices are here, verbatim from each package's published tarball, and this file ships in the npm package beside that code. The list was read from the `//#region` source paths in the package's `dist/*.mjs` files; read it again whenever the server package's version changes.
 
 | package | version | licence | copyright, as its licence file states it |
 |---|---|---|---|
@@ -263,7 +262,7 @@ The complete list of contributors can be found at:
 
 ### Three bundled packages that ship no licence file
 
-`pg-copy-streams` 7.0.0, `pg-types` 2.2.0 and `pgpass` 1.0.5 are MIT, and all three ship in the image and in the npm package. None of them has a licence file: each one's licence text is in its `README.md`, which ships beside its code. `pg-copy-streams` also carries a modified copy of the package `obuf` as its file `obuf.js`, as its `README.md` says, with no notice of its own. So the four notices are here, verbatim: the first three from the `README.md` in each published tarball, the fourth from the `LICENSE` file of `obuf`'s own published tarball (1.1.2, the version that `pg-copy-streams` 6 depended on).
+`pg-copy-streams` 7.0.0, `pg-types` 2.2.0 and `pgpass` 1.0.5 are MIT, and all three ship in the npm package. None of them has a licence file: each one's licence text is in its `README.md`, which ships beside its code. `pg-copy-streams` also carries a modified copy of the package `obuf` as its file `obuf.js`, as its `README.md` says, with no notice of its own. So the four notices are here, verbatim: the first three from the `README.md` in each published tarball, the fourth from the `LICENSE` file of `obuf`'s own published tarball (1.1.2, the version that `pg-copy-streams` 6 depended on).
 
 #### `pg-copy-streams` 7.0.0, from its `README.md`
 
@@ -372,27 +371,27 @@ which the test runner brings in. They never ship. The thirteenth is `ical.js`, d
 
 ### The two with obligations worth naming
 
-**`ical.js` — MPL-2.0 (production dependency; ships in the image).** The Mozilla Public License is
+**`ical.js` — MPL-2.0 (production dependency; ships in the npm package).** The Mozilla Public License is
 *file-level* copyleft, not project-level: it attaches to the MPL-covered files themselves, and
 combining them with differently-licensed code in a "Larger Work" is explicitly permitted (MPL-2.0
 §3.3). Postern uses `ical.js` as an unmodified npm dependency and never vendors or edits its sources,
-so the obligation is the one MPL §3.2 sets out — anyone receiving the image is entitled to the source
+so the obligation is the one MPL §3.2 sets out — anyone receiving the package is entitled to the source
 of *those files*, which is published at https://github.com/kewisch/ical.js under the same licence.
 If a future change ever modifies `ical.js` sources in-tree, those modified files must be published
 under MPL-2.0; that is the line to watch, and today nothing crosses it.
 
-**`caniuse-lite` — CC-BY-4.0 (development dependency; does NOT ship in the image).** The browser
+**`caniuse-lite` — CC-BY-4.0 (development dependency; does NOT ship in the npm package).** The browser
 support database behind `browserslist`, used by Vite while building the Console. CC-BY requires
 attribution wherever the *data* is redistributed. Postern redistributes the build's output, not the
-database, and the runner image never installs it — but it is named here because it is the one entry
+database, and the npm package never bundles it — but it is named here because it is the one entry
 in the tree whose licence is a content licence rather than a software licence, and a reader auditing
 the lockfile should find it accounted for rather than have to work out whether it was missed.
 
-## Database programs — the npm install only
+## Database programs
 
 The npm package lists four platform packages as optional dependencies, each pinned to exactly `16.16.0-beta.19`: `@embedded-postgres/darwin-arm64`, `@embedded-postgres/darwin-x64`, `@embedded-postgres/linux-x64` and `@embedded-postgres/linux-arm64`. npm installs only the one for the machine. Each holds the PostgreSQL 16.16 server (`postgres`) and the two programs that create and control it (`initdb` and `pg_ctl`), with the libraries that they load. None holds `pg_dump`, `pg_restore`, `pg_upgrade` or `psql`.
 
-**Postern does not redistribute them.** It names them as dependencies, and npm fetches them from the registry. Postern copies none of their files into its own package or into the image, and does not link them: they run as separate programs. The duty to pass on their licence texts, and to offer source where a licence asks for it, falls on whoever distributes those binaries, which is their publisher on the npm registry. The image has none of them: it installs with `--omit=optional` and uses its own Postgres image.
+**Postern does not redistribute them.** It names them as dependencies, and npm fetches them from the registry. Postern copies none of their files into its own package, and does not link them: they run as separate programs. The duty to pass on their licence texts, and to offer source where a licence asks for it, falls on whoever distributes those binaries, which is their publisher on the npm registry.
 
 Each package holds one licence file, `LICENSE.md`: MIT, "Copyright (c) 2022 Lei Nelissen", for the packaging. The programs and libraries inside are under the licences of their upstream projects, as the tables below give them. None of them is under the GPL alone, the AGPL or the SSPL. The one library under the LGPL, and the one that offers the GPL as a choice, are named in the tables.
 

@@ -16,7 +16,7 @@ This is the path Postern was built for. Point your coding agent — Claude Code,
 
 > Follow https://raw.githubusercontent.com/getpostern/postern/main/setup-with-your-agent.md and set Postern up for me.
 
-That file is a contract, not a tutorial — every step marked human or automatable, every command read from the gateway's own source, the container path executed end to end by a first-time user's agent on a clean machine. The agent does about 95% of getting Postern running. You do the parts only you can: signing in to your accounts and approving what they share. Secrets go into Postern's own screens, never into the chat.
+That file is a contract, not a tutorial — every step marked human or automatable, every command read from the gateway's own source, and the steps after the install executed end to end by a first-time user's agent on a clean machine. The agent does about 95% of getting Postern running. You do the parts only you can: signing in to your accounts and approving what they share. Secrets go into Postern's own screens, never into the chat.
 
 ### By hand
 
@@ -35,22 +35,13 @@ Now open **<http://localhost:8787>** in your browser. That page is the Console �
 Things worth knowing:
 
 - **`npx` is for a try.** It runs Postern from a cache that npm may clear. To keep Postern, and to start it at login, install it: `npm install -g postern`, then `postern start`. Your data stays in `~/.postern` either way.
-- **The download is mostly the database.** Postern itself is about 8 MB. Its database programs add about 120 MB on a Mac (300 MB on disk), or about 23 MB on Linux (58 MB on disk). Windows, Alpine and the root user are not supported this way.
+- **The download is mostly the database.** Postern itself is about 8 MB. Its database programs add about 120 MB on a Mac (300 MB on disk), or about 23 MB on Linux (58 MB on disk). Windows, Alpine and the root user are not supported.
 - **Using it from another machine?** The Console answers only on its own machine, by design. `ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 <your-box>` brings it to your laptop; everything else — your phone's health data, hosted agents like claude.ai and ChatGPT — goes over [Tailscale](https://tailscale.com), all opt-in. [`docs/SETUP.md`](docs/SETUP.md) § Remote access walks each tier.
 - **What did you just install?** The gateway, the Console, and real Postgres programs built for your machine. Everything Postern keeps is in `~/.postern`, which only your user can read. Postern listens only on `127.0.0.1`, and its database on no network address at all.
 
-**Prefer Docker?** Install [Docker](https://docs.docker.com/get-docker/) first (free; its site walks you through it). After that it's three lines and about five minutes — fetch Postern, give its database a password of its own, start everything:
+**Running the Docker install today?** The container image is no longer published; 0.1.4 is the last. Your install keeps running, and [`docs/SETUP.md`](docs/SETUP.md#moving-from-the-docker-install) moves it to the npm install with everything kept.
 
-```bash
-git clone https://github.com/getpostern/postern.git && cd postern
-echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
-docker compose up -d
-```
-
-- **The password line** writes a safe random password into `.env`, where every later start finds the same one — the database keeps the first password it is ever given.
-- **What did you just install?** One published, signed image (`ghcr.io/getpostern/postern`) and a database, listening only on `127.0.0.1`. Only `docker-compose.yml` is truly needed — download that one file if you would rather not clone.
-
-Building from source instead? `docker-compose.dev.yml` carries the `build:` key, and [`CONTRIBUTING.md`](CONTRIBUTING.md) has the rest. The complete self-host path — every provider, every trap — is [`docs/SETUP.md`](docs/SETUP.md).
+Building from source instead? [`CONTRIBUTING.md`](CONTRIBUTING.md) has the steps. The complete self-host path — every provider, every trap — is [`docs/SETUP.md`](docs/SETUP.md).
 
 One ask: if you get it running, say what broke — [open an issue](https://github.com/getpostern/postern/issues) for anything, even a paper cut. Early reports decide what gets fixed first.
 

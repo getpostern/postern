@@ -2,13 +2,13 @@
      Executed on a clean machine 2026-08-08 (first-time user, Codex agent) through install, six
      sources, and agent wiring — Apple Health and the Phase 4 read-back were not reached in that
      run. Its feedback is folded in. Ships via #145.
-     The npm install (Phase 0 and Phase 1, "The npm way") was written on 2026-12-26 from the frozen
-     command surface and status shape of the install-with-one-command design; no agent has run it
-     on a clean machine yet. -->
+     That run installed the container image, which is no longer published. Phase 0 and Phase 1 were
+     rewritten on 2026-12-26 for the npm install, checked against the built command; no agent has
+     run them on a clean machine yet. The phases after the install are unchanged. -->
 
 # Set up Postern with your coding agent
 
-**For the person reading this.** Point your coding agent — Claude Code, Cursor, Codex, or anything that can read files and run commands — at this file and say: *"Follow this file and set Postern up for me."* The agent does every step a program can do: the install (Node or Docker included, with your go-ahead), the gateway calls, and the checks that prove each step worked. You do the steps only you can do: signing in to your accounts, approving what they share, and pasting secrets into Postern's own screens — never into the chat.
+**For the person reading this.** Point your coding agent — Claude Code, Cursor, Codex, or anything that can read files and run commands — at this file and say: *"Follow this file and set Postern up for me."* The agent does every step a program can do: the install (Node included, with your go-ahead), the gateway calls, and the checks that prove each step worked. You do the steps only you can do: signing in to your accounts, approving what they share, and pasting secrets into Postern's own screens — never into the chat.
 
 Honestly stated: an agent can do about 95% of getting Postern running and connected to itself, and about half of connecting it to your life. You sign in to each provider yourself.
 
@@ -18,25 +18,25 @@ The same path written for people, screen by screen, is the documentation at **ht
 
 - Work through the phases in order. Stop at every block marked **HUMAN**: say what is needed and why, then wait. Do not attempt the human steps; do not hand off your own.
 - Pace the person, do not drip-feed them. Batch short, reversible steps — navigation, clicks, form fields — as one numbered list, and every batch names the machine, the application, and what the person should see at the end. Break the batch at every consequential moment: a password or one-time secret, an OAuth consent, a purchase or plan choice, a permission grant, anything destructive. Those get their own stop.
-- This file assumes a POSIX shell — macOS, Linux, or WSL on Windows. Postern under plain Windows is untested; say so rather than improvising PowerShell. The npm install refuses plain Windows before it changes anything.
+- This file assumes a POSIX shell — macOS, Linux, or WSL on Windows. Postern under plain Windows is untested; say so rather than improvising PowerShell. The npm install refuses plain Windows before it changes anything, and Linux under WSL is not tested.
 - The admin surface is loopback-only and has no authentication — reaching the port *is* the authorization. You must be on the same machine as the gateway, or behind a port-forward that preserves `Host: localhost` (such as `ssh -L`). A `tailscale serve` address passes the tailnet name on as the Host header, and every admin call then returns `403 {"error":"forbidden host"}`; a reverse proxy that replaces the Host header has every change refused as cross-site. Both are by design, and widening `REST_ALLOWED_HOSTS` yourself to get around them is forbidden (Never rule 4).
 - Every command, route, payload, and response body in this file was read from the gateway's source (first verified against `fd3d5d1`, 2026-08-08; the routes, bodies and status codes checked again against the source on 2026-12-21). If the gateway answers something this file does not predict, stop and show the person the exact response instead of improvising.
 - Every docs page also serves plain Markdown at the same address with `.md` appended (`…/connect/microsoft.md`). If your web tool refuses a page or returns raw HTML, fetch the `.md` form instead — in the recorded setup run the web tool refused the HTML pages outright, and a plain `curl` of the `.md` form returned clean Markdown every time.
 - Send every request body as JSON with `Content-Type: application/json` (`curl -H 'Content-Type: application/json' -d …`). Plain `curl -d` declares a form instead, and the gateway refuses it with `415` — the same rule that keeps a web page from posting to it.
-- The base URL below is `http://localhost:8787`. Two ports matter and both are knobs: `REST_PORT` (default 8787 — the admin surface and Console) and `MCP_HTTP_PORT` (the agent endpoint — 8788 in both installs: the npm install defaults to it and the shipped compose file sets it; only a gateway started by hand with `node`, outside both, has no agent endpoint while it is unset). They are set in `settings.env` in the home folder on the npm install, and in `.env` on the container install. If either moved, substitute everywhere; on the npm install, `postern status --json` gives both addresses. One exception: the OAuth `redirectUri` the gateway returns already reflects the real port — **never edit what `GET /api/oauth/<provider>/app` returns**; if it looks wrong, stop and show the person.
+- The base URL below is `http://localhost:8787`. Two ports matter and both are knobs: `REST_PORT` (default 8787 — the admin surface and Console) and `MCP_HTTP_PORT` (default 8788 — the agent endpoint). Both are set in `settings.env` in the home folder. If either moved, substitute everywhere; `postern status --json` gives both addresses. One exception: the OAuth `redirectUri` the gateway returns already reflects the real port — **never edit what `GET /api/oauth/<provider>/app` returns**; if it looks wrong, stop and show the person.
 
 ## Never do these
 
 Each line guards against something that has actually destroyed data or published a private surface.
 
-1. **Never remove, prune, or recreate a Docker volume belonging to this stack — by any command.** Not `docker compose down -v`, not `down --volumes`, not `rm -v`, not `volume prune`, not `system prune --volumes`. The stack has two volumes, suffixed `_pgdata` (the cached data) and `_pci_master_key` (the vault key — lose it and every stored credential becomes permanently undecryptable). The one exception is the explicitly gated recovery in Phase 0, which touches `_pgdata` only. On the npm install the same rule holds for the home folder (`~/.postern`, or the `home` that `postern status --json` names): never delete, empty, move or recreate it or anything in it — not `pg/`, not `vault/` — not even to "start clean". It holds the database and the vault key.
+1. **Never delete, empty, move or recreate the home folder** (`~/.postern`, or the `home` that `postern status --json` names) or anything in it — not `pg/`, not `vault/` — not even to "start clean". It holds the database and the vault key; lose the key and every stored credential becomes permanently undecryptable. The same goes for an old Docker install that the person still has: never remove, prune or recreate its volumes, suffixed `_pgdata` and `_pci_master_key`, by any command — not `docker compose down -v`, not `down --volumes`, not `rm -v`, not `volume prune`, not `system prune --volumes`. They hold its data and its vault key until the move to the npm install is done, checked, and the person decides.
 2. Never call `GET /api/export` or `POST /api/erase` — not even "to check". One returns the person's entire store; the other is a hard delete with no undo.
 3. A secret that has a Console field belongs in that field, pasted there by the person — not in the chat, not in your tool calls. When you must handle one (a key the person asks you to place, a value an API returns), it may exist in exactly two places: the request that uses it, and the one config entry it belongs in. Never repeat one in a summary or report, never write one to notes, scratch files, or anything committed. Whatever does pass through your tool calls will sit in your transcript and the shell history — keep that set as close to empty as the flow allows.
-4. Never widen `REST_ALLOWED_HOSTS`, the compose port publish, or a bind address yourself to make something reachable. The allowlist widens what is *accepted*; it adds no authentication. Listing a name in `REST_ALLOWED_HOSTS` is the person's decision, for a proxy of their own that authenticates: ask first, say what it opens, and never list a tailnet name. On the npm install there is no container in front of the port, so the bind address is the whole boundary: never try to set `REST_HOST` or `MCP_HTTP_HOST` in `settings.env` (Postern refuses them).
+4. Never widen `REST_ALLOWED_HOSTS` or a bind address yourself to make something reachable. The allowlist widens what is *accepted*; it adds no authentication. Listing a name in `REST_ALLOWED_HOSTS` is the person's decision, for a proxy of their own that authenticates: ask first, say what it opens, and never list a tailnet name. Nothing stands in front of the port, so the bind address is the whole boundary: never try to set `REST_HOST` or `MCP_HTTP_HOST` in `settings.env` (Postern refuses them).
 5. Never send `acknowledged: true` to `POST /api/exposure`. The API will accept it from anything on loopback — including you. It is a consent field, not a lock: the only thing enforcing that the *person* decided to publish their gateway to the internet is you refusing to send it. Publishing is decided in the Console.
 6. Never open a sign-in or consent window — an OAuth `authorizationUrl` or Plaid's `hostedLinkUrl` — before the person says they are ready. The OAuth window is 10 minutes, single-use, and lost if the gateway restarts. And when you hand one over, print it as plain text in a code block, never as a clickable link: a chat client's link preview can consume the single-use URL before the person ever clicks. In the recorded run a consent died 90 seconds after minting to exactly this; the plain-text retry worked.
 7. Never mint or rotate an agent key without `expiresInDays`. Omitting it creates — or on a re-POST, silently resets to — a key that never expires, which cloud clients refuse at sign-in. (In the Console the person may choose **Never** themselves — that is their call, not yours.) To change a deadline or a grant, use `PATCH` (Phase 3); a re-POST replaces the key itself.
-8. Never print, copy, move or rewrite the vault key — `vault/master.key` in the npm install's home folder, `/app/.pci/master.key` in the container — and never print a backup file or send one anywhere. Lose the key and every stored credential is gone for good; print it and it sits in your transcript. A backup holds the key: it is made with `postern backup` (or the container runbook), and it goes only where the person says.
+8. Never print, copy, move or rewrite the vault key — `vault/master.key` in the home folder, or `/app/.pci/master.key` in an old Docker install — and never print a backup file or send one anywhere. Lose the key and every stored credential is gone for good; print it and it sits in your transcript. A backup holds the key: it is made with `postern backup`, and it goes only where the person says.
 
 ## Phase 0 — look before you touch
 
@@ -45,7 +45,7 @@ Each line guards against something that has actually destroyed data or published
 - **Which machine will Postern run on?** This one, or another (a spare computer, a NAS, a home server)? Postern supports either. But you must be running *on that machine* — over SSH is fine — because the admin surface answers only to loopback. If you are not, stop and say so.
 - **Will the person's web browser be on that same machine?** They need a browser that reaches the gateway for two things: the Console, and every provider sign-in. If their browser is somewhere else — Postern on a headless box, them on a laptop — they need a port-forward before the sign-ins in Phase 2 — the `ssh -N -L` command at the end of Phase 1. Establish this now rather than discovering it half-way through a 10-minute consent window.
 
-1. **Which way to install.** The npm install is the default: one command, no Docker. It needs Node 22 or later; macOS 12 or later, or a Linux with glibc; an x64 or arm64 chip; and a user that is not root. Check:
+1. **What the install needs.** Postern installs with npm: one command, no Docker. It needs Node 22 or later; macOS 12 or later, or a Linux with glibc; an x64 or arm64 chip; and a user that is not root. Check:
    - `node --version` prints `v22` or higher, and `npm --version` answers.
    - `uname -sm` names `Darwin` or `Linux`, and `x86_64`, `arm64` or `aarch64`.
    - On macOS, `sw_vers -productVersion` prints 12 or higher.
@@ -53,62 +53,19 @@ Each line guards against something that has actually destroyed data or published
    - On Linux, `ldd --version 2>&1 | head -n 1` names glibc or GNU libc, not musl.
    - `curl --version` must succeed.
 
-   Postern checks these itself before it changes anything, and names what works instead. You check first so that you can tell the person before a large download.
+   Postern checks these itself before it changes anything. You check first so that you can tell the person before a large download. If a check fails for musl (Alpine) or for another system or chip, the one way left is a Postgres of the person's own; for root, it is to run as the person's own user.
 
-   **HUMAN — the cost and the choice, before any download.** Tell the person: Postern itself is about 8 MB to download (about 35 MB on disk); its database programs add about 120 MB on a Mac (about 300 MB on disk) or about 23 MB on Linux (about 58 MB on disk); an empty database adds about 70 MB. Then ask which way they want:
-   - **The npm install**, the default → Phase 1, the npm way.
-   - **The container image**, if they already run Docker and prefer it, or if a check above failed for musl (Alpine) or for the root user → Phase 1, the container way.
-   - **A Postgres of their own** that already runs: the npm install can use it in place of its own ([`docs/SETUP.md`](https://raw.githubusercontent.com/getpostern/postern/main/docs/SETUP.md) § Your own Postgres). That is their choice, never your default.
+   **HUMAN — the cost, before any download.** Tell the person: Postern itself is about 8 MB to download (about 35 MB on disk); its database programs add about 120 MB on a Mac (about 300 MB on disk) or about 23 MB on Linux (about 58 MB on disk); an empty database adds about 70 MB. If they already run a Postgres of their own, the install can use it in place of its own ([`docs/SETUP.md`](https://raw.githubusercontent.com/getpostern/postern/main/docs/SETUP.md) § Your own Postgres). That is their choice, never your default.
 
    **If Node is missing or older than 22, install it yourself — with consent, not silently.** Name what you will install and how, and get a yes before the first command. On macOS with Homebrew present, `brew install node` needs no administrator password (no clean-machine run of this file has used it yet). Without Homebrew, or on a Linux whose own Node is older than 22, the install is the person's step: hand them https://nodejs.org/en/download, wait, re-check.
 
-   **If the person chose the container image**, confirm that its tools answer before anything else:
-   - `docker info` must succeed — `docker compose version` succeeds even with the daemon stopped, so it proves nothing. "Cannot connect to the Docker daemon" means the engine is installed but stopped: start it (Docker Desktop, or `brew services start colima`). Not installed at all → the install block below.
-   - (`openssl` is checked at the moment it is used, in Phase 1 — its check is written into the commands there. `git` is needed only for the optional checkout route in Phase 1.)
-
-   **If Docker is missing, install it yourself — with consent, not silently.** Name what you will install and how, and get a yes before the first command; substituting one engine for another is part of that ask, not a silent swap. On macOS with Homebrew present, this path needs no administrator password and no GUI, and is the one proven on a clean machine:
-
-   ```bash
-   brew install colima docker docker-compose
-   ```
-
-   Then make the compose plugin discoverable — create `~/.docker/config.json` with exactly this, or **merge** the key into the existing file (never overwrite one that exists):
-
-   ```json
-   { "cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"] }
-   ```
-
-   (That is the Apple-silicon path; on an Intel Mac Homebrew's prefix makes it `/usr/local/lib/docker/cli-plugins`. `brew info docker-compose` prints the right one.) Then start the engine as a service:
-
-   ```bash
-   brew services start colima
-   ```
-
-   The first start downloads and boots a Linux VM — about 40 seconds on a fast connection. While it does, `colima status` prints `level=fatal msg="colima is not running"`: that is the download, not a failure. Do not reinstall or re-run; watch `$(brew --prefix)/var/log/colima.log` and wait until `docker info` exits 0. Colima switches the active Docker context itself.
-
-   Say three things out loud while it boots:
-   - `brew services` makes a **login** service, not a boot service. On a machine nobody logs into — a headless mini — expect the gateway to stay down after a reboot until someone logs in (inferred from how the service registers; a reboot was not tested in the recorded run).
-   - Colima's default VM is 2 CPUs and about 2 GiB of memory — enough for the recorded setup; nothing heavier was tried.
-   - If a source on the local network (Home Assistant) is connected later, macOS may gate the VM's LAN access behind a privacy permission — the fix is in the troubleshooting table, and it is a GUI step only the person can do.
-
-   The alternatives, for completeness: **Docker Desktop** (`brew install --cask docker-desktop`; the old cask name `docker` still resolves; needs macOS 14+, cask 4.85.0 checked 2026-08-08; without Homebrew, the installer lives at https://docs.docker.com/get-started/get-docker/) can demand an administrator password mid-install — on the recorded clean machine it died when the cask needed sudo to create `/usr/local/bin`, because an agent's shell has no terminal for the password prompt, and Homebrew rolled it back cleanly. If the person prefers Docker Desktop, they run that install or sit at the prompt; you do not. **No Homebrew at all** → installing it (https://brew.sh) needs the person and their administrator password; hand them the link, wait, re-check. **Linux / WSL** → engine install is distro-specific and unwitnessed by this file: https://docs.docker.com/engine/install/ is their step; wait, then re-check.
-
 2. **An existing install.** Check, in order:
-   - `postern status --json`, if `command -v postern` finds it. Exit 0 → an npm install runs: read `home`, `console` and `agent` from it, then pick up at the Console handoff at the end of Phase 1 ("Get the person into the Console") and go on to Phase 2. Exit 3 → it is installed and stopped: Phase 1, the npm way, step 3.
-   - A folder `~/.postern` exists, but no `postern` command → an npm install was made before, perhaps with `npx`. Phase 1, the npm way, from step 1: the install uses that folder and keeps its data. Never delete it (Never rule 1).
-   - `curl -s http://localhost:8787/healthz` returns `{"status":"ok"}` → Postern is already running, and the checks above did not find it, so it is a container install. Ask the person where the install directory lives — the folder holding `docker-compose.yml` and `.env`; the fixes further down need it — then pick up at the Console handoff at the end of Phase 1 ("Get the person into the Console") and go on to Phase 2. If the person wants to move it to the npm install, that path is [`docs/runbooks/backup-restore.md`](https://raw.githubusercontent.com/getpostern/postern/main/docs/runbooks/backup-restore.md) § Move from a container install to the npm install: only on their go-ahead, one step at a time.
-   - An install directory with a `.env` already exists (ask the person where it is — do not fetch a second copy) → resume the container way of Phase 1 at `docker compose up -d` from that directory.
-   - A volume suffixed `_pgdata` exists from a previous Postern install, but there is no `.env` (or compose refuses with `set POSTGRES_PASSWORD in .env`) → a previous start was given a password nobody recorded, and Postgres keeps the first password it is ever given. **Recovery is destructive and gated:**
-     - First, try recovery without destruction: the original password may still exist — in a shell history, a backup, the person's memory. If found, write it into `.env` and resume.
-     - Only if it cannot be found, **and** the person confirms they never connected any source (nothing cached to lose): run `docker volume inspect` on the candidate volume, show the person its exact name and creation date, and get their explicit yes **on that name** — a developer machine can carry several `_pgdata` volumes and this file must not guess. Then — because compose subcommands refuse to run with no variable at all — write `POSTGRES_PASSWORD=placeholder` into `.env` first, then `docker compose down` (never `-v`), `docker volume rm <that exact volume>`, and the container way of Phase 1 from the `.env` step, which overwrites the placeholder with a real password.
-     - If they *had* connected sources, stop. Write a placeholder line into `.env` first — `POSTGRES_PASSWORD=placeholder` — so `docker compose` subcommands work again (Postgres ignores the env value after first boot; the volume keeps its real password), then hand them the backup guide before anything else happens: https://docs.getpostern.com/operate/backup-and-export — and do not `docker compose up` with the placeholder in place: the app would fail against the volume's real password and restart-loop.
-3. **The ports.** Check that 8787 **and** 8788 are free — `nc -z 127.0.0.1 8787`, or `lsof -i :8787`, or any probe you have; the tool does not matter, the answer does. If either is taken, note a free port now — you will write `REST_PORT=` / `MCP_HTTP_PORT=` in Phase 1: into `settings.env` on the npm way, or into `.env` on the container way, *after* the install directory exists. Do not create a `.env` anywhere else.
+   - `postern status --json`, if `command -v postern` finds it. Exit 0 → Postern runs: read `home`, `console` and `agent` from it, then pick up at the Console handoff at the end of Phase 1 ("Get the person into the Console") and go on to Phase 2. Exit 3 → it is installed and stopped: Phase 1, step 3.
+   - A folder `~/.postern` exists, but no `postern` command → Postern was installed before, perhaps with `npx`. Phase 1 from step 1: the install uses that folder and keeps its data. Never delete it (Never rule 1).
+   - `curl -s http://localhost:8787/healthz` returns `{"status":"ok"}` and the checks above did not find it, or `docker ps` lists a container of the image `ghcr.io/getpostern/postern` → the person runs the old Docker install. Its image is no longer published and gets no updates. Tell them so, plainly, and do not install a second Postern beside it: the two would fight over the ports and poll the same sources. The way forward is the move to the npm install, which keeps everything: [`docs/runbooks/backup-restore.md`](https://raw.githubusercontent.com/getpostern/postern/main/docs/runbooks/backup-restore.md) § Moving from the Docker install. Go through it only on their go-ahead, one step at a time, and stop at its last step: removing the old containers is theirs. Until then, the old install keeps working and Phase 2 can go on against it.
+3. **The ports.** Check that 8787 **and** 8788 are free — `nc -z 127.0.0.1 8787`, or `lsof -i :8787`, or any probe you have; the tool does not matter, the answer does. If either is taken, note a free port now — you will write `REST_PORT=` / `MCP_HTTP_PORT=` into `settings.env` in Phase 1, step 2.
 
 ## Phase 1 — install and verify
-
-Two ways, and Phase 0 chose one. **The npm way** is the default. **The container way** follows it. Both end at [Get the person into the Console](#get-the-person-into-the-console).
-
-### The npm way
 
 Each step must succeed before the next — never run the later ones after an earlier one failed.
 
@@ -138,7 +95,7 @@ postern start
 
 It must exit 0. The first start creates the database, which takes a few seconds, and it says how long each step should take while it runs. It ends by printing the Console address, the agent address and the home folder, and Postern then runs in the background. If Postern already runs, `postern start` prints the status, changes nothing, and exits 0 too.
 
-- **Exit 2:** Postern refused before it changed anything, and its message says why. A port that is taken → step 2, then start again. A line of `settings.env` that it refuses → the message names the line; fix that line. The root user, a C library other than glibc, Windows, no database programs for this system, or a Node older than 22 → show the person the message as it is: it names what works instead. Do not work around it. For root, the answer is to run as the person's own user; for the others, the container way or the person's own Postgres.
+- **Exit 2:** Postern refused before it changed anything, and its message says why. A port that is taken → step 2, then start again. A line of `settings.env` that it refuses → the message names the line; fix that line. The root user, a C library other than glibc, Windows, no database programs for this system, or a Node older than 22 → show the person the message as it is: it names what works instead. Do not work around it. For root, the answer is to run as the person's own user; for the others, a Postgres of the person's own.
 - **Exit 1:** it did not start, and it prints the end of its log. Show it to the person; the whole log is `logs/postern.log` in the home folder.
 
 **4. Verify — read the status, not a sentence.**
@@ -189,60 +146,9 @@ postern autostart on
 
 Verify with `postern status --json`: `autostart` must read `"on"`. `"broken"` means the entry points at a Node or a package that is gone (a switch of Node version under a version manager does this): run `postern autostart on` again, which writes the entry anew. If a start at login was refused, `postern status` (without `--json`) says why; it is not tried again and again.
 
-Then go to [Get the person into the Console](#get-the-person-into-the-console).
-
-### The container way
-
-Three steps. Each must succeed before the next — never run the later ones after an earlier one failed. All of them run in the install directory; if your shell resets its working directory between commands, begin every block by changing into it.
-
-**1. Fetch.** The gateway ships as a prebuilt image (`ghcr.io/getpostern/postern`); the only file the stack needs is `docker-compose.yml`. From wherever the person wants Postern to live (their home directory is a fine default):
-
-```bash
-mkdir -p ~/postern && cd ~/postern
-curl -fsSLO https://raw.githubusercontent.com/getpostern/postern/main/docker-compose.yml
-```
-
-A full checkout does the same job if the person prefers one: `git clone https://github.com/getpostern/postern.git` (on a brand-new Mac the first `git` run pops a dialog offering to install the command line tools — that install is the person's click). If the directory already holds a compose file, do not fetch over it — that is the resume case in Phase 0.
-
-**2. The password file.** This line is load-bearing: compose refuses to start without the variable, and the database keeps the first password it is ever given — so it must live in a file every later start reads, never in front of a command.
-
-```bash
-cd ~/postern    # the install directory from step 1
-umask 077
-printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
-grep -Eq '^POSTGRES_PASSWORD=[0-9a-f]{48}$' .env || { echo "STOP: password was not generated"; exit 1; }
-```
-
-The `umask` makes `.env` readable by this user alone. The check matters: if `openssl` is missing, the substitution silently yields an empty value, and an empty password would be pinned into the volume forever. If the check fails, stop and fix (any 48-hex-char generator will do) — do not continue. Hex only: base64 contains `/` and `+`, which break the database URL.
-
-If Phase 0 found a port conflict, append — `>` here would erase the password line:
-
-```bash
-printf 'REST_PORT=%s\n' "<free port>" >> .env        # only if 8787 was taken
-printf 'MCP_HTTP_PORT=%s\n' "<free port>" >> .env    # only if 8788 was taken
-```
-
-**3. Start.** From the install directory: `docker compose up -d` — and it must exit 0. `Bind for 127.0.0.1:<port> failed: port is already allocated` means fix the port in `.env` and re-run. Do not start polling until it has exited cleanly.
-
-**Wait for readiness** by polling every 2 seconds:
-
-```bash
-curl -s -o /dev/null -w '%{http_code}' http://localhost:8787/healthz
-```
-
-| code | it means | do |
-|---|---|---|
-| `000` | nothing listening — booting (migrations run before the port opens) | keep waiting; confirm `docker compose ps` shows both containers |
-| `200` | ready — body is `{"status":"ok"}` | continue |
-| `503` | read the body: `{"status":"unavailable"}` = cannot reach its database; `{"status":"shutting_down"}` = it is stopping | `docker compose logs --tail=50 db app` |
-
-There is no other body, and no "migrating" status — during migration nothing is listening at all.
-
-Ceiling: about three minutes — the recorded clean-machine start, image pull included, took under thirty seconds, but a slow connection legitimately takes far longer on the first pull. **At the ceiling, tear nothing down.** Run `docker compose ps` and `docker compose logs --tail=50 app db`: if the image is still pulling, that is not a failure — keep waiting. Otherwise show the person the log.
-
 ### Get the person into the Console
 
-Finish by getting the person into the Console, which answers at `http://localhost:8787` **and only on the machine Postern runs on**. (8787 is `REST_PORT` — if Phase 1 step 2 moved it, substitute the real value in the URL and on both sides of the forward below. On the npm way, the `console` field of `postern status --json` is the exact address.)
+Finish by getting the person into the Console, which answers at `http://localhost:8787` **and only on the machine Postern runs on**. (8787 is `REST_PORT` — if Phase 1 step 2 moved it, substitute the real value in the URL and on both sides of the forward below. The `console` field of `postern status --json` is the exact address.)
 
 - **Their browser is on that machine:** tell them to open **http://localhost:8787**.
 - **Their browser is elsewhere** (Postern on a spare box or a NAS): they run this on their own computer, and leave it running —
@@ -317,9 +223,9 @@ The setup token is single-use; the gateway claims it into an access URL as it se
 
 ### Home Assistant
 
-**HUMAN** — in Home Assistant: their own name at the bottom of the sidebar → the **Security** tab → at the bottom, **Long-lived access tokens** → **Create token** → name it → copy it (shown once). Also needed: the instance's address as a LAN IP, for example `http://192.168.1.50:8123` — not a `.local` name, which does not resolve inside a container. The address lives at **Settings → System → Network**; that page shows several addresses, so tell them plainly: the IPv4 address of the adapter that is connected. Then, in the Console: **Sources** → **Add a source** → **Home Assistant** → the **Instance URL** and **Long-lived token** fields → **Connect Home Assistant**. Guide: https://docs.getpostern.com/connect/home-assistant
+**HUMAN** — in Home Assistant: their own name at the bottom of the sidebar → the **Security** tab → at the bottom, **Long-lived access tokens** → **Create token** → name it → copy it (shown once). Also needed: the instance's address as a LAN IP, for example `http://192.168.1.50:8123` — not a `.local` name, which does not resolve on every system. The address lives at **Settings → System → Network**; that page shows several addresses, so tell them plainly: the IPv4 address of the adapter that is connected. Then, in the Console: **Sources** → **Add a source** → **Home Assistant** → the **Instance URL** and **Long-lived token** fields → **Connect Home Assistant**. Guide: https://docs.getpostern.com/connect/home-assistant
 
-**AGENT** — verify with `GET /api/connectors`. Home Assistant is a *streaming* source: healthy is `freshness` `ok` with `stream_state` `"connected"` and a climbing `cached_count` — and `POST /sync` never pulls for it (`ran: false`, `"event-driven connector; no manual pull"`). A row that sits at `unreachable` with `stream_state` `"down"` while every cloud source stays green is the LAN-reachability trap — see the troubleshooting row for Home Assistant `unreachable`. When the engine is a VM (colima), check the macOS Local Network permission first: it is free, it is a GUI step only the person can do, and in the recorded setup allowing it fixed the connection immediately. Driving on request (only when the person explicitly asks — Never rule 3 governs the value afterwards):
+**AGENT** — verify with `GET /api/connectors`. Home Assistant is a *streaming* source: healthy is `freshness` `ok` with `stream_state` `"connected"` and a climbing `cached_count` — and `POST /sync` never pulls for it (`ran: false`, `"event-driven connector; no manual pull"`). A row that sits at `unreachable` with `stream_state` `"down"` while every cloud source stays green is the LAN-reachability trap — see the troubleshooting row for Home Assistant `unreachable`. On a Mac, check the Local Network permission early: it is free, and it is a GUI step only the person can do. Driving on request (only when the person explicitly asks — Never rule 3 governs the value afterwards):
 
 ```
 POST /api/credentials   {"provider": "home_assistant", "secret": "<token>", "instanceUrl": "http://<lan-ip>:8123"}
@@ -516,7 +422,7 @@ Two facts that lower the stakes: grants are editable later without changing the 
    - Sector strings are not validated at mint. A typo returns 201, looks correct in the Console, and is silently dropped when the key is used — you would connect fine and be denied every read. Hence: **verify what was stored** with `GET /api/agents` — confirm `sectors` is exactly what the person granted. A typo needs no re-mint: `PATCH` the exact strings.
    - Later edits: `PATCH /api/agents/<agentId>` takes `{"sectors": [...]}` and/or `{"expiresInDays": 90}` (or `null` for never) — **same key, no rewiring**; live MCP sessions re-initialize, the config keeps working. An expiry edit is refused (400) on a revoked or already-expired grant — rotate then. A re-POST of the same `agentId` is a *rotate*: new key, old sessions killed, your config broken until rewritten — and a rotate that omits `expiresInDays` silently resets the key to never-expiring.
 
-**4. Put the key into the client.** Who runs these follows from who holds the key: when the person minted it (the default), hand them the exact command or block with `<key>` left as the placeholder they fill in, and *they* run it — the key stays out of the chat. Run these yourself only when you minted the key in step 3. The agent endpoint is Streamable HTTP at `http://localhost:8788/mcp` (the port is `MCP_HTTP_PORT`, 8788 unless it was moved — substitute if moved; on the npm way, the `agent` field of `postern status --json` is the exact address). The client sends `Authorization: Bearer <key>` with every request. It answers on loopback only, like everything else here.
+**4. Put the key into the client.** Who runs these follows from who holds the key: when the person minted it (the default), hand them the exact command or block with `<key>` left as the placeholder they fill in, and *they* run it — the key stays out of the chat. Run these yourself only when you minted the key in step 3. The agent endpoint is Streamable HTTP at `http://localhost:8788/mcp` (the port is `MCP_HTTP_PORT`, 8788 unless it was moved — substitute if moved; the `agent` field of `postern status --json` is the exact address). The client sends `Authorization: Bearer <key>` with every request. It answers on loopback only, like everything else here.
    - **Claude Code:** `claude mcp add --transport http postern http://localhost:8788/mcp --header "Authorization: Bearer <key>"` — the default scope is local to the directory you run it in. Ask the person where they will actually use you, and run it there (running it inside the install directory wires Postern to the one directory they will never work in).
    - **Cursor:** add to Cursor's `mcp.json` (its location varies by setup — the docs deliberately name no path; see https://docs.getpostern.com/start/connect-an-agent#paste-and-restart). With a real key in it, use one that stays on that machine, never a project's file that is committed or pushed:
      `{"mcpServers": {"postern": {"type": "http", "url": "http://localhost:8788/mcp", "headers": {"Authorization": "Bearer <key>"}}}}`
@@ -548,21 +454,17 @@ This phase is strictly read-only. The complete list of calls you may make here: 
 
 | symptom | likely cause | fix |
 |---|---|---|
-| a `postern` command exits 2 | Postern refused before it changed anything: the root user, a C library other than glibc, Windows, no database programs for this system, or a Node older than 22 | show the person the message; it names what works. Root: run as the person's own user. The others: the container way, or the person's own Postgres |
+| a `postern` command exits 2 | Postern refused before it changed anything: the root user, a C library other than glibc, Windows, no database programs for this system, or a Node older than 22 | show the person the message; it names what works. Root: run as the person's own user. The others: a Postgres of the person's own |
 | `postern` says the database programs for this system are not installed | the package manager left out Postern's optional dependencies | run the reinstall line it gives (`npm install -g postern`); it names the two other ways too |
-| `postern start` says a port is taken | 8787 or 8788 held by something else | Phase 1, the npm way, step 2 |
+| `postern start` says a port is taken | 8787 or 8788 held by something else | Phase 1, step 2 |
 | `postern status --json` exits 3 right after a start | the gateway stopped | `logs/postern.log` in the home folder; show it to the person. `postern status` without `--json` also says why a start at login was refused |
-| `npm install -g postern` fails with `EACCES` | the global folder belongs to the administrator | Phase 1, the npm way, step 1 — the person runs it, never you with `sudo` |
+| `postern status --json` shows `"healthy": false` for more than a minute | the gateway runs but does not answer as healthy, for example while its database is being started again | `logs/postern.log` in the home folder; if Postern stopped itself after the database failed again and again, show the person the log before any new start |
+| `npm install -g postern` fails with `EACCES` | the global folder belongs to the administrator | Phase 1, step 1 — the person runs it, never you with `sudo` |
 | `postern autostart on` refuses to run from an `npx` copy | Postern ran from npx's cache | `npm install -g postern`, then `postern autostart on` again |
 | `autostart` reads `"broken"` | the login entry names a Node or a package path that is gone | `postern autostart on` again: it writes the entry anew |
 | `postern run` refuses: `NODE_OPTIONS` is set | the shell exports `NODE_OPTIONS` | use `postern start`, which does not pass it on, or unset it for that command |
 | Postern stops when the person logs out of a Linux server | systemd's linger is off for their user | the person runs the administrator line that `postern autostart on` printed |
 | a setting exported in the shell has no effect | Postern reads only `settings.env` in the home folder, and passes on from the shell only what a program needs to run (`PATH`, `HOME`, the user, the language and time zone, the temporary folder) | write it there, then `postern restart`. A proxy for provider calls is not supported |
-| `Cannot connect to the Docker daemon` | engine installed but not running | Docker Desktop: the person starts it. colima: `brew services start colima` — and on first boot, wait out the VM download (Phase 0) |
-| compose refuses: `set POSTGRES_PASSWORD in .env` | no `.env` | Phase 1, the container way, step 2 |
-| `docker compose up` fails: `port is already allocated` | 8787 or 8788 held by something else | set `REST_PORT` / `MCP_HTTP_PORT` in `.env`, re-run |
-| app restarts; db healthy; auth errors in its logs | `.env` password changed after first boot | restore the original password if it can be found; only if it cannot, the gated recovery in Phase 0 — read its gate in full first |
-| `/healthz` stays `unavailable` | database container down or unhealthy | `docker compose logs db` |
 | every admin call returns `403 {"error":"forbidden host"}` | you are reaching the gateway by a name it does not accept (a `tailscale serve` address, a proxy's own name) | the admin surface is not reachable that way — use the same machine or `ssh -L`; do **not** widen `REST_ALLOWED_HOSTS` |
 | Console changes fail with `403` "refused: this request came from a web page…" | a reverse proxy replaced the Host header | the proxy must pass on the original Host with its port (nginx: `proxy_set_header Host $http_host;`); listing its name in `REST_ALLOWED_HOSTS` is the person's call (Never rule 4) |
 | a call returns `415` naming `Content-Type: application/json` | the body went out with another type (plain `curl -d` sends a form type) | resend with `-H 'Content-Type: application/json'` |
@@ -572,7 +474,7 @@ This phase is strictly read-only. The complete list of calls you may make here: 
 | consent approved but the callback failed | the 10-minute window expired, or the gateway restarted mid-consent | mint a fresh authorization URL with `GET /api/oauth/<provider>/start` and try again |
 | iCloud syncs fail — `apple: DAV connect failed`, `apple: DAV account discovery failed`, or `icloud-mail: sync failed` — while the credential reads `active` | iCloud did not accept the app-specific password; the gateway masks Apple's detail, and `active` only means a secret is stored | the person redoes the Console form (with a fresh app-specific password if in any doubt the first was copied whole) — the reconnect replaces the secret in place |
 | `/sync` returns `"timed_out": true, "note": "sync still running"` | a big first sync outran the 30-second HTTP wait; it is still running | poll `GET /api/connectors/<connectionId>` until `freshness.state` leaves `syncing`; never re-POST `/sync` — it starts a second concurrent pull |
-| Home Assistant `unreachable`, `stream_state` `"down"`, zero records — while cloud sources stay green | the engine's VM cannot reach the LAN. With colima on macOS, check the **Local Network** privacy permission first — allowing it fixed the recorded setup immediately, and a prior outage in this project was attributed to macOS silently re-denying it after an upgrade replaced the binary. Colima's own tracked cause for the same symptom is a second default route in the VM | the person, in the Mac's GUI: **System Settings → Privacy & Security → Local Network** → allow the VM's entry. Probe: `colima ssh -- curl http://<lan-ip>:8123/api/` — any HTTP code (401 is normal) means fixed; still `000`/exit 7 → check `colima ssh -- ip route` for a second default route. Do not touch the VM's network config |
+| Home Assistant `unreachable`, `stream_state` `"down"`, zero records — while cloud sources stay green | this machine does not reach the instance on the LAN. On macOS, the **Local Network** privacy permission can keep a program from the LAN, and an upgrade that replaces a program can deny it again without a word | probe from this machine: `curl -s -o /dev/null -w '%{http_code}' http://<lan-ip>:8123/api/` — any HTTP code (401 is normal) means the network path works. On a Mac, the person then checks **System Settings → Privacy & Security → Local Network**. Do not change the machine's network settings yourself |
 | your key connects but every read is denied | sector typo at mint — the grant intersected to nothing | `GET /api/agents`, then `PATCH /api/agents/<agentId> {"sectors": [<the exact strings>]}` — same key, no re-mint |
 | a cloud client refuses the key at sign-in | the key never expires | `PATCH /api/agents/<agentId> {"expiresInDays": 90}` — same key, no rewiring. If the PATCH is refused (grant revoked or already expired), re-POST — and then rewrite the key in the MCP config and re-verify, because a re-POST mints a new key |
 | the client's calls succeed but this gateway's audit shows nothing under the agentId | the client used an **account-level cloud connector** (ChatGPT/Codex account), not the local MCP entry — shared accounts share connectors | Phase 3 step 5: inventory both layers, distinct names, remove or disable the unintended one, re-verify via the ledger |

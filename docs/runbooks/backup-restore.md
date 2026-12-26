@@ -9,11 +9,11 @@ The key without the database decrypts nothing; the database without the key is a
 
 So a backup is **one archive containing both**, and that archive is as sensitive as the key itself. Write it `0600`, keep it off the box, and treat it exactly like the credentials it contains — because that is what it is.
 
-This runbook has three parts. On the npm install, Postern makes and reads the archive itself, with one command each way. On the container install, you make it by hand. The third part moves a container install to the npm install.
+Postern makes and reads this archive itself, with one command each way. The last two parts are for a person who still runs the old Docker install: how to move it to the npm install, and the old backup procedure that the move replaces.
 
 ---
 
-## The npm install
+## Back up and restore Postern
 
 Postern's own commands make the backup and restore it. They need no Docker and no program that is not in the package.
 
@@ -70,47 +70,56 @@ At this start, Postern applies the database changes that are newer than the back
 
 **If you already started Postern on that machine,** the restore refuses, because the home folder has a database. If you connected nothing there, stop it and move that home folder aside (`mv ~/.postern ~/.postern-unused`). Then restore, and delete the folder you moved only once the restored install works. Or restore into another home folder with `--home <folder>`.
 
-**Verify.** `postern status --json` must report `"running": true` and `"healthy": true`. Then do what [Verify](#verify--do-not-trust-a-clean-boot) says for the container install: in the Console, sync one connection now. That is the only end-to-end proof that the key and the data belong together. The note there about agents that follow changes is true here too.
+**Verify — do not trust a clean start.** `postern status --json` must report `"running": true` and `"healthy": true`. That proves the database answers, not that the key matches the vault. So open the Console, pick a connection, and **sync it now**: a sync opens that connection's sealed credential, which is the only end-to-end proof that the key and the data belong together. Every connection returning to `ok` is the real green light.
 
-**Your own Postgres.** `postern restore` restores only into the database that Postern starts. To restore into your own Postgres, use `pg_dump` and `pg_restore` as the container install below does, with the vault key beside the dump.
+An agent that follows changes with `get_changes` is told after a restore that its position is not one this store gave (`status: reset`). It reads the current state again and goes on from the new position. This is expected (ADR 0042).
+
+**Your own Postgres.** `postern restore` restores only into the database that Postern starts. To back up and restore your own Postgres, use its own `pg_dump` and `pg_restore`, with the vault key beside the dump.
 
 ---
 
-## Move from a container install to the npm install
+## Moving from the Docker install
 
-Your data, your credentials, your agent keys and grants, and your agents' wake-up requests all move. They are rows in the database, and the vault key travels in the archive. The new install can be on the same machine or on another one, of another system or chip. The release proof runs these steps from a container install to the npm install.
+The container image is no longer published and gets no updates: 0.1.4 is the last one. A Docker install keeps running as it is, and these steps move it to the npm install. Your data, your credentials, your agent keys and grants, and your agents' wake-up requests all move: they are rows in the database, and the vault key travels in the archive. The new install can be on the same machine or on another one, of another system or chip.
 
-1. **Update the container install** to the same version as the npm package that you will install: `docker compose pull`, then `docker compose up -d`, as [`../SETUP.md`](../SETUP.md) shows. An older image has no backup command.
-2. **Stop the gateway**, so that it does not sync again and two installs never use your sources at the same time. The database keeps running. From the folder that holds your `docker-compose.yml`:
+The move needs no new image. A one-off container of your old image already has the database address and the vault key volume; `npx` fetches the new backup command into that container for the one run. The release proof runs these steps against the published 0.1.4 image.
+
+1. **Install Postern with npm** on the machine that will run it, and do not start it yet. Note the version that it prints:
+
+   ```bash
+   npm install -g postern
+   postern version
+   ```
+
+2. **Stop the old gateway**, so that it does not sync again and two installs never use your sources at the same time. The database keeps running. From the folder that holds your `docker-compose.yml`:
 
    ```bash
    docker compose stop app
    ```
 
-3. **Make the archive in a one-off container.** It reads the database address and the vault key that the gateway uses, so the key comes from the volume, never from a stale copy on the host. The file holds the vault key, so make it under a tight `umask`:
+3. **Make the backup in a one-off container of the old image.** Put the version from step 1 in place of `<version>`. The file holds the vault key, so it is made under a tight `umask`:
 
    ```bash
-   ( umask 077; docker compose run --rm -T --entrypoint node app dist/cli/main.js backup --stdout --env </dev/null > postern-backup.tar.gz )
+   ( umask 077; docker compose run --rm -T -e POSTERN_INSTALL=image -e npm_config_omit=optional --entrypoint npx app -y postern@<version> backup --stdout --env </dev/null > postern-backup.tar.gz )
    ```
 
-   It must exit 0; a refused backup leaves an empty file. `--env` works only inside the image: on an npm install, Postern refuses it.
-4. **Stop the rest of the container install:** `docker compose stop`. Leave its volumes alone. **Never `docker compose down -v`:** the volume holds the other copy of your vault key, and the stopped install is your way back.
-5. **Install and restore** on the machine that will run Postern. If that is another machine, copy the archive there in a private way, for example with `scp`.
+   It must exit 0; a refused backup leaves an empty file. The container needs to reach the npm registry. `POSTERN_INSTALL=image` tells the command that it runs in a container install, which the old image does not say by itself; `--env` then takes the database address and the vault key from that container's own settings, so the key comes from the volume, never from a stale copy on the host. `npm_config_omit=optional` leaves out the database programs, which this one run does not need.
+4. **Stop the rest of the Docker install:** `docker compose stop`. Leave its volumes alone: they hold the old data and the other copy of the vault key, and the stopped install is your way back.
+5. **Restore** on the machine where you installed Postern in step 1. If that is another machine, copy the archive there in a private way, for example with `scp`.
 
    ```bash
-   npm install -g postern
    postern restore postern-backup.tar.gz
    ```
 
-6. **Carry your settings over** before the first start. Put the lines that you set in `.env` into `settings.env` in the home folder, as [Restore the npm install](#restore-the-npm-install) says, except `POSTGRES_*` and `POSTERN_VERSION`, which Postern refuses there. Carry a provider's app secret too, if you set one in `.env`. Keep `REST_PORT` and `MCP_HTTP_PORT` as they were. Then the OAuth redirect address and the agent address stay the same, and nothing changes at your providers or in your agents' settings.
-7. **Start and verify:** `postern start`, then the checks in [Restore the npm install](#restore-the-npm-install).
-8. **Keep the container install, stopped, until you are sure.** To go back, `postern stop`, then `docker compose start`. Remove the container install only after the new one has run for a while and you have a fresh `postern backup` off the machine.
+6. **Copy your settings by hand.** Put the lines that you set in `.env` into `settings.env` in the home folder, as [Restore the npm install](#restore-the-npm-install) says, except `POSTGRES_*` and `POSTERN_VERSION`, which Postern refuses there. Carry a provider's app secret too, if you set one in `.env`. Keep `REST_PORT` and `MCP_HTTP_PORT` as they were. Then the OAuth redirect address and the agent address stay the same, and nothing changes at your providers or in your agents' settings.
+7. **Start and check:** `postern start`, then the checks in [Restore the npm install](#restore-the-npm-install). At this first start, Postern applies the database changes that are newer than your old install; you run nothing by hand. Your agents' keys work as before. If the vault key does not match the data, the start fails and `postern status` says that Postern does not run. To go back before the next step: `postern stop`, then `docker compose start`.
+8. **Stop the old containers for good** once the new install works: `docker compose down`. That removes the containers and keeps the volumes. **`docker compose down -v` deletes the old data and the old vault key.** Run it only after you have checked the new install and hold the backup file off the machine.
 
 ---
 
-## The container install
+## The old container install
 
-Everything from here to the end is the container install.
+Everything from here to the end is for a person who still runs the Docker install (image 0.1.4 or older) and needs a backup or a restore of it before the move. The move above replaces this procedure: it makes one archive that the npm install restores. A backup made here (a key and a `pg_dump`) restores only into a container install or into a Postgres of your own.
 
 ### ⚠️ Read this before you back anything up
 

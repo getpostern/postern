@@ -2,12 +2,35 @@
 
 Two independent kinds of key live in the gateway. They rotate by **different** procedures:
 
-- the **AEAD master key** — seals every secret in the vault. Rotated by re-sealing the vault under a new key (`src/secrets/rotate.ts`). Covered first.
-- per-agent **scoped bearer keys** — authenticate agents to the remote MCP / REST surface. Rotated by mint-new + revoke-old over the existing admin API. Covered last; no master-key involvement.
+- the **AEAD master key** (the vault key) — seals every secret in the vault. Rotated by re-sealing the vault under a new key (`src/secrets/rotate.ts`).
+- per-agent **scoped bearer keys** — authenticate agents to the remote MCP / REST surface. Rotated by mint-new + revoke-old over the existing admin API, on every install, today. Covered last; no master-key involvement.
 
 ---
 
-## Master-key rotation
+## The vault key on the npm install: no rotation command yet
+
+**Rotating the vault key is not yet available as a command on the npm install.** A `postern` command for it is planned. Until it exists, do not try to rotate the key by hand: the procedure further down is written for the old container install, and no way to run it against the npm install's own database has been tested.
+
+### If the vault key may be exposed
+
+The key alone opens nothing. It opens the stored credentials only together with the database ([`backup-restore.md`](backup-restore.md)). So the question is whether someone may have both: a copy of the home folder, of a backup file, or of the machine's disk.
+
+- **If they may have both,** a new vault key would not help: their copy stays sealed under the old key, and they hold that key. What protects you is ending each credential at its source, then connecting the source again in the Console, which seals the new credential. Start with the sources that matter most to you, such as your banks and your mail:
+  - iCloud and Gmail: delete the app-specific password or the app password at Apple or Google, make a new one, and reconnect.
+  - Google, Microsoft and WHOOP sign-in: remove the app's access where the account lists the apps it allows, make a new client secret for your OAuth app where it has one and save it in the Console, and reconnect.
+  - SimpleFIN: delete the app connection at SimpleFIN Bridge, make a new setup token, and reconnect.
+  - Plaid: disconnect the bank in the Console, which removes it at Plaid too, make a new secret for your Plaid app in Plaid's dashboard and save it in the Console, and link the bank again.
+  - Home Assistant: delete the long-lived token in Home Assistant, make a new one, and reconnect.
+  - The wake-up requests that agents saved keep their signing secrets in the vault too: remove them in the Console (**Agents & keys → Wake-ups**); an agent can ask again.
+- **If only the key file may be exposed,** and nothing else, no stored credential is open to anyone. Keep the home folder and every backup private. The command, when it comes, retires the old key.
+
+Agent keys are stored only as hashes, so neither the vault key nor the database gives them away. Rotate one if it was itself exposed: see [Agent-key rotation](#agent-key-rotation-no-code--existing-admin-api), which works on every install today.
+
+---
+
+## Master-key rotation on the old container install
+
+Everything in this section is for a person who still runs the Docker install (image 0.1.4 or older). The image is no longer published; [`../SETUP.md`](../SETUP.md#moving-from-the-docker-install) moves such an install to npm.
 
 ### Model (ADR 0011)
 
@@ -62,7 +85,7 @@ The new key is persisted **before** any row is re-sealed, so an interruption is 
 
 *Interrupted?* Re-run the exact same command. The new key id is derived from the key bytes, so the re-run resolves the **same** staged key (an existing 32-byte key file at the `--new` path is reused, never regenerated), recomputes the **same** new key id, skips the already-re-keyed rows, and finishes the rest.
 
-*Running from a source checkout instead of the image?* `npm run rotate -- --new .pci/master.key.new` is the same tool, and `npm run build && node dist/secrets/rotate.js --new …` is the compiled equivalent. Both act on whatever key that process resolves — which is **not** the container's key unless you point them at it. On a Docker install, use the `docker compose run` form above.
+*Running from a source checkout instead of the image?* `npm run rotate -- --new .pci/master.key.new` is the same tool, and `npm run build && node dist/secrets/rotate.js --new …` is the compiled equivalent. Both act on whatever key and database that process resolves — which are **not** the container's unless you point them at them, and not an npm install's either. On a Docker install, use the `docker compose run` form above.
 
 **4. Swap the active key — and it must be env-managed.** The gateway now has to resolve `<newKeyId>` to the new bytes, and a key loaded from a file is *always* labelled `file`, a label that cannot distinguish the old key from the new one. So activation goes through the two environment variables, which the shipped compose file passes into the container for exactly this purpose.
 

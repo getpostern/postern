@@ -12,11 +12,21 @@ npm test               # the unit suite
 
 **`npm run setup`, not `npm ci`.** The root Vitest config collects the Console's `.test.tsx` files, but a root-only install does not install React. Skip the `apps/web` half and you get a wall of red suites and "Cannot find package 'react'" — which looks like a broken repository and is not. If you ever find yourself tempted to "fix" that by excluding `apps/web` from `vitest.config.ts`: don't. It drops real tests and turns a loud failure into a silent one.
 
-To run the gateway itself while you work on it, layer the dev compose file over the quickstart one — it is an **overlay**, not a standalone file, and it replaces the published image with a build from your working tree:
+To run the gateway itself while you work on it, build it and start it with the `postern` command from your checkout, on a home folder of its own:
 
 ```bash
-echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env   # once; compose refuses to start without it
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+npm run build                      # the gateway, into dist/
+npm run build --prefix apps/web    # the Console, into apps/web/dist/
+node dist/cli/main.js run --home ~/postern-dev
+```
+
+`run` stays in the foreground, and Ctrl-C stops the gateway and its database. The command brings its own Postgres, as an installed Postern does: no Docker, no database to set up. `start`, `stop`, `status` and the other commands work from the checkout in the same way, each with the same `--home`. Rebuild after a change and start again; this form does not watch your files.
+
+Give it a home folder of its own, as above. `~/.postern` is where an installed Postern keeps a person's real data, and a development run must never share it. If 8787 or 8788 is taken (by an installed Postern, for example), put other ports in that home's settings file before the first start:
+
+```bash
+mkdir -p ~/postern-dev
+printf 'REST_PORT=9787\nMCP_HTTP_PORT=9788\n' > ~/postern-dev/settings.env
 ```
 
 ## Running the database-backed suite
@@ -24,10 +34,11 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 **The `*.db.test.ts` suite issues real `INSERT` and `DELETE`. Run it only against a disposable database.**
 
 ```bash
-npm run test:db
+npm run test:db           # on a throwaway Postgres in Docker
+npm run test:db:bundled   # on the Postgres programs that the npm package ships; needs no Docker
 ```
 
-That is the supported path and the only one you should need. It brings up a throwaway Postgres of its own — separate container, separate port, no volume — so it cannot see, contend with, or damage a real gateway running on the same machine. That matters more here than in most projects: a self-hoster develops on the machine they deploy on, so the `db` container next to you may be somebody's live gateway holding real financial, health and mail data.
+Either is the supported path. `npm run test:db` brings up a throwaway Postgres of its own in Docker — separate container, separate port, no volume. `npm run test:db:bundled` makes a throwaway database with the same Postgres programs that Postern installs for its users, in a temporary folder, listening on no network address, and removes it when it ends. Neither can see, contend with, or damage a real gateway running on the same machine. That matters more here than in most projects: a self-hoster develops on the machine they run Postern on, so the database next to you may hold somebody's real financial, health and mail data.
 
 `npm test` alone needs no database at all: with `DATABASE_URL` unset the DB-gated tests self-skip.
 
