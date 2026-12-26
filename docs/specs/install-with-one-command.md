@@ -63,7 +63,7 @@ A person or an agent starts from a machine with a supported Node and nothing els
 
 **Backup, restore, and moving**
 
-20. **A person can make a backup and restore it on another machine with documented commands** that need no Docker and no program that is not in the package. The backup holds the vault key and says that it is a secret. After a restore every stored credential opens. An example that must still fail: a restore with the wrong vault key is refused loudly, as today.
+20. **A person can make a backup and restore it on another machine with documented commands** that need no Docker and no program that is not in the package. The other machine may be another supported system or chip: a person moves from a laptop to a small server. The backup holds the vault key and says that it is a secret. After a restore every stored credential opens. An example that must still fail: a restore with the wrong vault key is refused loudly, as today.
 21. **A backup taken while Postern runs is either consistent or refused.** It is never silently torn.
 22. **A person with a container install can move to this one** and keep their data, their credentials, their agent keys and their wake-up requests. The path is documented and was run once from a throwaway container install, with the run recorded in the design note. It is a path, not a product: no tool is required by this plan.
 
@@ -114,6 +114,7 @@ Each one was seen in a test or in another project's reports. The evidence page h
 - **`npx` runs from a cache that npm may clear.** A login entry that points into it will one day point at nothing.
 - **A program started at login has no shell environment** and, on a Linux server, may lose its shared memory when the person logs out.
 - **Only the server and its two control programs ship.** No dump, restore or upgrade program. A plan that reaches for one has to say where it comes from.
+- **A Postgres data folder is not portable.** It belongs to one Postgres major, one system and one chip, and another project found that even the language setting of the machine that made it can stop it from starting elsewhere. A copy of the folder is a backup for the same machine only.
 - **Optional platform packages are sometimes not installed** by other package managers. Missing database programs must read as that, not as a crash.
 - **A second full gateway process would poll every source twice,** because the scheduler has no lock across processes, and would crash on the agent port that is taken.
 - **A test that cannot fail is this project's signature defect.** For every new test, break what it guards and see it go red. A start-and-stop test that passes when the database never started proves nothing.
