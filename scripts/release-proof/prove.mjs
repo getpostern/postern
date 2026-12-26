@@ -23,7 +23,8 @@
 //                          [--project <compose project>]
 //
 // --work must be absent or empty, and outside the checkout. Every home, install and log is made under
-// it and left there for reading; nothing outside it is written except npm's own cache. The command is
+// it and left there for reading; nothing outside it is written except npm's own cache (and, for
+// container-move, Docker's own state: an image tag and containers that it removes). The command is
 // run with HOME pointed at a folder under --work, POSTERN_HOME at a decoy, and a DATABASE_URL, REST_PORT
 // and MCP_HTTP_PORT in its environment that would break the run if they were read; every home is given
 // with --home, and its ports are set in its settings.env. The default ports 8787, 8788 and 18787 are
@@ -360,6 +361,12 @@ async function status(ctx, inst, home) {
 function newHome(ctx, name) {
   ctx.homeCount = (ctx.homeCount ?? 0) + 1;
   const home = path.join(ctx.work, `h${ctx.homeCount}`);
+  // The command refuses a home whose socket path would pass 103 bytes; say so before it does.
+  const socket = path.join(home, "run", ".s.PGSQL.54321");
+  check(
+    socket.length <= 103,
+    `--work is too deep: the database socket would be ${socket.length} bytes (103 at most)`,
+  );
   say(`home ${home} is ${name}`);
   mkdirSync(home, { mode: 0o700 });
   chmodSync(home, 0o700);

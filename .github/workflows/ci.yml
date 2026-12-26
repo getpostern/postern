@@ -117,6 +117,18 @@ jobs:
       - name: Install dependencies (clean, lockfile-exact)
         run: npm ci
 
+      # The npm package bundles what `npm ci` installs from the committed lockfile, so that file must be
+      # the one npm itself would write: a lockfile that `npm install` rewrites says one thing and installs
+      # another. (The first lockfile of the one-command install listed the four database packages twice.)
+      - name: The lockfile is the one npm would write
+        run: |
+          npm install --no-audit --no-fund
+          if [ -n "$(git status --porcelain -- package.json package-lock.json)" ]; then
+            git diff -- package.json package-lock.json | head -40
+            echo "::error::npm install changes package-lock.json. Run npm install and commit the lockfile it writes."
+            exit 1
+          fi
+
       - name: Install Console dependencies (apps/web has its own lockfile)
         run: npm ci --prefix apps/web
 
