@@ -61,6 +61,7 @@ import { loadPlaidApp } from "../plaid/app-config.js";
 import { classifyItemError } from "../plaid/health.js";
 import { ITEM_REMOVED } from "../core/freshness.js";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { sweepFence } from "../sync/fence.js";
 
 // ── Normalized row shapes (decimals carried as STRINGS → exact numeric, never JS float) ─────────
 
@@ -886,7 +887,7 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
 
     // The holdings snapshot-reconcile fence anchor (#36): rows upserted during THIS sync carry
     // ingested_at >= syncStartedAt (both stamped from this process's clock) and survive the fence.
-    const syncStartedAt = new Date();
+    const syncStartedAt = sweepFence();
 
     // Connection-health refresh (sub-unit B) + institution enrichment via ONE /item/get (reusing the
     // SAME read for both — pollItemHealth is the standalone health API; sync folds health into this

@@ -172,11 +172,14 @@ describe.skipIf(!HAS_DB)("Microsoft calendar: a window move is quiet, everything
   });
 
   // Control (the review's B4): no claim covers the sweep, so a real deletion inside the new window is recorded.
+  // The row was written by an earlier run, so its ingested_at is before this run's fence: the column's
+  // default now() can fall in the fence's own millisecond on a fast local server, where the fence reads a
+  // tie as "written by this run".
   it("a real deletion inside the new window, at the old edge, is recorded by the sweep", async () => {
     const id = await conn({ ageDays: 300, watchedDaysAgo: 300, lastSyncAgoMs: 5 * 60_000, window: reanchoring() });
     await pool.query(
-      `insert into calendar_events (connection_id, user_id, source_object_id, summary, starts_at, raw)
-       values ($1, $2, 'ev-edge', 'Invented edge', now() + interval '99 days', '{}')`,
+      `insert into calendar_events (connection_id, user_id, source_object_id, summary, starts_at, raw, ingested_at)
+       values ($1, $2, 'ev-edge', 'Invented edge', now() + interval '99 days', '{}', now() - interval '5 minutes')`,
       [id, USER],
     );
     const log = await run(id, initial([event("ev-keep", "Invented keep", 50 * DAY, 400 * DAY)]));

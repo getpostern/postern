@@ -52,6 +52,7 @@ import type {
   SearchObject,
 } from "imapflow";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { sweepFence } from "../sync/fence.js";
 import { heldInFolder, rekeyFolder } from "../sync/rekey.js";
 import {
   credentialFingerprint,
@@ -632,6 +633,9 @@ export class GmailConnector implements Connector<MailMessageRow> {
     const windowDays = ctx.windowDays;
     const windowed = typeof windowDays === "number" && Number.isFinite(windowDays) && windowDays > 0;
     const runStartedAt = new Date();
+    // The sweep's fence, apart from the window's clock: sweepFence orders it against the rows' stamps
+    // (src/sync/fence.ts), and it must not move where the window starts. Taken before the first record.
+    const sweptFrom = sweepFence();
     const windowStartMs = windowed ? runStartedAt.getTime() - windowDays * DAY_MS : 0;
     // The 1-day pad absorbs Gmail's documented INTERNALDATE quirks (fixed-Pacific day boundary;
     // migrated-mail date overrides — RFC 3501 SINCE is date-granular on INTERNALDATE).
@@ -862,7 +866,7 @@ export class GmailConnector implements Connector<MailMessageRow> {
         // old generation is already re-keyed in place or removed (rekeyAfterReset), whatever this does.
         // Runs before the final `pending` yield, and reconcileObjectSnapshot FLUSHES the runner's
         // open write buffer for this connection before it sweeps (perf-ingest-batching), so every
-        // earlier record of this run is on disk with ingested_at ≥ runStartedAt — inside the fence.
+        // earlier record of this run is on disk with ingested_at ≥ sweptFrom — inside the fence.
         // (Until that flush existed, buffering made this paragraph false: a yielded record could
         // still be in memory, leaving the previous run's row exposed to the sweep.) A live `pending`
         // — always the product of a censused fetch when the sweep runs — is in censusSoids too, so
@@ -870,10 +874,10 @@ export class GmailConnector implements Connector<MailMessageRow> {
         // resurrectPresent (BLOCK fold #2): a census sighting is a LIVE sighting — a tombstoned
         // in-window row the census still contains gets deleted_at cleared BEFORE the tombstone
         // pass (ADR 0004; self-healing for UNCHANGED messages a past false sweep tombstoned).
-        await reconcileObjectSnapshot(ctx.connectionId, "mail", "message", censusSoids, runStartedAt, {
+        await reconcileObjectSnapshot(ctx.connectionId, "mail", "message", censusSoids, sweptFrom, {
           column: "received_at",
           from: new Date(windowStartMs + DAY_MS),
-          to: runStartedAt,
+          to: sweptFrom,
           resurrectPresent: true,
         });
         // Stamp ONLY after a successful sweep (a sweep failure throws past this — the clock never
