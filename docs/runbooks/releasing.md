@@ -1,6 +1,6 @@
 # Runbook — releasing
 
-One tag publishes both ways to install Postern: the container image (`ghcr.io/getpostern/postern`) and the npm package (`postern`). The workflow is [`.github/workflows/release.yml`](../../.github/workflows/release.yml). Neither is published unless every proof in it passed. Nobody publishes from a laptop: a pack or a publish in a checkout is refused.
+One tag publishes both ways to install Postern: the container image (`ghcr.io/getpostern/postern`) and the npm package (`postern`). The workflow is [`.github/workflows/release.yml`](../../.github/workflows/release.yml). Neither is published unless every proof in it passed. Releases are made only by this workflow: a pack or a publish in a checkout is refused, and a package packed by hand from a working tree is never a release.
 
 ## Cut a release
 
@@ -24,7 +24,11 @@ One tag publishes both ways to install Postern: the container image (`ghcr.io/ge
 
    The workflow refuses a tag that does not equal `package.json`'s version, and a tag on a commit that is not on `main`.
 
-4. Watch the run. When both publish jobs are green, the release is out. A prerelease goes to npm's `next` tag; `latest` moves only on a tag push.
+4. Watch the run. When both publish jobs are green, the release is out.
+
+**The `latest` rule, the same on npm and on the image:** `latest` moves only on a pushed tag that is not a prerelease. A prerelease (`v0.4.0-rc.1`) goes to npm's `next` tag, and the image gets no `latest`. A manual run never moves `latest` on either: it is a re-run or a repair, often of an older tag. If a repair should become the latest, move it by hand: `npm dist-tag add postern@<version> latest` (with your two-factor code), and for the image `docker buildx imagetools create -t ghcr.io/getpostern/postern:latest ghcr.io/getpostern/postern:<version>`.
+
+**Security fixes in dependencies.** The npm package bundles its whole dependency tree, exactly as tested, so a fix in a dependency reaches people only through a new Postern release: update the lockfile, and release. `npm audit` on a person's machine cannot change a bundled package.
 
 ## What the workflow proves before it publishes
 
@@ -50,7 +54,7 @@ One tag publishes both ways to install Postern: the container image (`ghcr.io/ge
 - **npm:** if `postern@<version>` is already out with the same integrity hash, the job passes without publishing. If it is out with other bytes, the job fails.
 - **image:** if `ghcr.io/getpostern/postern:<version>` exists and its `org.opencontainers.image.revision` label is this commit, the job puts the tags on it again and attests it, and nothing new is pushed. If the label names another commit, the job fails.
 
-Nothing is ever overwritten. A run by hand never moves `latest` backwards.
+Nothing is ever overwritten, and a run by hand never moves `latest`.
 
 **What not to do.** Do not delete and push a tag again on other code: npm refuses a version a second time, and the image job refuses another commit under that version. If the code must change, release the next version.
 

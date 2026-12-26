@@ -684,8 +684,10 @@ jobs:
               process.exit(1);
             }' "$v"
 
-      # `latest` moves only on a tag PUSH, as with the image: a manual run is a re-run or a repair, and
-      # a repair of an older version must never drag `latest` back onto it. A prerelease is `next`.
+      # THE `latest` RULE, the same for npm and the image: `latest` moves only on a pushed tag that is not
+      # a prerelease. A prerelease goes to npm's `next` (and the image gets no `latest`). A manual run is a
+      # re-run or a repair, often of an older tag, so it never moves `latest` on either; the owner moves it
+      # by hand if a repair should become the latest (docs/runbooks/releasing.md).
       - name: Choose the dist-tag
         id: tag
         env:
@@ -697,15 +699,7 @@ jobs:
               if [ "$GITHUB_EVENT_NAME" = "push" ]; then
                 tag=latest
               else
-                cur="$(npm view postern dist-tags.latest --userconfig "$RUNNER_TEMP/anonymous.npmrc")"
-                if node -e '
-                  const [a, b] = process.argv.slice(1).map((v) => v.split(".").map(Number));
-                  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) process.exit(a[i] > b[i] ? 0 : 1);
-                  process.exit(1);' "$VERSION" "$cur"; then
-                  tag=latest
-                else
-                  tag="release-$(echo "$VERSION" | cut -d. -f1-2)"
-                fi
+                tag="release-$(echo "$VERSION" | cut -d. -f1-2)"
               fi
               ;;
           esac
@@ -826,13 +820,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Tags derived from the ref, not hand-written:
-      #   v1.2.3 -> :1.2.3, :1.2, :1  and, on a tag PUSH, :latest
+      #   v1.2.3 -> :1.2.3, :1.2, :1  and, on a tag PUSH of a version that is not a prerelease, :latest
       #
-      # `latest` keys on the EVENT, not on the ref shape. `startsWith(github.ref, 'refs/tags/v')` was
-      # wrong for the stated intent: workflow_dispatch can be launched with a tag selected as its
-      # ref, which satisfies that condition exactly — so a repair run against an OLD tag would have
-      # dragged the tag every quickstart pulls by default backwards onto it. A dispatch is a re-run
-      # or a repair; it republishes the version tags and moves nothing else.
+      # THE `latest` RULE (the same as publish-npm's): `latest` moves only on a pushed tag that is not a
+      # prerelease. metadata-action's own default (`flavor: latest=auto`) adds `latest` to every tag that
+      # is not a prerelease, whatever the event, so a repair run on an OLD tag dragged the tag every
+      # quickstart pulls backwards onto it. `latest=false` turns that off; the one raw rule below is the
+      # only source of `latest`. A dispatch republishes the version tags and moves nothing else.
       - name: Derive image tags
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
@@ -842,11 +836,13 @@ jobs:
           # the images when they were built.
           labels: |
             org.opencontainers.image.licenses=Apache-2.0
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ github.event_name == 'push' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}
 
       # The preflight above proves the REF is a version tag; this proves the DERIVATION produced
       # something from it. Two different failures — a malformed tag (`v1.2.3-rc.1+build`, a `v` with
