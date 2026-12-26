@@ -3,15 +3,14 @@
 //
 // A registry of one package, on 127.0.0.1, for the release proof.
 //
-// WHY THE PROOF DOES NOT SIMPLY RUN `npm install ./postern-x.y.z.tgz`. npm takes a package's
-// npm-shrinkwrap.json only when the registry says the version has one (`_hasShrinkwrap: true` in its
-// metadata; the public registry sets it at publish). An install from a tarball path never reads it:
-// tried on 26 December 2026, it resolved every dependency afresh by its range, and 12 of 55 packages
-// came out at versions the lockfile does not hold (pg 8.23.1 for the tested 8.21.0). So a proof that
-// installs the tarball by path would prove a dependency tree that no person gets. This server serves
-// the packed file, byte for byte, as `postern@<version>` with the flag the registry sets, so the install
-// takes the same path as `npm install -g postern`. Every other request is sent on to the public
-// registry, which is what a person's npm reaches.
+// It serves the packed file, byte for byte, as `postern@<version>`, so the proof installs it the way a
+// person does (`npm install -g postern`, `npx postern`), by name from a registry, and not by a path.
+// npm treats a path differently: on 26 December 2026 an install of the tarball by its path ignored the
+// npm-shrinkwrap.json that the package then carried, which a registry install took. (The package now
+// bundles its dependencies instead; see pack-hooks.mjs.) Every other request goes on to the public
+// registry, which is what a person's npm reaches. npm sends them here because it rewrites the public
+// registry's tarball addresses to the configured registry; npm 12 refuses a tarball address of another
+// host than the configured registry (EALLOWREMOTE), so that rewrite must stay on.
 
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
@@ -24,9 +23,6 @@ const UPSTREAM = "https://registry.npmjs.org";
 export async function startRegistry(tgz) {
   const bytes = readFileSync(tgz);
   const pkg = JSON.parse(execFileSync("tar", ["-xzOf", tgz, "package/package.json"], { encoding: "utf8" }));
-  const hasShrinkwrap = execFileSync("tar", ["-tzf", tgz], { encoding: "utf8" })
-    .split("\n")
-    .includes("package/npm-shrinkwrap.json");
   const integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64");
   const shasum = createHash("sha1").update(bytes).digest("hex");
   const file = `/${pkg.name}/-/${pkg.name}-${pkg.version}.tgz`;
@@ -38,7 +34,8 @@ export async function startRegistry(tgz) {
       const version = {
         ...pkg,
         _id: `${pkg.name}@${pkg.version}`,
-        _hasShrinkwrap: hasShrinkwrap,
+        // What the public registry records for a version: whether its tarball holds a shrinkwrap.
+        _hasShrinkwrap: false,
         dist: { tarball: base + file, integrity, shasum },
       };
       const body = JSON.stringify({

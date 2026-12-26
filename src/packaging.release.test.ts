@@ -235,10 +235,8 @@ describe("package identity and license", () => {
     expect("cpu" in pkg).toBe(false);
   });
 
-  it("`files` is exactly the shipped set, and the shrinkwrap is in it", () => {
-    // `npm pack` leaves npm-shrinkwrap.json out unless `files` names it, and a registry install takes
-    // the tested dependency tree only from that file (ADR 0048, point 8). Test helpers are compiled into
-    // dist/ by the build config and are taken out here.
+  it("`files` is exactly the shipped set, and every dependency is bundled", () => {
+    // Test helpers are compiled into dist/ by the build config and are taken out here.
     expect(pkg.files).toEqual([
       "dist/",
       "!dist/test-support/",
@@ -247,8 +245,21 @@ describe("package identity and license", () => {
       "THIRD-PARTY-NOTICES.md",
       "NOTICE",
       "SECURITY.md",
-      "npm-shrinkwrap.json",
     ]);
+    // ADR 0048, point 8: the package carries the full tested tree. It is bundled, because npm 12 reads
+    // no npm-shrinkwrap.json (scripts/release-proof/pack-hooks.mjs). `true` bundles every dependency,
+    // so a dependency added later cannot be left out of the bundle by a list that was not updated.
+    expect(pkg.bundleDependencies).toBe(true);
+    // The lockfile says which packages that is; the packed tarball is checked against it.
+    const lock = JSON.parse(read("package-lock.json")) as {
+      packages: Record<string, { inBundle?: boolean; dev?: boolean }>;
+    };
+    const inBundle = Object.entries(lock.packages).filter(([, e]) => e.inBundle);
+    expect(inBundle.length).toBeGreaterThan(Object.keys(pkg.dependencies as object).length); // guard
+    for (const dep of Object.keys(pkg.dependencies as object)) {
+      expect(lock.packages[`node_modules/${dep}`]?.inBundle).toBe(true);
+    }
+    expect(inBundle.filter(([k, e]) => e.dev || k.includes("@embedded-postgres/"))).toEqual([]);
   });
 
   it("the npm package's database programs are four exact pins of one version, on the image's Postgres major", () => {
@@ -287,10 +298,9 @@ describe("package identity and license", () => {
     // Acceptance 16: it works when no install script runs, so it must not need one of its own.
     const scripts = pkg.scripts as Record<string, string>;
     for (const s of ["preinstall", "install", "postinstall"]) expect(scripts[s]).toBeUndefined();
-    // The tarball is built fresh, with its shrinkwrap, by these two hooks (src/packaging.pack.test.ts
-    // proves what they do; this only pins that npm runs them).
+    // The tarball is built fresh by this hook (src/packaging.pack.test.ts proves what it does; this
+    // only pins that npm runs it).
     expect(scripts.prepack).toBe("node scripts/release-proof/pack-hooks.mjs prepack");
-    expect(scripts.postpack).toBe("node scripts/release-proof/pack-hooks.mjs postpack");
   });
 
   it("the image does not carry the npm package's database programs", () => {
@@ -586,10 +596,15 @@ describe("the release workflow publishes both ways, and only after every proof",
     for (const job of ci.values()) expect(job).not.toContain("--omit=optional");
   });
 
-  it("the image does not mark itself as the npm install", () => {
+  it("the image marks itself as the image install, and nothing marks it as the npm install", () => {
     // The npm path sets POSTERN_INSTALL=npm for its gateway, so that the vault's words name the home
-    // folder instead of the Docker volume. The image must never set it.
+    // folder instead of the Docker volume. The image sets `image`: `postern backup --env` runs only where
+    // that marker is set, because on an npm install it would read the shell's database address and a
+    // key path relative to the working folder.
+    const runner = dockerfile.slice(dockerfile.indexOf("AS runner"));
+    expect(runner.length).toBeGreaterThan(100); // guard: the runner stage was found
+    expect(runner).toMatch(/^ENV POSTERN_INSTALL=image\s*$/m);
     for (const text of [dockerfile, read("docker-compose.yml")])
-      expect(text).not.toContain("POSTERN_INSTALL");
+      expect(text).not.toMatch(/POSTERN_INSTALL[=:]\s*"?npm/);
   });
 });

@@ -1,11 +1,11 @@
 // The PACKED package, not the checkout: this file runs `npm pack` for real and reads the tarball it
 // made. Its sibling src/packaging.release.test.ts reads package.json as text; that says what the
 // package CLAIMS. This says what npm actually PUTS IN IT, which is a different thing, and the gap has
-// already been paid for twice:
-//   - `npm pack` leaves npm-shrinkwrap.json out unless `files` names it, and a registry install then
-//     resolves every dependency afresh instead of taking the tested tree (ADR 0048, point 8). And a
-//     shrinkwrap that still lists the development packages makes a project install (`npx postern`)
-//     download them too.
+// already been paid for:
+//   - The tested dependency tree (ADR 0048, point 8) first travelled as npm-shrinkwrap.json, which
+//     `npm pack` leaves out unless `files` names it, and which npm 12 does not read at all. The
+//     dependencies are now bundled (scripts/release-proof/pack-hooks.mjs), and the check below compares
+//     the bundle with the lockfile, package by package.
 //   - `files` listed apps/web/dist/, and the tarball still held no Console, because apps/web/.gitignore
 //     ignores `dist` and an ignore file in a subfolder wins over `files`. Nothing in npm said so.
 //
@@ -44,9 +44,12 @@ interface CheckResult {
   files: string[];
 }
 
-function check(tgz: string, repo: string | null): CheckResult {
-  const r = spawnSync(process.execPath, [CHECKER, tgz, ...(repo ? ["--repo", repo] : [])], {
+/** Runs the checker on a tarball, or with `--unpacked` on a folder that holds `package/`. */
+function check(target: string | { unpacked: string }, repo: string | null): CheckResult {
+  const what = typeof target === "string" ? [target] : ["--unpacked", target.unpacked];
+  const r = spawnSync(process.execPath, [CHECKER, ...what, ...(repo ? ["--repo", repo] : [])], {
     encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
   });
   // Exit 2 means the checker could not check at all; that must never read as a result.
   expect(r.status === 0 || r.status === 1, `check-tarball exited ${r.status}: ${r.stderr}`).toBe(true);
@@ -56,9 +59,17 @@ function check(tgz: string, repo: string | null): CheckResult {
 let work: string;
 let tgz: string;
 let packed: CheckResult;
+let statusBefore: string;
+
+const gitStatus = () =>
+  execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
 
 beforeAll(() => {
   work = mkdtempSync(path.join(tmpdir(), "postern-pack-test-"));
+  statusBefore = gitStatus();
   for (const rel of STALE) {
     mkdirSync(path.dirname(path.join(REPO_ROOT, rel)), { recursive: true });
     writeFileSync(path.join(REPO_ROOT, rel), "// left by an older build\n");
@@ -90,7 +101,7 @@ describe("the packed tarball", () => {
     expect(packed.files.length).toBeGreaterThan(100);
     expect(packed.files).toContain("dist/index.js");
     expect(packed.files).toContain("apps/web/dist/index.html");
-    expect(packed.files).toContain("npm-shrinkwrap.json");
+    expect(packed.files).toContain("node_modules/pg/package.json"); // the bundle is there
     expect(packed.files.filter((f) => f.startsWith("db/migrations/")).length).toBeGreaterThan(20);
     expect(packed.problems).toEqual([]);
   });
@@ -103,8 +114,9 @@ describe("the packed tarball", () => {
     }
   });
 
-  it("leaves no shrinkwrap in the checkout, so `npm ci` there still reads the lockfile", () => {
-    expect(existsSync(path.join(REPO_ROOT, "npm-shrinkwrap.json"))).toBe(false);
+  it("leaves the checkout as it was: no tracked file changed, no file added", () => {
+    // The pack writes only the two build folders, which git ignores.
+    expect(gitStatus()).toBe(statusBefore);
   });
 });
 
@@ -118,19 +130,28 @@ describe("the tarball check can fail", () => {
     execFileSync("tar", ["-xzf", tgz, "-C", tree]);
   });
 
-  function variant(name: string, change: (pkgDir: string) => void): CheckResult {
+  // A copy of the unpacked tree with one change, checked as a folder (packing each variant again took
+  // seconds apiece). Only the cases about the bundle copy node_modules/; for the others the checker then
+  // also reports the missing bundle, and each case asserts only its own defect.
+  function variant(name: string, change: (pkgDir: string) => void, bundle: boolean): CheckResult {
     const dir = path.join(work, `variant-${name}`);
-    cpSync(tree, dir, { recursive: true });
+    const nodeModules = path.join(tree, "package", "node_modules");
+    cpSync(tree, dir, { recursive: true, filter: (src) => bundle || !src.startsWith(nodeModules) });
     change(path.join(dir, "package"));
-    const file = path.join(work, `variant-${name}.tgz`);
-    execFileSync("tar", ["-czf", file, "-C", dir, "package"]);
-    return check(file, REPO_ROOT);
+    return check({ unpacked: dir }, REPO_ROOT);
   }
   const write = (p: string, text: string) => {
     mkdirSync(path.dirname(p), { recursive: true });
     writeFileSync(p, text);
   };
 
+  const BUNDLE_CASES = [
+    "unbundled-dependency",
+    "drifted-bundle",
+    "dev-package-bundled",
+    "database-package-bundled",
+    "bundled-install-script",
+  ];
   const cases: [string, (d: string) => void, RegExp][] = [
     [
       "test",
@@ -167,26 +188,45 @@ describe("the tarball check can fail", () => {
       (d) => rmSync(path.join(d, "apps/web/dist"), { recursive: true }),
       /apps\/web\/dist\/index\.html: missing/,
     ],
-    ["no-shrinkwrap", (d) => rmSync(path.join(d, "npm-shrinkwrap.json")), /npm-shrinkwrap\.json: missing/],
     [
-      "drifted-shrinkwrap",
-      (d) => {
-        const p = path.join(d, "npm-shrinkwrap.json");
-        const sw = JSON.parse(readFileSync(p, "utf8")) as { packages: Record<string, { version?: string }> };
-        sw.packages["node_modules/pg"].version = "8.0.0";
-        writeFileSync(p, JSON.stringify(sw, null, 2) + "\n");
-      },
-      /npm-shrinkwrap\.json: differs from the committed package-lock\.json at 1 entr/,
+      "unbundled-dependency",
+      (d) => rmSync(path.join(d, "node_modules/pg"), { recursive: true }),
+      /node_modules\/pg: the dependency is not bundled/,
     ],
     [
-      "dev-in-shrinkwrap",
+      "drifted-bundle",
       (d) => {
-        const p = path.join(d, "npm-shrinkwrap.json");
-        const sw = JSON.parse(readFileSync(p, "utf8")) as { packages: Record<string, unknown> };
-        sw.packages["node_modules/typescript"] = { version: "5.7.2", dev: true };
-        writeFileSync(p, JSON.stringify(sw, null, 2) + "\n");
+        const p = path.join(d, "node_modules/pg/package.json");
+        writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, "utf8")), version: "8.0.0" }));
       },
-      /npm-shrinkwrap\.json: lists 1 development package/,
+      /node_modules\/pg: bundled at 8\.0\.0, the lockfile has/,
+    ],
+    [
+      "dev-package-bundled",
+      (d) =>
+        write(
+          path.join(d, "node_modules/typescript/package.json"),
+          '{"name":"typescript","version":"5.7.2"}',
+        ),
+      /node_modules\/typescript: bundled, but not in the lockfile's bundle/,
+    ],
+    [
+      "database-package-bundled",
+      (d) =>
+        write(
+          path.join(d, "node_modules/@embedded-postgres/linux-x64/package.json"),
+          '{"name":"@embedded-postgres/linux-x64","version":"16.16.0-beta.19"}',
+        ),
+      /node_modules\/@embedded-postgres\/linux-x64: a database package is bundled/,
+    ],
+    [
+      "bundled-install-script",
+      (d) => {
+        const p = path.join(d, "node_modules/ws/package.json");
+        const meta = JSON.parse(readFileSync(p, "utf8")) as { scripts?: Record<string, string> };
+        writeFileSync(p, JSON.stringify({ ...meta, scripts: { ...meta.scripts, postinstall: "node x" } }));
+      },
+      /node_modules\/ws: a bundled package with a postinstall script/,
     ],
     [
       "no-migration",
@@ -234,8 +274,9 @@ describe("the tarball check can fail", () => {
   ];
 
   for (const [name, change, problem] of cases) {
-    it(`names the defect: ${name}`, () => {
-      const r = variant(name, change);
+    const bundle = BUNDLE_CASES.includes(name);
+    it(`names the defect: ${name}`, { timeout: 60_000 }, () => {
+      const r = variant(name, change, bundle);
       expect(r.ok).toBe(false);
       expect(r.problems.some((p) => problem.test(p))).toBe(true);
     });

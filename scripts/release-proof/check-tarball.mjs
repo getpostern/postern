@@ -7,11 +7,17 @@
 // the Console, the migration files, the notices, the tested dependency tree) and nothing private (no
 // test, fixture, plan, source map, source file or local path).
 //
+// The dependencies are bundled in the tarball (scripts/release-proof/pack-hooks.mjs says why). Inside
+// node_modules/ the rules of our own files do not apply (a dependency ships what it ships); there the
+// check is that the bundle is exactly the lockfile's: the packages marked `inBundle`, at their versions,
+// no other package, no database package, and no install script.
+//
 // It reads the TARBALL, never the checkout's build folders: a file that is only in the checkout cannot
 // make it pass. With --repo it also compares the tarball with the checkout it came from: the migration
-// files byte for byte, package.json, and the shrinkwrap against the committed lockfile.
+// files byte for byte, package.json, and the bundle against the committed lockfile.
 //
 //   node scripts/release-proof/check-tarball.mjs <file.tgz> [--repo <checkout>] [--extract-to <dir>]
+//   node scripts/release-proof/check-tarball.mjs --unpacked <dir holding package/> [--repo <checkout>]
 //
 // Prints one JSON object { ok, problems, files } on stdout. Exit 0 when there is no problem, 1 when
 // there is one, 2 when it could not check at all. Uses only node: modules and the system `tar`.
@@ -31,7 +37,6 @@ export const SHIPPED_FILES = [
   "THIRD-PARTY-NOTICES.md",
   "NOTICE",
   "SECURITY.md",
-  "npm-shrinkwrap.json",
 ];
 
 /** The platform packages of the database programs (ADR 0048), pinned in optionalDependencies. */
@@ -42,15 +47,10 @@ export const PLATFORM_PACKAGES = [
   "@embedded-postgres/linux-x64",
 ];
 
-const TOP_LEVEL = [
-  "package.json",
-  "README.md",
-  "LICENSE",
-  "NOTICE",
-  "SECURITY.md",
-  "THIRD-PARTY-NOTICES.md",
-  "npm-shrinkwrap.json",
-];
+const TOP_LEVEL = ["package.json", "README.md", "LICENSE", "NOTICE", "SECURITY.md", "THIRD-PARTY-NOTICES.md"];
+
+/** The folder of a bundled package (not a sub-folder of one that carries its own package.json). */
+const PACKAGE_ROOT = /^node_modules\/(@[^/]+\/)?[^/@.][^/]*(\/node_modules\/(@[^/]+\/)?[^/@.][^/]*)*$/;
 
 const EXACT_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 
@@ -60,11 +60,13 @@ function allowed(p) {
   if (/^dist\/.+\.js$/.test(p)) return true;
   if (/^apps\/web\/dist\/.+/.test(p)) return true;
   if (/^db\/migrations\/\d{4}_[a-z0-9_]+\.sql$/.test(p)) return true;
+  if (p.startsWith("node_modules/")) return true; // the bundle, checked as a whole below
   return false;
 }
 
-/** Shapes that are never shipped, even inside an allowed folder. */
+/** Shapes that are never shipped among our own files, even inside an allowed folder. */
 function forbidden(p) {
+  if (p.startsWith("node_modules/")) return null;
   if (/\.(test|spec|fixtures|conformance)\.[cm]?[jt]sx?$/.test(p))
     return "a test, fixture or conformance file";
   if (/(^|\/)test-support\//.test(p)) return "a test helper";
@@ -74,7 +76,6 @@ function forbidden(p) {
   if (/\.(ts|tsx|mts|cts)$/.test(p)) return "a source file";
   if (/(^|\/)(\.env[^/]*|\.pci|master\.key|[^/]*\.pem)$/.test(p)) return "a secret-shaped file";
   if (/(^|\/)(docs|specs)\//.test(p)) return "a plan or a doc folder";
-  if (/(^|\/)node_modules\//.test(p)) return "a bundled dependency";
   return null;
 }
 
@@ -141,8 +142,11 @@ export function checkUnpacked(root, repo) {
       if (pkg.scripts?.[s] !== undefined)
         problems.push(`package.json: a ${s} script (the install must need none)`);
     }
-    if (pkg.bundleDependencies || pkg.bundledDependencies)
-      problems.push("package.json: bundled dependencies");
+    if (pkg.bundleDependencies !== true || "bundledDependencies" in pkg) {
+      problems.push(
+        `package.json: bundleDependencies is ${JSON.stringify(pkg.bundleDependencies)}, not true`,
+      );
+    }
     const opt = pkg.optionalDependencies ?? {};
     const optNames = Object.keys(opt).sort();
     if (JSON.stringify(optNames) !== JSON.stringify(PLATFORM_PACKAGES)) {
@@ -204,62 +208,44 @@ export function checkUnpacked(root, repo) {
     }
   }
 
-  // ── the tested dependency tree ──
-  if (has.has("npm-shrinkwrap.json") && pkg) {
-    let sw = null;
+  // ── the tested dependency tree: the bundle ──
+  const bundled = new Map(); // package folder -> its package.json
+  for (const p of files) {
+    if (!p.startsWith("node_modules/") || !p.endsWith("/package.json")) continue;
+    const dir = p.slice(0, -"/package.json".length);
+    if (!PACKAGE_ROOT.test(dir)) continue;
     try {
-      sw = JSON.parse(readText("npm-shrinkwrap.json"));
+      bundled.set(dir, JSON.parse(readText(p)));
     } catch {
-      problems.push("npm-shrinkwrap.json: not JSON");
+      problems.push(`${p}: not JSON`);
     }
-    const rootEntry = sw?.packages?.[""];
-    if (sw && (!(sw.lockfileVersion >= 2) || !rootEntry)) {
-      problems.push("npm-shrinkwrap.json: not a lockfile of version 2 or 3");
-    } else if (sw) {
-      if (rootEntry.name !== pkg.name || rootEntry.version !== pkg.version || sw.version !== pkg.version) {
-        problems.push(
-          `npm-shrinkwrap.json: is for ${rootEntry.name}@${rootEntry.version}, not ${pkg.name}@${pkg.version}`,
-        );
-      }
-      for (const dep of Object.keys(pkg.dependencies ?? {})) {
-        if (!sw.packages[`node_modules/${dep}`])
-          problems.push(`npm-shrinkwrap.json: no entry for the dependency ${dep}`);
-      }
-      for (const [dep, version] of Object.entries(pkg.optionalDependencies ?? {})) {
-        const e = sw.packages[`node_modules/${dep}`];
-        if (!e || e.version !== version || e.optional !== true || !e.integrity) {
-          problems.push(
-            `npm-shrinkwrap.json: ${dep} is not locked at ${version} as an optional package with an integrity`,
-          );
-        }
-      }
-      // No development package: npm installs the ones a dependency's shrinkwrap lists (see pack-hooks.mjs).
-      const dev = Object.keys(sw.packages).filter((k) => sw.packages[k].dev === true);
-      if (dev.length)
-        problems.push(`npm-shrinkwrap.json: lists ${dev.length} development package(s), e.g. ${dev[0]}`);
-      if (rootEntry.devDependencies) problems.push("npm-shrinkwrap.json: its root lists devDependencies");
+  }
+  if (pkg) {
+    for (const dep of Object.keys(pkg.dependencies ?? {})) {
+      if (!bundled.has(`node_modules/${dep}`))
+        problems.push(`node_modules/${dep}: the dependency is not bundled`);
     }
-    // The tree is exactly the tested one: every entry of the committed lockfile that is not for
-    // development, unchanged, and no entry the lockfile does not have. Checked here entry by entry,
-    // independently of the hook that wrote the file.
-    if (repo && sw?.packages) {
-      const lock = JSON.parse(readFileSync(path.join(repo, "package-lock.json"), "utf8"));
-      const { devDependencies: _dev, ...lockRoot } = lock.packages[""] ?? {};
-      const want = { ...lock.packages, "": lockRoot };
-      for (const k of Object.keys(want)) if (want[k].dev === true) delete want[k];
-      const drift = [];
-      for (const k of new Set([...Object.keys(want), ...Object.keys(sw.packages)])) {
-        if (JSON.stringify(want[k]) !== JSON.stringify(sw.packages[k])) drift.push(k === "" ? "(root)" : k);
-      }
-      const { packages: _a, ...lockTop } = lock;
-      const { packages: _b, ...swTop } = sw;
-      if (JSON.stringify(lockTop) !== JSON.stringify(swTop)) drift.push("(top-level fields)");
-      if (drift.length) {
-        problems.push(
-          `npm-shrinkwrap.json: differs from the committed package-lock.json at ${drift.length} entr(y/ies), e.g. ${drift[0]}`,
-        );
-      }
+  }
+  for (const [dir, meta] of bundled) {
+    if (dir.includes("@embedded-postgres/")) problems.push(`${dir}: a database package is bundled`);
+    for (const s of ["preinstall", "install", "postinstall"]) {
+      if (meta.scripts?.[s] !== undefined) problems.push(`${dir}: a bundled package with a ${s} script`);
     }
+  }
+  if (repo) {
+    const lock = JSON.parse(readFileSync(path.join(repo, "package-lock.json"), "utf8"));
+    const want = new Map(
+      Object.entries(lock.packages ?? {})
+        .filter(([, e]) => e.inBundle === true)
+        .map(([k, e]) => [k, e.version]),
+    );
+    if (want.size === 0) problems.push("package-lock.json: marks no package inBundle");
+    for (const [k, version] of want) {
+      const got = bundled.get(k)?.version;
+      if (got !== version) problems.push(`${k}: bundled at ${got ?? "nothing"}, the lockfile has ${version}`);
+    }
+    for (const k of bundled.keys())
+      if (!want.has(k)) problems.push(`${k}: bundled, but not in the lockfile's bundle`);
   }
   if (repo && pkg) {
     const repoPkg = JSON.parse(readFileSync(path.join(repo, "package.json"), "utf8"));
@@ -283,22 +269,27 @@ export function checkUnpacked(root, repo) {
   return { problems, files };
 }
 
+/** Checks a folder that holds an unpacked tarball's `package/`. Returns { ok, problems, files }. */
+export function checkFolder(dir, { repo = null } = {}) {
+  const top = readdirSync(dir);
+  if (JSON.stringify(top) !== JSON.stringify(["package"])) {
+    return {
+      ok: false,
+      problems: [`the tarball's top level is ${JSON.stringify(top)}, not ["package"]`],
+      files: [],
+    };
+  }
+  const { problems, files } = checkUnpacked(path.join(dir, "package"), repo);
+  return { ok: problems.length === 0, problems, files };
+}
+
 /** Unpacks `tgz` and checks it. Returns { ok, problems, files }. */
 export function checkTarball(tgz, { repo = null, extractTo = null } = {}) {
   if (!tgz || !existsSync(tgz)) throw new Error(`no tarball at ${tgz}`);
   const dir = extractTo ?? mkdtempSync(path.join(tmpdir(), "postern-tgz-"));
   try {
     execFileSync("tar", ["-xzf", path.resolve(tgz), "-C", dir], { stdio: ["ignore", "ignore", "inherit"] });
-    const top = readdirSync(dir);
-    if (JSON.stringify(top) !== JSON.stringify(["package"])) {
-      return {
-        ok: false,
-        problems: [`the tarball's top level is ${JSON.stringify(top)}, not ["package"]`],
-        files: [],
-      };
-    }
-    const { problems, files } = checkUnpacked(path.join(dir, "package"), repo);
-    return { ok: problems.length === 0, problems, files };
+    return checkFolder(dir, { repo });
   } finally {
     if (!extractTo) rmSync(dir, { recursive: true, force: true });
   }
@@ -306,22 +297,26 @@ export function checkTarball(tgz, { repo = null, extractTo = null } = {}) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  const tgz = args.shift();
   const opts = {};
+  let tgz = null;
+  let unpacked = null;
   let result;
   try {
     while (args.length) {
       const a = args.shift();
       if (a === "--repo") opts.repo = args.shift();
       else if (a === "--extract-to") opts.extractTo = args.shift();
+      else if (a === "--unpacked") unpacked = args.shift();
+      else if (!a.startsWith("--") && tgz === null) tgz = a;
       else throw new Error(`unknown argument ${a}`);
     }
-    result = checkTarball(tgz, opts);
+    result = unpacked ? checkFolder(unpacked, opts) : checkTarball(tgz, opts);
   } catch (e) {
     process.stderr.write(`check-tarball: ${e.message}\n`);
     process.exit(2);
   }
-  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
   for (const p of result.problems) process.stderr.write(`check-tarball: ${p}\n`);
-  process.exit(result.ok ? 0 : 1);
+  // Exit only once stdout is written: a pipe takes a large write in parts, and process.exit() before
+  // the last part cuts the JSON short (seen with the four thousand files of the bundle).
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n", () => process.exit(result.ok ? 0 : 1));
 }
