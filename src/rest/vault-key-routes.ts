@@ -11,7 +11,7 @@
 
 import { resolve } from "node:path";
 import { z } from "zod";
-import { acknowledgeVaultKey, vaultKeyStatus, type VaultKeyCustody } from "../secrets/key.js";
+import { acknowledgeVaultKey, installKind, vaultKeyStatus, type InstallKind, type VaultKeyCustody } from "../secrets/key.js";
 import { LOCAL_USER_ID } from "../auth/sectors.js";
 import { auditAdmin } from "../core/lifecycle.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
@@ -26,6 +26,12 @@ export interface VaultKeyView {
   keyExists: boolean;
   /** True when custody is 'env', or the person acknowledged that they hold a copy. */
   backupAcknowledged: boolean;
+  /**
+   * 'npm', 'image', or null for neither (POSTERN_INSTALL; src/secrets/key.ts installKind). Where the key file
+   * sits, what destroys it and how to copy it differ between the two installs, and the Console says the one
+   * that is true here.
+   */
+  install: InstallKind;
 }
 
 function view(): VaultKeyView {
@@ -35,10 +41,11 @@ function view(): VaultKeyView {
     keyPath: s.keyPath === null ? null : resolve(s.keyPath),
     keyExists: s.keyExists,
     backupAcknowledged: s.backupAcknowledged,
+    install: installKind(),
   };
 }
 
-/** GET /api/vault-key — the key's custody, its path, and whether its backup is acknowledged. */
+/** GET /api/vault-key — the key's custody, its path, whether its backup is acknowledged, and the install kind. */
 export async function getVaultKeyRoute(ctx: RouteContext): Promise<void> {
   sendJson(ctx.res, 200, view());
 }

@@ -211,6 +211,8 @@ describe("vaultKeyStatus / acknowledgeVaultKey / vaultBackupNotice (#97)", () =>
       expect(text).toContain("home folder");
       expect(text).not.toContain("pci_master_key");
       expect(text).not.toContain("down -v");
+      // MUTATION: give either notice the image's words on this install → red.
+      expect(text).not.toMatch(/docker|compose|volume|container/i);
     }
     expect(notice).toContain(keyPath);
   });

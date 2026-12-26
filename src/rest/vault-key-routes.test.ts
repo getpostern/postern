@@ -22,7 +22,7 @@ vi.mock("../audit/index.js", async (o) => ({
   },
 }));
 
-const ENV_KEYS = ["PCI_MASTER_KEY", "PCI_MASTER_KEY_ID", "PCI_MASTER_KEY_PATH"] as const;
+const ENV_KEYS = ["PCI_MASTER_KEY", "PCI_MASTER_KEY_ID", "PCI_MASTER_KEY_PATH", "POSTERN_INSTALL"] as const;
 let tmp: string;
 let keyPath: string;
 let keyBytes: Buffer;
@@ -84,7 +84,7 @@ describe("GET /api/vault-key — the state, the place, never the key", () => {
     const r = call();
     await getVaultKeyRoute(r.ctx);
     expect(r.status()).toBe(200);
-    expect(r.json()).toEqual({ custody: "file", keyPath, keyExists: true, backupAcknowledged: false });
+    expect(r.json()).toEqual({ custody: "file", keyPath, keyExists: true, backupAcknowledged: false, install: null });
     expect(leaks(r.raw())).toEqual([]);
   });
 
@@ -94,8 +94,28 @@ describe("GET /api/vault-key — the state, the place, never the key", () => {
     const { getVaultKeyRoute } = await fresh();
     const r = call();
     await getVaultKeyRoute(r.ctx);
-    expect(r.json()).toEqual({ custody: "env", keyPath: null, keyExists: true, backupAcknowledged: true });
+    expect(r.json()).toEqual({ custody: "env", keyPath: null, keyExists: true, backupAcknowledged: true, install: null });
     expect(leaks(r.raw())).toEqual([]);
+  });
+  // The Console's Vault key and Back up rows choose their words by this (SettingsPage.tsx). MUTATION: serve
+  // POSTERN_INSTALL verbatim, or answer "npm" whatever it says → red.
+  it("says which install this is: npm, image, or null for anything else", async () => {
+    process.env.PCI_MASTER_KEY_PATH = keyPath;
+    const cases: Array<[string | undefined, string | null]> = [
+      ["npm", "npm"],
+      ["image", "image"],
+      ["docker", null],
+      ["", null],
+      [undefined, null],
+    ];
+    for (const [env, install] of cases) {
+      if (env === undefined) delete process.env.POSTERN_INSTALL;
+      else process.env.POSTERN_INSTALL = env;
+      const { getVaultKeyRoute } = await fresh();
+      const r = call();
+      await getVaultKeyRoute(r.ctx);
+      expect(r.json().install).toBe(install);
+    }
   });
 });
 
@@ -142,7 +162,7 @@ describe("POST /api/vault-key/acknowledge — the person's statement, bound to t
     const { acknowledgeVaultKeyRoute } = await fresh();
     const r = call();
     await acknowledgeVaultKeyRoute(r.ctx, {});
-    expect(r.json()).toEqual({ custody: "env", keyPath: null, keyExists: true, backupAcknowledged: true });
+    expect(r.json()).toEqual({ custody: "env", keyPath: null, keyExists: true, backupAcknowledged: true, install: null });
     expect(existsSync(`${keyPath}.backed-up`)).toBe(false);
   });
 });

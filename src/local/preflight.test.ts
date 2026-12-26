@@ -36,9 +36,34 @@ describe("where it cannot work, it says so before it changes anything (plan, acc
       expect(() => preflight(facts, { bundled: true })).toThrow(LocalRefusal);
       expect(() => preflight(facts, { bundled: true })).toThrow(why);
     }
-    expect(() => preflight({ ...linux, uid: 0 }, { bundled: true })).toThrow(
-      /container image.*your own Postgres/,
-    );
+  });
+
+  // No image is published any more (install-with-one-command, "npm only"): a refusal that sends a person to it
+  // sends them to nothing. MUTATION: put the container image back into any of these refusals → red.
+  it("where the bundled database cannot run, names the person's own Postgres, and no image", () => {
+    for (const facts of [
+      { ...linux, uid: 0 },
+      { ...linux, glibc: null },
+      { ...linux, arch: "ppc64" },
+    ]) {
+      let msg = "";
+      try {
+        preflight(facts, { bundled: true });
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).toMatch(/your own Postgres.*DATABASE_URL in settings\.env/);
+      expect(msg).not.toMatch(/image|container|docker/i);
+    }
+  });
+
+  // MUTATION: offer WSL as a way that works, or the image → red.
+  it("on Windows, says plainly that Postern does not run there yet and that WSL is not tested", () => {
+    for (const bundled of [true, false]) {
+      expect(() => preflight({ ...mac, platform: "win32", uid: null }, { bundled })).toThrow(
+        "Postern does not run on Windows yet. Linux under WSL is not tested. Nothing was changed.",
+      );
+    }
   });
 
   it("with the person's own Postgres, root and another C library are not this path's concern", () => {

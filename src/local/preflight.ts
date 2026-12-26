@@ -18,9 +18,10 @@ export const SUPPORTED_PLATFORMS = ["darwin-arm64", "darwin-x64", "linux-x64", "
 
 export const MIN_NODE_MAJOR = 22;
 
+/** What works where the bundled database cannot: the person's own Postgres. No image is published any more. */
 const WAYS_THAT_WORK =
-  "Two ways that work: the container image (docs/SETUP.md), or your own Postgres (put DATABASE_URL in " +
-  "settings.env of the Postern home folder).";
+  "What works instead: your own Postgres. Put its address as DATABASE_URL in settings.env, in the " +
+  "Postern home folder.";
 
 export function platformFacts(): PlatformFacts {
   const header = (process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined)
@@ -42,8 +43,7 @@ export function platformFacts(): PlatformFacts {
 export function preflight(facts: PlatformFacts, opts: { bundled: boolean }): void {
   if (facts.platform === "win32") {
     throw new LocalRefusal(
-      "Postern does not run on Windows itself. Use the container image (docs/SETUP.md), or run this " +
-        "command inside WSL. Nothing was changed.",
+      "Postern does not run on Windows yet. Linux under WSL is not tested. Nothing was changed.",
     );
   }
   const major = Number(facts.nodeVersion.split(".")[0]);

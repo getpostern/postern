@@ -720,6 +720,11 @@ export interface VaultKeyStatus {
   keyPath: string | null;
   keyExists: boolean;
   backupAcknowledged: boolean;
+  /**
+   * How this gateway was installed: 'npm', 'image' (the container image), or null when the gateway knows
+   * neither. The Vault key and Back up rows say the words that are true for it. Absent on an older gateway.
+   */
+  install?: "npm" | "image" | null;
 }
 
 // ── The four primitives the Console could not reach — NOW SERVED ON THE OPERATOR EDGE ──

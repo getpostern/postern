@@ -61,7 +61,7 @@ import {
   routeSentence,
 } from "../../api/exposure";
 import { ago } from "../../api/format";
-import type { BridgeRouteDescriptor } from "../../api/types";
+import type { BridgeRouteDescriptor, VaultKeyStatus } from "../../api/types";
 // The one remote-access guide URL, derived beside the other field guides (#136) — never typed here.
 import { REMOTE_ACCESS_GUIDE_URL } from "../connect/catalog";
 import { downloadExport } from "./download";
@@ -104,17 +104,7 @@ import {
 } from "./settings";
 import styles from "./SettingsPage.module.css";
 
-/** The Back up row (#17's other half). No REST surface reports backup age; backup is
- *  `scripts/backup.sh` on the box (ADR 0011 / 9C), so the row says where it runs and the control
- *  stays drawn and disabled. */
-const BACKUP_WHAT = "The master key plus a pg_dump tarball, run on the box.";
 const BACKUP_IRREPLACEABLE = "Only the key and Apple Health data cannot be re-synced.";
-/** Where the vault key lives, and what destroys it — the one screen that says it (false statement 6).
- *  SECURITY.md (the volume at /app/.pci, `docker compose down -v` destroys it and every sealed
- *  credential) and docs/SETUP.md (the `pci_master_key` volume). Two sentences: one would be 17 words.
- *  Shown in the Vault key row for a key Postern keeps in a file; false for a key the person manages. */
-const VAULT_KEY_WHERE =
-  "In Docker, the master key lives in the pci_master_key volume. docker compose down -v destroys it, and every stored credential with it.";
 
 // ── The vault key row (ADR 0033's Console card; after-an-erase-a-bank-is-told-truly.md, Part 2) ──
 // The boot banner says "acknowledge in the Console": this row is that place, and it uses the banner's verb.
@@ -126,23 +116,79 @@ const VAULT_KEY_SELF_MANAGED =
   "You manage this key yourself, in PCI_MASTER_KEY. Keep that value safe; without it, no stored credential opens.";
 const VAULT_KEY_NO_FILE = "No key file at this path yet. Postern writes it when it starts.";
 const VAULT_KEY_UNREAD = "The vault key's state could not be read.";
-const VAULT_KEY_COPY = "Copy it off this machine. In Docker, from the running container:";
 /** The runbook's check that the copy is the key: 32 bytes. */
 const VAULT_KEY_COPY_CHECK = "The last command must print 32. Anything else is not the key.";
 /** One shell word: the path in single quotes, a quote inside it closed, escaped and reopened. */
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
-/** The documented copy (docs/runbooks/backup-restore.md, step 1): from the container, never off the host disk,
- *  then its size checked. The path is one quoted word, so no character in it can change the command. */
-function vaultKeyCopyCommand(keyPath: string): string {
-  return `docker compose exec -T app cat ${shellQuote(keyPath)} > master.key && chmod 600 master.key && wc -c < master.key`;
+
+/**
+ * What the Vault key and Back up rows say, by the install the gateway reports (GET /api/vault-key `install`).
+ * Where the key file sits, what destroys it and how to copy it differ between the two installs, so each set
+ * is shown only where it is true. Sentences of at most 14 words (a-console-that-says-less, annex rule 2).
+ */
+interface KeyWords {
+  /** Where the key file is and what destroys it, under the path, for a key Postern keeps in a file. */
+  where: string;
+  /** The line before the copy command; the whole instruction where no command is known true. */
+  copy: string;
+  /** A copy that is the key, ending in its size check. The path is one quoted word, so nothing in it can
+   *  change the command. Null where no command is known to work. */
+  command: ((keyPath: string) => string) | null;
+  /** The second way to hold the key, where the install has one. */
+  alsoBackup: string | null;
+  /** What a backup is on this install (the Back up row). No route makes one, so the button stays disabled. */
+  backup: string;
+}
+
+const BACKUP_BOTH = "A backup needs both the vault key and the database.";
+
+const KEY_WORDS: Record<"npm" | "image" | "unknown", KeyWords> = {
+  // The npm install: one home folder holds the key (<home>/vault/master.key), and `postern backup` writes one
+  // file with the key and every table into <home>/backups/ (ADR 0048), which goes with the folder.
+  npm: {
+    where:
+      "The key is this file, in your Postern home folder. Deleting the folder or the file destroys it, and every stored credential with it.",
+    copy: "Copy it off this machine. In a terminal:",
+    command: (keyPath) => `cp ${shellQuote(keyPath)} master.key && chmod 600 master.key && wc -c < master.key`,
+    alsoBackup: "Or run postern backup: one file with the key and all the data. Keep a copy of that file off this machine.",
+    backup:
+      "Run postern backup: one file with the vault key and all the data. Keep a copy of it off this machine.",
+  },
+  // The container image (SECURITY.md: the key is in the pci_master_key volume at /app/.pci, and
+  // `docker compose down -v` destroys it). The copy is taken from the running container, never off the host disk.
+  image: {
+    where:
+      "In Docker, the master key lives in the pci_master_key volume. docker compose down -v destroys it, and every stored credential with it.",
+    copy: "Copy it off this machine. In Docker, from the running container:",
+    command: (keyPath) =>
+      `docker compose exec -T app cat ${shellQuote(keyPath)} > master.key && chmod 600 master.key && wc -c < master.key`,
+    alsoBackup: null,
+    backup: BACKUP_BOTH,
+  },
+  // Neither (a run from a checkout, or a gateway that does not say): only what is true of any key file.
+  unknown: {
+    where: "Deleting this file destroys the key, and every stored credential with it.",
+    copy: "Copy it off this machine.",
+    command: null,
+    alsoBackup: null,
+    backup: BACKUP_BOTH,
+  },
+};
+
+function keyWords(install: VaultKeyStatus["install"]): KeyWords {
+  return install === "npm" || install === "image" ? KEY_WORDS[install] : KEY_WORDS.unknown;
+}
+
+function useVaultKeyStatus() {
+  return useQuery({ queryKey: ["settings", "vaultKey"], queryFn: () => api.vaultKeyStatus() });
 }
 
 function VaultKeyRow(): JSX.Element {
   const toast = useToast();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["settings", "vaultKey"], queryFn: () => api.vaultKeyStatus() });
+  const q = useVaultKeyStatus();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const st = q.data;
@@ -162,6 +208,7 @@ function VaultKeyRow(): JSX.Element {
 
   const fileKey = st?.custody === "file" ? st : null;
   const canAcknowledge = fileKey != null && fileKey.keyExists && !fileKey.backupAcknowledged && fileKey.keyPath != null;
+  const words = keyWords(st?.install);
   return (
     <div className={styles.row}>
       <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
@@ -169,10 +216,8 @@ function VaultKeyRow(): JSX.Element {
         {q.isLoading ? (
           <div className={styles.rowSub}>Reading…</div>
         ) : !st ? (
-          <>
-            <div className={styles.rowSub}>{VAULT_KEY_UNREAD}</div>
-            <div className={styles.rowSub}>{VAULT_KEY_WHERE}</div>
-          </>
+          // Unread, the install is not known either: no sentence about where the key lives could be sure.
+          <div className={styles.rowSub}>{VAULT_KEY_UNREAD}</div>
         ) : st.custody === "env" ? (
           <div className={styles.rowSub}>{VAULT_KEY_SELF_MANAGED}</div>
         ) : (
@@ -182,12 +227,17 @@ function VaultKeyRow(): JSX.Element {
               {!st.keyExists ? VAULT_KEY_NO_FILE : st.backupAcknowledged ? VAULT_KEY_ACKNOWLEDGED : VAULT_KEY_UNACKNOWLEDGED}
             </div>
             {st.keyPath ? <Copyable value={st.keyPath} label="Key file" mono /> : null}
-            <div className={styles.rowSub}>{VAULT_KEY_WHERE}</div>
+            <div className={styles.rowSub}>{words.where}</div>
             {canAcknowledge && st.keyPath ? (
               <>
-                <div className={styles.rowSub}>{VAULT_KEY_COPY}</div>
-                <Copyable value={vaultKeyCopyCommand(st.keyPath)} mono />
-                <div className={styles.rowSub}>{VAULT_KEY_COPY_CHECK}</div>
+                <div className={styles.rowSub}>{words.copy}</div>
+                {words.command ? (
+                  <>
+                    <Copyable value={words.command(st.keyPath)} mono />
+                    <div className={styles.rowSub}>{VAULT_KEY_COPY_CHECK}</div>
+                  </>
+                ) : null}
+                {words.alsoBackup ? <div className={styles.rowSub}>{words.alsoBackup}</div> : null}
               </>
             ) : null}
           </>
@@ -210,6 +260,26 @@ function VaultKeyRow(): JSX.Element {
           Acknowledge…
         </button>
       ) : null}
+    </div>
+  );
+}
+
+/** The Back up row (#17's other half). No route makes a backup or reports its age, so the control stays drawn
+ *  and disabled, and the row says what a backup is on this install (KeyWords.backup). Until the vault key's
+ *  answer arrives, the install is not known: the words then are the ones true of every install. */
+function BackupRow(): JSX.Element {
+  const words = keyWords(useVaultKeyStatus().data?.install);
+  return (
+    <div className={styles.row}>
+      <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
+        <div className={styles.rowTitle}>Back up now</div>
+        <div className={styles.rowSub}>
+          {words.backup} {BACKUP_IRREPLACEABLE}
+        </div>
+      </div>
+      <button type="button" className={styles.btn} disabled>
+        Back up
+      </button>
     </div>
   );
 }
@@ -1004,17 +1074,7 @@ export function SettingsPage(): JSX.Element {
             </button>
           </div>
           <VaultKeyRow />
-          <div className={styles.row}>
-            <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
-              <div className={styles.rowTitle}>Back up now</div>
-              <div className={styles.rowSub}>
-                {BACKUP_WHAT} {BACKUP_IRREPLACEABLE}
-              </div>
-            </div>
-            <button type="button" className={styles.btn} disabled>
-              Back up
-            </button>
-          </div>
+          <BackupRow />
           <div className={`${styles.row} ${styles.rowLast}`}>
             <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
               <div className={styles.rowTitle}>Erase data</div>

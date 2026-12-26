@@ -23,7 +23,7 @@
 
 import { pool } from "../db.js";
 import { aeadOpen } from "./aead.js";
-import { keyById, vaultKeyStatus } from "./key.js";
+import { installKind, keyById, vaultKeyStatus } from "./key.js";
 
 /** Why a representative sealed row failed to open. */
 export type VaultFailureReason = "no_key" | "did_not_open";
@@ -174,7 +174,7 @@ export async function assertVaultKey(opts?: VaultVerifyOptions): Promise<void> {
       `open with the master key this gateway resolved (first failing ref ${first.ref}; reason: ${first.reason}).`,
     `Refusing to start: every stored credential is sealed under a DIFFERENT key, and every sync would fail later with SecretAuthError.`,
     `  - Check PCI_MASTER_KEY_ID FIRST: rows are looked up by key_id, so the key can be perfectly fine and only its LABEL diverged. If PCI_MASTER_KEY_ID changed (or was set, unset, or picked up a stray value), set it back to '${first.keyId}' and start again — nothing needs restoring.`,
-    ...(process.env.POSTERN_INSTALL === "npm"
+    ...(installKind() === "npm"
       ? [
           `  - This install's key is at ${keyPath}, inside its Postern home folder. If that key is lost, a backup made with \`postern backup\` holds the key that belongs to its database: restore it into a new home folder (\`postern restore <file> --home <a new folder>\`), then start that home.`,
           `  - Otherwise put back the key that sealed this database, or set PCI_MASTER_KEY to its base64 value in the home's settings.env.`,
