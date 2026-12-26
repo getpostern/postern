@@ -80,6 +80,16 @@ A person or an agent starts from a machine with a supported Node and nothing els
 28. **`docs/SETUP.md` and `setup-with-your-agent.md` lead with the one command** and keep the image as the second way. The agent's contract says how to install, how to know that it worked, and how to read the status. The download size is said before the person starts.
 29. **`THIRD-PARTY-NOTICES.md` records the database programs and what they bundle,** with their licences.
 
+## Changed by the owner during the build: npm only
+
+Decided on 26 December 2026, after the parts were built and joined: **Postern is installed with npm only. No new container image is published; version 0.1.4 is the last.** There is one release for all of this work. The acceptances above were written for two ways to install. These change:
+
+- **Acceptance 22** (moving from a container install). The move needs no new image. The last published image holds Node and `npx`, so the new backup command runs in a one-off container of that old image, which already has the database address and the vault key volume. The release proof runs this move against the published 0.1.4 image, whose schema is ten migrations behind, and checks that the restored install migrates forward and that a stored credential opens.
+- **Acceptance 23** (one tag publishes both). One tag publishes the npm package. No job of the release pushes an image, and a test fails if one is added.
+- **Acceptance 27** (the image install is unchanged). It falls away. The Dockerfile and the compose files stay in the repository for the people who still run the old image and for the contributors' test database; each says at its top that the image is no longer published and where the install is described. Removing them, and moving the contributors' database to the bundled programs, is later work.
+- **Acceptance 28** (the words). The documentation describes the npm install as the way to run Postern, and has one section for moving from the container install.
+- **Acceptance 2 and 14** read "as for the image" and "that the image takes": they mean the settings and the agent address that the container install had.
+
 ## Constraints that bind
 
 - **ADR 0048.** Real Postgres, the same major as the image, pinned exactly. No imitation of Postgres and no second engine.

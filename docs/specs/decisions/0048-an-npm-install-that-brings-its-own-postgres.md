@@ -14,8 +14,8 @@ Three answers were tested on 26 December 2026. The numbers are in `docs/specs/in
 
 ## Decision
 
-1. **Two supported ways to install: the container image and an npm package.** Both come from the same commit at a release, and both are proven to start before either is published.
-2. **Postgres stays the only database.** The npm install brings real Postgres programs, built for the person's machine, as a dependency. It is the same Postgres major as the image uses, so one schema, one set of SQL and one database test suite cover both ways.
+1. **Postern is installed with npm.** The npm package is the one way that is published and proven at a release. The container image is no longer published: version 0.1.4 is the last. This was the owner's decision on 26 December 2026, after both ways had been built: one package and one path to prove at every release, for the people this project is for, who all have Node. A person who runs the container install can move to the npm install and keep everything; the release proves that move against the last published image.
+2. **Postgres stays the only database.** The npm install brings real Postgres programs, built for the person's machine, as a dependency. It is the Postgres major that the container install ran, so the schema and the SQL did not change, and data moves from a container install without a conversion.
 3. **A person may bring their own Postgres.** When a database address is given, Postern uses it and starts no database. This is what the gateway does today and it stays.
 4. **Postern owns the life of a database that it started.** It creates it on the first start, starts it, watches it, and stops it. It never runs two database servers on one data folder, and it never creates a new database over an existing one.
 5. **A database that Postern started is reachable only by the same user on the same machine.** It has no listener on the network, also not on the loopback address, and its password is never a known default.
@@ -36,5 +36,5 @@ Three answers were tested on 26 December 2026. The numbers are in `docs/specs/in
 - The download is large on a Mac (about 120 MB, about 300 MB on disk) and moderate on Linux (about 23 MB, about 58 MB on disk). The documentation says so before the person starts.
 - The database programs come from a small project with one maintainer, and the Mac build is a repackaged vendor build. The pin, the lockfile and the release test are the controls. A second source of binaries exists and is named in the evidence page.
 - The programs that ship are the server and the two that create and control it. The usual dump, restore and upgrade tools do not ship. Backup, restore and a move between Postgres majors therefore cannot be written around those tools on this path.
-- Postgres does not run as the root user, and the binaries need the common C library of Linux. On those machines Postern says so and names the two ways that work (the image, or the person's own Postgres).
-- Every release now has two things to prove. A release that proves only one is not a release.
+- Postgres does not run as the root user, and the binaries need the common C library of Linux. On those machines Postern says so and names what works: the person's own Postgres.
+- The container files stay in the repository for now, for the people who still run the old image and for the contributors' test database. They are no longer a way to install, and they say so at their top. Removing them is later work.
