@@ -13,18 +13,19 @@
 //   prove.mjs all          --tgz F --work D --rest-port N --mcp-port M [--with-container]
 //       Everything one machine can prove: the lifecycle from a folder install, from a global install
 //       whose files are read-only, and from a folder install with install scripts off; with
-//       --with-container also the move from a container install (needs Docker).
+//       --with-container also the move from the last published container image, 0.1.4 (needs Docker).
 //   prove.mjs lifecycle    --tgz F --work D --rest-port N --mcp-port M [--global] [--read-only]
 //                          [--ignore-scripts] [--npm <version>] [--label L]
 //   prove.mjs root-refusal --tgz F --work D                       (Linux, run as root)
 //   prove.mjs seed-backup  --tgz F --work D --rest-port N --mcp-port M --out <backup> --facts <json>
 //   prove.mjs restore-check --tgz F --work D --rest-port N --mcp-port M --backup <file> --facts <json>
-//   prove.mjs container-move --tgz F --work D --rest-port N --mcp-port M --image <tag> [--build]
-//                          [--project <compose project>]
+//   prove.mjs container-move --tgz F --work D --rest-port N --mcp-port M [--project <compose project>]
+//                          [--image <old image> --compose-ref <git ref of its compose file>]
+//       The move from a container install of an OLD image: by default the last published one, 0.1.4.
 //
 // --work must be absent or empty, and outside the checkout. Every home, install and log is made under
 // it and left there for reading; nothing outside it is written except npm's own cache (and, for
-// container-move, Docker's own state: an image tag and containers that it removes). The command is
+// container-move, Docker's own state: the pulled old image, and containers that it removes). The command is
 // run with HOME pointed at a folder under --work, POSTERN_HOME at a decoy, and a DATABASE_URL, REST_PORT
 // and MCP_HTTP_PORT in its environment that would break the run if they were read; every home is given
 // with --home, and its ports are set in its settings.env. The default ports 8787, 8788 and 18787 are
@@ -46,6 +47,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
 import {
   ProofError,
@@ -837,23 +839,67 @@ async function restoreCheck(ctx, a) {
   await step("move: stop", () => proveStopped(ctx, inst, home, r));
 }
 
+/** The last published image (0.1.4), by digest, and the compose file that shipped with it. */
+const LAST_IMAGE =
+  "ghcr.io/getpostern/postern@sha256:ffe541ed28fd43c5b69bb829915d8826258c33d6dcdd6c09b3b77b61c3303811";
+const LAST_COMPOSE_REF = "v0.1.4";
+const LAST_COMPOSE_SHA256 = "5e40486b9324950c6055c580756cad718339888a9775bcf2cefb64f8849c4248";
+/** The migrations a 0.1.4 install is behind this package by (its schema ends at 0018). */
+const LAST_IMAGE_BEHIND = 10;
+
+/** Rows from the bundled database of a running home, read with the installed package's own `pg`. */
+async function queryHome(inst, home, sql) {
+  const pg = createRequire(path.join(inst.pkgDir, "package.json"))("pg");
+  const password = readFileSync(path.join(home, "pg", "password"), "utf8").trim();
+  const client = new pg.Client({
+    host: path.join(home, "run"),
+    port: 54321,
+    user: "pci",
+    password,
+    database: "pci",
+  });
+  await client.connect();
+  try {
+    return (await client.query(sql)).rows;
+  } finally {
+    await client.end();
+  }
+}
+
 /**
- * Acceptance 22: from a throwaway container install to this one. The container install runs the
- * repository's own docker-compose.yml with the image built from this commit, under a project name of
- * its own, with NO named volume: an override puts the database on a tmpfs and the vault key folder on a
- * bind mount under --work, so nothing is left behind and nothing needs `down -v`. The vault key folder
- * is a bind mount, not a tmpfs, because the backup runs in a one-off container after the gateway is
- * stopped (so that no source token is renewed between the backup and the stop), and that container
- * must see the very key the service used. The proof checks that it does, and that it sees the same
- * database address.
+ * Acceptance 22, with no new image: the move from a container install of an OLD image to the npm
+ * install. By default the old install is the last published image (0.1.4, by digest) with the compose
+ * file that shipped at v0.1.4; `--image` and `--compose-ref` name another (a build of `main`).
+ *
+ * The move is the documented one, command for command:
+ *   docker compose stop app
+ *   ( umask 077; docker compose run --rm -T -e POSTERN_INSTALL=image -e npm_config_omit=optional \
+ *       --entrypoint npx app -y postern@<version> backup --stdout --env </dev/null > postern-backup.tar.gz )
+ *   postern restore postern-backup.tar.gz && postern start
+ * with ONE difference: `-e npm_config_registry=<the proof's registry>`, so that npx in the old image
+ * installs the PACKED file under test and not a published one.
+ *
+ * The container install runs under a project name of its own with NO named volume: an override puts the
+ * database on a tmpfs and the vault key folder on a bind mount under --work (the one-off container must
+ * see the very key the service used), so nothing is left behind and nothing needs `down -v`.
  */
 async function containerMove(ctx, a) {
-  check(a.image, "--image is required (a tag for the image built from this checkout)");
+  const image = a.image ?? LAST_IMAGE;
+  const composeRef = a["compose-ref"] ?? LAST_COMPOSE_REF;
   const project = a.project ?? `postern-proof-${randomHex(3)}`;
   check(/^[a-z0-9][a-z0-9_-]*$/.test(project), `--project ${project} is not a compose project name`);
   const dir = path.join(ctx.work, "container");
   const keyDir = path.join(dir, "vault-key");
   mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+  const composeFile = path.join(dir, "docker-compose.yml");
+  const composeText = execFileSync("git", ["-C", REPO_ROOT, "show", `${composeRef}:docker-compose.yml`]);
+  if (composeRef === LAST_COMPOSE_REF) {
+    check(
+      sha256(composeText) === LAST_COMPOSE_SHA256,
+      `the compose file at ${composeRef} is not the one that shipped`,
+    );
+  }
+  writeFileSync(composeFile, composeText);
   const override = path.join(dir, "override.yml");
   writeFileSync(
     override,
@@ -864,12 +910,8 @@ async function containerMove(ctx, a) {
       "    tmpfs:",
       "      - /var/lib/postgresql/data",
       "  app:",
-      `    image: ${a.image}`,
+      `    image: ${image}`,
       "    pull_policy: never",
-      // The gateway sets its key folder to 0700, which only the folder's owner may do. A bind mount
-      // keeps the host's owner, so the container runs as the user who owns it (the image's own user,
-      // uid 1000, owns the folder of a named volume instead). Nothing else about the install changes.
-      `    user: "${process.getuid()}:${process.getgid()}"`,
       "    volumes: !override",
       `      - ${JSON.stringify(keyDir + ":/app/.pci")}`,
       "volumes: !reset {}",
@@ -882,106 +924,148 @@ async function containerMove(ctx, a) {
     `POSTGRES_PASSWORD=${randomHex(24)}\nREST_PORT=${ctx.ports.rest}\nMCP_HTTP_PORT=${ctx.ports.mcp}\n`,
     { mode: 0o600 },
   );
-  const compose = [
-    "compose",
-    "-p",
-    project,
-    "-f",
-    path.join(REPO_ROOT, "docker-compose.yml"),
-    "-f",
-    override,
-    "--env-file",
-    envFile,
-  ];
+  const compose = ["compose", "-p", project, "-f", composeFile, "-f", override, "--env-file", envFile];
   const docker = (args, opts = {}) => run("docker", args, { timeoutMs: 15 * 60_000, ...opts });
   const leftovers = async () => {
     const v = await docker(["volume", "ls", "-q", "--filter", `label=com.docker.compose.project=${project}`]);
     const c = await docker(["ps", "-aq", "--filter", `label=com.docker.compose.project=${project}`]);
     return { volumes: v.stdout.trim(), containers: c.stdout.trim() };
   };
+  // The image's user (node, uid 1000) owns the key folder of a named volume; here it is a bind mount,
+  // so the folder is given to that user for the run and back to this one after it.
+  const own = (owner) =>
+    docker([
+      "run",
+      "--rm",
+      "--user",
+      "0",
+      "--entrypoint",
+      "chown",
+      "-v",
+      `${keyDir}:/d`,
+      image,
+      "-R",
+      owner,
+      "/d",
+    ]);
   const before = await leftovers();
   check(
     !before.volumes && !before.containers,
     `compose project ${project} already has containers or volumes`,
   );
-  if (a.build) {
-    await step("container: build the image from this checkout", async () => {
-      const b = await docker(["build", "-t", a.image, REPO_ROOT]);
-      check(b.code === 0, `docker build exited ${b.code}: ${b.stderr.slice(-800)}`);
-    });
-  }
+  const backupFile = path.join(ctx.work, "postern-backup.tar.gz");
   let up = false;
+  let containerRegistry = null;
   try {
-    const seeded = await step("container: start a throwaway container install", async () => {
-      up = true;
-      const u = await docker([...compose, "up", "-d", "--wait", "--wait-timeout", "240"]);
-      check(u.code === 0, `compose up exited ${u.code}: ${u.stderr.slice(-800)}`);
-      const consoleUrl = `http://127.0.0.1:${ctx.ports.rest}`;
-      await waitFor(
-        "the container's Console",
-        async () => (await http(new URL("/healthz", consoleUrl))).status === 200,
-        60_000,
-      );
-      const value = 1000 + (randomBytes(2).readUInt16BE(0) % 9000);
-      const key = await mintAgent(consoleUrl, "release-proof", ["health"]);
-      const s = await seedHealth(consoleUrl, value);
-      await proveAgentReads(`http://127.0.0.1:${ctx.ports.mcp}/mcp`, key, value);
-      return { key, value, connectionId: s.connectionId };
+    await step(`container: the old image ${image}`, async () => {
+      if ((await docker(["image", "inspect", image])).code !== 0) {
+        const p = await docker(["pull", image]);
+        check(p.code === 0, `docker pull ${image} exited ${p.code}: ${p.stderr.slice(-400)}`);
+      }
+      const o = await own("1000:1000");
+      check(o.code === 0, `could not give the key folder to the image's user: ${o.stderr.slice(-300)}`);
     });
-    // The sha256 of the vault key file and of the database address, as one container sees them.
+    const seeded = await step(
+      "container: an old container install, with a credential, an agent key and a row",
+      async () => {
+        up = true;
+        const u = await docker([...compose, "up", "-d", "--wait", "--wait-timeout", "240"]);
+        check(u.code === 0, `compose up exited ${u.code}: ${u.stderr.slice(-800)}`);
+        const consoleUrl = `http://127.0.0.1:${ctx.ports.rest}`;
+        await waitFor(
+          "the container's Console",
+          async () => (await http(new URL("/healthz", consoleUrl))).status === 200,
+          60_000,
+        );
+        // Through the old install's own admin routes, with invented data.
+        const value = 1000 + (randomBytes(2).readUInt16BE(0) % 9000);
+        const key = await mintAgent(consoleUrl, "release-proof", ["health"]);
+        const s = await seedHealth(consoleUrl, value);
+        return { key, value, connectionId: s.connectionId };
+      },
+      { record: false },
+    );
     const hashKey =
-      "const c=require('crypto'),f=require('fs'),h=(b)=>c.createHash('sha256').update(b).digest('hex');" +
-      "process.stdout.write(h(f.readFileSync('/app/.pci/master.key'))+' '+h(process.env.DATABASE_URL||''))";
-    const runningKeySha = await step("container: the running gateway's vault key", async () => {
+      "const c=require('crypto'),f=require('fs');" +
+      "process.stdout.write(c.createHash('sha256').update(f.readFileSync('/app/.pci/master.key')).digest('hex'))";
+    const keySha = await step("container: the running gateway's vault key", async () => {
       const h = await docker([...compose, "exec", "-T", "app", "node", "-e", hashKey]);
       check(
-        h.code === 0 && /^[0-9a-f]{64} [0-9a-f]{64}$/.test(h.stdout.trim()),
+        h.code === 0 && /^[0-9a-f]{64}$/.test(h.stdout.trim()),
         `could not read the key's hash: ${h.stderr}`,
       );
       return h.stdout.trim();
     });
-    const backupFile = path.join(ctx.work, "container-backup.tar.gz");
-    await step("container: stop the gateway, then back up in a one-off container", async () => {
-      const s = await docker([...compose, "stop", "app"]);
-      check(s.code === 0, `compose stop app exited ${s.code}`);
-      // A one-off `run` of the app service must see the service's own key file and database address.
-      const h = await docker([...compose, "run", "--rm", "-T", "--entrypoint", "node", "app", "-e", hashKey]);
-      check(
-        h.stdout.trim() === runningKeySha,
-        "the one-off container does not see the service's vault key and database address",
-      );
-      // The documented command, as a person's shell runs it: `( umask 077; docker compose … > file )`.
-      // The shell, not this script, creates the file, so the check below that it is 0600 is a check of
-      // the command as written in the runbook (the archive holds the vault key).
-      const code = await new Promise((resolve, reject) => {
-        const child = spawn(
-          "sh",
-          [
-            "-c",
-            'umask 077; f="$1"; shift; exec docker "$@" > "$f"',
+    const manifest = await step(
+      "container: stop the gateway, then back up in a one-off container with npx",
+      async () => {
+        const s = await docker([...compose, "stop", "app"]);
+        check(s.code === 0, `compose stop app exited ${s.code}`);
+        // The registry for npx inside the container. On Linux a container cannot reach the host's
+        // loopback, so it listens on the address of the compose network's gateway (reachable from that
+        // network only); Docker Desktop forwards host.docker.internal to the host's loopback.
+        let listen = "127.0.0.1";
+        let asContainerSees = "host.docker.internal";
+        if (process.platform === "linux") {
+          const n = await docker([
+            "network",
+            "inspect",
+            `${project}_default`,
+            "--format",
+            "{{range .IPAM.Config}}{{.Gateway}}{{end}}",
+          ]);
+          listen = n.stdout.trim();
+          check(
+            /^\d+\.\d+\.\d+\.\d+$/.test(listen),
+            `no gateway address for ${project}_default: ${n.stderr}`,
+          );
+          asContainerSees = listen;
+        }
+        containerRegistry = await startRegistry(ctx.tgz, { host: listen });
+        const registryUrl = `http://${asContainerSees}:${containerRegistry.port}/`;
+        // The documented command, run by a shell under umask 077 (the shell, not this script, makes the
+        // file), with the one extra variable that points npx at the packed file.
+        const code = await new Promise((resolve, reject) => {
+          const child = spawn(
             "sh",
-            backupFile,
-            ...compose,
-            "run",
-            "--rm",
-            "-T",
-            "--entrypoint",
-            "node",
-            "app",
-            "dist/cli/main.js",
-            "backup",
-            "--stdout",
-            "--env",
-          ],
-          { stdio: ["ignore", "inherit", "inherit"] },
+            [
+              "-c",
+              'umask 077; f="$1"; shift; exec docker "$@" </dev/null > "$f"',
+              "sh",
+              backupFile,
+              ...compose,
+              "run",
+              "--rm",
+              "-T",
+              "-e",
+              "POSTERN_INSTALL=image",
+              "-e",
+              "npm_config_omit=optional",
+              "-e",
+              `npm_config_registry=${registryUrl}`,
+              "--entrypoint",
+              "npx",
+              "app",
+              "-y",
+              `postern@${ctx.version}`,
+              "backup",
+              "--stdout",
+              "--env",
+            ],
+            { stdio: ["ignore", "inherit", "inherit"] },
+          );
+          child.on("error", reject);
+          child.on("exit", resolve);
+        });
+        check(code === 0, `the backup in the old container exited ${code}`);
+        const b = proveBackupFile(backupFile, keySha);
+        const m = JSON.parse(
+          execFileSync("tar", ["-xzOf", backupFile, "manifest.json"], { encoding: "utf8" }),
         );
-        child.on("error", reject);
-        child.on("exit", resolve);
-      });
-      check(code === 0, `the backup in the container exited ${code}`);
-      return proveBackupFile(backupFile, runningKeySha.split(" ")[0]);
-    });
-    await step("container: remove the container install", async () => {
+        return { ...b, versions: m.migrations.map((x) => Number(x.version)).sort((x, y) => x - y) };
+      },
+    );
+    await step("container: remove the container install, leaving nothing", async () => {
       const d = await docker([...compose, "down"]);
       check(d.code === 0, `compose down exited ${d.code}`);
       up = false;
@@ -991,27 +1075,73 @@ async function containerMove(ctx, a) {
     const inst = await step("container: install the packed file", () =>
       install(ctx, { label: "from-container", global: true }),
     );
+    const shipped = readdirSync(path.join(inst.pkgDir, "db", "migrations"))
+      .filter((f) => /^\d+_.+\.sql$/.test(f))
+      .map((f) => Number(f.split("_")[0]))
+      .sort((x, y) => x - y);
+    const newer = shipped.filter((v) => !manifest.versions.includes(v));
+    await step("container: the backup holds the old schema, behind this package", async () => {
+      check(
+        manifest.versions.every((v) => shipped.includes(v)),
+        `the backup has migrations this package lacks: ${manifest.versions}`,
+      );
+      // The last published image must start the move from its old schema; another image (a build of
+      // main) may be as new as this package.
+      if (image === LAST_IMAGE) {
+        check(
+          newer.length === LAST_IMAGE_BEHIND,
+          `0.1.4 is ${newer.length} migrations behind, not ${LAST_IMAGE_BEHIND}`,
+        );
+      }
+      return { backup: manifest.versions.length, package: shipped.length, newer };
+    });
     const home = newHome(ctx, "from-container-home");
-    await step("container: restore the container's backup into the npm install", async () => {
+    await step("container: restore the old backup into the npm install", async () => {
       const rr = await postern(ctx, inst, ["restore", backupFile, "--home", home]);
-      check(rr.code === 0, `restore exited ${rr.code}: ${rr.stderr.slice(-400)}`);
+      check(rr.code === 0, `restore exited ${rr.code}: ${rr.stderr.slice(-600)}`);
     });
-    await step("container: start, and the data, the agent key and the credential came along", async () => {
-      await start(ctx, inst, home);
-      const r = await proveRunning(ctx, inst, home);
-      check(
-        sha256File(path.join(home, "vault", "master.key")) === runningKeySha.split(" ")[0],
-        "the moved vault key is not the container's",
-      );
-      await proveAgentReads(r.agentUrl, seeded.key, seeded.value);
-      check(
-        (await connectionIds(r.consoleUrl)).includes(seeded.connectionId),
-        "the moved install lacks the connection",
-      );
-      await proveStopped(ctx, inst, home, r);
-    });
+    await step(
+      "container: start; the newer migrations, the credential, the agent key and the row",
+      async () => {
+        await start(ctx, inst, home);
+        const r = await proveRunning(ctx, inst, home); // healthy: the vault gate opened the sealed credential
+        const applied = (await queryHome(inst, home, "select version from schema_migrations"))
+          .map((x) => Number(x.version))
+          .sort((x, y) => x - y);
+        check(
+          JSON.stringify(applied) === JSON.stringify(shipped),
+          `after the start the schema holds ${applied}, not ${shipped}`,
+        );
+        const inScope = await queryHome(
+          inst,
+          home,
+          "select count(*)::int as n from connectors c join provider_credentials p on p.id = c.credential_id " +
+            "join secrets s on s.ref = p.secret_ref where c.status = 'active'",
+        );
+        check(
+          inScope[0].n >= 1,
+          "no sealed credential of a live connection came along: the vault gate had nothing to open",
+        );
+        check(
+          sha256File(path.join(home, "vault", "master.key")) === keySha,
+          "the moved vault key is not the container's",
+        );
+        await proveAgentReads(r.agentUrl, seeded.key, seeded.value);
+        check(
+          (await connectionIds(r.consoleUrl)).includes(seeded.connectionId),
+          "the moved install lacks the connection",
+        );
+        await proveStopped(ctx, inst, home, r);
+        return { appliedAtStart: newer, sealedInScope: inScope[0].n };
+      },
+    );
+    await step("container: the same backup with a wrong vault key is refused", () =>
+      proveWrongKey(ctx, inst, backupFile),
+    );
   } finally {
+    if (containerRegistry) await containerRegistry.close();
     if (up) await docker([...compose, "down"]).catch(() => {});
+    await own(`${process.getuid()}:${process.getgid()}`).catch(() => {});
   }
 }
 
@@ -1086,7 +1216,7 @@ for (const [signal, code] of [
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  const a = parseArgs(rest, { flags: ["global", "read-only", "ignore-scripts", "with-container", "build"] });
+  const a = parseArgs(rest, { flags: ["global", "read-only", "ignore-scripts", "with-container"] });
   let ctx = null;
   let ok = false;
   let error = null;
@@ -1096,12 +1226,7 @@ async function main() {
       await lifecycle(ctx, { label: "folder" });
       await lifecycle(ctx, { label: "global-read-only", global: true, readOnly: true });
       await lifecycle(ctx, { label: "scripts-off", ignoreScripts: true, npmVersion: a.npm ?? null });
-      if (a["with-container"])
-        await containerMove(ctx, {
-          ...a,
-          image: a.image ?? "postern-proof:local",
-          build: a.build ?? !a.image,
-        });
+      if (a["with-container"]) await containerMove(ctx, a);
     } else if (cmd === "lifecycle") {
       ctx = makeCtx(a);
       await lifecycle(ctx, {
