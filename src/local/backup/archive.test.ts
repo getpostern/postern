@@ -4,7 +4,7 @@
 // Postern's writer never makes (links, folders, extended headers, prefixes, bad sums).
 
 import { afterAll, describe, expect, it } from "vitest";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -225,7 +225,8 @@ describe("the backup archive: what the writer refuses to make", () => {
     sink.on("data", (c: Buffer) => (bytes += c.length));
     await expect(
       writeArchive(sink, {
-        manifest: json(manifestFor([{ name: "alpha", body: T1 }])),
+        // Large and incompressible, so that gzip would have sent bytes out before a late refusal.
+        manifest: randomBytes(512 * 1024),
         key: KEY,
         tables: [{ name: "alpha", file: f, bytes: USTAR_MAX_SIZE + 1 }],
         mtimeSec: 0,
