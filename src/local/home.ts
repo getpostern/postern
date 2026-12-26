@@ -122,14 +122,17 @@ export function homeInternals(home: PosternHome) {
  * Create the home folder, or check one that exists. Only this user may read it: a home owned by another user
  * is refused, and the folders are tightened to 0700 at every start (a mode widened by hand is put back).
  */
-export function ensureHome(home: PosternHome): void {
+export function ensureHome(
+  home: PosternHome,
+  uid: number | null = typeof process.getuid === "function" ? process.getuid() : null,
+): void {
   if (existsSync(home.root)) {
     const st = lstatSync(home.root);
     const target = st.isSymbolicLink() ? statSync(home.root) : st;
     if (!target.isDirectory()) {
       throw new LocalRefusal(`${home.root} exists and is not a folder. Nothing was changed.`);
     }
-    if (typeof process.getuid === "function" && target.uid !== process.getuid()) {
+    if (uid !== null && target.uid !== uid) {
       throw new LocalRefusal(
         `${home.root} belongs to another user. Postern keeps a home that only its own user can read. ` +
           `Nothing was changed.`,

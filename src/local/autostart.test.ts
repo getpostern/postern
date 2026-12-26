@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   rmSync,
   readFileSync,
+  readdirSync,
   existsSync,
   mkdirSync,
   writeFileSync,
@@ -25,6 +26,7 @@ import {
   SYSTEMD_UNIT,
   systemdUnit,
   entryArguments,
+  entryNames,
   type AutostartDeps,
   type RunResult,
 } from "./autostart.js";
@@ -66,6 +68,7 @@ function deps(platform: NodeJS.Platform, answers: Record<string, Partial<RunResu
     pathEnv: [path.join(base, "nothing"), path.join(base, "bin")].join(path.delimiter),
     execPath: fake.nodeReal, // what process.execPath says on a Homebrew Node
     cliEntry: fake.entry,
+    defaultHomeRoot: home.root, // this test's home plays the default home: plain names
     run(cmd, args) {
       const line = [cmd, ...args].join(" ");
       calls.push(line);
@@ -201,7 +204,7 @@ describe("a home path that a service manager would misread (security review, fin
     expect(unit).toMatch(/^StandardOutput=append:[^"\n]*%%h[^\n]*postern\.log$/m);
     // …and it reads back as the very same home: the entry is "on" for it.
     mkdirSync(path.join(base, "systemd-user"), { recursive: true });
-    writeFileSync(path.join(base, "systemd-user", SYSTEMD_UNIT), unit);
+    writeFileSync(path.join(base, "systemd-user", entryNames(odd, deps("linux")).unit), unit);
     expect(autostartState(odd, deps("linux"))).toBe("on");
   });
 
@@ -232,5 +235,42 @@ describe("a home path that a service manager would misread (security review, fin
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
+  });
+});
+
+describe("one login entry per home (correctness review, S4)", () => {
+  it("off for one home never touches another home's entry, and each home's state is its own", () => {
+    const other = resolveHome({ home: path.join(base, "other") });
+    mkdirSync(other.root, { recursive: true });
+    autostartOn(home, deps("darwin"));
+    autostartOn(other, deps("darwin"));
+    const agents = readdirSync(path.join(base, "LaunchAgents")).sort();
+    expect(agents.length).toBe(2);
+    expect(agents).toContain(`${LAUNCHD_LABEL}.plist`); // the default home keeps the plain name
+    autostartOff(other, deps("darwin"));
+    expect(autostartState(home, deps("darwin"))).toBe("on");
+    expect(autostartState(other, deps("darwin"))).toBe("off");
+    expect(readdirSync(path.join(base, "LaunchAgents"))).toEqual([`${LAUNCHD_LABEL}.plist`]);
+  });
+});
+
+describe("the systemd unit, read line by line as systemd reads it (correctness review, B2)", () => {
+  it("every path setting is absolute and unquoted, and ExecStart reads back as the entry's words", () => {
+    const odd = resolveHome({ home: path.join(base, "a home with space") });
+    mkdirSync(odd.root, { recursive: true });
+    const args = entryArguments(odd, deps("linux"));
+    const unit = systemdUnit(odd, args);
+    const settings = new Map<string, string>();
+    for (const line of unit.split("\n")) {
+      if (line === "" || line.startsWith("[")) continue;
+      const eq = line.indexOf("=");
+      expect(eq).toBeGreaterThan(0);
+      settings.set(line.slice(0, eq), line.slice(eq + 1));
+    }
+    // Settings that systemd takes as a bare path: absolute, no quote.
+    for (const k of ["WorkingDirectory"]) expect(settings.get(k)).toMatch(/^\/[^"']*$/);
+    for (const k of ["StandardOutput", "StandardError"]) expect(settings.get(k)).toMatch(/^append:\/[^"']*$/);
+    expect(settings.get("Environment")).toContain('"POSTERN_SERVICE=1"');
+    expect(settings.get("Restart")).toBe("on-failure");
   });
 });

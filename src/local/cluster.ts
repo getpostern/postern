@@ -9,6 +9,7 @@ import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_pro
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
+  statSync,
   existsSync,
   openSync,
   readFileSync,
@@ -200,8 +201,45 @@ function lockFilePid(file: string): number | null {
   }
 }
 
+/** Two paths that name the same folder (one inode), whatever their spelling (a link, another case). */
+function sameFolder(a: string, b: string): boolean {
+  try {
+    const x = statSync(a);
+    const y = statSync(b);
+    return x.dev === y.dev && x.ino === y.ino;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Is this the command line of a Postgres server of `dataDir`? Our servers are started as
+ * `postgres -D <data folder> -p …` (BundledServer.args), so the folder is what stands between "-D " and
+ * " -p "; it is compared by identity, not by spelling.
+ */
 function isServerOf(cmd: string | null, dataDir: string): boolean {
-  return cmd !== null && /(^|\/)postgres(\s|$)/.test(cmd) && cmd.includes(`-D ${dataDir}`);
+  if (cmd === null || !/(^|\/)postgres\s+-D\s/.test(cmd)) return false;
+  const m = /\s-D\s(.+?)\s-p\s/.exec(cmd);
+  return m !== null && sameFolder(m[1], dataDir);
+}
+
+/** The pid of a live Postern supervisor that is the parent of `pid`, if there is one. */
+function supervisingParent(pid: number, proc: ProcDeps): number | null {
+  const parent = parentPid(pid);
+  if (parent === null || parent <= 1 || !proc.isAlive(parent)) return null;
+  const cmd = proc.commandLine(parent);
+  return cmd !== null && /(^|\s)run(\s|$)/.test(cmd) ? parent : null;
+}
+
+/** A server that a live supervisor runs is never a left-over: it is never signalled from here. */
+function refuseIfSupervised(pid: number, proc: ProcDeps): void {
+  const parent = supervisingParent(pid, proc);
+  if (parent !== null) {
+    throw new LocalRefusal(
+      `This home's database server (pid ${pid}) is run by a live Postern supervisor (pid ${parent}). Postern ` +
+        `does not stop it from here: use postern stop. Nothing was changed.`,
+    );
+  }
 }
 
 /** Stop a server of `dataDir`: fast shutdown, then immediate. Its command line is checked before each signal. */
@@ -249,7 +287,17 @@ export async function clearLeftOver(
   };
   const filePid = lockFilePid(pidFile);
   if (filePid === null) {
-    if (existsSync(pidFile)) unlinkSync(pidFile);
+    if (existsSync(pidFile)) {
+      // A lock file that cannot be read says nothing; whatever answers on the socket does.
+      const answer = await askSocket(home, password);
+      if (answer.kind !== "none") {
+        throw new LocalRefusal(
+          `The data folder's lock file cannot be read, and a database server answers on this home's socket. ` +
+            `Postern does not guess what it is. Nothing was changed.`,
+        );
+      }
+      unlinkSync(pidFile);
+    }
     removeStaleSocketLock();
     return "none";
   }
@@ -263,6 +311,7 @@ export async function clearLeftOver(
             `pid ${filePid}. Postern does not guess which to stop. Nothing was changed.`,
         );
       }
+      refuseIfSupervised(filePid, proc);
       if (!(await stopVerified(filePid, dataDir, proc))) {
         throw new LocalRefusal(
           `The database server left over by an earlier run (pid ${filePid}) does not stop.`,
@@ -285,6 +334,7 @@ export async function clearLeftOver(
     await sleep(250); // ours, starting or recovering: wait for it to answer
   }
   // A server of this data folder (verified by its command line) that never answered.
+  refuseIfSupervised(filePid, proc);
   if (!(await stopVerified(filePid, dataDir, proc))) {
     throw new LocalRefusal(`The database server left over by an earlier run (pid ${filePid}) does not stop.`);
   }
@@ -312,6 +362,17 @@ export async function clearRestoreLeftOver(home: PosternHome, proc: ProcDeps = r
     rmSync(dir, { recursive: true, force: true });
   }
   return dirs.length > 0;
+}
+
+/** The System V shared memory id that a postmaster wrote on line 7 of postmaster.pid; null when there is none. */
+export function postmasterShmId(dataDir: string): number | null {
+  try {
+    const line = readFileSync(path.join(dataDir, "postmaster.pid"), "utf8").split("\n")[6] ?? "";
+    const id = Number(line.trim().split(/\s+/)[1]);
+    return Number.isInteger(id) && id >= 0 ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The database server of one data folder, as a child of this process. */
@@ -368,10 +429,13 @@ export class BundledServer {
     });
     closeSync(out);
     this.child = child;
+    let ready = false;
     child.once("exit", (code, signal) => {
       exited = `code ${code ?? "none"}, signal ${signal ?? "none"}`;
       if (this.child === child) this.child = null;
-      if (!this.stopping) this.onUnexpectedExit?.(code, signal);
+      // Only a server that was serving can die. One that fails while it starts is a failed start: start()
+      // rejects for it, and the caller decides; it is never a new death (it once fed a second restart loop).
+      if (ready && !this.stopping) this.onUnexpectedExit?.(code, signal);
     });
     const until = Date.now() + timeoutMs;
     for (;;) {
@@ -384,6 +448,7 @@ export class BundledServer {
       try {
         await c.connect();
         await c.end();
+        ready = true;
         return;
       } catch {
         await c.end().catch(() => {});

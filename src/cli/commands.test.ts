@@ -86,3 +86,22 @@ describe("a backup goes only where it belongs", () => {
     ).rejects.toThrow(/terminal/);
   });
 });
+
+describe("under a service manager, a refusal does not loop (correctness review, S5)", () => {
+  it("run refused with POSTERN_SERVICE=1 ends with 0, and status tells the reason", async () => {
+    const c = ctx(me);
+    mkdirSync(c.home.socketDir, { recursive: true });
+    writeFileSync(c.home.settingsFile, "REST_HOST=0.0.0.0\n");
+    const lines: string[] = [];
+    process.env.POSTERN_SERVICE = "1";
+    try {
+      expect(await cmd.run({ ...c, err: () => {} })).toBe(0);
+    } finally {
+      delete process.env.POSTERN_SERVICE;
+    }
+    await expect(cmd.run(c)).rejects.toThrow(LocalRefusal); // by hand it is a refusal, exit 2
+    writeFileSync(c.home.settingsFile, "");
+    expect(await cmd.status({ ...c, out: (l) => lines.push(l) }, false)).toBe(3);
+    expect(lines.join("\n")).toMatch(/last start at login was refused.*REST_HOST/s);
+  });
+});

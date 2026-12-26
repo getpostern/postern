@@ -3,7 +3,7 @@
 // page, trap 3). Each helper here answers one question and changes nothing.
 
 import { execFileSync } from "node:child_process";
-import os from "node:os";
+import { readFileSync } from "node:fs";
 
 /** Is a process with this id alive? A process of another user counts as alive (EPERM). */
 export function isAlive(pid: number): boolean {
@@ -31,9 +31,52 @@ export function commandLine(pid: number): string | null {
   }
 }
 
-/** When this machine booted, in ms since the epoch (to about a second). */
-export function bootTimeMs(): number {
-  return Date.now() - os.uptime() * 1000;
+let bootIdCache: string | null | undefined;
+
+/**
+ * An id of this boot of the machine, which every boot changes and no clock step does: Linux's boot_id,
+ * macOS's boot session uuid. Null where neither can be read.
+ */
+export function bootId(): string | null {
+  if (bootIdCache !== undefined) return bootIdCache;
+  try {
+    bootIdCache =
+      process.platform === "linux"
+        ? readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+        : execFileSync("sysctl", ["-n", "kern.bootsessionuuid"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+          }).trim();
+  } catch {
+    bootIdCache = null;
+  }
+  if (bootIdCache === "") bootIdCache = null;
+  return bootIdCache;
+}
+
+/**
+ * How many processes are attached to the System V shared memory segment `shmId` (the one a postmaster
+ * names on line 7 of its postmaster.pid); null when the segment is gone or cannot be read. A killed
+ * postmaster's backends keep it attached until they notice and exit; a new server refuses to start before.
+ */
+export function sharedMemoryAttached(shmId: number): number | null {
+  try {
+    if (process.platform === "linux") {
+      for (const line of readFileSync("/proc/sysvipc/shm", "utf8").split("\n").slice(1)) {
+        const f = line.trim().split(/\s+/);
+        if (Number(f[1]) === shmId) return Number(f[6]);
+      }
+      return null;
+    }
+    const out = execFileSync("ipcs", ["-m", "-o"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    for (const line of out.split("\n")) {
+      const f = line.trim().split(/\s+/);
+      if (f[0] === "m" && Number(f[1]) === shmId) return Number(f.at(-1));
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** Wait until `pid` is gone, up to `ms`. True when it is gone. */
@@ -77,7 +120,7 @@ export function sleep(ms: number): Promise<void> {
 export interface ProcDeps {
   isAlive(pid: number): boolean;
   commandLine(pid: number): string | null;
-  bootTimeMs(): number;
+  bootId(): string | null;
 }
 
-export const realProc: ProcDeps = { isAlive, commandLine, bootTimeMs };
+export const realProc: ProcDeps = { isAlive, commandLine, bootId };

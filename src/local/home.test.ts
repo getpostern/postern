@@ -134,3 +134,18 @@ describe("settleHome: the real path, in a place no other user can change (securi
     expect(() => settleHome(resolveHome({ home: "/srv/post\nern" }))).toThrow(/control character/);
   });
 });
+
+describe("a home of another user is refused (acceptance 11)", () => {
+  it("ensureHome refuses a home whose owner is not this user, and changes nothing in it", () => {
+    const base = realpathSync(mkdtempSync(path.join(tmpdir(), "owc-owner-")));
+    try {
+      const home = resolveHome({ home: path.join(base, "h") });
+      mkdirSync(home.root, { mode: 0o755 });
+      expect(() => ensureHome(home, 4_000_000)).toThrow(/belongs to another user/);
+      expect(statSync(home.root).mode & 0o777).toBe(0o755);
+      expect(existsSync(home.socketDir)).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});

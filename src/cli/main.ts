@@ -114,7 +114,7 @@ export async function cli(argv: string[]): Promise<number> {
       case "run":
         return await cmd.run(ctx);
       case "autostart":
-        return cmd.autostart(ctx, args.positional[0]);
+        return cmd.autostart(ctx, args.positional[0], args.positional[1]);
       case "backup":
         return await cmd.backup(ctx, { out: args.out, stdout: args.stdout, env: args.env });
       case "restore":

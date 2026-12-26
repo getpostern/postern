@@ -34,18 +34,24 @@ import {
   clearLeftOver,
   clearRestoreLeftOver,
   createDataDir,
+  postmasterShmId,
   ensureDatabase,
   ensurePassword,
 } from "./cluster.js";
 import { checkPorts } from "./ports.js";
 import { checkVaultKeyAvailable, holdsLiveCredentials } from "./vault-check.js";
 import { clearRunState, writeRunState, type Phase, type RunState } from "./runstate.js";
-import { realProc, sleep, type ProcDeps } from "./proc.js";
-import { existsSync } from "node:fs";
+import { realProc, sharedMemoryAttached, sleep, type ProcDeps } from "./proc.js";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
 
 /** One gateway per database, whatever homes or machines point at it. Distinct from the migrator's key. */
 export const INSTANCE_LOCK_KEY = 4_242_042_101;
 export const MAX_RESTARTS = 3;
+/** Attempts to start the server again after one death, with a doubling pause (1 s, 2 s). */
+export const START_ATTEMPTS = 3;
+const BACKENDS_WAIT_MS = 10 * 60_000;
+const LOCK_WATCH_MS = 5_000;
 export const RESTART_WINDOW_MS = 5 * 60_000;
 
 export interface SupervisorOptions {
@@ -56,6 +62,8 @@ export interface SupervisorOptions {
   importer?: ProgramsImporter;
   importGateway?: () => Promise<{ main(opts: MainOptions): Promise<void> }>;
   log?: (line: string) => void;
+  /** Run by a service manager (the login entry sets POSTERN_SERVICE=1): a stop asked for exits 0. */
+  service?: boolean;
 }
 
 const defaultLog = (line: string): void => {
@@ -70,6 +78,55 @@ async function takeInstanceLock(url: string): Promise<pg.Client | null> {
   if (r.rows[0]?.ok) return c;
   await c.end().catch(() => {});
   return null;
+}
+
+/** Wait for a person's own Postgres to accept a connection, as the gateway itself waits (src/db.ts). */
+async function waitForDatabase(url: string, log: (line: string) => void): Promise<void> {
+  let where = "the database";
+  try {
+    const u = new URL(url);
+    where = `the database at ${u.hostname || "?"}:${u.port || "5432"}`;
+  } catch {
+    // an address that does not parse fails at the connect below, with the driver's own words
+  }
+  for (let attempt = 0; ; attempt++) {
+    const c = new pg.Client({ connectionString: url });
+    c.on("error", () => {});
+    try {
+      await c.connect();
+      await c.end();
+      return;
+    } catch (err) {
+      await c.end().catch(() => {});
+      if (attempt === 29) throw err;
+      if (attempt === 0 || (attempt + 1) % 5 === 0) {
+        const why = (err instanceof Error ? err.message : String(err)).replace(
+          /\/\/[^/@\s]*:[^/@\s]*@/g,
+          "//***:***@",
+        );
+        log(`waiting for ${where} (attempt ${attempt + 1}/30): ${why}`);
+      }
+      await sleep(Math.min(250 * 2 ** attempt, 5_000));
+    }
+  }
+}
+
+/** Where a start that a service manager made, and that was refused, leaves its reason for `status`. */
+export function refusalFile(home: PosternHome): string {
+  return path.join(home.socketDir, "refused.txt");
+}
+
+export function recordRefusal(home: PosternHome, message: string): void {
+  try {
+    if (existsSync(home.socketDir))
+      writeFileSync(refusalFile(home), `${new Date().toISOString()}\n${message}\n`, { mode: 0o600 });
+  } catch {
+    // the reason is in the log as well
+  }
+}
+
+function clearRefusal(home: PosternHome): void {
+  rmSync(refusalFile(home), { force: true });
 }
 
 /** Run the install in the foreground until it stops. Resolves with the process's exit code. */
@@ -129,13 +186,16 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
 
   let server: BundledServer | null = null;
   let instance: pg.Client | null = null;
-  let gatewayStarted = false;
+  let gatewayReady = false;
   let stopRequested = false;
   let shuttingDown = false;
   let failing = false;
 
+  // Until the gateway's main() has returned, the gateway has no signal handler of its own (src/index.ts
+  // installs it last): a SIGTERM or SIGINT here is kept, and raised again the moment main() returns, so that
+  // no signal is lost in the boot. After that the gateway's handler runs the shutdown and this one is idle.
   const early = (): void => {
-    if (!gatewayStarted) stopRequested = true; // after main() is up, the gateway's own handler runs the shutdown
+    if (!gatewayReady) stopRequested = true;
   };
   process.on("SIGTERM", early);
   process.on("SIGINT", early);
@@ -148,10 +208,15 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
   };
   process.on("exit", atExit);
 
+  let lockWatch: NodeJS.Timeout | null = null;
   const cleanUp = async (): Promise<void> => {
+    if (lockWatch) clearInterval(lockWatch);
     await instance?.end().catch(() => {});
     instance = null;
-    await server?.stop();
+    if (server) {
+      await server.stop();
+      log("the database server is stopped");
+    }
     lock.release();
     clearRunState(home, process.pid);
   };
@@ -185,6 +250,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
       url = bundledUrl(home, password);
     } else {
       url = settings.databaseUrl as string;
+      await waitForDatabase(url, log); // as the gateway waits for its database (src/db.ts awaitDbReady)
     }
     if (stopRequested) return (await cleanUp(), 0);
 
@@ -220,11 +286,13 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
     const onExit = (code: number): void => {
       shuttingDown = true;
       setPhase("stopping");
-      void cleanUp().then(() => resolveDone(failing ? 1 : code));
+      // Under a service manager, a stop that was asked for ends in a state it does not restart, also when the
+      // shutdown ran out of time; only a failure (the database gave up) is a failure.
+      void cleanUp().then(() => resolveDone(failing ? 1 : opts.service ? 0 : code));
     };
-    gatewayStarted = true;
     const { main } = await (opts.importGateway ?? (() => import("../index.js")))();
     await main({ onExit });
+    gatewayReady = true;
 
     const stopLoudly = (why: string): void => {
       if (shuttingDown) return;
@@ -233,44 +301,73 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
       process.kill(process.pid, "SIGTERM");
     };
     if (server) {
-      const restarts: number[] = [];
+      const deaths: number[] = [];
       const srv = server;
+      let restarting = false;
+      // ONE restart at a time. A death is a server that was serving and stopped; a start that fails is an
+      // attempt of the same restart, never a new death (BundledServer reports deaths of a serving server only).
       srv.onUnexpectedExit = (code, signal) => {
-        if (shuttingDown) return;
-        void (async () => {
-          log(`the database server stopped by itself (${signal ?? `code ${code}`}); starting it again`);
-          setPhase("database-restarting");
-          const now = Date.now();
-          restarts.push(now);
-          while (restarts.length > 0 && restarts[0] < now - RESTART_WINDOW_MS) restarts.shift();
-          if (restarts.length > MAX_RESTARTS) {
-            return stopLoudly(`the database server stopped ${restarts.length} times in five minutes`);
-          }
-          await instance?.end().catch(() => {});
-          instance = null;
-          let lastErr = "";
-          for (let attempt = 1; attempt <= 10 && !shuttingDown; attempt++) {
-            try {
-              await clearLeftOver(home, home.dataDir, ensurePassword(home), proc);
-              await srv.start();
-              lastErr = "";
-              break;
-            } catch (err) {
-              lastErr = err instanceof Error ? err.message : String(err);
-              await sleep(1_000); // a killed server's backends hold its shared memory until they notice
+        if (shuttingDown || restarting) return;
+        restarting = true;
+        void bringBack(code, signal).finally(() => (restarting = false));
+      };
+      const bringBack = async (code: number | null, signal: NodeJS.Signals | null): Promise<void> => {
+        log(`the database server stopped by itself (${signal ?? `code ${code}`}); starting it again`);
+        setPhase("database-restarting");
+        const now = Date.now();
+        deaths.push(now);
+        while (deaths.length > 0 && deaths[0] < now - RESTART_WINDOW_MS) deaths.shift();
+        if (deaths.length > MAX_RESTARTS) {
+          return stopLoudly(`the database server stopped ${deaths.length} times in five minutes`);
+        }
+        await instance?.end().catch(() => {});
+        instance = null;
+        // The killed server's own processes keep its shared memory attached until they notice and exit (a
+        // backend in a long query can take as long as its query), and a new server refuses to start before.
+        // So: wait for them, by what the system says, not by a guessed time.
+        const shm = postmasterShmId(home.dataDir);
+        if (shm !== null) {
+          const until = Date.now() + BACKENDS_WAIT_MS;
+          let said = Date.now();
+          while (!shuttingDown && (sharedMemoryAttached(shm) ?? 0) > 0) {
+            if (Date.now() > until)
+              return stopLoudly("the old database processes did not end within ten minutes");
+            if (Date.now() - said > 30_000) {
+              log("waiting for the old database processes to end");
+              said = Date.now();
             }
+            await sleep(200);
           }
-          if (shuttingDown) return;
-          if (lastErr) return stopLoudly(`the database server could not be started again: ${lastErr}`);
-          instance = await takeInstanceLock(url).catch(() => null);
-          if (!instance) return stopLoudly("the database's instance lock could not be taken again");
-          setPhase("serving");
-          log("the database server runs again");
-        })();
+        }
+        let lastErr = "";
+        for (let attempt = 0; attempt < START_ATTEMPTS && !shuttingDown; attempt++) {
+          if (attempt > 0) await sleep(1_000 * 2 ** (attempt - 1));
+          try {
+            await clearLeftOver(home, home.dataDir, ensurePassword(home), proc);
+            await srv.start();
+            lastErr = "";
+            break;
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (shuttingDown) return;
+        if (lastErr) return stopLoudly(`the database server could not be started again: ${lastErr}`);
+        instance = await takeInstanceLock(url).catch(() => null);
+        if (!instance) return stopLoudly("the database's instance lock could not be taken again");
+        setPhase("serving");
+        log("the database server runs again");
       };
     }
 
+    // The lock is this supervisor's for its whole life; if it is not any more, two could serve one home.
+    lockWatch = setInterval(() => {
+      if (!lock.stillHeld()) stopLoudly("the home's lock is no longer this supervisor's");
+    }, LOCK_WATCH_MS);
+    lockWatch.unref();
+
     setPhase("serving");
+    clearRefusal(home);
     log(`serving from ${home.root}`);
     if (stopRequested) process.kill(process.pid, "SIGTERM");
     return await done;

@@ -47,6 +47,7 @@ describe("settings.env is the one place (plan, acceptance 14)", () => {
       ["REST_PROT=1", /not a setting Postern knows/],
       ["REST_PORT=1\nREST_PORT=2", /line 2: REST_PORT is set twice/],
       ["REST_PORT=http", /port number/],
+      ["REST_PORT=0", /would turn the Console off/],
       ["just words", /not KEY=VALUE/],
     ] as const) {
       expect(() => parseSettings(text, "settings.env")).toThrow(LocalRefusal);

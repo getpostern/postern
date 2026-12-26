@@ -12,16 +12,17 @@ import { checkPorts } from "../local/ports.js";
 import { checkSocketPath, clearLeftOver, ensurePassword } from "../local/cluster.js";
 import { readRunState, type Phase } from "../local/runstate.js";
 import { healthz, statusLines, statusReport } from "../local/status.js";
-import { isAlive, signalUntilGone, sleep } from "../local/proc.js";
+import { isAlive, signalUntilGone, sleep, waitGone } from "../local/proc.js";
 import {
   autostartOff,
   autostartOn,
   autostartState,
   defaultAutostartDeps,
+  entryText,
   isNpxCache,
   type RunResult,
 } from "../local/autostart.js";
-import { runSupervisor } from "../local/supervisor.js";
+import { recordRefusal, refusalFile, runSupervisor } from "../local/supervisor.js";
 import { localRuntime } from "../local/runtime.js";
 
 export interface Context {
@@ -114,7 +115,12 @@ export async function start(ctx: Context): Promise<number> {
   preflight(ctx.facts, { bundled });
   if (bundled) checkSocketPath(home);
 
-  const holder = lockHolder(home);
+  let holder = lockHolder(home);
+  if (holder?.role === "run" && readRunState(home)?.phase === "stopping") {
+    ctx.out("Postern is stopping; waiting for it to end, then starting it.");
+    await waitGone(holder.pid, 60_000);
+    holder = lockHolder(home);
+  }
   if (holder) {
     if (holder.role !== "run") {
       ctx.err(`Another Postern command (${holder.role}) works on ${home.root} now. Try again when it ends.`);
@@ -127,13 +133,23 @@ export async function start(ctx: Context): Promise<number> {
   if (isNpxCache(ctx.cliEntry)) {
     ctx.out("This copy runs from npx's temporary cache. To keep Postern, install it: npm install -g postern");
   }
+  // The ports before anything is written: a refusal changes nothing.
+  try {
+    await checkPorts([
+      { name: "the Console and admin routes", setting: "REST_PORT", port: restPort(settings) },
+      { name: "the agent edge", setting: "MCP_HTTP_PORT", port: mcpPort(settings) },
+    ]);
+  } catch (e) {
+    // Two starts at the same instant: the ports are the other start's, which holds the home by now.
+    const other = lockHolder(home);
+    if (other?.role === "run") {
+      ctx.out("Postern already runs (another start began it a moment ago). Nothing was changed.");
+      return 0;
+    }
+    throw e;
+  }
   ensureHome(home);
   writeSettingsTemplate(home);
-  const s = readSettings(home);
-  await checkPorts([
-    { name: "the Console and admin routes", setting: "REST_PORT", port: restPort(s) },
-    { name: "the agent edge", setting: "MCP_HTTP_PORT", port: mcpPort(s) },
-  ]);
 
   ctx.out(`Starting Postern in ${home.root}.`);
   const logFile = homeInternals(home).supervisorLog;
@@ -232,15 +248,41 @@ export async function stop(ctx: Context): Promise<number> {
 export async function status(ctx: Context, json: boolean): Promise<number> {
   const r = await report(ctx);
   if (json) ctx.out(JSON.stringify(r));
-  else for (const l of statusLines(r, r.running ? readRunState(ctx.home)?.phase : undefined)) ctx.out(l);
+  else {
+    for (const l of statusLines(r, r.running ? readRunState(ctx.home)?.phase : undefined)) ctx.out(l);
+    if (!r.running && existsSync(refusalFile(ctx.home))) {
+      const [when, ...why] = readFileSync(refusalFile(ctx.home), "utf8").trim().split("\n");
+      ctx.out(`The last start at login was refused (${when}): ${why.join(" ")}`);
+    }
+  }
   return r.running ? 0 : 3;
 }
 
+/**
+ * `run`. Under a service manager (the login entry sets POSTERN_SERVICE=1) a refusal must not be restarted for
+ * ever: it is written to the log and to the home's run folder for `status`, and the process ends with 0.
+ */
 export async function run(ctx: Context): Promise<number> {
-  return runSupervisor({ home: ctx.home, version: ctx.version });
+  const service = process.env.POSTERN_SERVICE === "1";
+  try {
+    return await runSupervisor({ home: ctx.home, version: ctx.version, service });
+  } catch (e) {
+    if (service && e instanceof LocalRefusal) {
+      ctx.err(e.message);
+      recordRefusal(ctx.home, e.message);
+      return 0;
+    }
+    throw e;
+  }
 }
 
-export function autostart(ctx: Context, mode: string | undefined): number {
+export function autostart(ctx: Context, mode: string | undefined, platform?: string): number {
+  if (mode === "print") {
+    // Not in the usage text: for the release proof and the tests, which check the entry without installing it.
+    const deps = { ...autostartDeps(ctx), platform: (platform ?? process.platform) as NodeJS.Platform };
+    ctx.out(entryText(ctx.home, deps));
+    return 0;
+  }
   if (mode !== "on" && mode !== "off") {
     ctx.err("Say which: postern autostart on, or postern autostart off.");
     return 2;

@@ -90,6 +90,12 @@ export function parseSettings(text: string, file: string): Settings {
       value = value.slice(1, -1);
     }
     if (value === "") return; // empty means unset
+    if (key === "REST_PORT" && value === "0") {
+      throw new LocalRefusal(
+        `${where}: REST_PORT=0 would turn the Console off, and the Console is where sources are connected. ` +
+          `Choose a port. Nothing was changed.`,
+      );
+    }
     if (key === "REST_PORT" || key === "MCP_HTTP_PORT") {
       const n = Number(value);
       if (!Number.isInteger(n) || n < 0 || n > 65535) {

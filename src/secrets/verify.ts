@@ -176,7 +176,7 @@ export async function assertVaultKey(opts?: VaultVerifyOptions): Promise<void> {
     `  - Check PCI_MASTER_KEY_ID FIRST: rows are looked up by key_id, so the key can be perfectly fine and only its LABEL diverged. If PCI_MASTER_KEY_ID changed (or was set, unset, or picked up a stray value), set it back to '${first.keyId}' and start again — nothing needs restoring.`,
     ...(process.env.POSTERN_INSTALL === "npm"
       ? [
-          `  - This install's key is at ${keyPath}, inside its Postern home folder. A backup made with \`postern backup\` holds the key that belongs to its database: restore both from the same file (\`postern restore\`).`,
+          `  - This install's key is at ${keyPath}, inside its Postern home folder. If that key is lost, a backup made with \`postern backup\` holds the key that belongs to its database: restore it into a new home folder (\`postern restore <file> --home <a new folder>\`), then start that home.`,
           `  - Otherwise put back the key that sealed this database, or set PCI_MASTER_KEY to its base64 value in the home's settings.env.`,
         ]
       : [

@@ -14,6 +14,7 @@
 // never touches this machine's login items.
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { PosternHome } from "./seams.js";
@@ -21,6 +22,19 @@ import { LocalRefusal, hasControlCharacter, homeInternals } from "./home.js";
 
 export const LAUNCHD_LABEL = "com.getpostern.postern";
 export const SYSTEMD_UNIT = "postern.service";
+
+/**
+ * One login entry per home. The default home keeps the plain names; any other home's entry carries a short
+ * hash of its real path, so that `on` and `off` for one home never touch another home's entry.
+ */
+export function entryNames(
+  home: PosternHome,
+  deps: Pick<AutostartDeps, "defaultHomeRoot">,
+): { label: string; unit: string } {
+  if (home.root === deps.defaultHomeRoot) return { label: LAUNCHD_LABEL, unit: SYSTEMD_UNIT };
+  const tag = createHash("sha256").update(home.root).digest("hex").slice(0, 10);
+  return { label: `${LAUNCHD_LABEL}.${tag}`, unit: `postern-${tag}.service` };
+}
 
 export interface RunResult {
   code: number;
@@ -40,6 +54,8 @@ export interface AutostartDeps {
   execPath: string;
   /** The running command's entry script (dist/cli/main.js of the installed package). */
   cliEntry: string;
+  /** The real path of the default home (~/.postern), whose entry keeps the plain names. */
+  defaultHomeRoot: string;
   run(cmd: string, args: string[]): RunResult;
 }
 
@@ -58,6 +74,7 @@ export function defaultAutostartDeps(cliEntry: string, run: AutostartDeps["run"]
     pathEnv: process.env.PATH ?? "",
     execPath: process.execPath,
     cliEntry,
+    defaultHomeRoot: path.join(realOrSelf(homeDir), ".postern"),
     run,
   };
 }
@@ -114,14 +131,14 @@ function servicePath(nodePath: string): string {
   return [path.dirname(nodePath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
 }
 
-export function launchdPlist(home: PosternHome, args: string[]): string {
+export function launchdPlist(home: PosternHome, args: string[], label = LAUNCHD_LABEL): string {
   const log = homeInternals(home).supervisorLog;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LAUNCHD_LABEL}</string>
+  <string>${xml(label)}</string>
   <key>ProgramArguments</key>
   <array>
 ${args.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
@@ -130,6 +147,8 @@ ${args.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
   <dict>
     <key>PATH</key>
     <string>${xml(servicePath(args[0]))}</string>
+    <key>POSTERN_SERVICE</key>
+    <string>1</string>
   </dict>
   <key>WorkingDirectory</key>
   <string>${xml(home.root)}</string>
@@ -175,7 +194,7 @@ Description=Postern, the personal context gateway
 Type=simple
 ExecStart=${args.map(sdWord).join(" ")}
 WorkingDirectory=${sdPath(home.root)}
-Environment=${sdAssignment(`PATH=${servicePath(args[0])}`)}
+Environment=${sdAssignment(`PATH=${servicePath(args[0])}`)} "POSTERN_SERVICE=1"
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:${sdPath(log)}
@@ -186,10 +205,11 @@ WantedBy=default.target
 `;
 }
 
-function entryFile(deps: AutostartDeps): string {
+function entryFile(home: PosternHome, deps: AutostartDeps): string {
+  const n = entryNames(home, deps);
   return deps.platform === "darwin"
-    ? path.join(deps.launchAgentsDir, `${LAUNCHD_LABEL}.plist`)
-    : path.join(deps.systemdUserDir, SYSTEMD_UNIT);
+    ? path.join(deps.launchAgentsDir, `${n.label}.plist`)
+    : path.join(deps.systemdUserDir, n.unit);
 }
 
 /** The words of the entry's command, read back from the entry file. */
@@ -215,12 +235,20 @@ function entryWords(text: string, platform: NodeJS.Platform): string[] {
 
 /** "on" when the entry exists and its node and command still exist; "broken" when one of them is gone. */
 export function autostartState(home: PosternHome, deps: AutostartDeps): "on" | "off" | "broken" {
-  const file = entryFile(deps);
+  const file = entryFile(home, deps);
   if (!existsSync(file)) return "off";
   const words = entryWords(readFileSync(file, "utf8"), deps.platform);
   const homeAt = words.indexOf("--home");
   if (homeAt >= 0 && words[homeAt + 1] !== home.root) return "off"; // an entry for another home
   return words.length >= 2 && existsSync(words[0]) && existsSync(words[1]) ? "on" : "broken";
+}
+
+/** The text of this home's login entry for `platform`, as `on` would write it; nothing is installed. */
+export function entryText(home: PosternHome, deps: AutostartDeps): string {
+  const args = entryArguments(home, deps);
+  return deps.platform === "darwin"
+    ? launchdPlist(home, args, entryNames(home, deps).label)
+    : systemdUnit(home, args);
 }
 
 export interface AutostartOutcome {
@@ -233,12 +261,13 @@ export function autostartOn(home: PosternHome, deps: AutostartDeps): AutostartOu
     throw new LocalRefusal(`Start at login is made for macOS and Linux only. Nothing was changed.`);
   }
   const args = entryArguments(home, deps);
-  const file = entryFile(deps);
+  const file = entryFile(home, deps);
+  const names = entryNames(home, deps);
   const lines: string[] = [];
   if (deps.platform === "darwin") {
     mkdirSync(deps.launchAgentsDir, { recursive: true });
-    if (existsSync(file)) deps.run("launchctl", ["bootout", `gui/${deps.uid}/${LAUNCHD_LABEL}`]);
-    writeFileSync(file, launchdPlist(home, args), { mode: 0o644 });
+    if (existsSync(file)) deps.run("launchctl", ["bootout", `gui/${deps.uid}/${names.label}`]);
+    writeFileSync(file, launchdPlist(home, args, names.label), { mode: 0o644 });
     const r = deps.run("launchctl", ["bootstrap", `gui/${deps.uid}`, file]);
     if (r.code !== 0) {
       rmSync(file, { force: true });
@@ -259,7 +288,7 @@ export function autostartOn(home: PosternHome, deps: AutostartDeps): AutostartOu
   mkdirSync(deps.systemdUserDir, { recursive: true });
   writeFileSync(file, systemdUnit(home, args), { mode: 0o644 });
   deps.run("systemctl", ["--user", "daemon-reload"]);
-  const en = deps.run("systemctl", ["--user", "enable", SYSTEMD_UNIT]);
+  const en = deps.run("systemctl", ["--user", "enable", names.unit]);
   if (en.code !== 0) {
     rmSync(file, { force: true });
     deps.run("systemctl", ["--user", "daemon-reload"]);
@@ -285,18 +314,19 @@ export function autostartOn(home: PosternHome, deps: AutostartDeps): AutostartOu
 }
 
 export function autostartOff(home: PosternHome, deps: AutostartDeps): AutostartOutcome {
-  const file = entryFile(deps);
+  const file = entryFile(home, deps);
+  const names = entryNames(home, deps);
   const lines: string[] = [];
   if (deps.platform === "darwin") {
     if (existsSync(file)) {
-      deps.run("launchctl", ["bootout", `gui/${deps.uid}/${LAUNCHD_LABEL}`]);
+      deps.run("launchctl", ["bootout", `gui/${deps.uid}/${names.label}`]);
       rmSync(file, { force: true });
       lines.push("Postern no longer starts at login.");
     } else lines.push("Postern was not set to start at login.");
     return { lines };
   }
   if (existsSync(file)) {
-    deps.run("systemctl", ["--user", "disable", SYSTEMD_UNIT]);
+    deps.run("systemctl", ["--user", "disable", names.unit]);
     rmSync(file, { force: true });
     deps.run("systemctl", ["--user", "daemon-reload"]);
     lines.push("Postern no longer starts at login.");
