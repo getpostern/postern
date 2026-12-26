@@ -8,18 +8,22 @@
 //   prepack   1. Removes dist/ and apps/web/dist/, then builds both again. The packed gateway and the
 //               packed Console are therefore the ones of this commit, never a build left over from
 //               another branch: a file that only an older build made cannot reach the tarball.
-//             2. Copies package-lock.json to npm-shrinkwrap.json, byte for byte. `npm pack` packs a
-//               shrinkwrap only when `files` lists it, and an install from the registry (a global
-//               install too) ignores package-lock.json. Without this copy the tested dependency tree
-//               of ADR 0048 does not ship and nothing says so. A copy cannot drift from the lockfile:
-//               it IS the lockfile, made again at every pack.
+//             2. Writes npm-shrinkwrap.json from the committed package-lock.json: the same file with
+//               its development-only entries taken out, and nothing else changed. `npm pack` packs a
+//               shrinkwrap only when `files` lists it, and an install from the registry ignores
+//               package-lock.json; without this file the tested dependency tree of ADR 0048 does not
+//               ship and nothing says so. It is made again from the lockfile at every pack, so it
+//               cannot drift from it. The development entries go because npm installs them: measured
+//               on 26 December 2026 with npm 11, a project install of a package whose shrinkwrap held
+//               them (what `npx postern` does) brought in 106 development packages besides the 55 the
+//               gateway runs on. A global install did not; a person should not depend on which one ran.
 //   postpack  Removes npm-shrinkwrap.json again. In a checkout, `npm ci` and `npm install` prefer a
 //             shrinkwrap to the lockfile, and `npm install` would then update the shrinkwrap and leave
-//             the lockfile stale. The file is in .gitignore as well, and every prepack writes it anew.
+//             the lockfile stale. src/packaging.pack.test.ts fails when a pack leaves it behind.
 //
 // No dependency: only node: modules. Run from the package root (npm sets the working folder to it).
 
-import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +50,26 @@ function run(args) {
   });
 }
 
+/** The lockfile without its development-only entries. Refuses anything but lockfile version 3. */
+function shrinkwrapFrom(lockText) {
+  const lock = JSON.parse(lockText);
+  if (lock.lockfileVersion !== 3 || !lock.packages?.[""]) {
+    throw new Error(
+      `package-lock.json is lockfile version ${lock.lockfileVersion}; this hook reads version 3 only`,
+    );
+  }
+  const packages = {};
+  for (const [key, entry] of Object.entries(lock.packages)) {
+    if (key === "") {
+      const { devDependencies: _dev, ...root } = entry;
+      packages[key] = root;
+    } else if (entry.dev !== true) {
+      packages[key] = entry;
+    }
+  }
+  return JSON.stringify({ ...lock, packages }, null, 2) + "\n";
+}
+
 function prepack() {
   if (!existsSync(path.join(ROOT, "apps", "web", "node_modules", "vite", "package.json"))) {
     process.stderr.write(
@@ -58,7 +82,7 @@ function prepack() {
   rmSync(path.join(ROOT, "apps", "web", "dist"), { recursive: true, force: true });
   run(["run", "build"]);
   run(["run", "build", "--prefix", "apps/web"]);
-  copyFileSync(LOCK, SHRINKWRAP);
+  writeFileSync(SHRINKWRAP, shrinkwrapFrom(readFileSync(LOCK, "utf8")));
 }
 
 function postpack() {

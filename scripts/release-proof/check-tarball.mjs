@@ -230,14 +230,32 @@ export function checkUnpacked(root, repo) {
           );
         }
       }
+      // No development package: npm installs the ones a dependency's shrinkwrap lists (see pack-hooks.mjs).
+      const dev = Object.keys(sw.packages).filter((k) => sw.packages[k].dev === true);
+      if (dev.length)
+        problems.push(`npm-shrinkwrap.json: lists ${dev.length} development package(s), e.g. ${dev[0]}`);
+      if (rootEntry.devDependencies) problems.push("npm-shrinkwrap.json: its root lists devDependencies");
     }
-    if (
-      repo &&
-      !readFileSync(path.join(repo, "package-lock.json")).equals(
-        readFileSync(path.join(root, "npm-shrinkwrap.json")),
-      )
-    ) {
-      problems.push("npm-shrinkwrap.json: is not byte for byte the committed package-lock.json");
+    // The tree is exactly the tested one: every entry of the committed lockfile that is not for
+    // development, unchanged, and no entry the lockfile does not have. Checked here entry by entry,
+    // independently of the hook that wrote the file.
+    if (repo && sw?.packages) {
+      const lock = JSON.parse(readFileSync(path.join(repo, "package-lock.json"), "utf8"));
+      const { devDependencies: _dev, ...lockRoot } = lock.packages[""] ?? {};
+      const want = { ...lock.packages, "": lockRoot };
+      for (const k of Object.keys(want)) if (want[k].dev === true) delete want[k];
+      const drift = [];
+      for (const k of new Set([...Object.keys(want), ...Object.keys(sw.packages)])) {
+        if (JSON.stringify(want[k]) !== JSON.stringify(sw.packages[k])) drift.push(k === "" ? "(root)" : k);
+      }
+      const { packages: _a, ...lockTop } = lock;
+      const { packages: _b, ...swTop } = sw;
+      if (JSON.stringify(lockTop) !== JSON.stringify(swTop)) drift.push("(top-level fields)");
+      if (drift.length) {
+        problems.push(
+          `npm-shrinkwrap.json: differs from the committed package-lock.json at ${drift.length} entr(y/ies), e.g. ${drift[0]}`,
+        );
+      }
     }
   }
   if (repo && pkg) {

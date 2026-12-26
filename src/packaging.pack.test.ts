@@ -3,7 +3,9 @@
 // package CLAIMS. This says what npm actually PUTS IN IT, which is a different thing, and the gap has
 // already been paid for twice:
 //   - `npm pack` leaves npm-shrinkwrap.json out unless `files` names it, and a registry install then
-//     resolves every dependency afresh instead of taking the tested tree (ADR 0048, point 8).
+//     resolves every dependency afresh instead of taking the tested tree (ADR 0048, point 8). And a
+//     shrinkwrap that still lists the development packages makes a project install (`npx postern`)
+//     download them too.
 //   - `files` listed apps/web/dist/, and the tarball still held no Console, because apps/web/.gitignore
 //     ignores `dist` and an ignore file in a subfolder wins over `files`. Nothing in npm said so.
 //
@@ -165,7 +167,17 @@ describe("the tarball check can fail", () => {
         sw.packages["node_modules/pg"].version = "8.0.0";
         writeFileSync(p, JSON.stringify(sw, null, 2) + "\n");
       },
-      /npm-shrinkwrap\.json: is not byte for byte the committed package-lock\.json/,
+      /npm-shrinkwrap\.json: differs from the committed package-lock\.json at 1 entr/,
+    ],
+    [
+      "dev-in-shrinkwrap",
+      (d) => {
+        const p = path.join(d, "npm-shrinkwrap.json");
+        const sw = JSON.parse(readFileSync(p, "utf8")) as { packages: Record<string, unknown> };
+        sw.packages["node_modules/typescript"] = { version: "5.7.2", dev: true };
+        writeFileSync(p, JSON.stringify(sw, null, 2) + "\n");
+      },
+      /npm-shrinkwrap\.json: lists 1 development package/,
     ],
     [
       "no-migration",
