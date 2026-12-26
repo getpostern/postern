@@ -48,7 +48,7 @@ A person or an agent starts from a machine with a supported Node and nothing els
 
 **The home folder and the trust boundary**
 
-11. **Only the person's user can read the home folder,** the vault key and the settings. A different user on the same machine cannot read the data and cannot connect to the database.
+11. **Only the person's user can read the home folder,** the vault key and the settings. A different user on the same machine cannot read those files and cannot connect to the database. This is about the files and the database. It is not a promise about the Console port: any user of the machine can reach a loopback port, and the admin routes have no sign-in of their own. That is the trust boundary of `SECURITY.md`, the same as for the image, and the documentation says it.
 12. **The database that Postern started listens on no network address,** also not on the loopback address. Its credentials are not a known default.
 13. **The Console and admin routes listen on this machine only,** as `SECURITY.md` states. On this path there is no container between the port and the network. A test must fail if the default bind address becomes anything else.
 14. **Every setting that the image takes from its settings file can be set on this path in one documented place** that also holds for a start at login. The place can hold a provider's secret, so only the person's user can read it.
