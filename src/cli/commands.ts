@@ -23,7 +23,6 @@ import {
 } from "../local/autostart.js";
 import { runSupervisor } from "../local/supervisor.js";
 import { localRuntime } from "../local/runtime.js";
-import { runBackup, runRestore } from "../local/backup/index.js";
 
 export interface Context {
   home: PosternHome;
@@ -234,6 +233,15 @@ function stamp(d = new Date()): string {
     .replace(/\.\d+Z$/, "Z");
 }
 
+/**
+ * The backup part, loaded only when a backup or a restore runs. It loads the gateway's configuration
+ * (src/config.ts reads the environment once, when it is first imported): imported at the top, it would fix
+ * the configuration of `run` from the shell before the supervisor sets it.
+ */
+async function backupPart() {
+  return import("../local/backup/index.js");
+}
+
 export async function backup(
   ctx: Context,
   opts: { out?: string; stdout: boolean; env: boolean },
@@ -241,16 +249,18 @@ export async function backup(
   const out = opts.stdout
     ? "-"
     : (opts.out ?? (opts.env ? "-" : path.join(ctx.home.backupDir, `postern-backup-${stamp()}.tar.gz`)));
-  if (out !== "-" && !opts.env) ensureHome(ctx.home);
+  const { runBackup, keyNotice } = await backupPart();
   const r = await runBackup(localRuntime, {
     home: opts.env ? null : ctx.home,
     out,
     fromEnvironment: opts.env,
   });
   // Never on stdout: with --stdout, stdout is the archive.
-  ctx.err(`Backup written: ${r.file} (${r.bytes} bytes, ${r.tables} tables, ${r.rows} rows).`);
-  if (r.holdsVaultKey)
-    ctx.err("It holds the vault key. Keep it as secret as your passwords, and off this machine.");
+  ctx.err(
+    `Backup written: ${r.file === "-" ? "to stdout" : r.file} (${r.bytes} bytes, ${r.tables} tables, ${r.rows} rows).`,
+  );
+  const key = keyNotice(r);
+  if (key) ctx.err(key);
   return 0;
 }
 
@@ -259,9 +269,12 @@ export async function restore(ctx: Context, file: string | undefined): Promise<n
     ctx.err("Say which backup: postern restore <file>");
     return 2;
   }
+  const { runRestore, keyNotice } = await backupPart();
   const r = await runRestore(localRuntime, { home: ctx.home, file: path.resolve(file) });
-  ctx.out(`Restored ${r.tables} tables, ${r.rows} rows, made at migration ${r.backupMigrationHead}.`);
-  ctx.out("Start it with: postern start");
+  ctx.err(`Restored ${r.tables} tables, ${r.rows} rows, made at migration ${r.backupMigrationHead}.`);
+  ctx.err("Start it with: postern start");
+  const key = keyNotice(r);
+  if (key) ctx.err(key);
   return 0;
 }
 

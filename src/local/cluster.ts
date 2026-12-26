@@ -290,6 +290,27 @@ export async function clearLeftOver(
   return "left-over-stopped";
 }
 
+/**
+ * A restore killed hard leaves its staging data folder (homeInternals.restoreDataDir), and may leave its
+ * server running on this home's socket. Called only while this home's lock is held, so no restore runs now:
+ * the server is stopped once its command line shows that data folder, and the folder goes. True when there
+ * was one.
+ */
+export async function clearRestoreLeftOver(home: PosternHome, proc: ProcDeps = realProc): Promise<boolean> {
+  const staging = homeInternals(home).restoreDataDir;
+  const dirs = [staging, `${staging}.initdb`].filter((d) => existsSync(d));
+  for (const dir of dirs) {
+    const pid = lockFilePid(path.join(dir, "postmaster.pid"));
+    if (pid !== null && proc.isAlive(pid) && isServerOf(proc.commandLine(pid), dir)) {
+      if (!(await stopVerified(pid))) {
+        throw new LocalRefusal(`The database server of an unfinished restore (pid ${pid}) does not stop.`);
+      }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return dirs.length > 0;
+}
+
 /** The database server of one data folder, as a child of this process. */
 export class BundledServer {
   private child: ChildProcess | null = null;

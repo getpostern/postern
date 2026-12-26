@@ -25,6 +25,7 @@ import {
   checkDataDirMajor,
   checkSocketPath,
   clearLeftOver,
+  clearRestoreLeftOver,
   createDataDir,
   ensureDatabase,
   ensurePassword,
@@ -145,6 +146,8 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
     if (bundled) {
       const programs = await locatePrograms(facts, home, opts.importer);
       const password = ensurePassword(home);
+      if (await clearRestoreLeftOver(home, proc))
+        log("a restore that did not finish had left its staging folder; it was removed");
       if (existsSync(home.dataDir)) {
         checkDataDirMajor(home.dataDir);
         const left = await clearLeftOver(home, home.dataDir, password, proc);
@@ -179,6 +182,16 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
     const env = gatewayEnv(process.env, settings, { databaseUrl: url, vaultKeyFile: home.vaultKeyFile });
     for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k];
     Object.assign(process.env, env);
+
+    // Fail closed if the gateway's configuration was read before this point: src/config.ts reads the
+    // environment once, when it is first imported, and a stale read would point the gateway at the shell's
+    // database or a vault key in the working folder. Nothing has connected yet.
+    const { config } = await import("../config.js");
+    if (config.databaseUrl !== url || config.secretsKeyPath !== home.vaultKeyFile) {
+      throw new Error(
+        "internal: the gateway's configuration was loaded before the command set it; refusing to start it",
+      );
+    }
 
     setPhase("starting-gateway");
     let resolveDone!: (code: number) => void;

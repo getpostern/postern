@@ -68,6 +68,16 @@ export function parseArgs(argv: string[]): ParsedArgs {
   return p;
 }
 
+/**
+ * A refusal made before anything changed, the command's own (LocalRefusal) or the backup part's
+ * (BackupRefused, src/local/backup/errors.ts): exit 2. Every other error is a failure: exit 1. Checked by
+ * name and code, not by class, so that the backup part is not loaded to check it.
+ */
+export function isRefusal(e: unknown): e is Error {
+  if (e instanceof LocalRefusal) return true;
+  return e instanceof Error && e.name === "BackupRefused" && (e as { code?: unknown }).code === 2;
+}
+
 export async function cli(argv: string[]): Promise<number> {
   const out = (l: string): void => void process.stdout.write(l + "\n");
   const err = (l: string): void => void process.stderr.write(l + "\n");
@@ -106,9 +116,9 @@ export async function cli(argv: string[]): Promise<number> {
         return 2;
     }
   } catch (e) {
-    if (e instanceof LocalRefusal) {
+    if (isRefusal(e)) {
       err(e.message);
-      return e.code;
+      return 2;
     }
     err(`postern: ${e instanceof Error ? e.message : String(e)}`);
     return 1;

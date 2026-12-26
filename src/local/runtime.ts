@@ -13,6 +13,7 @@ import {
   checkDataDirMajor,
   checkSocketPath,
   clearLeftOver,
+  clearRestoreLeftOver,
   clientFor,
   createDataDir,
   ensureDatabase,
@@ -76,6 +77,7 @@ export const localRuntime: LocalRuntime = {
     const lock: HeldLock = got.lock;
     let server: BundledServer;
     try {
+      await clearRestoreLeftOver(home); // its server would hold this home's socket
       server = await startMaintenanceServer(home, home.dataDir, password);
     } catch (err) {
       lock.release();
@@ -119,7 +121,7 @@ export const localRuntime: LocalRuntime = {
     const staging = homeInternals(home).restoreDataDir;
     let server: BundledServer | null = null;
     try {
-      rmSync(staging, { recursive: true, force: true }); // only ever a failed restore's leftover
+      await clearRestoreLeftOver(home); // only ever an unfinished restore's leftover, stopped first
       const programs = await locatePrograms(platformFacts(), home);
       await createDataDir(programs, home, staging);
       const password = ensurePassword(home);
