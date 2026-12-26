@@ -16,6 +16,7 @@ import { recordedMessage } from "./recorded.js";
 import { getConnector } from "./registry.js";
 import { finishFullRead, startFullRead } from "../changes/first-load.js";
 import { claimRefusal, declaresAppeared, registryEntryOf, writeClaimed, type ClaimWriter } from "../changes/claim.js";
+import { rowStamp } from "./fence.js";
 
 /**
  * Cross-provider finance dedup (#34b) — the final, awaited step of a finance sync/ingest, OFF the
@@ -156,7 +157,9 @@ export async function flushPendingIngest(connectionId: string): Promise<void> {
  * that the fresh snapshot no longer contains: `connection_id = $1 AND deleted_at is null AND
  * ingested_at < startedAt AND source_object_id ∉ liveSourceIds AND source_object_id not like
  * 'union:%'`. The `ingested_at < startedAt` fence protects rows upserted DURING this sync (they carry
- * ingested_at >= startedAt and survive); an already-tombstoned row keeps its original deleted_at; a
+ * ingested_at >= startedAt and survive) and only those, when `startedAt` comes from sweepFence()
+ * (src/sync/fence.ts: a plain `new Date()` can tie with an earlier run's row of the same
+ * millisecond); an already-tombstoned row keeps its original deleted_at; a
  * later live upsert resurrects (the runner's upsert always writes deleted_at = null). `union:%` is
  * the ENGINE's reserved soid namespace (finance-dedup synthetics) — engine-owned rows are never
  * source-reported, so they MUST be invisible to the sweep (review fold, spec finance-holding: without
@@ -671,7 +674,7 @@ async function applyRecords(
         user_id: userId,
         ...norm,
         raw: rec.raw,
-        ingested_at: new Date(),
+        ingested_at: rowStamp(), // the fence's clock (sweepFence)
         deleted_at: null, // last writer of a live record RESURRECTS a tombstoned row (ADR 0004 #3)
       };
       if (rec.cursor != null) lastCursor = rec.cursor;

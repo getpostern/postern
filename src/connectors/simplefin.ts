@@ -25,6 +25,7 @@ import type {
   ActionResult,
 } from "./types.js";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { sweepFence } from "../sync/fence.js";
 
 // ── Windowing constants (epoch SECONDS) ─────────────────────────────────────────
 const DAY_SECONDS = 86_400;
@@ -256,7 +257,7 @@ export class SimpleFinConnector implements Connector<AccountRow | TransactionRow
 
     // Captured BEFORE any fetch — the snapshot-tombstone fence (#36): holding rows upserted during
     // this sync carry ingested_at >= syncStartedAt and survive the reconcile below.
-    const syncStartedAt = new Date();
+    const syncStartedAt = sweepFence();
     const now = Math.floor(Date.now() / 1000);
     const cursorEpoch = ctx.cursor != null && ctx.cursor !== "" ? Number(ctx.cursor) : NaN;
 

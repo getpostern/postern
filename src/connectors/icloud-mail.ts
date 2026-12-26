@@ -58,6 +58,7 @@ import type {
   SearchObject,
 } from "imapflow";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { sweepFence } from "../sync/fence.js";
 import { heldInFolder, rekeyFolder } from "../sync/rekey.js";
 import {
   credentialFingerprint,
@@ -524,6 +525,9 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
     const windowDays = ctx.windowDays;
     const windowed = typeof windowDays === "number" && Number.isFinite(windowDays) && windowDays > 0;
     const runStartedAt = new Date();
+    // The sweep's fence, apart from the window's clock: sweepFence orders it against the rows' stamps
+    // (src/sync/fence.ts), and it must not move where the window starts. Taken before the first record.
+    const sweptFrom = sweepFence();
     const windowStartMs = windowed ? runStartedAt.getTime() - windowDays * DAY_MS : 0;
     // The 1-day pad absorbs INTERNALDATE date-granularity (RFC 3501 SINCE is date-granular).
     const searchSince = new Date(windowStartMs - DAY_MS);
@@ -700,7 +704,7 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
       // the windowed full branch). A reset's old generation is already re-keyed or removed by then. Runs before the final `pending` yield, and
       // reconcileObjectSnapshot FLUSHES the runner's open write buffer for this connection before it
       // sweeps (perf-ingest-batching), so every earlier record of this run is on disk with
-      // ingested_at ≥ runStartedAt — inside the fence. A live `pending` is in censusSoids (its fetch
+      // ingested_at ≥ sweptFrom — inside the fence. A live `pending` is in censusSoids (its fetch
       // was censused), so it can never be swept either.
       // `from = windowStart + 1d` sits one day INSIDE the padded search bound, so a date-skewed
       // boundary row can never be falsely tombstoned. resurrectPresent clears a stale tombstone on a
@@ -711,11 +715,11 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
           "mail",
           "message",
           censusSoids,
-          runStartedAt,
+          sweptFrom,
           {
             column: "received_at",
             from: new Date(windowStartMs + DAY_MS),
-            to: runStartedAt,
+            to: sweptFrom,
             resurrectPresent: true,
           },
         );

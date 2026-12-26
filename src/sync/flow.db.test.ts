@@ -1039,7 +1039,10 @@ describe.skipIf(!HAS_DB)("in-generator sweep sees the current run's records (B1 
       actions: [],
       async *sync(ctx: SyncContext): AsyncIterable<RawRecord> {
         const { reconcileObjectSnapshot } = await import("./runner.js");
-        const runStartedAt = new Date();
+        const { sweepFence } = await import("./fence.js");
+        // The fence as every connector takes it: `new Date()` here tied with the seed run's rows when
+        // both runs fell in one millisecond (a fast local database), and hs-gone survived.
+        const runStartedAt = sweepFence();
         if (phase === "seed") {
           yield { externalId: "hs-live", raw: { bpm: 1 } };
           yield { externalId: "hs-gone", raw: { bpm: 2 } };
