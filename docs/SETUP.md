@@ -2,9 +2,140 @@
 
 The whole path, from nothing to an agent reading your life. Budget ten minutes for the gateway itself; each source you connect adds a few more, and the ones that need you to register an app with a provider are the slow part.
 
-If you are an agent doing this on someone's behalf, read [`../setup-with-your-agent.md`](../setup-with-your-agent.md) instead — it is this same path expressed as a contract, with every step marked human or automatable, verified end to end on a clean machine.
+If you are an agent doing this on someone's behalf, read [`../setup-with-your-agent.md`](../setup-with-your-agent.md) instead — it is this same path expressed as a contract, with every step marked human or automatable. Its container path was verified end to end on a clean machine.
 
 ## 1. Run it
+
+There are two ways to install Postern. Both run the same gateway and the same Console, and both keep the Console and the admin routes on this machine only.
+
+- **With npm: one command.** Choose it when you have Node 22 or later on macOS or Linux. You need no Docker and no settings file. Postern brings its own Postgres and keeps everything in one folder in your home.
+- **With the container image.** Choose it when you already run Docker and like it, or when the npm install does not work on the machine: on Alpine, or where only the root user runs programs. It is [below](#with-the-container-image), complete.
+
+### With npm: before you start
+
+**What it needs.** macOS 12 or later, on Apple silicon or Intel. Or Linux with the common C library (glibc), on x64 or arm64. Node 22 or later, with its npm. Nothing else.
+
+**What it costs.** Postern brings real Postgres programs, built for your machine, as a dependency. They are most of the download: about 120 MB to download and 300 MB on disk on a Mac, about 23 MB to download and 58 MB on disk on Linux. An empty database adds about 70 MB. After that, your data grows with what you connect.
+
+**Where it does not work.** In each of these cases Postern says so before it changes anything, and names what works.
+
+| on | do this |
+|---|---|
+| Windows | not supported |
+| Alpine, or another Linux without glibc | use the container image, or your own Postgres |
+| the root user | Postgres does not run as root. Run Postern as a normal user. Or use the container image, or your own Postgres |
+| Node older than 22 | install Node 22 or later |
+| a system or chip that has no database programs in the package | use your own Postgres |
+
+### With npm: install and start
+
+To try Postern:
+
+```bash
+npx postern
+```
+
+To keep it:
+
+```bash
+npm install -g postern
+postern start
+```
+
+**`npx postern` is for a try. `npm install -g postern` is for keeps.** `npx` runs Postern from a cache that npm may clear at any time, so Postern does not make a login entry from an `npx` copy. Both ways use the same home folder, so what you set up with `npx` is still there after you install. Before you install, stop the `npx` copy (`npx postern stop`). If `npm install -g` fails with a permission error, your Node belongs to the whole system: run the install as an administrator (`sudo npm install -g postern`), then run `postern` as your own user, never with `sudo`.
+
+The first start creates the database. That takes a few seconds, and the command says how long each step should take while it runs. Postern then runs in the background, and the command ends with three things: the Console address, the agent address, and the folder that holds your data.
+
+- **Console:** <http://localhost:8787>, on this machine. From another machine, use the SSH tunnel shown [for the container image](#with-the-container-image): it is the same.
+- **MCP edge for agents:** `http://127.0.0.1:8788/mcp` (bearer-gated — nothing reaches it without a key)
+- **Health:** `curl -s localhost:8787/healthz` → `{"status":"ok"}`
+
+Postern listens on `127.0.0.1` only, and its database listens on no network address at all. If 8787 or 8788 is already taken, `postern start` says so and starts nothing: set `REST_PORT` or `MCP_HTTP_PORT` in `settings.env` (below) and start again. Read §3.2 first, because moving `REST_PORT` moves the OAuth redirect this gateway sends to providers.
+
+| command | what it does |
+|---|---|
+| `postern start`, or `postern` alone | starts Postern in the background. If it already runs, it prints the status and changes nothing |
+| `postern stop` | stops the gateway and its database. Nothing of this install keeps running |
+| `postern restart` | stops, then starts |
+| `postern status` | running or not, the version, the addresses, and where the data is. With `--json`, the same as one JSON object for a program to read. It exits with 0 when Postern runs and 3 when it does not |
+| `postern run` | runs Postern in the foreground, in this terminal. The login entry uses it |
+| `postern autostart on`, `postern autostart off` | starts Postern at login, or stops doing so (below) |
+| `postern backup`, `postern restore <file>` | makes a backup, or restores one ([`runbooks/backup-restore.md`](runbooks/backup-restore.md)) |
+| `postern version` | prints the version |
+
+Every command takes `--home <folder>` (below). A command that refuses before it changes anything exits with 2. Postern's own output goes to the `logs` folder of the home folder.
+
+### The home folder
+
+Everything that must survive is in one folder: `~/.postern`, unless you name another with `--home <folder>` or the environment variable `POSTERN_HOME`. It is the same folder whichever folder you start the command from. If you choose another one, keep its path short: Postern refuses a path that is too long for the database's socket, before it creates anything.
+
+| in the home folder | what it is |
+|---|---|
+| `settings.env` | your settings (below) |
+| `vault/master.key` | the vault key, which opens every stored credential |
+| `pg/data/` | the database |
+| `pg/password` | the database's password, made at random on the first start |
+| `run/` | the database's socket, and the lock that keeps a second Postern off this folder |
+| `runtime/` | on Linux, the library links that the database programs need |
+| `logs/` | Postern's output |
+| `backups/` | the backups that `postern backup` writes |
+
+**Only your user can read it.** Postern makes the folder so that no other user on the machine can read the files or reach the database. It checks this again at each start, and it refuses a home folder that belongs to another user. The database has no network listener, also not on `127.0.0.1`: only a socket in `run/`.
+
+**The vault key is the one thing that cannot be replaced.** Lose `vault/master.key` and every stored credential is lost with it: you must connect each source again. Do not move or edit it. To keep a copy, make a backup: `postern backup` holds the key. Keep that file off the machine and private.
+
+### Settings
+
+One file holds every setting: `settings.env` in the home folder, one `KEY=VALUE` per line. Postern writes it with comments on the first start. It holds no secret until you add one, and only your user can read it. A start by hand and a start at login read the same file. Postern does not read settings from your shell's environment, so a variable that you export in your shell changes nothing. After an edit, run `postern restart`.
+
+The keys are the ones that the container image takes from its `.env`. §7 lists the ones people reach for, and [`.env.example`](../.env.example) documents each one in place. Four kinds are different here:
+
+- `POSTGRES_*` and `POSTERN_VERSION` belong to the compose file. They mean nothing here.
+- `REST_HOST` and `MCP_HTTP_HOST` are refused. No setting widens where Postern listens.
+- `PCI_MASTER_KEY_PATH` is not accepted. The key lives in the home folder.
+- `DATABASE_URL` means your own Postgres (below).
+
+`MCP_HTTP_PORT` is 8788 when it is not set, so the agent address works after the one command.
+
+### Start at login
+
+`postern autostart on` makes one login entry for your user. Postern then starts when you log in, and starts again if it stops with an error. `postern autostart off` removes the entry. Run it from an installed copy (`npm install -g postern`): from an `npx` copy it refuses.
+
+- **macOS:** a LaunchAgent in `~/Library/LaunchAgents/`. It starts at login, not at boot. On a Mac that nobody logs in to, turn on automatic login, or Postern waits for the first login.
+- **Linux:** a systemd user service. The system runs a user's services only while that user is logged in, unless it keeps them for that user ("linger"). On a server, linger is what keeps Postern running after you log out, and what starts it at boot. `postern autostart on` turns linger on where the system lets your user do that. Where it needs an administrator, it prints the one line to run, which is `sudo loginctl enable-linger <your user name>`. Without it, Postern stops when you log out. `postern autostart off` turns linger off only if `autostart on` turned it on. On a Linux without systemd, `autostart` refuses.
+
+The entry names the `node` on your `PATH` and the installed package. An update with `npm install -g postern@latest` keeps it working, and so does a Node update by Homebrew. A switch of Node version under a version manager moves both, and `postern status` then reports the login entry as `broken`: turn it off and on again.
+
+### Update the npm install
+
+Back up first (`postern backup`). Then:
+
+```bash
+npm install -g postern@latest
+postern restart
+```
+
+The new version changes the database by itself when it starts, as the image does. Your data, your credentials and your agent keys stay, and a login entry keeps working. Until the restart, `postern status` shows the version that runs beside the one that is installed.
+
+Postern does not start on a data folder of another Postgres major, and it does not touch that folder. If a later release moves to a new major, its notes say how to move the data.
+
+### Remove the npm install
+
+```bash
+postern autostart off       # only if you turned it on
+postern stop
+npm uninstall -g postern
+```
+
+That removes the program and the login entry. `npm uninstall` deletes no data: the database, the vault key and your settings stay in the home folder. To delete them too, delete the home folder (`rm -rf ~/.postern`). That cannot be undone. Make a backup first if you may want the data again, and copy it out of the home folder, because a backup inside it is deleted with it.
+
+### Your own Postgres
+
+Put `DATABASE_URL=postgres://<user>:<password>@<host>:<port>/<database>` in `settings.env` and restart. Postern then starts no database and uses yours, as the gateway always has: the database must exist, and Postern applies its schema when it starts. Everything else stays the same: the home folder, the vault key in it, the settings and the commands. `postern status` reports `"database": "own"`.
+
+Make this choice before the first start if you can. Data that is already in Postern's own database stays there, and is not moved. `postern restore` restores only into the database that Postern starts; to restore into your own Postgres, use `pg_dump` and `pg_restore`, as [`runbooks/backup-restore.md`](runbooks/backup-restore.md) shows for the container install, with a copy of `vault/master.key` beside the dump.
+
+### With the container image
 
 You need Docker, and a `.env` file with exactly one line in it. No Node install, no other configuration.
 
@@ -39,7 +170,11 @@ Connector secrets — OAuth tokens, app passwords, access URLs — are sealed in
 
 The vault's master key is autogenerated on first boot and persisted inside the `pci_master_key` volume (mounted at `/app/.pci`). **That volume is not optional and not disposable.** `docker compose down -v` removes it, and every stored credential becomes undecryptable — the gateway will then refuse to boot rather than start green and fail at the first sync. Take a backup before you touch volumes: [`runbooks/backup-restore.md`](runbooks/backup-restore.md), and the whole rationale is in [ADR 0033](specs/decisions/0033-vault-key-fail-closed-boot.md).
 
+On the npm install there is no volume: the key is `vault/master.key` in the home folder, as [The home folder](#the-home-folder) says, and the same fail-closed boot guards it.
+
 ### Upgrade to a newer release
+
+This is the container install. For the npm install, see [Update the npm install](#update-the-npm-install).
 
 Back up first, as [`runbooks/backup-restore.md`](runbooks/backup-restore.md) shows. Then, in the folder that holds your `docker-compose.yml`:
 
@@ -207,11 +342,11 @@ Postern calls only public `https` addresses. If an agent on your own network has
 
 ## 7. Optional configuration
 
-Everything above works with the single `POSTGRES_PASSWORD` line you already wrote. For anything else, add lines to that same `.env` — `.env.example` documents every variable in place, with the trap attached, so copy the ones you need out of it rather than over the top of your password. The ones people actually reach for:
+On the container install, everything above works with the single `POSTGRES_PASSWORD` line you already wrote. For anything else, add lines to that same `.env` — `.env.example` documents every variable in place, with the trap attached, so copy the ones you need out of it rather than over the top of your password. On the npm install, the same lines go into `settings.env` in the home folder, with the four differences that [Settings](#settings) lists. The ones people actually reach for:
 
 | variable | why |
 |---|---|
-| `POSTGRES_PASSWORD` | required; no default |
+| `POSTGRES_PASSWORD` | required on the container install; no default. The npm install has no such line |
 | `REST_PORT` / `MCP_HTTP_PORT` | something else holds 8787 / 8788 — and see the redirect-URI trap |
 | `PCI_MASTER_KEY` | you want to hold the vault key yourself instead of letting it autogenerate. Base64 of exactly 32 bytes, and it must be set **before** first boot |
 | `REST_ALLOWED_HOSTS` | you reach the Console through a hostname the gateway would otherwise reject. This widens what is *accepted*; it adds no identity check. A proxy in front must pass on the original `Host` header with its port (nginx: `proxy_set_header Host $http_host;`, not `$host`), or the Console's changes are refused as cross-site |
@@ -229,3 +364,11 @@ Console-configured provider credentials are stored in the database with their se
 - **A source shows `unreachable` while everything looks connected.** A push stream is down and retrying; the cache is aging. That word exists precisely so this stops being invisible.
 - **The gateway refuses to boot after a restore or a volume change.** The vault key cannot open the sealed rows. The message names the key id and the first failing reference. Check `PCI_MASTER_KEY_ID` first — a diverged *label* is the most common cause, and the key itself is usually fine.
 - **You want to see everything the gateway holds.** `GET /api/export` returns the whole store, unscoped, from loopback. Erase is a real hard delete and it is not reversible ([ADR 0012](specs/decisions/0012-data-control-plane.md)).
+
+On the npm install:
+
+- **A `postern` command refuses and changes nothing** (exit code 2). Its message says why and what works instead; [With npm: before you start](#with-npm-before-you-start) lists the cases.
+- **`postern status` says that Postern does not run, right after a start.** The newest file in the home folder's `logs/` says why.
+- **The database programs are missing.** Another package manager left out Postern's optional dependencies. Postern says so and gives the line that installs them again.
+- **A setting has no effect.** Postern reads only `settings.env`, never your shell. Put the line there, then `postern restart`.
+- **Postern stops when you log out of a Linux server.** Linger is off: run the administrator line that `postern autostart on` printed.
