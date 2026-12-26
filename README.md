@@ -35,7 +35,7 @@ Now open **<http://localhost:8787>** in your browser. That page is the Console �
 Things worth knowing:
 
 - **`npx` is for a try.** It runs Postern from a cache that npm may clear. To keep Postern, and to start it at login, install it: `npm install -g postern`, then `postern start`. Your data stays in `~/.postern` either way.
-- **The download is mostly the database:** about 120 MB on a Mac (300 MB on disk), and about 23 MB on Linux (58 MB on disk). Windows, Alpine and the root user are not supported this way.
+- **The download is mostly the database.** Postern itself is about 8 MB. Its database programs add about 120 MB on a Mac (300 MB on disk), or about 23 MB on Linux (58 MB on disk). Windows, Alpine and the root user are not supported this way.
 - **Using it from another machine?** The Console answers only on its own machine, by design. `ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 <your-box>` brings it to your laptop; everything else — your phone's health data, hosted agents like claude.ai and ChatGPT — goes over [Tailscale](https://tailscale.com), all opt-in. [`docs/SETUP.md`](docs/SETUP.md) § Remote access walks each tier.
 - **What did you just install?** The gateway, the Console, and real Postgres programs built for your machine. Everything Postern keeps is in `~/.postern`, which only your user can read. Postern listens only on `127.0.0.1`, and its database on no network address at all.
 
