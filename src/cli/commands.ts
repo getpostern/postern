@@ -1,0 +1,268 @@
+// The commands of `postern` (design note §2 "The command"; the surface is frozen in §5).
+
+import { spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
+import path from "node:path";
+import type { PosternHome } from "../local/seams.js";
+import { LocalRefusal, ensureHome, homeInternals } from "../local/home.js";
+import { acquireLock, lockHolder } from "../local/lock.js";
+import { platformFacts, preflight } from "../local/preflight.js";
+import { readSettings, writeSettingsTemplate, restPort, mcpPort } from "../local/settings.js";
+import { checkPorts } from "../local/ports.js";
+import { checkSocketPath, clearLeftOver, ensurePassword } from "../local/cluster.js";
+import { readRunState, type Phase } from "../local/runstate.js";
+import { healthz, statusLines, statusReport } from "../local/status.js";
+import { isAlive, sleep, waitGone } from "../local/proc.js";
+import {
+  autostartOff,
+  autostartOn,
+  autostartState,
+  defaultAutostartDeps,
+  isNpxCache,
+  type RunResult,
+} from "../local/autostart.js";
+import { runSupervisor } from "../local/supervisor.js";
+import { localRuntime } from "../local/runtime.js";
+import { runBackup, runRestore } from "../local/backup/index.js";
+
+export interface Context {
+  home: PosternHome;
+  version: string;
+  /** This command's entry script, as it was started (process.argv[1]). */
+  cliEntry: string;
+  out: (line: string) => void;
+  err: (line: string) => void;
+}
+
+/** How long a start may take before the command gives up waiting (a first start on a slow disk included). */
+const START_WAIT_MS = 300_000;
+
+const PHASE_WORDS: Partial<Record<Phase, string>> = {
+  "creating-database":
+    "Creating the database. This is the first start: about 3 s on a Mac, under 1 s on Linux.",
+  "starting-database": "Starting the database (under a second).",
+  "starting-gateway": "Starting Postern and applying its migrations (a few seconds).",
+};
+
+function runCommand(cmd: string, args: string[]): RunResult {
+  const r = spawnSync(cmd, args, { encoding: "utf8" });
+  return {
+    code: r.status ?? 1,
+    stdout: r.stdout ?? "",
+    stderr: r.stderr ?? (r.error ? String(r.error) : ""),
+  };
+}
+
+function autostartDeps(ctx: Context) {
+  return defaultAutostartDeps(ctx.cliEntry, runCommand);
+}
+
+/**
+ * This process's Node options, made independent of the working folder: the supervisor starts in the home
+ * folder, where a bare `--import <name>` (a loader such as tsx, in development) would not resolve.
+ */
+function portableExecArgv(): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < process.execArgv.length; i++) {
+    const a = process.execArgv[i];
+    out.push(a);
+    if ((a === "--import" || a === "--loader") && i + 1 < process.execArgv.length) {
+      const v = process.execArgv[++i];
+      out.push(/^[./]|^file:/.test(v) ? v : import.meta.resolve(v));
+    }
+  }
+  return out;
+}
+
+function logTail(file: string, lines = 15): string[] {
+  try {
+    return readFileSync(file, "utf8").trimEnd().split("\n").slice(-lines);
+  } catch {
+    return [];
+  }
+}
+
+async function report(ctx: Context) {
+  return statusReport(ctx.home, ctx.version, () => autostartState(ctx.home, autostartDeps(ctx)));
+}
+
+export async function start(ctx: Context): Promise<number> {
+  const { home } = ctx;
+  const settings = readSettings(home);
+  const bundled = settings.databaseUrl === null;
+  preflight(platformFacts(), { bundled });
+  if (bundled) checkSocketPath(home);
+
+  const holder = lockHolder(home);
+  if (holder) {
+    if (holder.role !== "run") {
+      ctx.err(`Another Postern command (${holder.role}) works on ${home.root} now. Try again when it ends.`);
+      return 2;
+    }
+    ctx.out("Postern already runs. Nothing was changed.");
+    for (const l of statusLines(await report(ctx))) ctx.out(l);
+    return 0;
+  }
+  if (isNpxCache(ctx.cliEntry)) {
+    ctx.out("This copy runs from npx's temporary cache. To keep Postern, install it: npm install -g postern");
+  }
+  ensureHome(home);
+  writeSettingsTemplate(home);
+  const s = readSettings(home);
+  await checkPorts([
+    { name: "the Console and admin routes", setting: "REST_PORT", port: restPort(s) },
+    { name: "the agent edge", setting: "MCP_HTTP_PORT", port: mcpPort(s) },
+  ]);
+
+  ctx.out(`Starting Postern in ${home.root}.`);
+  const logFile = homeInternals(home).supervisorLog;
+  const fd = openSync(logFile, "a", 0o600);
+  const child = spawn(process.execPath, [...portableExecArgv(), ctx.cliEntry, "run", "--home", home.root], {
+    detached: true,
+    stdio: ["ignore", fd, fd],
+    cwd: home.root,
+    env: process.env,
+  });
+  closeSync(fd);
+  let exited: number | null = null;
+  child.once("exit", (code) => (exited = code ?? 1));
+  child.unref();
+
+  let said: Phase | null = null;
+  const until = Date.now() + START_WAIT_MS;
+  while (Date.now() < until) {
+    const state = readRunState(home);
+    if (state && state.pid === child.pid) {
+      if (state.phase !== said) {
+        said = state.phase;
+        const words = PHASE_WORDS[state.phase];
+        if (words) ctx.out(words);
+      }
+      if (state.phase === "serving" && (state.restPort === 0 || (await healthz(state.restPort)))) {
+        const r = await report(ctx);
+        ctx.out("Postern is running.");
+        if (r.console) ctx.out(`  Console: ${r.console}`);
+        if (r.agent)
+          ctx.out(`  Agent:   ${r.agent}  (an agent needs a key: mint one in the Console, Agents & keys)`);
+        ctx.out(`  Home:    ${home.root}`);
+        ctx.out("  Stop it with: postern stop    Status: postern status");
+        return 0;
+      }
+    }
+    if (exited !== null) {
+      if (exited === 0 && lockHolder(home)?.role === "run") {
+        ctx.out("Postern already runs. Nothing was changed.");
+        return 0;
+      }
+      ctx.err("Postern did not start. The end of its log:");
+      for (const l of logTail(logFile)) ctx.err(`  ${l}`);
+      return exited === 2 ? 2 : 1; // a refusal made before anything changed keeps its code
+    }
+    await sleep(200);
+  }
+  ctx.err(`Postern is still starting after ${START_WAIT_MS / 1000} s. Its log: ${logFile}`);
+  return 1;
+}
+
+export async function stop(ctx: Context): Promise<number> {
+  const { home } = ctx;
+  const holder = lockHolder(home);
+  if (holder && holder.role !== "run") {
+    ctx.err(`Another Postern command (${holder.role}) works on ${home.root} now. Try again when it ends.`);
+    return 2;
+  }
+  if (holder) {
+    ctx.out("Stopping Postern.");
+    process.kill(holder.pid, "SIGTERM");
+    if (!(await waitGone(holder.pid, 45_000))) {
+      ctx.err("It did not stop within 45 s; stopping it hard.");
+      try {
+        process.kill(holder.pid, "SIGKILL");
+      } catch {
+        // gone
+      }
+      await waitGone(holder.pid, 5_000);
+    }
+  }
+  // A database server whose supervisor is gone (a hard kill) is stopped too: stop leaves nothing running.
+  let leftOver = false;
+  if (existsSync(path.join(home.dataDir, "postmaster.pid"))) {
+    const got = acquireLock(home, "stop", ctx.version);
+    if ("lock" in got) {
+      try {
+        leftOver = (await clearLeftOver(home, home.dataDir, ensurePassword(home))) === "left-over-stopped";
+      } finally {
+        got.lock.release();
+      }
+    }
+  }
+  // The run state of a supervisor that was killed hard describes nothing any more.
+  const state = readRunState(home);
+  if (state && !isAlive(state.pid)) rmSync(homeInternals(home).stateFile, { force: true });
+  if (holder) ctx.out("Postern is stopped.");
+  else if (leftOver) ctx.out("Postern was not running; a database server left by an earlier run is stopped.");
+  else ctx.out("Postern was not running.");
+  return 0;
+}
+
+export async function status(ctx: Context, json: boolean): Promise<number> {
+  const r = await report(ctx);
+  if (json) ctx.out(JSON.stringify(r));
+  else for (const l of statusLines(r, r.running ? readRunState(ctx.home)?.phase : undefined)) ctx.out(l);
+  return r.running ? 0 : 3;
+}
+
+export async function run(ctx: Context): Promise<number> {
+  return runSupervisor({ home: ctx.home, version: ctx.version });
+}
+
+export function autostart(ctx: Context, mode: string | undefined): number {
+  if (mode !== "on" && mode !== "off") {
+    ctx.err("Say which: postern autostart on, or postern autostart off.");
+    return 2;
+  }
+  const outcome =
+    mode === "on" ? autostartOn(ctx.home, autostartDeps(ctx)) : autostartOff(ctx.home, autostartDeps(ctx));
+  for (const l of outcome.lines) ctx.out(l);
+  return 0;
+}
+
+function stamp(d = new Date()): string {
+  return d
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d+Z$/, "Z");
+}
+
+export async function backup(
+  ctx: Context,
+  opts: { out?: string; stdout: boolean; env: boolean },
+): Promise<number> {
+  const out = opts.stdout
+    ? "-"
+    : (opts.out ?? (opts.env ? "-" : path.join(ctx.home.backupDir, `postern-backup-${stamp()}.tar.gz`)));
+  if (out !== "-" && !opts.env) ensureHome(ctx.home);
+  const r = await runBackup(localRuntime, {
+    home: opts.env ? null : ctx.home,
+    out,
+    fromEnvironment: opts.env,
+  });
+  // Never on stdout: with --stdout, stdout is the archive.
+  ctx.err(`Backup written: ${r.file} (${r.bytes} bytes, ${r.tables} tables, ${r.rows} rows).`);
+  if (r.holdsVaultKey)
+    ctx.err("It holds the vault key. Keep it as secret as your passwords, and off this machine.");
+  return 0;
+}
+
+export async function restore(ctx: Context, file: string | undefined): Promise<number> {
+  if (!file) {
+    ctx.err("Say which backup: postern restore <file>");
+    return 2;
+  }
+  const r = await runRestore(localRuntime, { home: ctx.home, file: path.resolve(file) });
+  ctx.out(`Restored ${r.tables} tables, ${r.rows} rows, made at migration ${r.backupMigrationHead}.`);
+  ctx.out("Start it with: postern start");
+  return 0;
+}
+
+export { LocalRefusal };

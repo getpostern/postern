@@ -3,12 +3,7 @@ import { startStdioEdge } from "./mcp/stdio.js";
 import { startHttpEdge } from "./mcp/http.js";
 import { bridgeConfigFromEnv, noteBridgeMount, resolveBridgeConfig } from "./mcp/oauth-bridge.js";
 import { audit, startAuditWriter } from "./audit/index.js";
-import {
-  registerConnectors,
-  startRestEdge,
-  startPushConnectors,
-  assertVaultOpens,
-} from "./bootstrap.js";
+import { registerConnectors, startRestEdge, startPushConnectors, assertVaultOpens } from "./bootstrap.js";
 import { startScheduler } from "./sync/scheduler.js";
 import { startWakeUps } from "./wake/index.js";
 import { startHealthCheck } from "./wake/health-check.js";
@@ -100,8 +95,18 @@ export function buildShutdown(subsystems: Subsystems, deps: ShutdownDeps = {}): 
 
 // ── Boot ──────────────────────────────────────────────────────────────────────────
 
+/** How the composition root is run. The image passes nothing; the one-command install passes `onExit`. */
+export interface MainOptions {
+  /**
+   * Called in place of `process.exit` when the graceful shutdown ends (code 0) or times out (code 1). The
+   * one-command install's supervisor (src/local/supervisor.ts) stops the database it started there, after the
+   * pool has closed, and then exits itself.
+   */
+  onExit?: (code: number) => void;
+}
+
 /** Assemble + start the gateway, wire signal handlers, and return when the edges are up. */
-export async function main(): Promise<void> {
+export async function main(opts: MainOptions = {}): Promise<void> {
   // Fail-closed OAuth-bridge config gate (mcp-auth-bridge, ADR 0029) — BEFORE any subsystem starts.
   // bridgeConfigFromEnv throws a named BridgeConfigError when MCP_PUBLIC_URL is set but not https
   // (http is allowed only for localhost/127.0.0.1 dev) or malformed; it also normalizes the value
@@ -248,17 +253,20 @@ export async function main(): Promise<void> {
 
   // Wire graceful shutdown over the captured handles. process.once so a repeated signal is ignored
   // (shutdown() is also idempotent on its own flag).
-  const shutdown = buildShutdown({
-    stopScheduler,
-    stopPush,
-    stopWakeUps,
-    stopHealthCheck,
-    httpEdge,
-    rest,
-    server: { close: () => server.close() },
-    stopAudit,
-    closePool,
-  });
+  const shutdown = buildShutdown(
+    {
+      stopScheduler,
+      stopPush,
+      stopWakeUps,
+      stopHealthCheck,
+      httpEdge,
+      rest,
+      server: { close: () => server.close() },
+      stopAudit,
+      closePool,
+    },
+    { exit: opts.onExit },
+  );
   process.once("SIGTERM", () => void shutdown());
   process.once("SIGINT", () => void shutdown());
 }

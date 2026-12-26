@@ -1,0 +1,71 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, rmSync, statSync, writeFileSync, chmodSync, existsSync } from "node:fs";
+import { tmpdir, homedir } from "node:os";
+import path from "node:path";
+import { resolveHome, ensureHome, LocalRefusal } from "./home.js";
+import { gatewayEnv } from "./settings.js";
+
+const cwd = process.cwd();
+afterEach(() => process.chdir(cwd));
+
+describe("the home folder never depends on the working folder (plan, acceptance 4)", () => {
+  it("resolves to the same absolute paths from two working folders, by default and by POSTERN_HOME", () => {
+    const a = mkdtempSync(path.join(tmpdir(), "owc-cwd-a-"));
+    const b = mkdtempSync(path.join(tmpdir(), "owc-cwd-b-"));
+    try {
+      process.chdir(a);
+      const fromA = resolveHome({ env: {} });
+      const envA = resolveHome({ env: { POSTERN_HOME: "/srv/postern-home" } });
+      process.chdir(b);
+      const fromB = resolveHome({ env: {} });
+      const envB = resolveHome({ env: { POSTERN_HOME: "/srv/postern-home" } });
+      expect(fromB).toEqual(fromA);
+      expect(envB).toEqual(envA);
+      expect(fromA.root).toBe(path.join(homedir(), ".postern"));
+      for (const p of Object.values(fromA)) expect(path.isAbsolute(p)).toBe(true);
+      expect(envA.vaultKeyFile).toBe("/srv/postern-home/vault/master.key");
+    } finally {
+      rmSync(a, { recursive: true, force: true });
+      rmSync(b, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a relative home rather than resolving it against the working folder", () => {
+    expect(() => resolveHome({ home: "my-postern", env: {} })).toThrow(LocalRefusal);
+    expect(() => resolveHome({ env: { POSTERN_HOME: "./here" } })).toThrow(/absolute/);
+  });
+
+  it("gives the gateway the home's absolute key path, never the code's relative default", () => {
+    // The gateway's own default is `.pci/master.key`, resolved against the working folder (src/config.ts).
+    // Inside an install made with the one command it must never be reached.
+    const home = resolveHome({ home: "/srv/postern-home" });
+    const env = gatewayEnv(
+      { PCI_MASTER_KEY_PATH: ".pci/master.key" },
+      { values: {}, databaseUrl: null },
+      { databaseUrl: "postgres://x@localhost/pci", vaultKeyFile: home.vaultKeyFile },
+    );
+    expect(env.PCI_MASTER_KEY_PATH).toBe("/srv/postern-home/vault/master.key");
+  });
+});
+
+describe("ensureHome: only this user can read the home", () => {
+  it("creates every folder 0700 and tightens a folder or a secret file that was widened", () => {
+    const root = path.join(mkdtempSync(path.join(tmpdir(), "owc-home-")), "h");
+    const home = resolveHome({ home: root });
+    try {
+      ensureHome(home);
+      for (const d of [root, path.dirname(home.vaultKeyFile), home.socketDir, home.logDir, home.backupDir]) {
+        expect(statSync(d).mode & 0o777).toBe(0o700);
+      }
+      chmodSync(root, 0o755);
+      writeFileSync(home.settingsFile, "REST_PORT=1\n", { mode: 0o644 });
+      chmodSync(home.settingsFile, 0o644);
+      ensureHome(home);
+      expect(statSync(root).mode & 0o777).toBe(0o700);
+      expect(statSync(home.settingsFile).mode & 0o777).toBe(0o600);
+      expect(existsSync(home.dataDir)).toBe(false); // a home is not a database
+    } finally {
+      rmSync(path.dirname(root), { recursive: true, force: true });
+    }
+  });
+});

@@ -83,7 +83,7 @@ export class VaultKeyError extends Error {
  *
  * A revoked credential already has its refs NULLed by `revokeCredential`, so it drops out naturally.
  */
-const LIVE_SECRET_REFS = `
+export const LIVE_SECRET_REFS = `
   select unnest(array[pc.secret_ref, pc.refresh_ref, pc.client_app_ref])
     from provider_credentials pc
    where exists (
@@ -174,9 +174,16 @@ export async function assertVaultKey(opts?: VaultVerifyOptions): Promise<void> {
       `open with the master key this gateway resolved (first failing ref ${first.ref}; reason: ${first.reason}).`,
     `Refusing to start: every stored credential is sealed under a DIFFERENT key, and every sync would fail later with SecretAuthError.`,
     `  - Check PCI_MASTER_KEY_ID FIRST: rows are looked up by key_id, so the key can be perfectly fine and only its LABEL diverged. If PCI_MASTER_KEY_ID changed (or was set, unset, or picked up a stray value), set it back to '${first.keyId}' and start again — nothing needs restoring.`,
-    `  - Docker: the key that seals this database lives at ${keyPath} INSIDE the \`pci_master_key\` volume. A host-side ./.pci/master.key is a DIFFERENT, stale key.`,
-    `  - Otherwise restore the key that sealed this database, or set PCI_MASTER_KEY to its base64 value (see docs/runbooks/host-migration.md, "The master-key trap").`,
-    `  - NEVER run \`docker compose down -v\`: it deletes the volume, and every credential becomes permanently unopenable.`,
+    ...(process.env.POSTERN_INSTALL === "npm"
+      ? [
+          `  - This install's key is at ${keyPath}, inside its Postern home folder. A backup made with \`postern backup\` holds the key that belongs to its database: restore both from the same file (\`postern restore\`).`,
+          `  - Otherwise put back the key that sealed this database, or set PCI_MASTER_KEY to its base64 value in the home's settings.env.`,
+        ]
+      : [
+          `  - Docker: the key that seals this database lives at ${keyPath} INSIDE the \`pci_master_key\` volume. A host-side ./.pci/master.key is a DIFFERENT, stale key.`,
+          `  - Otherwise restore the key that sealed this database, or set PCI_MASTER_KEY to its base64 value (see docs/runbooks/host-migration.md, "The master-key trap").`,
+          `  - NEVER run \`docker compose down -v\`: it deletes the volume, and every credential becomes permanently unopenable.`,
+        ]),
     `Nothing was modified.`,
   ];
   for (const extra of result.failures.slice(1)) {
