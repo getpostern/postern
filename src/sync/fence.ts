@@ -7,9 +7,15 @@
 //
 // The wall clock alone cannot order two events of one millisecond. These two stamps can, because both come
 // from one sequence in this process: a fence is strictly after every row stamp issued before it, and a row
-// stamp is never before a fence issued before it. Only a tie moves a stamp: the fence goes one millisecond
-// past the row it tied with, and the rows after it follow (when the wall clock steps back the stamps hold
-// at the newest one until it catches up, which keeps the order). `ingested_at` has no reader but the fence.
+// stamp is never before a fence issued before it. So every row stamped before a fence is earlier than it,
+// and every row stamped after it is not. Only that order is kept; the stamps are not monotonic otherwise.
+//
+// What moves a stamp off the wall clock: a tie moves the fence one millisecond past the row it tied with,
+// and the rows stamped after it in that millisecond follow. When the wall clock steps back, a fence holds
+// at one past the newest row stamp and a row stamp holds at the newest fence, until the clock catches up;
+// between two fences a row stamp can still go back with the clock, but never below the fence before it.
+// `ingested_at` is also read outside the sweep: get_record returns it (src/core/context.ts selects every
+// column) and the Console's record inspector shows it. What a reader there sees is at most that shift.
 
 let newestRowStampMs = Number.NEGATIVE_INFINITY;
 let newestFenceMs = Number.NEGATIVE_INFINITY;
