@@ -645,7 +645,7 @@ const allSteps = (wf: Job): [string, Step][] =>
   Object.entries(wf.jobs as Record<string, Job>).flatMap(([j, job]) =>
     ((job.steps ?? []) as Step[]).map((s) => [j, s] as [string, Step]),
   );
-const PUBLISH = ["publish-npm", "publish-image"];
+const PUBLISH = ["publish-npm"];
 
 describe("the workflow reader", () => {
   it("reads the forms the workflows use, and refuses what it does not know", () => {
@@ -665,14 +665,14 @@ describe("the workflow reader", () => {
   });
 });
 
-describe("the release workflow publishes both ways, and only after every proof", () => {
+describe("the release workflow publishes the npm package, and only after every proof", () => {
   it("replaces release-image.yml, runs on a version tag or by hand, never on a pull request, and reads only", () => {
     expect(existsSync(new URL("../.github/workflows/release-image.yml", import.meta.url))).toBe(false);
     expect(release.on).toEqual({ push: { tags: ["v*"] }, workflow_dispatch: null });
     expect(release.permissions).toEqual({ contents: "read" });
   });
 
-  it("each publish job needs every other job, runs in `release`, and cannot look past a need", () => {
+  it("the publish job needs every other job, runs in `release`, and cannot look past a need", () => {
     const others = Object.keys(jobs)
       .filter((j) => !PUBLISH.includes(j))
       .sort();
@@ -687,13 +687,7 @@ describe("the release workflow publishes both ways, and only after every proof",
       ]),
     );
     expect(others).toEqual(
-      expect.arrayContaining([
-        "backup-for-move",
-        "restore-moved",
-        "image-build",
-        "container-move",
-        "db-bundled",
-      ]),
+      expect.arrayContaining(["backup-for-move", "restore-moved", "move-from-container", "db-bundled"]),
     );
     for (const p of PUBLISH) {
       const job = jobs[p];
@@ -850,66 +844,48 @@ describe("the release workflow publishes both ways, and only after every proof",
     }
   });
 
-  it("the image: `latest` only on a pushed tag that is not a prerelease, from one rule, and the tags as before", () => {
-    const meta = step("publish-image", "Derive image tags");
-    expect(String(meta.with.flavor).trim()).toBe("latest=false");
-    expect(String(meta.with.tags).trim().split("\n")).toEqual([
-      "type=semver,pattern={{version}}",
-      "type=semver,pattern={{major}}.{{minor}}",
-      "type=semver,pattern={{major}}",
-      "type=raw,value=latest,enable=${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}",
-    ]);
-    expect(String(meta.with.labels).trim()).toBe("org.opencontainers.image.licenses=Apache-2.0");
+  // The owner's decision of 26 December 2026: Postern is installed with npm only, and 0.1.4 is the last
+  // image. An image publish must not come back without a new decision, so no job may push one.
+  it("publishes no container image: no job pushes, tags or attests one, or may write packages", () => {
+    for (const [name, job] of Object.entries(jobs)) {
+      const perms = (job.permissions ?? {}) as Record<string, string>;
+      expect([perms.packages, perms.attestations], name).toEqual([undefined, undefined]);
+    }
+    expect(release.permissions).toEqual({ contents: "read" });
+    const imageActions =
+      /^(docker\/(build-push-action|login-action|metadata-action|setup-buildx-action|setup-qemu-action)|actions\/attest-build-provenance)@/;
+    for (const [name, s] of allSteps(release)) {
+      expect(String(s.uses ?? ""), `${name}: ${s.name}`).not.toMatch(imageActions);
+      expect(scriptOf(s), `${name}: ${s.name}`).not.toMatch(
+        /docker (push|build|tag)|buildx (build|imagetools)|skopeo|crane |ghcr\.io/,
+      );
+    }
   });
 
-  it("publishes the image that was tested: built once per platform, pushed by digest, the tags put on those digests", () => {
-    expect(jobs["image-build"].strategy.matrix.include).toEqual([
-      { platform: "linux/amd64", arch: "amd64", runner: "ubuntu-24.04" },
-      { platform: "linux/arm64", arch: "arm64", runner: "ubuntu-24.04-arm" },
-    ]);
-    expect(jobs["image-build"].permissions).toEqual({ contents: "read", packages: "write" });
-    const build = step("image-build", "Build and push by digest (${{ matrix.platform }})");
-    expect(build.uses).toMatch(/^docker\/build-push-action@/);
-    expect(build.with).toEqual({
-      context: ".",
-      platforms: "${{ matrix.platform }}",
-      labels: "${{ steps.meta.outputs.labels }}",
-      provenance: "mode=max",
-      sbom: "true",
-      outputs:
-        "type=image,name=ghcr.io/${{ github.repository }}-proof,push-by-digest=true,name-canonical=true,push=true",
-    });
-    expect(String(step("image-build", "Derive image labels").with.labels).trim()).toBe(
-      "org.opencontainers.image.licenses=Apache-2.0",
-    );
-    // The container move runs on each platform, on the very digest that image-build pushed.
-    expect(jobs["container-move"].needs).toEqual(["pack", "image-build"]);
-    expect(jobs["container-move"].strategy.matrix.include.map((m: Job) => m.arch)).toEqual([
-      "amd64",
-      "arm64",
-    ]);
-    const move = step("container-move", "Move a throwaway container install to the npm install");
-    expect(move.env.IMAGE).toBe("${{ steps.image.outputs.ref }}");
-    expect(scriptOf(move)).toContain('--image "$IMAGE"');
-    // publish-image builds nothing; it tags the tested digests, or a version that is already this build.
+  it("proves the move from the last published image, pinned by digest, with the compose file it shipped with", () => {
+    expect(jobs["move-from-container"].needs).toBe("pack");
+    expect(jobs["move-from-container"].strategy.matrix.runner).toEqual(["ubuntu-24.04", "ubuntu-24.04-arm"]);
     expect(
-      stepsOf("publish-image").some((s) => String(s.uses ?? "").startsWith("docker/build-push-action@")),
-    ).toBe(false);
-    expect(jobs["publish-image"].permissions).toEqual({
-      contents: "read",
-      packages: "write",
-      "id-token": "write",
-      attestations: "write",
-    });
-    const pub = scriptOf(step("publish-image", "Publish the tested digests under the release tags"));
-    expect(pub).toContain('docker buildx imagetools create "${tagargs[@]}" "${sources[@]}"');
-    expect(ifBlock(pub, 'if [ "$revision" != "$GITHUB_SHA" ]; then')).toContain("exit 1");
-    expect(pub).toContain("if (want.length !== 2 || JSON.stringify(got) !== JSON.stringify(want)) {");
-    const attest = step("publish-image", "Attest build provenance");
-    expect(attest.uses).toMatch(/^actions\/attest-build-provenance@/);
-    expect(attest.with["subject-digest"]).toBe("${{ steps.publish.outputs.digest }}");
-    expect(attest.with["push-to-registry"]).toBe("true");
-    expect(scriptOf(step("publish-image", "Refuse an empty tag list"))).toContain("exit 1");
+      step("move-from-container", "Checkout (the proof scripts, and the compose file of v0.1.4)").with[
+        "fetch-depth"
+      ],
+    ).toBe("0");
+    expect(
+      scriptOf(
+        step(
+          "move-from-container",
+          "Move a throwaway install of the last published image to the npm install",
+        ),
+      ),
+    ).toBe(
+      'node scripts/release-proof/prove.mjs container-move --tgz "$RUNNER_TEMP/package/${FILE}" --work "$RUNNER_TEMP/pc" --rest-port 28787 --mcp-port 28788 --project postern-proof-move',
+    );
+    // The image is the published 0.1.4 by its digest, and the compose file the one of its tag.
+    const prove = read("scripts/release-proof/prove.mjs");
+    expect(prove).toMatch(/^const LAST_IMAGE =\s*"ghcr\.io\/getpostern\/postern@sha256:[0-9a-f]{64}";$/m);
+    expect(prove).toMatch(/^const LAST_COMPOSE_REF = "v0\.1\.4";$/m);
+    expect(prove).toMatch(/^const LAST_COMPOSE_SHA256 = "[0-9a-f]{64}";$/m);
+    expect(prove).toMatch(/^const LAST_IMAGE_BEHIND = 10;$/m);
   });
 
   it("every action is pinned to a full commit SHA, every checkout keeps no credentials, in every workflow", () => {

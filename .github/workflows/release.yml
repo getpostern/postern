@@ -1,31 +1,28 @@
 name: release
 
-# One `v*` tag publishes BOTH ways to install Postern (ADR 0048): the container image to this
-# repository's GitHub Container Registry namespace, and the npm package `postern` to the npm registry.
-# Neither is published unless every proof below passed. This file replaces release-image.yml.
-# docs/runbooks/releasing.md says how a release is cut, what this proves, how to finish a release that
-# was published half, and the settings that only the owner can make.
+# One `v*` tag publishes Postern: the npm package `postern`, to the npm registry (ADR 0048). It is not
+# published unless every proof below passed. No container image is published any more: 0.1.4 is the
+# last one, and no job here may push one or ask for `packages: write` (src/packaging.release.test.ts
+# fails when one does). docs/runbooks/releasing.md says how a release is cut, what this proves, how to
+# finish a release that stopped half way, and the settings that only the owner can make.
 #
 # TRIGGERS. A `v*` tag is the release; `workflow_dispatch` is the manual re-run for when a publish
 # fails on something that is not the code (a registry outage, a permissions change). Nothing here
 # runs on a pull request: a pull request must never be able to publish anything.
 #
-# THE ORDER. version -> pack and the two image builds -> the proofs, side by side -> the two publish
-# jobs. Each publish job lists every other job in `needs` and runs only when every one of them
-# succeeded: a proof that failed, was cancelled or was skipped skips both publishes. Do not give a
-# publish job an `if:` that looks past a need (`always()`, `!cancelled()`): src/packaging.release.test.ts
-# fails when one does, and when a job here is missing from a publish job's `needs`.
+# THE ORDER. version -> pack -> the checks and proofs, side by side -> publish-npm. publish-npm lists
+# every other job in `needs` and runs only when every one of them succeeded: a proof that failed, was
+# cancelled or was skipped skips the publish. Do not give it an `if:` that looks past a need
+# (`always()`, `!cancelled()`): src/packaging.release.test.ts fails when it has one, and when a job here
+# is missing from its `needs`.
 #
-# WHAT IS PUBLISHED IS WHAT WAS PROVEN. npm: `pack` makes the tarball once, the proofs install that
-# artifact, and publish-npm checks its sha256 before it publishes those very bytes. The image: each
-# platform is built once, natively, and pushed by digest to a private staging package
-# (ghcr.io/<owner>/<repo>-proof, no tag); container-move pulls that very digest and proves it; the
-# public multi-platform tags are then assembled from the tested digests, and nothing is built again.
+# WHAT IS PUBLISHED IS WHAT WAS PROVEN. `pack` makes the tarball once, the proofs install that
+# artifact, and publish-npm checks its sha256 before it publishes those very bytes.
 #
 # RULES OF THIS FILE (each one pinned by src/packaging.release.test.ts): every `uses:` is a full commit
 # SHA; every checkout keeps no credentials; no value of an expression is written into a `run:` script
-# (they reach the shell through `env:`); no build cache is read; both publish jobs run in the one
-# protected environment `release`.
+# (they reach the shell through `env:`); no cache is read; the publish runs in the protected environment
+# `release`.
 
 on:
   push:
@@ -419,117 +416,25 @@ jobs:
           --work "$RUNNER_TEMP/pm" --rest-port 28787 --mcp-port 28788
           --backup "$RUNNER_TEMP/move/backup.tar.gz" --facts "$RUNNER_TEMP/move/facts.json"
 
-  # The image, built ONCE per platform, natively, and pushed by digest (no tag) to the private staging
-  # package ghcr.io/<owner>/<repo>-proof. container-move proves that very digest; publish-image puts
-  # the public tags on an index made of the tested digests. Labels, SBOM and provenance are made here,
-  # exactly as the single multi-platform build made them before. No build cache: a cache written by
-  # another run would be an input this release cannot prove.
-  image-build:
-    needs: version
+  # Acceptance 22, with no new image: a throwaway container install of the LAST PUBLISHED image (0.1.4,
+  # pinned by digest in prove.mjs), with the compose file that shipped at v0.1.4, moves to the npm
+  # install. The backup runs through npx in a one-off container of that old image, exactly as
+  # docs/SETUP.md tells a person to do it, except that npx is pointed at the proof's own registry so that
+  # it installs the packed file under test. The restored install must apply the ten newer migrations at
+  # its start, open the sealed credential, accept the old agent key and read the old row back.
+  move-from-container:
+    needs: pack
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            arch: arm64
-            runner: ubuntu-24.04-arm
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      packages: write # the staging package only; the public tags are written by publish-image
     steps:
-      - name: Checkout
+      # The whole history, for the compose file of the tag v0.1.4.
+      - name: Checkout (the proof scripts, and the compose file of v0.1.4)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          persist-credentials: false
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # The same labels as the public image (publish-image derives the same set for its tags). The
-      # licence label is pinned here, deliberately: metadata-action derives
-      # org.opencontainers.image.licenses from GitHub's DETECTED licence on the repo, which lags the
-      # tree — the 0.1.0 image shipped labelled AGPL-3.0 exactly that way, over a Dockerfile that said
-      # otherwise. A custom label here wins over the derived one.
-      - name: Derive image labels
-        id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          labels: |
-            org.opencontainers.image.licenses=Apache-2.0
-
-      - name: Build and push by digest (${{ matrix.platform }})
-        id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          # Labels come from TWO places, and on every colliding key the metadata-action value WINS:
-          # buildx applies --label AFTER the Dockerfile LABELs. So the Dockerfile's labels are the
-          # floor, and this line is the authority — it carries the pinned licence label above plus
-          # org.opencontainers.image.source, which links the published package back to this
-          # repository (without it the package defaults to private and renders no README) and
-          # org.opencontainers.image.revision, the commit publish-image compares before it publishes.
-          labels: ${{ steps.meta.outputs.labels }}
-          # SLSA provenance and an SBOM, attached to the image. `mode=max` records the full build
-          # definition rather than just the outputs.
-          provenance: mode=max
-          sbom: true
-          outputs: type=image,name=ghcr.io/${{ github.repository }}-proof,push-by-digest=true,name-canonical=true,push=true
-
-      - name: Record the digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::the build reported no digest: ${DIGEST}"
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/digest"
-          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest/${ARCH}"
-
-      - name: Keep the digest for the proof and the publish
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: image-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digest/${{ matrix.arch }}
-          if-no-files-found: error
-          retention-days: 14
-
-  # Acceptance 22 and 27, on each platform's image: the very digest image-build pushed runs as a
-  # throwaway container install (it starts and answers health), and its data, credentials and agent keys
-  # move to the npm install. The backup runs in a one-off container after the gateway is stopped, as
-  # docs/runbooks/backup-restore.md describes.
-  container-move:
-    needs: [pack, image-build]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      packages: read # to pull the staging digest
-    steps:
-      - name: Checkout (the proof scripts and the compose file)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Node 24
@@ -543,45 +448,14 @@ jobs:
           name: package
           path: ${{ runner.temp }}/package
 
-      - name: Download the digest of this platform's image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: image-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digest
-
-      - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull the tested digest
-        id: image
-        env:
-          ARCH: ${{ matrix.arch }}
-          STAGING: ghcr.io/${{ github.repository }}-proof
-        run: |
-          digest="$(cat "$RUNNER_TEMP/digest/${ARCH}")"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for ${ARCH}"; exit 1; }
-          ref="$(printf '%s' "${STAGING}@${digest}" | tr '[:upper:]' '[:lower:]')"
-          docker pull "$ref"
-          arch="$(docker image inspect --format '{{.Architecture}}' "$ref")"
-          if [ "$arch" != "$ARCH" ]; then
-            echo "::error::the image is for ${arch}, not ${ARCH}"
-            exit 1
-          fi
-          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
-
-      - name: Move a throwaway container install to the npm install
+      - name: Move a throwaway install of the last published image to the npm install
         env:
           FILE: ${{ needs.pack.outputs.file }}
-          IMAGE: ${{ steps.image.outputs.ref }}
         run: >-
           node scripts/release-proof/prove.mjs container-move
           --tgz "$RUNNER_TEMP/package/${FILE}"
           --work "$RUNNER_TEMP/pc" --rest-port 28787 --mcp-port 28788
-          --image "$IMAGE" --project postern-proof-move
+          --project postern-proof-move
 
   # Acceptance 25: the whole database suite on the database programs the package ships.
   db-bundled:
@@ -621,8 +495,7 @@ jobs:
       - proof-root
       - backup-for-move
       - restore-moved
-      - image-build
-      - container-move
+      - move-from-container
       - db-bundled
     runs-on: ubuntu-24.04
     # npm's trusted publishing: the registry trusts an OIDC token of THIS workflow file of THIS
@@ -641,7 +514,7 @@ jobs:
           node -e '
             const needs = JSON.parse(process.env.NEEDS);
             const bad = Object.entries(needs).filter(([, n]) => n.result !== "success");
-            if (Object.keys(needs).length < 11 || bad.length) {
+            if (Object.keys(needs).length < 10 || bad.length) {
               console.error("::error::not every proof succeeded:", JSON.stringify(bad));
               process.exit(1);
             }'
@@ -684,10 +557,9 @@ jobs:
               process.exit(1);
             }' "$v"
 
-      # THE `latest` RULE, the same for npm and the image: `latest` moves only on a pushed tag that is not
-      # a prerelease. A prerelease goes to npm's `next` (and the image gets no `latest`). A manual run is a
-      # re-run or a repair, often of an older tag, so it never moves `latest` on either; the owner moves it
-      # by hand if a repair should become the latest (docs/runbooks/releasing.md).
+      # THE `latest` RULE: `latest` moves only on a pushed tag that is not a prerelease. A prerelease goes
+      # to `next`. A manual run is a re-run or a repair, often of an older tag, so it never moves `latest`;
+      # the owner moves it by hand if a repair should become the latest (docs/runbooks/releasing.md).
       - name: Choose the dist-tag
         id: tag
         env:
@@ -746,193 +618,3 @@ jobs:
             exit 1
           fi
           echo "published: postern@${VERSION} ${have}"
-
-  publish-image:
-    needs:
-      - version
-      - pack
-      - check-package
-      - proof
-      - proof-scripts-off
-      - proof-root
-      - backup-for-move
-      - restore-moved
-      - image-build
-      - container-move
-      - db-bundled
-    runs-on: ubuntu-24.04
-    environment: release
-    # Least privilege, and every line of it is needed by exactly one step:
-    #   contents: read       — the workflow's own context
-    #   packages: write      — put the tags on the tested digests in ghcr.io under this repository's owner
-    #   id-token: write      — the OIDC token the attestation is signed with
-    #   attestations: write  — record the build provenance against the pushed digest
-    # The token is the workflow's own GITHUB_TOKEN. No personal access token, no organisation secret,
-    # nothing to rotate, and nothing that keeps working if this repository is deleted.
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    steps:
-      - name: Every proof succeeded
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          node -e '
-            const needs = JSON.parse(process.env.NEEDS);
-            const bad = Object.entries(needs).filter(([, n]) => n.result !== "success");
-            if (Object.keys(needs).length < 11 || bad.length) {
-              console.error("::error::not every proof succeeded:", JSON.stringify(bad));
-              process.exit(1);
-            }'
-
-      # FAIL BEFORE ANYTHING IS PUSHED if this run has no version to publish. `workflow_dispatch` can
-      # be launched from any ref, and from a branch the tag derivation below produces an EMPTY tag
-      # list — which then turns into a publish that tags nothing while reporting green, or an opaque
-      # failure deep inside buildx. Neither reads as "you dispatched the wrong ref".
-      - name: Refuse a run with no version tag to publish
-        run: |
-          case "${GITHUB_REF}" in
-            refs/tags/v*) echo "publishing ${GITHUB_REF#refs/tags/}" ;;
-            *)
-              echo "::error::the image is published for a tagged version only. This run is on ${GITHUB_REF}."
-              echo "::error::Re-run workflow_dispatch with a v* tag selected as the ref, or push a v* tag."
-              exit 1
-              ;;
-          esac
-
-      - name: Download the digests of the tested images
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: image-digest-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/digests
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Tags derived from the ref, not hand-written:
-      #   v1.2.3 -> :1.2.3, :1.2, :1  and, on a tag PUSH of a version that is not a prerelease, :latest
-      #
-      # THE `latest` RULE (the same as publish-npm's): `latest` moves only on a pushed tag that is not a
-      # prerelease. metadata-action's own default (`flavor: latest=auto`) adds `latest` to every tag that
-      # is not a prerelease, whatever the event, so a repair run on an OLD tag dragged the tag every
-      # quickstart pulls backwards onto it. `latest=false` turns that off; the one raw rule below is the
-      # only source of `latest`. A dispatch republishes the version tags and moves nothing else.
-      - name: Derive image tags
-        id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          # The same pinned licence label as image-build (see there); the labels themselves were set on
-          # the images when they were built.
-          labels: |
-            org.opencontainers.image.licenses=Apache-2.0
-          flavor: |
-            latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}
-
-      # The preflight above proves the REF is a version tag; this proves the DERIVATION produced
-      # something from it. Two different failures — a malformed tag (`v1.2.3-rc.1+build`, a `v` with
-      # no semver behind it) satisfies the first and can still yield nothing here, and a publish with
-      # no tags is the silent-green case.
-      - name: Refuse an empty tag list
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          if [ -z "$(printf '%s' "$TAGS" | tr -d '[:space:]')" ]; then
-            echo "::error::${GITHUB_REF#refs/tags/} produced no image tags — is it valid semver?"
-            exit 1
-          fi
-          printf 'tags to publish:\n%s\n' "$TAGS"
-
-      # Assemble the public multi-platform index from the two tested digests (both platforms, with the
-      # SBOM and the provenance that were made with them), unless this version is already out: then
-      # it must be THIS build (its revision label is this commit), and the tags are put on it again so
-      # that a re-run can finish a release that was published half. Another build under this version
-      # fails, and nothing is overwritten.
-      - name: Publish the tested digests under the release tags
-        id: publish
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-          VERSION: ${{ needs.version.outputs.version }}
-          STAGING: ghcr.io/${{ github.repository }}-proof
-          IMAGE: ghcr.io/${{ github.repository }}
-        run: |
-          image="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
-          staging="$(printf '%s' "$STAGING" | tr '[:upper:]' '[:lower:]')"
-          sources=()
-          for arch in amd64 arm64; do
-            d="$(cat "$RUNNER_TEMP/digests/${arch}")"
-            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for ${arch}"; exit 1; }
-            sources+=("${staging}@${d}")
-          done
-          tagargs=()
-          while IFS= read -r t; do [ -n "$t" ] && tagargs+=(-t "$t"); done <<< "$TAGS"
-          if docker buildx imagetools inspect "${image}:${VERSION}" > /dev/null 2>&1; then
-            revision="$(docker buildx imagetools inspect "${image}:${VERSION}" --format '{{json .Image}}' \
-              | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const i=JSON.parse(s);const one=i.config?i:Object.values(i)[0];process.stdout.write(one?.config?.Labels?.["org.opencontainers.image.revision"]??"")})')"
-            if [ "$revision" != "$GITHUB_SHA" ]; then
-              echo "::error::${image}:${VERSION} is already published from ${revision:-another build}, not ${GITHUB_SHA}; nothing is overwritten"
-              exit 1
-            fi
-            echo "${image}:${VERSION} is already this build; putting the tags on it again"
-            docker buildx imagetools create "${tagargs[@]}" "${image}:${VERSION}"
-          else
-            docker buildx imagetools create "${tagargs[@]}" "${sources[@]}"
-          fi
-          digest="$(docker buildx imagetools inspect "${image}:${VERSION}" --format '{{json .Manifest}}' | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).digest')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for ${image}:${VERSION}"; exit 1; }
-          # What is published holds exactly the tested platform images: every image manifest of the
-          # public index is one of the manifests the tested digests name.
-          node -e '
-            const { execFileSync } = require("child_process");
-            const raw = (ref) => JSON.parse(execFileSync("docker", ["buildx", "imagetools", "inspect", "--raw", ref], { encoding: "utf8" }));
-            const imagesOf = (index) => (index.manifests ?? []).filter((m) => m.platform && m.platform.os !== "unknown").map((m) => m.digest).sort();
-            const [published, ...tested] = process.argv.slice(1);
-            const want = tested.flatMap((ref) => imagesOf(raw(ref))).sort();
-            const got = imagesOf(raw(published));
-            if (want.length !== 2 || JSON.stringify(got) !== JSON.stringify(want)) {
-              console.error("::error::the published index holds " + JSON.stringify(got) + ", the tested images are " + JSON.stringify(want));
-              process.exit(1);
-            }' "${image}@${digest}" "${sources[@]}"
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-
-      # A signed, verifiable statement that this digest was built by this workflow from this commit.
-      # Anyone can check it without trusting us:
-      #     gh attestation verify oci://ghcr.io/getpostern/postern:<tag> --repo <owner>/<repo>
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
-        with:
-          subject-name: ghcr.io/${{ github.repository }}
-          subject-digest: ${{ steps.publish.outputs.digest }}
-          push-to-registry: true
-
-      - name: Summary
-        env:
-          TAGS: ${{ steps.meta.outputs.tags }}
-          DIGEST: ${{ steps.publish.outputs.digest }}
-        run: |
-          {
-            echo "### Published"
-            echo
-            echo '```'
-            echo "$TAGS"
-            echo '```'
-            echo
-            echo "digest: \`${DIGEST}\`"
-            echo
-            echo "A new package is PRIVATE until somebody makes it public in the package settings."
-          } >> "$GITHUB_STEP_SUMMARY"
