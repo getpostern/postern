@@ -9,7 +9,7 @@
 // there.
 
 import { describe, it, expect, afterEach, vi, type MockInstance } from "vitest";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -477,127 +477,493 @@ describe("third-party licence obligations", () => {
   });
 });
 
-// The release workflow is the only thing that publishes, and the order of its jobs is the control: a
-// proof that failed, was cancelled or was skipped must keep BOTH publishes from running (plan,
-// acceptance 23). That property lives entirely in the workflow's text, so the text is pinned here. No
-// YAML parser (no new dependency): jobs are the two-space keys under `jobs:`, which is how every
-// workflow in this repository is written, and each slice is guarded against matching nothing.
-describe("the release workflow publishes both ways, and only after every proof", () => {
-  const releasePath = ".github/workflows/release.yml";
-  const release = read(releasePath);
+// The release workflow is the only thing that publishes, and the shape of its jobs is the control: a
+// proof that failed, was cancelled or was skipped must keep BOTH publishes from running (plan, acceptance
+// 23). The workflows are READ AS YAML here and the jobs and steps checked as data, because text matching
+// was satisfied by comments and blind to `continue-on-error` (a job that fails with it reports success
+// to the jobs that need it). No YAML package: parseYaml below reads the subset these files use and
+// throws on anything else (anchors, aliases, tags, flow mappings), so a construct it does not know can
+// never be misread as passing.
 
-  /** The jobs of a workflow: id -> the text of its block. */
-  function jobsOf(workflow: string): Map<string, string> {
-    const body = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
-    const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
-    const jobs = new Map<string, string>();
-    heads.forEach((m, i) => jobs.set(m[1], body.slice(m.index, heads[i + 1]?.index ?? body.length)));
-    return jobs;
-  }
-  /** The `needs` of one job block, in any of the three forms YAML allows. */
-  function needsOf(job: string): string[] {
-    const line = /^ {4}needs:[ \t]*(.*)$/m.exec(job);
-    if (!line) return [];
-    if (line[1].startsWith("["))
-      return line[1]
-        .replace(/[[\]\s]/g, "")
-        .split(",")
-        .filter(Boolean);
-    if (line[1]) return [line[1].trim()];
-    const names: string[] = [];
-    for (const l of job.slice(line.index + line[0].length + 1).split("\n")) {
-      const m = /^ {6}- ([a-z0-9-]+)\s*$/.exec(l);
-      if (!m) break;
-      names.push(m[1]);
+type Y = string | null | Y[] | { [key: string]: Y };
+type Job = Record<string, any>;
+type Step = Record<string, any>;
+
+/** A YAML reader for the subset of the repository's workflows. Every scalar is a string; `key:` is null. */
+function parseYaml(text: string): Y {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  const indentOf = (l: string) => /^ */.exec(l)![0].length;
+  const skip = () => {
+    while (i < lines.length && (lines[i].trim() === "" || /^\s*#/.test(lines[i]))) i++;
+  };
+  const stripComment = (v: string) => {
+    let q: string | null = null;
+    for (let k = 0; k < v.length; k++) {
+      const c = v[k];
+      if (q) {
+        if (c === q) q = null;
+      } else if (c === '"' || c === "'") {
+        if (k === 0 || /\s/.test(v[k - 1])) q = c;
+      } else if (c === "#" && (k === 0 || /\s/.test(v[k - 1]))) return v.slice(0, k).trimEnd();
     }
-    return names;
+    return v.trimEnd();
+  };
+  const scalar = (raw: string): Y => {
+    const v = stripComment(raw).trim();
+    if (v === "") return null;
+    if (/^[&*!]/.test(v) || (v.startsWith("{") && v !== "{}")) throw new Error(`unsupported YAML: ${v}`);
+    if (v === "{}") return {};
+    if (v.startsWith("[")) {
+      if (!v.endsWith("]")) throw new Error(`unsupported flow sequence: ${v}`);
+      const inner = v.slice(1, -1).trim();
+      return inner === "" ? [] : inner.split(",").map((p) => scalar(p) as string);
+    }
+    if (v.startsWith('"')) {
+      if (!v.endsWith('"') || v.length < 2) throw new Error(`unterminated string: ${v}`);
+      return JSON.parse(v) as string;
+    }
+    if (v.startsWith("'")) {
+      if (!v.endsWith("'") || v.length < 2) throw new Error(`unterminated string: ${v}`);
+      return v.slice(1, -1).replace(/''/g, "'");
+    }
+    return v;
+  };
+  const blockScalar = (style: string, parentIndent: number): string => {
+    const body: string[] = [];
+    while (i < lines.length && (lines[i].trim() === "" || indentOf(lines[i]) > parentIndent))
+      body.push(lines[i++]);
+    while (body.length && body[body.length - 1].trim() === "") body.pop();
+    const first = body.find((l) => l.trim() !== "");
+    const cut = first ? indentOf(first) : 0;
+    const dedented = body.map((l) => l.slice(Math.min(cut, indentOf(l))));
+    const out = style.startsWith(">") ? dedented.join(" ").replace(/ {2,}/g, " ") : dedented.join("\n");
+    return style.endsWith("-") ? out : out + "\n";
+  };
+  const KEY = /^([A-Za-z0-9_.-][A-Za-z0-9_./-]*):(?:\s+(.*))?$/;
+  const value = (rest: string | undefined, indent: number): Y => {
+    const r = (rest ?? "").trim();
+    if (/^[|>][-+]?$/.test(stripComment(r))) return blockScalar(stripComment(r), indent);
+    if (stripComment(r) !== "") return scalar(r);
+    skip();
+    if (i >= lines.length) return null;
+    const next = indentOf(lines[i]);
+    if (next > indent) return block(next);
+    if (next === indent && lines[i].trimStart().startsWith("- ")) return sequence(indent);
+    return null;
+  };
+  const mapping = (indent: number): { [key: string]: Y } => {
+    const out: { [key: string]: Y } = {};
+    for (
+      skip();
+      i < lines.length && indentOf(lines[i]) === indent && !lines[i].trimStart().startsWith("-");
+      skip()
+    ) {
+      const m = KEY.exec(lines[i].trim());
+      if (!m) throw new Error(`line ${i + 1}: not a key: ${lines[i]}`);
+      if (m[1] in out) throw new Error(`line ${i + 1}: duplicate key ${m[1]}`);
+      i++;
+      out[m[1]] = value(m[2], indent);
+    }
+    return out;
+  };
+  const sequence = (indent: number): Y[] => {
+    const out: Y[] = [];
+    for (
+      skip();
+      i < lines.length && indentOf(lines[i]) === indent && lines[i].trimStart().startsWith("-");
+      skip()
+    ) {
+      const content = lines[i].trimStart().replace(/^-\s?/, "");
+      if (content.trim() === "") {
+        i++;
+        out.push(value("", indent));
+      } else if (KEY.test(stripComment(content).trim())) {
+        lines[i] = " ".repeat(indent + 2) + content; // the item is a mapping that starts on this line
+        out.push(mapping(indent + 2));
+      } else {
+        i++;
+        out.push(scalar(content));
+      }
+    }
+    return out;
+  };
+  const block = (indent: number): Y =>
+    lines[i].trimStart().startsWith("- ") ? sequence(indent) : mapping(indent);
+  skip();
+  const doc = block(indentOf(lines[i]));
+  skip();
+  if (i < lines.length) throw new Error(`line ${i + 1}: not read: ${lines[i]}`);
+  return doc;
+}
+
+/** A step's script with its shell comment lines taken out (a comment can never satisfy a check). */
+const scriptOf = (step: Step | undefined): string =>
+  String(step?.run ?? "")
+    .split("\n")
+    .filter((l) => !/^\s*#/.test(l))
+    .join("\n");
+
+/** The lines of the `if … then` whose line is `cond`, up to its own `fi` (nested ones counted). */
+function ifBlock(script: string, cond: string): string[] {
+  const lines = script.split("\n").map((l) => l.trim());
+  const at = lines.indexOf(cond);
+  expect(at, `no line ${cond}`).toBeGreaterThanOrEqual(0);
+  const out: string[] = [];
+  let depth = 1;
+  for (const l of lines.slice(at + 1)) {
+    if (/^if\b/.test(l)) depth++;
+    if (l === "fi") depth--;
+    if (depth === 0) return out;
+    if (depth === 1) out.push(l);
   }
+  throw new Error(`no fi after ${cond}`);
+}
+/** The lines of a `case` branch, up to its `;;`. */
+function caseBranch(script: string, label: string): string[] {
+  const lines = script.split("\n").map((l) => l.trim());
+  const at = lines.indexOf(label);
+  expect(at, `no branch ${label}`).toBeGreaterThanOrEqual(0);
+  const end = lines.indexOf(";;", at);
+  return lines.slice(at + 1, end);
+}
 
-  const jobs = jobsOf(release);
-  const PUBLISH = ["publish-npm", "publish-image"];
+const workflowDir = new URL("../.github/workflows/", import.meta.url);
+const workflowFiles = readdirSync(workflowDir).filter((f) => f.endsWith(".yml"));
+const workflows = new Map(
+  workflowFiles.map((f) => [f, parseYaml(readFileSync(new URL(f, workflowDir), "utf8")) as Job]),
+);
+const release = workflows.get("release.yml")!;
+const jobs = release.jobs as Record<string, Job>;
+const stepsOf = (job: string): Step[] => (jobs[job]?.steps ?? []) as Step[];
+const step = (job: string, name: string): Step => {
+  const s = stepsOf(job).find((x) => x.name === name);
+  expect(s, `${job} has no step "${name}"`).toBeDefined();
+  return s!;
+};
+const allSteps = (wf: Job): [string, Step][] =>
+  Object.entries(wf.jobs as Record<string, Job>).flatMap(([j, job]) =>
+    ((job.steps ?? []) as Step[]).map((s) => [j, s] as [string, Step]),
+  );
+const PUBLISH = ["publish-npm", "publish-image"];
 
-  it("replaces release-image.yml, and runs on a version tag or by hand, never on a pull request", () => {
+describe("the workflow reader", () => {
+  it("reads the forms the workflows use, and refuses what it does not know", () => {
+    const doc = parseYaml(
+      'a: [x, "y z"]\nb:\n  - c: 1 # note\n    d: |\n      line one\n      # kept\n  - e\nf: >-\n  one\n  two\ng:\n',
+    );
+    expect(doc).toEqual({
+      a: ["x", "y z"],
+      b: [{ c: "1", d: "line one\n# kept\n" }, "e"],
+      f: "one two",
+      g: null,
+    });
+    expect(() => parseYaml("a: &x 1\n")).toThrow();
+    expect(() => parseYaml("a: { b: 1 }\n")).toThrow();
+    expect(() => parseYaml("a: 1\na: 2\n")).toThrow();
+    expect(Object.keys(jobs).length).toBeGreaterThan(10); // guard: the release workflow was read
+  });
+});
+
+describe("the release workflow publishes both ways, and only after every proof", () => {
+  it("replaces release-image.yml, runs on a version tag or by hand, never on a pull request, and reads only", () => {
     expect(existsSync(new URL("../.github/workflows/release-image.yml", import.meta.url))).toBe(false);
-    expect(release).toMatch(/^on:\n {2}push:\n {4}tags: \["v\*"\]\n {2}workflow_dispatch:\n/m);
-    expect(release).not.toMatch(/pull_request/);
+    expect(release.on).toEqual({ push: { tags: ["v*"] }, workflow_dispatch: null });
+    expect(release.permissions).toEqual({ contents: "read" });
   });
 
-  it("each publish job needs every other job, and nothing lets it look past a need", () => {
-    expect(jobs.size).toBeGreaterThan(8); // guard: the jobs were found
-    for (const p of PUBLISH) expect(jobs.has(p)).toBe(true);
-    const others = [...jobs.keys()].filter((j) => !PUBLISH.includes(j)).sort();
+  it("each publish job needs every other job, runs in `release`, and cannot look past a need", () => {
+    const others = Object.keys(jobs)
+      .filter((j) => !PUBLISH.includes(j))
+      .sort();
     expect(others).toEqual(
       expect.arrayContaining([
         "version",
         "pack",
+        "check-package",
         "proof",
         "proof-scripts-off",
         "proof-root",
+      ]),
+    );
+    expect(others).toEqual(
+      expect.arrayContaining([
+        "backup-for-move",
+        "restore-moved",
+        "image-build",
         "container-move",
         "db-bundled",
       ]),
     );
     for (const p of PUBLISH) {
-      const job = jobs.get(p)!;
-      expect(needsOf(job).sort()).toEqual(others);
-      // A job-level `if:` (always(), !cancelled(), failure()) would run it past a need that failed.
-      expect(job).not.toMatch(/^ {4}if:/m);
-      // …and each one refuses on its own when a need did not succeed.
-      expect(job).toContain('n.result !== "success"');
+      const job = jobs[p];
+      expect([...(job.needs as string[])].sort(), p).toEqual(others);
+      expect(job.environment, p).toBe("release");
+      expect("if" in job, `${p} has an if:`).toBe(false);
+      // …and the first thing each one does is to refuse when a need did not succeed.
+      const check = scriptOf(job.steps[0]);
+      expect(job.steps[0].env.NEEDS).toBe("${{ toJSON(needs) }}");
+      expect(check).toContain('const bad = Object.entries(needs).filter(([, n]) => n.result !== "success");');
+      expect(check).toContain(`if (Object.keys(needs).length < ${others.length} || bad.length) {`);
+      expect(check).toContain("process.exit(1);");
     }
-    // Guard for needsOf: a job with a one-name `needs` is read too.
-    expect(needsOf(jobs.get("pack")!)).toEqual(["version"]);
   });
 
-  it("refuses a run that is not on a tag, and a tag that is not the package's version, before anything", () => {
-    const version = jobs.get("version")!;
-    expect(needsOf(version)).toEqual([]);
-    expect(version).toContain("refs/tags/v*)");
-    expect(version).toContain('require("./package.json").version');
-    expect(version).toMatch(/if \[ "\$pkg" != "\$tag" \]; then[\s\S]*?exit 1/);
+  it("no job and no step may fail and still count as passed", () => {
+    for (const [file, wf] of workflows) {
+      for (const [name, job] of Object.entries(wf.jobs as Record<string, Job>)) {
+        expect("continue-on-error" in job, `${file} ${name}`).toBe(false);
+      }
+      for (const [name, s] of allSteps(wf)) {
+        expect("continue-on-error" in s, `${file} ${name}: ${s.name}`).toBe(false);
+        // A step runs only when the ones before it passed; the one exception keeps a failed proof's logs.
+        if ("if" in s)
+          expect(
+            [s.if, s.uses?.startsWith("actions/upload-artifact@")],
+            `${file} ${name}: ${s.name}`,
+          ).toEqual(["failure()", true]);
+      }
+    }
+    // Outside the publish job's reads of the registry, no script swallows a failure.
+    for (const [name, s] of allSteps(release)) {
+      if (name === "publish-npm") continue;
+      expect(scriptOf(s), `${name}: ${s.name}`).not.toMatch(/\|\|\s*(true|:)(\s|;|$)|set \+e|\|\|\s*exit 0/);
+    }
   });
 
-  it("publishes to npm by trusted publishing, with provenance, and stores no token", () => {
-    const npm = jobs.get("publish-npm")!;
-    expect(npm).toMatch(/^ {6}id-token: write$/m);
-    expect(npm).toMatch(/npm publish "\$tgz" --provenance/);
-    // The proven bytes, not a rebuild: the tarball from `pack`, checked against its sha256.
-    expect(npm).toContain("needs.pack.outputs.sha256");
-    expect(npm).not.toMatch(/npm pack|npm run build/);
-    // No stored npm token anywhere in the workflow.
-    expect(release).not.toMatch(/NODE_AUTH_TOKEN\s*:|NPM_TOKEN|secrets\.NPM/);
+  it("refuses a run that is not on a tag, a version that is not plain, a tag that is not it, and a commit off main", () => {
+    const steps = stepsOf("version");
+    expect(steps[0].name).toBe("Refuse a run with no version tag to publish");
+    expect(scriptOf(steps[0])).toContain("refs/tags/v*)");
+    expect(caseBranch(scriptOf(steps[0]), "*)")).toContain("exit 1");
+    const v = scriptOf(step("version", "The package version must equal the tag, and be a plain version"));
+    expect(v).toContain(
+      "plain='^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$'",
+    );
+    expect(ifBlock(v, 'if ! [[ "$pkg" =~ $plain ]]; then')).toContain("exit 1");
+    expect(ifBlock(v, 'if [ "$pkg" != "$tag" ]; then')).toContain("exit 1");
+    expect(ifBlock(v, 'if [ "$lock" != "$pkg" ] || [ "$lockroot" != "$pkg" ]; then')).toContain("exit 1");
+    const onMain = step("version", "The tag's commit is on the default branch");
+    expect(onMain.env.DEFAULT_BRANCH).toBe("${{ github.event.repository.default_branch }}");
+    expect(
+      ifBlock(
+        scriptOf(onMain),
+        'if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/${DEFAULT_BRANCH}"; then',
+      ),
+    ).toContain("exit 1");
+    expect(step("version", "Checkout").with["fetch-depth"]).toBe("0");
   });
 
-  it("keeps the image publish as it was: both platforms, the tags, provenance, the SBOM and the attestation", () => {
-    const image = jobs.get("publish-image")!;
-    expect(image).toContain("platforms: linux/amd64,linux/arm64");
-    expect(image).toContain("type=raw,value=latest,enable=${{ github.event_name == 'push' }}");
-    for (const p of ["{{version}}", "{{major}}.{{minor}}", "{{major}}"])
-      expect(image).toContain(`pattern=${p}`);
-    expect(image).toContain("org.opencontainers.image.licenses=Apache-2.0");
-    expect(image).toContain("provenance: mode=max");
-    expect(image).toContain("sbom: true");
-    expect(image).toContain("actions/attest-build-provenance@");
-    expect(image).toMatch(/^ {6}packages: write$/m);
-    expect(image).toContain("Refuse an empty tag list");
+  it("packs once, checks the tarball and scrubs it on a runner where nothing was built", () => {
+    expect(scriptOf(step("pack", "Pack once"))).toContain(
+      'node scripts/release-proof/pack.mjs --out "$RUNNER_TEMP/pack"',
+    );
+    expect(jobs["check-package"].needs).toBe("pack");
+    expect(stepsOf("check-package").some((s) => /npm (ci|install)|npm run build/.test(scriptOf(s)))).toBe(
+      false,
+    );
+    expect(scriptOf(step("check-package", "Check what the tarball holds"))).toBe(
+      'node scripts/release-proof/check-tarball.mjs "$RUNNER_TEMP/package/${FILE}" --repo .',
+    );
+    const scrub = scriptOf(step("check-package", "Scrub check on the unpacked files")).trim().split("\n");
+    expect(scrub[scrub.length - 1]).toBe('bash .github/scripts/scrub-shapes.sh "$u/package"');
+    expect(scrub.join("\n")).toContain("gunzip -c");
   });
 
-  it("proves the packed file on four systems and three Node lines", () => {
-    const proof = jobs.get("proof")!;
-    expect(proof).toContain("os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]");
-    expect(proof).toContain('node: ["22", "24", "26"]');
-    expect(proof).toContain("prove.mjs lifecycle");
-    expect(jobs.get("proof-root")!).toMatch(/sudo .*prove\.mjs root-refusal/);
+  it("proves the packed file on four systems and three Node lines, scripts off with npm 12, and as root", () => {
+    expect(jobs.proof.strategy.matrix).toEqual({
+      os: ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel"],
+      node: ["22", "24", "26"],
+    });
+    expect(jobs.proof.strategy["fail-fast"]).toBe("false");
+    expect(scriptOf(step("proof", "The life of a folder install"))).toBe(
+      'node scripts/release-proof/prove.mjs lifecycle --label folder --tgz "$RUNNER_TEMP/package/${FILE}" --work "$RUNNER_TEMP/pf" --rest-port 28787 --mcp-port 28788',
+    );
+    expect(scriptOf(step("proof", "The life of a global install whose files are read-only"))).toBe(
+      'node scripts/release-proof/prove.mjs lifecycle --label global --global --read-only --tgz "$RUNNER_TEMP/package/${FILE}" --work "$RUNNER_TEMP/pg" --rest-port 28787 --mcp-port 28788',
+    );
+    expect(jobs["proof-scripts-off"].strategy.matrix.include).toEqual([
+      { os: "ubuntu-24.04", how: "--npm 12.2.3" },
+      { os: "ubuntu-24.04-arm", how: "--npm 12.2.3" },
+      { os: "macos-15", how: "--ignore-scripts" },
+      { os: "macos-15-intel", how: "--ignore-scripts" },
+    ]);
+    const off = scriptOf(step("proof-scripts-off", "The life of an install that ran no install script"));
+    expect(off).toContain('read -ra how <<< "$HOW"');
+    expect(off).toContain('node scripts/release-proof/prove.mjs lifecycle --label scripts-off "${how[@]}"');
+    expect(scriptOf(step("proof-root", "A start as root is refused before anything is created"))).toBe(
+      'sudo env "PATH=$PATH" node scripts/release-proof/prove.mjs root-refusal --tgz "$RUNNER_TEMP/package/${FILE}" --work "$RUNNER_TEMP/pr"',
+    );
+    expect(scriptOf(step("backup-for-move", "Make an install with invented data, and back it up"))).toMatch(
+      /^node scripts\/release-proof\/prove\.mjs seed-backup /,
+    );
+    expect(scriptOf(step("restore-moved", "Restore it here, and read every fact back"))).toMatch(
+      /^node scripts\/release-proof\/prove\.mjs restore-check /,
+    );
+    expect(jobs["db-bundled"].strategy.matrix.os).toEqual(["ubuntu-24.04", "macos-15"]);
+    expect(scriptOf(step("db-bundled", "The suite on the shipped Postgres programs"))).toBe(
+      "npm run test:db:bundled",
+    );
   });
 
-  it("CI runs the database suite on the shipped programs, and the whole suite on macOS", () => {
-    const ci = jobsOf(read(".github/workflows/ci.yml"));
-    expect(ci.get("db-bundled")).toContain("npm run test:db:bundled");
-    expect(ci.get("test-macos")).toMatch(/runs-on: macos-/);
+  it("publishes to npm the proven tarball, by trusted publishing, with provenance, and never twice", () => {
+    expect(jobs["publish-npm"].permissions).toEqual({ contents: "read", "id-token": "write" });
+    const all = stepsOf("publish-npm");
+    expect(all.some((s) => String(s.uses ?? "").startsWith("actions/checkout@"))).toBe(false);
+    expect(all.some((s) => /npm pack|pack\.mjs|npm ci|npm run build/.test(scriptOf(s)))).toBe(false);
+    const same = step("publish-npm", "It is the tarball the proofs installed");
+    expect(same.env.WANT).toBe("${{ needs.pack.outputs.sha256 }}");
+    expect(ifBlock(scriptOf(same), 'if [ "$got" != "$WANT" ]; then')).toContain("exit 1");
+    const pub = scriptOf(
+      step("publish-npm", "Publish with provenance, unless this very tarball is already out"),
+    );
+    expect(pub).toContain('tgz="$RUNNER_TEMP/package/${FILE}"');
+    expect(pub).toContain('npm publish "$tgz" --provenance --access public --tag "$DIST_TAG"');
+    const out = ifBlock(pub, 'if [ -n "$have" ]; then');
+    expect(out).toContain("exit 1"); // other bytes under this version: fail…
+    expect(ifBlock(pub, 'if [ "$have" = "$want" ]; then')).toContain("exit 0"); // …the same bytes: done
+    expect(JSON.stringify(release)).not.toMatch(/NODE_AUTH_TOKEN|NPM_TOKEN|secrets\.NPM/);
+  });
+
+  // The `latest` rule, run rather than read: `latest` moves only on a pushed tag that is not a prerelease.
+  it("npm: `latest` only on a pushed tag that is not a prerelease; a prerelease is `next`; a manual run never moves it", () => {
+    const s = step("publish-npm", "Choose the dist-tag");
+    expect(s.env.VERSION).toBe("${{ needs.version.outputs.version }}");
+    const dir = mkdtempSync(path.join(tmpdir(), "postern-dist-tag-"));
+    const tagFor = (version: string, event: string) => {
+      const out = path.join(dir, `out-${version}-${event}`);
+      writeFileSync(path.join(dir, "s.sh"), String(s.run));
+      execFileSync("bash", ["-eo", "pipefail", path.join(dir, "s.sh")], {
+        env: { PATH: process.env.PATH, VERSION: version, GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: out },
+        stdio: "ignore",
+      });
+      return readFileSync(out, "utf8").trim();
+    };
+    try {
+      expect(tagFor("0.3.0", "push")).toBe("tag=latest");
+      expect(tagFor("0.4.0-rc.1", "push")).toBe("tag=next");
+      expect(tagFor("0.3.0", "workflow_dispatch")).toBe("tag=release-0.3");
+      expect(tagFor("9.9.9", "workflow_dispatch")).toBe("tag=release-9.9");
+      expect(tagFor("0.4.0-rc.1", "workflow_dispatch")).toBe("tag=next");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the image: `latest` only on a pushed tag that is not a prerelease, from one rule, and the tags as before", () => {
+    const meta = step("publish-image", "Derive image tags");
+    expect(String(meta.with.flavor).trim()).toBe("latest=false");
+    expect(String(meta.with.tags).trim().split("\n")).toEqual([
+      "type=semver,pattern={{version}}",
+      "type=semver,pattern={{major}}.{{minor}}",
+      "type=semver,pattern={{major}}",
+      "type=raw,value=latest,enable=${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}",
+    ]);
+    expect(String(meta.with.labels).trim()).toBe("org.opencontainers.image.licenses=Apache-2.0");
+  });
+
+  it("publishes the image that was tested: built once per platform, pushed by digest, the tags put on those digests", () => {
+    expect(jobs["image-build"].strategy.matrix.include).toEqual([
+      { platform: "linux/amd64", arch: "amd64", runner: "ubuntu-24.04" },
+      { platform: "linux/arm64", arch: "arm64", runner: "ubuntu-24.04-arm" },
+    ]);
+    expect(jobs["image-build"].permissions).toEqual({ contents: "read", packages: "write" });
+    const build = step("image-build", "Build and push by digest (${{ matrix.platform }})");
+    expect(build.uses).toMatch(/^docker\/build-push-action@/);
+    expect(build.with).toEqual({
+      context: ".",
+      platforms: "${{ matrix.platform }}",
+      labels: "${{ steps.meta.outputs.labels }}",
+      provenance: "mode=max",
+      sbom: "true",
+      outputs:
+        "type=image,name=ghcr.io/${{ github.repository }}-proof,push-by-digest=true,name-canonical=true,push=true",
+    });
+    expect(String(step("image-build", "Derive image labels").with.labels).trim()).toBe(
+      "org.opencontainers.image.licenses=Apache-2.0",
+    );
+    // The container move runs on each platform, on the very digest that image-build pushed.
+    expect(jobs["container-move"].needs).toEqual(["pack", "image-build"]);
+    expect(jobs["container-move"].strategy.matrix.include.map((m: Job) => m.arch)).toEqual([
+      "amd64",
+      "arm64",
+    ]);
+    const move = step("container-move", "Move a throwaway container install to the npm install");
+    expect(move.env.IMAGE).toBe("${{ steps.image.outputs.ref }}");
+    expect(scriptOf(move)).toContain('--image "$IMAGE"');
+    // publish-image builds nothing; it tags the tested digests, or a version that is already this build.
+    expect(
+      stepsOf("publish-image").some((s) => String(s.uses ?? "").startsWith("docker/build-push-action@")),
+    ).toBe(false);
+    expect(jobs["publish-image"].permissions).toEqual({
+      contents: "read",
+      packages: "write",
+      "id-token": "write",
+      attestations: "write",
+    });
+    const pub = scriptOf(step("publish-image", "Publish the tested digests under the release tags"));
+    expect(pub).toContain('docker buildx imagetools create "${tagargs[@]}" "${sources[@]}"');
+    expect(ifBlock(pub, 'if [ "$revision" != "$GITHUB_SHA" ]; then')).toContain("exit 1");
+    expect(pub).toContain("if (want.length !== 2 || JSON.stringify(got) !== JSON.stringify(want)) {");
+    const attest = step("publish-image", "Attest build provenance");
+    expect(attest.uses).toMatch(/^actions\/attest-build-provenance@/);
+    expect(attest.with["subject-digest"]).toBe("${{ steps.publish.outputs.digest }}");
+    expect(attest.with["push-to-registry"]).toBe("true");
+    expect(scriptOf(step("publish-image", "Refuse an empty tag list"))).toContain("exit 1");
+  });
+
+  it("every action is pinned to a full commit SHA, every checkout keeps no credentials, in every workflow", () => {
+    expect(workflows.size).toBeGreaterThan(2); // guard
+    for (const [file, wf] of workflows) {
+      const steps = allSteps(wf);
+      expect(steps.length, file).toBeGreaterThan(0);
+      for (const [job, s] of steps) {
+        if (s.uses)
+          expect(s.uses, `${file} ${job}`).toMatch(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/);
+        if (String(s.uses ?? "").startsWith("actions/checkout@")) {
+          expect(s.with?.["persist-credentials"], `${file} ${job}: ${s.name}`).toBe("false");
+        }
+      }
+    }
+  });
+
+  it("no expression is written into a script in the release and CI workflows, and the release reads no cache", () => {
+    for (const file of ["release.yml", "ci.yml"]) {
+      const steps = allSteps(workflows.get(file)!);
+      expect(steps.filter(([, s]) => s.run).length, file).toBeGreaterThan(3); // guard
+      for (const [job, s] of steps)
+        expect(String(s.run ?? ""), `${file} ${job}: ${s.name}`).not.toContain("${{");
+    }
+    for (const [job, s] of allSteps(release)) {
+      expect(
+        Object.keys(s.with ?? {}).filter((k) => /cache/.test(k)),
+        `${job}: ${s.name}`,
+      ).toEqual([]);
+    }
+  });
+
+  it("CI runs the database suite on the shipped programs, checks the lockfile, and the whole suite on macOS", () => {
+    const ci = workflows.get("ci.yml")!.jobs as Record<string, Job>;
+    expect((ci["db-bundled"].steps as Step[]).map((s) => scriptOf(s))).toContain("npm run test:db:bundled");
+    const lock = (ci["db-bundled"].steps as Step[]).find(
+      (s) => s.name === "The lockfile is the one npm would write",
+    )!;
+    expect(scriptOf(lock)).toContain("npm install --no-audit --no-fund");
+    expect(
+      ifBlock(
+        scriptOf(lock),
+        'if [ -n "$(git status --porcelain -- package.json package-lock.json)" ]; then',
+      ),
+    ).toContain("exit 1");
+    expect(String(ci["test-macos"]["runs-on"])).toMatch(/^macos-/);
+    expect((ci["test-macos"].steps as Step[]).map((s) => scriptOf(s))).toContain("npm test");
     // The lifecycle tests start the real database programs: no job may install without them.
-    for (const job of ci.values()) expect(job).not.toContain("--omit=optional");
+    for (const [, s] of allSteps(workflows.get("ci.yml")!))
+      expect(scriptOf(s)).not.toContain("--omit=optional");
   });
+});
 
+describe("the image install", () => {
   it("the image marks itself as the image install, and nothing marks it as the npm install", () => {
     // The npm path sets POSTERN_INSTALL=npm for its gateway, so that the vault's words name the home
     // folder instead of the Docker volume. The image sets `image`: `postern backup --env` runs only where

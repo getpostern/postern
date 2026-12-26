@@ -78,6 +78,11 @@ TMPROOT="${TMPDIR:-/tmp}"
 TMPROOT="${TMPROOT%/}"
 
 # ── LEFTOVERS of a run that was killed ───────────────────────────────────────────────────────────
+stop_group() { # stop_group <pgid>: TERM the suite's process group, then KILL what is left of it
+  kill -TERM -- "-$1" 2>/dev/null || return 0
+  for _ in $(seq 1 50); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 0.1; done
+  kill -KILL -- "-$1" 2>/dev/null || true
+}
 reap_one() { # reap_one <folder>
   local dir="" owner="" pm="" args=""
   # Never follow a link: a link named like a folder of ours would make `rm -rf` remove its target.
@@ -87,6 +92,14 @@ reap_one() { # reap_one <folder>
   [ "$(dirname "$dir")" = "$TMPROOT_REAL" ] || return 0   # …and it is still where the glob found it
   owner="$(cat "$dir/owner.pid" 2>/dev/null || true)"
   if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then return 0; fi   # its run is still going
+  # The suite of a run that was killed outlives it, in a process group of its own. Stop that group,
+  # but only while a vitest still runs in it (a group id, like a pid, can be taken again).
+  local group="" members=""
+  group="$(cat "$dir/suite.pgid" 2>/dev/null || true)"
+  if [[ "$group" =~ ^[0-9]+$ ]]; then
+    members="$(ps -A -o pgid=,args= 2>/dev/null | awk -v g="$group" '$1 == g' || true)"
+    [[ "$members" == *vitest* ]] && stop_group "$group"
+  fi
   if [ -f "$dir/data/postmaster.pid" ]; then
     pm="$(sed -n 1p "$dir/data/postmaster.pid")"
     # Signal only a live postgres whose command line names this very folder. A pid that is dead, or
@@ -124,10 +137,7 @@ CHILD_PID=""
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM HUP
-  if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
-    kill -TERM "$CHILD_PID" 2>/dev/null || true
-    wait "$CHILD_PID" 2>/dev/null || true
-  fi
+  if [ -n "$CHILD_PID" ]; then stop_group "$CHILD_PID"; wait "$CHILD_PID" 2>/dev/null || true; fi
   if [ -f "$DATA/postmaster.pid" ]; then
     pg_env "$PG_CTL" stop -D "$DATA" -m fast -w -t 30 >/dev/null 2>&1 \
       || pg_env "$PG_CTL" stop -D "$DATA" -m immediate -w -t 30 >/dev/null 2>&1 || true
@@ -183,7 +193,10 @@ pg_env "$PG_CTL" start -D "$DATA" -l "$WORK/server.log" -w -t 60 -o \
 SERVER_PID="$(sed -n 1p "$DATA/postmaster.pid")"
 
 # ── a) the only address the children see ─────────────────────────────────────────────────────────
-unset DATABASE_URL PGHOST PGHOSTADDR PGPORT PGUSER PGPASSWORD PGDATABASE PGSERVICE PGSERVICEFILE PGPASSFILE PGSSLMODE PCI_TEST_DB
+# Every PG* variable of the caller goes, not only the address: PGOPTIONS=-c timezone=… would undo UTC,
+# and PGCLIENTENCODING or PGAPPNAME would change what the suite sees.
+for name in $(compgen -e); do case "$name" in PG*) unset "$name" ;; esac; done
+unset DATABASE_URL PCI_TEST_DB
 ADMIN_URL="postgres://$ROLE:$PASSWORD@socket.invalid:$PORT/postgres?host=$SOCK"
 TEST_URL="postgres://$ROLE:$PASSWORD@socket.invalid:$PORT/$DB?host=$SOCK"
 
@@ -209,8 +222,13 @@ DATABASE_URL="$TEST_URL" npm run --silent migrate
 # ── run ──────────────────────────────────────────────────────────────────────────────────────────
 # One file at a time, like scripts/test-db.sh (its header says why). In the background with `wait`, so
 # that a TERM sent to this script runs the cleanup at once instead of after the whole suite.
+# In a process group of its own (job control on for this one job), so that the cleanup, and the next run
+# after a KILL of this one, can stop the whole suite and not only npx.
+set -m
 DATABASE_URL="$TEST_URL" npx vitest run --no-file-parallelism "$@" &
 CHILD_PID=$!
+set +m
+echo "$CHILD_PID" > "$WORK/suite.pgid"
 set +e
 wait "$CHILD_PID"
 RC=$?
