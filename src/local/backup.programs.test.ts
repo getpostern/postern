@@ -15,6 +15,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  realpathSync,
 } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
@@ -200,7 +201,8 @@ describe.skipIf(SKIP)(`backup and restore through the command (skipped when ${wh
   beforeAll(async () => {
     const parent = process.env.POSTERN_TEST_HOME_BASE || tmpdir();
     mkdirSync(parent, { recursive: true });
-    base = mkdtempSync(path.join(parent, "owc-bk-"));
+    // The real path: the command settles its home on it, and the processes show it (macOS: /var is a link).
+    base = realpathSync(mkdtempSync(path.join(parent, "owc-bk-")));
     cwd = path.join(base, "cwd");
     mkdirSync(cwd);
   });

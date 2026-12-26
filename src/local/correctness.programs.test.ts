@@ -15,6 +15,7 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
+  realpathSync,
 } from "node:fs";
 import { request } from "node:http";
 import { createServer, type Server } from "node:net";
@@ -137,7 +138,8 @@ describe.skipIf(SKIP)("the correctness review, run for real", () => {
   beforeAll(() => {
     const parent = process.env.POSTERN_TEST_HOME_BASE || tmpdir();
     mkdirSync(parent, { recursive: true });
-    base = mkdtempSync(path.join(parent, "owc-cr-"));
+    // The real path: the command settles its home on it, and the processes show it (macOS: /var is a link).
+    base = realpathSync(mkdtempSync(path.join(parent, "owc-cr-")));
   });
   afterAll(() => {
     if (!base) return;

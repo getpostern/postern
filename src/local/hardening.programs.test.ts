@@ -14,6 +14,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  realpathSync,
 } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
@@ -87,7 +88,8 @@ describe.skipIf(SKIP)("what reaches the processes of an install", () => {
   beforeAll(async () => {
     const parent = process.env.POSTERN_TEST_HOME_BASE || tmpdir();
     mkdirSync(parent, { recursive: true });
-    base = mkdtempSync(path.join(parent, "owc-hd-"));
+    // The real path: the command settles its home on it, and the processes show it (macOS: /var is a link).
+    base = realpathSync(mkdtempSync(path.join(parent, "owc-hd-")));
     root = path.join(base, "h");
     debugDir = path.join(base, "ingest-debug"); // outside the home: only the umask guards it
     marker = path.join(base, "loaded-by.txt");

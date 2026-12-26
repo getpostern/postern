@@ -140,7 +140,8 @@ describe("a home of another user is refused (acceptance 11)", () => {
     const base = realpathSync(mkdtempSync(path.join(tmpdir(), "owc-owner-")));
     try {
       const home = resolveHome({ home: path.join(base, "h") });
-      mkdirSync(home.root, { mode: 0o755 });
+      mkdirSync(home.root);
+      chmodSync(home.root, 0o755); // whatever the umask of the test run
       expect(() => ensureHome(home, 4_000_000)).toThrow(/belongs to another user/);
       expect(statSync(home.root).mode & 0o777).toBe(0o755);
       expect(existsSync(home.socketDir)).toBe(false);
