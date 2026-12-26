@@ -6,14 +6,14 @@ The map of this directory — which file answers which question.
 
 ## Getting it running
 
-- [`SETUP.md`](SETUP.md) — **the one to read first.** The one npm command (or the container image), the Console, every provider split by how much work it costs you, the redirect-URI trap, connecting an agent, seeing and stopping what an agent asked to be told, and what to do when something is wrong.
-- [`../setup-with-your-agent.md`](../setup-with-your-agent.md) — the same path written as a contract for an agent doing the setup: the phases in order, every human stop marked, the exact routes with body shapes, and the traps. Its container path was verified end to end by a first-time user's agent on a clean machine.
+- [`SETUP.md`](SETUP.md) — **the one to read first.** The one npm command, the Console, every provider split by how much work it costs you, the redirect-URI trap, connecting an agent, seeing and stopping what an agent asked to be told, and what to do when something is wrong.
+- [`../setup-with-your-agent.md`](../setup-with-your-agent.md) — the same path written as a contract for an agent doing the setup: the phases in order, every human stop marked, the exact routes with body shapes, and the traps. The steps after the install were run end to end by a first-time user's agent on a clean machine.
 - [`runbooks/plaid-onboarding.md`](runbooks/plaid-onboarding.md) — connecting banks through Plaid, end to end, including what it costs.
 - [`runbooks/remote-access.md`](runbooks/remote-access.md) — reaching your gateway from away. Tailnet-private by default; the public `:443` endpoint that hosted clients require, opt-in and hardened. Read it in full before you publish anything.
 
 ## Keeping it alive
 
-- [`runbooks/backup-restore.md`](runbooks/backup-restore.md) — the backup unit is one archive that holds the vault master key **and** the database. Apart, both are dead. On the npm install `postern backup` makes it; the runbook also moves a container install to the npm install.
+- [`runbooks/backup-restore.md`](runbooks/backup-restore.md) — the backup unit is one archive that holds the vault master key **and** the database. Apart, both are dead. `postern backup` makes it, and `postern restore` reads it back. The runbook also moves an old Docker install to the npm install.
 - [`runbooks/key-rotation.md`](runbooks/key-rotation.md) — rotating the vault master key in place: idempotent, resumable, fail-closed.
 
 ## How it works
