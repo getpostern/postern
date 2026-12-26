@@ -82,7 +82,7 @@ An agent that follows changes with `get_changes` is told after a restore that it
 
 The container image is no longer published and gets no updates: 0.1.4 is the last one. A Docker install keeps running as it is, and these steps move it to the npm install. Your data, your credentials, your agent keys and grants, and your agents' wake-up requests all move: they are rows in the database, and the vault key travels in the archive. The new install can be on the same machine or on another one, of another system or chip.
 
-The move needs no new image. A one-off container of your old image already has the database address and the vault key volume; `npx` fetches the new backup command into that container for the one run.
+The move needs no new image. A one-off container of your old image already has the database address and the vault key volume; `npx` fetches the new backup command into that container for the one run. The release proof runs these steps against the published 0.1.4 image.
 
 1. **Install Postern with npm** on the machine that will run it, and do not start it yet. Note the version that it prints:
 
@@ -112,7 +112,7 @@ The move needs no new image. A one-off container of your old image already has t
    ```
 
 6. **Copy your settings by hand.** Put the lines that you set in `.env` into `settings.env` in the home folder, as [Restore the npm install](#restore-the-npm-install) says, except `POSTGRES_*` and `POSTERN_VERSION`, which Postern refuses there. Carry a provider's app secret too, if you set one in `.env`. Keep `REST_PORT` and `MCP_HTTP_PORT` as they were. Then the OAuth redirect address and the agent address stay the same, and nothing changes at your providers or in your agents' settings.
-7. **Start and check:** `postern start`, then the checks in [Restore the npm install](#restore-the-npm-install). To go back before the next step: `postern stop`, then `docker compose start`.
+7. **Start and check:** `postern start`, then the checks in [Restore the npm install](#restore-the-npm-install). At this first start, Postern applies the database changes that are newer than your old install; you run nothing by hand. Your agents' keys work as before. If the vault key does not match the data, the start fails and `postern status` says that Postern does not run. To go back before the next step: `postern stop`, then `docker compose start`.
 8. **Stop the old containers for good** once the new install works: `docker compose down`. That removes the containers and keeps the volumes. **`docker compose down -v` deletes the old data and the old vault key.** Run it only after you have checked the new install and hold the backup file off the machine.
 
 ---
