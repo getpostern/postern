@@ -218,6 +218,30 @@ describe.skipIf(!HAS_DB)("verifyVaultKey (real pool + real AEAD)", () => {
     expect(msg).toContain("Refusing to start");
   });
 
+  it("in an install made with the one command, the refusal names the home folder and the backup, not the volume", async () => {
+    const goneId = `kv_gone_${randomUUID()}`;
+    const { ref } = await seedSecret(
+      randomBytes(32),
+      goneId,
+      "an-app-specific-password",
+      `${SEED_USER}|apple|access`,
+    );
+    process.env.POSTERN_INSTALL = "npm";
+    let msg = "";
+    try {
+      await assertVaultKey({ refs: [ref], keyIds: [goneId] });
+    } catch (e) {
+      msg = (e as Error).message;
+    } finally {
+      delete process.env.POSTERN_INSTALL;
+    }
+    expect(msg).toContain("Refusing to start");
+    expect(msg).toContain("home folder");
+    expect(msg).toContain("postern restore");
+    expect(msg).not.toContain("pci_master_key");
+    expect(msg).not.toContain("down -v");
+  });
+
   it("the failure message carries no key bytes, plaintext, ciphertext or AAD", async () => {
     const sealingKey = randomBytes(32);
     const plaintext = "super-secret-access-url-not-for-logs";
