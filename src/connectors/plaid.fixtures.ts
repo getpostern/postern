@@ -168,3 +168,43 @@ export const RAW_TXN_MODIFIED = TXN_MODIFIED;
 /** Item + institution lookups the sync drain performs after paging (best-effort enrichment). */
 export const ITEM_GET_RESPONSE = { item: { item_id: "item-abc", institution_id: "ins_109508" } };
 export const INSTITUTIONS_GET_RESPONSE = { institution: { name: "First Platypus Bank" } };
+
+// ── /accounts/get and the brokerage case (a-brokerage-by-plaid-links-as-empty) ───────────────────────
+//
+// SHAPE SOURCES (the design note's table): /accounts/get answers `{ accounts, item, request_id }`
+// (plaid.com/docs/api/accounts/); each account is the SAME Account object as the recorded /transactions/sync
+// account above (account_id, name, official_name, type, subtype, mask, balances). The investment types
+// `investment` and `brokerage` ("In API versions 2018-05-22 and earlier, this type is called `brokerage`.")
+// are from that page. /item/get's `institution_name` is from plaid.com/docs/api/items/. Every value is invented.
+
+/** An /accounts/get 2xx body listing these accounts. */
+export function accountsGetResponse(accounts: readonly unknown[]): Record<string, unknown> {
+  return { accounts, item: { item_id: "item_sample_1", institution_id: "ins_sample_1" }, request_id: "req_sample_1" };
+}
+
+/** An investment account: /transactions/sync leaves it out ("investment-type accounts will be omitted"). */
+export const RAW_ACCOUNT_BROKERAGE = {
+  account_id: "acc_sample_1",
+  name: "Sample Individual Brokerage",
+  official_name: "Sample Brokerage Individual Account",
+  type: "investment",
+  subtype: "brokerage",
+  mask: "4321",
+  balances: { current: 1250.5, available: null, iso_currency_code: "USD", unofficial_currency_code: null },
+} as const;
+
+/** A second investment account, typed by the pre-2018 name of the same type. */
+export const RAW_ACCOUNT_RETIREMENT = {
+  account_id: "acc_sample_2",
+  name: "Sample Retirement",
+  official_name: "Sample Brokerage Retirement Account",
+  type: "brokerage",
+  subtype: "ira",
+  mask: "8765",
+  balances: { current: 300, available: null, iso_currency_code: "USD", unofficial_currency_code: null },
+} as const;
+
+/** /item/get naming the institution on the Item itself. */
+export const ITEM_GET_NAMED_RESPONSE = {
+  item: { item_id: "item_sample_1", institution_id: "ins_sample_1", institution_name: "Sample Brokerage" },
+};

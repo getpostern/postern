@@ -66,8 +66,9 @@ interface PlaidConnectionView {
 /**
  * Load the frozen poll-view (institution + health) for the connections created this poll. Health is the
  * credential's stored `item_status` (exchangeAndStore seeds it 'ok'; a later sync refreshes it via the
- * /item/get poll); institution_name is best-effort from the cached finance_accounts (null until the
- * first sync resolves it). Order is preserved to match the exchange order. NO token/secret is read.
+ * /item/get poll); institution_name is best-effort from the cached finance_accounts, else the name Plaid gave
+ * the Item (provider_credentials.institution_name, migration 0029), null until the first sync resolves it.
+ * Order is preserved to match the exchange order. NO token/secret is read.
  */
 async function loadPlaidConnectionViews(connectionIds: string[]): Promise<PlaidConnectionView[]> {
   if (connectionIds.length === 0) return [];
@@ -75,10 +76,10 @@ async function loadPlaidConnectionViews(connectionIds: string[]): Promise<PlaidC
     `select c.id as connection_id,
             pc.external_item_id as item_id,
             pc.item_status as item_status,
-            (select fa.institution_name
-               from finance_accounts fa
-              where fa.connection_id = c.id and fa.institution_name is not null
-              limit 1) as institution_name
+            coalesce((select fa.institution_name
+                        from finance_accounts fa
+                       where fa.connection_id = c.id and fa.institution_name is not null
+                       limit 1), pc.institution_name) as institution_name
        from connectors c
        join provider_credentials pc on pc.id = c.credential_id
       where c.id = any($1::uuid[]) and c.user_id = $2`,

@@ -24,6 +24,9 @@ import {
   investmentsHoldingsGet,
   itemRemove,
   plaidConfirmsRemoval,
+  accountsGet,
+  PLAID_NO_ACCOUNTS_MESSAGE,
+  HOLDINGS_GATE_READS_LISTED_ACCOUNTS,
   type AccountRow,
   type TransactionRow,
   type HoldingRow,
@@ -52,6 +55,10 @@ import {
   RAW_TXN_MODIFIED,
   ITEM_GET_RESPONSE,
   INSTITUTIONS_GET_RESPONSE,
+  accountsGetResponse,
+  RAW_ACCOUNT_BROKERAGE,
+  RAW_ACCOUNT_RETIREMENT,
+  ITEM_GET_NAMED_RESPONSE,
 } from "./plaid.fixtures.js";
 import { SimpleFinConnector, type AccountRow as SimpleFinAccountRow } from "./simplefin.js";
 
@@ -407,6 +414,7 @@ describe("PlaidConnector.sync — has_more drain + per-record routing", () => {
         const page = syncCalls++ === 0 ? SYNC_PAGE_1 : SYNC_PAGE_2;
         return new Response(JSON.stringify(page), { status: 200 });
       }
+      if (url.includes("/accounts/get")) return new Response(JSON.stringify(accountsGetResponse([RAW_ACCOUNT])), { status: 200 });
       if (url.includes("/item/get")) return new Response(JSON.stringify(ITEM_GET_RESPONSE), { status: 200 });
       if (url.includes("/institutions/get_by_id"))
         return new Response(JSON.stringify(INSTITUTIONS_GET_RESPONSE), { status: 200 });
@@ -482,6 +490,7 @@ describe("PlaidConnector.sync — has_more drain + per-record routing", () => {
       if (url.includes("/transactions/sync")) {
         return new Response(JSON.stringify(pages[syncCalls++]), { status: 200 });
       }
+      if (url.includes("/accounts/get")) return new Response(JSON.stringify(accountsGetResponse([RAW_ACCOUNT])), { status: 200 });
       if (url.includes("/item/get")) return new Response(JSON.stringify(ITEM_GET_RESPONSE), { status: 200 });
       if (url.includes("/institutions/get_by_id"))
         return new Response(JSON.stringify(INSTITUTIONS_GET_RESPONSE), { status: 200 });
@@ -549,6 +558,7 @@ describe("PlaidConnector.sync — has_more drain + per-record routing", () => {
           };
           return new Response(JSON.stringify(page), { status: 200 });
         }
+        if (url.includes("/accounts/get")) return new Response(JSON.stringify(accountsGetResponse([RAW_ACCOUNT])), { status: 200 });
         if (url.includes("/item/get")) return new Response(JSON.stringify(ITEM_GET_RESPONSE), { status: 200 });
         if (url.includes("/institutions/get_by_id"))
           return new Response(JSON.stringify(INSTITUTIONS_GET_RESPONSE), { status: 200 });
@@ -568,7 +578,16 @@ describe("PlaidConnector.sync — has_more drain + per-record routing", () => {
     expect(await said(["HISTORICAL_UPDATE_COMPLETE", "INITIAL_UPDATE_COMPLETE"])).toBe(true);
     // No context call to make (a caller outside the runner): the sync still works.
     globalThis.fetch = vi.fn(async (url: string) =>
-      new Response(JSON.stringify(url.includes("/transactions/sync") ? { ...SYNC_PAGE_2, transactions_update_status: "NOT_READY" } : {}), { status: 200 }),
+      new Response(
+        JSON.stringify(
+          url.includes("/transactions/sync")
+            ? { ...SYNC_PAGE_2, transactions_update_status: "NOT_READY" }
+            : url.includes("/accounts/get")
+              ? accountsGetResponse([RAW_ACCOUNT])
+              : {},
+        ),
+        { status: 200 },
+      ),
     ) as unknown as typeof globalThis.fetch;
     await expect(collect(new PlaidConnector().sync(ctx()))).resolves.toBeDefined();
   });
@@ -614,12 +633,15 @@ describe("PlaidConnector.sync — holdings gate + snapshot reconcile (#36)", () 
   }
 
   /**
-   * URL-routed fetch mock: one /transactions/sync page whose accounts control the gate, plus a
-   * configurable /investments/holdings/get response (200 snapshot by default).
+   * URL-routed fetch mock: /accounts/get lists `listed` (THE account list, default: the investment account);
+   * one /transactions/sync page carrying a transaction and `pageAccounts` (default none: Plaid's reference says
+   * "investment-type accounts will be omitted" there); and a configurable /investments/holdings/get answer.
    */
-  function mockPlaidHoldings(opts: { accounts?: unknown[]; holdingsStatus?: number; holdingsBody?: unknown } = {}) {
+  function mockPlaidHoldings(
+    opts: { listed?: unknown[]; pageAccounts?: unknown[]; holdingsStatus?: number; holdingsBody?: unknown } = {},
+  ) {
     const page: PlaidSyncPage = {
-      accounts: (opts.accounts ?? [RAW_ACCOUNT_INVESTMENT]) as PlaidSyncPage["accounts"],
+      accounts: (opts.pageAccounts ?? []) as PlaidSyncPage["accounts"],
       added: [RAW_TXN_DEBIT as unknown as PlaidSyncPage["added"][number]],
       modified: [],
       removed: [],
@@ -628,6 +650,8 @@ describe("PlaidConnector.sync — holdings gate + snapshot reconcile (#36)", () 
     };
     const fetchMock = vi.fn(async (url: string) => {
       if (url.includes("/transactions/sync")) return new Response(JSON.stringify(page), { status: 200 });
+      if (url.includes("/accounts/get"))
+        return new Response(JSON.stringify(accountsGetResponse(opts.listed ?? [RAW_ACCOUNT_INVESTMENT])), { status: 200 });
       if (url.includes("/investments/holdings/get"))
         return new Response(JSON.stringify(opts.holdingsBody ?? HOLDINGS_GET_RESPONSE), {
           status: opts.holdingsStatus ?? 200,
@@ -644,8 +668,28 @@ describe("PlaidConnector.sync — holdings gate + snapshot reconcile (#36)", () 
   const holdingsCalls = (fetchMock: { mock: { calls: unknown[][] } }) =>
     fetchMock.mock.calls.filter(([u]) => String(u).includes("/investments/holdings/get")).length;
 
-  it("an investment account gates ONE holdings call; records join securities; reconcile fires with the emitted ids", async () => {
-    const fetchMock = mockPlaidHoldings();
+  // The owner's decision (26 Dec 2026): holdings through Plaid are not read in this release — reading them adds
+  // Plaid's monthly Investments fee to a link. MUTATION: turn HOLDINGS_GATE_READS_LISTED_ACCOUNTS on → the listed
+  // investment account starts a holdings call → red. MUTATION: gate on the listed accounts → red.
+  it("listing an investment account starts NO holdings call; the account itself is listed; nothing is swept", async () => {
+    expect(HOLDINGS_GATE_READS_LISTED_ACCOUNTS).toBe(false);
+    const fetchMock = mockPlaidHoldings({ listed: [RAW_ACCOUNT_INVESTMENT, RAW_ACCOUNT_RETIREMENT] });
+    const c = ctx();
+    const recs = await collect(new PlaidConnector().sync(c));
+    expect(holdingsCalls(fetchMock)).toBe(0);
+    expect(recs.filter((r) => r.object === "account").map((r) => r.externalId)).toEqual(["plaid-acct-invest-001", "acc_sample_2"]);
+    expect(recs.some((r) => r.object === "holding")).toBe(false);
+    // Positions an earlier read stored are not swept for want of a read (the mass-tombstone guard).
+    expect(reconcileMock).not.toHaveBeenCalled();
+    // Not a fault and not an ask: the run is a plain success (the fact is served at read time).
+    expect(c.needsPerson).toBeUndefined();
+    expect(c.unfinished).toBeUndefined();
+  });
+
+  // The gate before this change is kept as it was (issue #36): an `investment` account in the /transactions/sync
+  // answer itself. Plaid's reference says that answer omits investment accounts, so this is not expected to fire.
+  it("the gate before this change still opens on an investment account in the transactions answer; records join securities", async () => {
+    const fetchMock = mockPlaidHoldings({ pageAccounts: [RAW_ACCOUNT_INVESTMENT] });
     const before = new Date();
     const c = new PlaidConnector();
     const recs = await collect(c.sync(ctx()));
@@ -680,36 +724,38 @@ describe("PlaidConnector.sync — holdings gate + snapshot reconcile (#36)", () 
   });
 
   it("an Item with NO investment accounts makes NO holdings call; gate-false → truthful EMPTY-set reconcile", async () => {
-    const fetchMock = mockPlaidHoldings({ accounts: [RAW_ACCOUNT] }); // depository only
+    const fetchMock = mockPlaidHoldings({ listed: [RAW_ACCOUNT], pageAccounts: [RAW_ACCOUNT] }); // depository only
     const recs = await collect(new PlaidConnector().sync(ctx()));
 
     expect(holdingsCalls(fetchMock)).toBe(0); // the billing gate: no investment account, no call
     expect(recs.some((r) => r.object === "holding")).toBe(false);
-    // The gate evaluated FALSE on a successful NON-EMPTY accounts snapshot and no fetch was attempted:
-    // the Item genuinely has no investment accounts → previously-cached positions are truthfully gone
-    // (an empty-set reconcile; a no-op for Items that never held any).
+    // A successful NON-EMPTY account list with no investment account: the Item genuinely has none →
+    // previously-cached positions are truthfully gone (an empty-set reconcile; a no-op for Items that never had any).
     expect(reconcileMock).toHaveBeenCalledTimes(1);
     const [, , object, liveIds] = reconcileMock.mock.calls[0];
     expect(object).toBe("holding");
     expect(liveIds).toEqual(new Set());
   });
 
-  it("a QUIET zero-account drain (broken Item syncs as empty arrays) performs NO reconcile", async () => {
-    const fetchMock = mockPlaidHoldings({ accounts: [] });
-    await collect(new PlaidConnector().sync(ctx()));
+  // MUTATION: drop the `accountsById.size === 0` trace → the empty link is told as a plain success → red.
+  // MUTATION: reconcile on a zero-account list → the empty-set sweep fires → red.
+  it("a link that shares NO account: no holdings call, NO reconcile, and the run says the person must act", async () => {
+    const fetchMock = mockPlaidHoldings({ listed: [] });
+    const c = ctx();
+    const recs = await collect(new PlaidConnector().sync(c));
     expect(holdingsCalls(fetchMock)).toBe(0);
     expect(reconcileMock).not.toHaveBeenCalled(); // indeterminate snapshot — never mass-tombstone
+    expect(recs.some((r) => r.object === "account")).toBe(false); // no row is fabricated
+    expect(c.needsPerson).toBe(PLAID_NO_ACCOUNTS_MESSAGE);
   });
 
   it.each(["PRODUCTS_NOT_SUPPORTED", "NO_INVESTMENT_ACCOUNTS", "PRODUCT_NOT_READY"] as const)(
-    "%s is a BENIGN per-Item skip: no throw, other objects still sync, NO holdings, NO reconcile",
+    "%s (through the old gate) is a BENIGN per-Item skip: no throw, other objects still sync, NO holdings, NO reconcile",
     async (code) => {
-      mockPlaidHoldings({ holdingsStatus: 400, holdingsBody: { error_code: code, error_message: "x" } });
+      mockPlaidHoldings({ pageAccounts: [RAW_ACCOUNT_INVESTMENT], holdingsStatus: 400, holdingsBody: { error_code: code, error_message: "x" } });
       // No throw → syncConnection would keep the connection healthy (status flips only on a throw).
       const recs = await collect(new PlaidConnector().sync(ctx()));
-      expect(recs.filter((r) => r.object === "account").map((r) => r.externalId)).toEqual([
-        "plaid-acct-invest-001",
-      ]);
+      expect(recs.filter((r) => r.object === "account").map((r) => r.externalId)).toEqual(["plaid-acct-invest-001"]);
       expect(recs.filter((r) => r.object === "transaction" && r.deleted !== true)).toHaveLength(1);
       expect(recs.some((r) => r.object === "holding")).toBe(false);
       expect(reconcileMock).not.toHaveBeenCalled(); // a SKIPPED fetch never reconciles
@@ -717,7 +763,7 @@ describe("PlaidConnector.sync — holdings gate + snapshot reconcile (#36)", () 
   );
 
   it("a NON-benign holdings failure throws (fails the sync loudly) and performs NO reconcile", async () => {
-    mockPlaidHoldings({ holdingsStatus: 500, holdingsBody: { error_code: "INTERNAL_SERVER_ERROR" } });
+    mockPlaidHoldings({ pageAccounts: [RAW_ACCOUNT_INVESTMENT], holdingsStatus: 500, holdingsBody: { error_code: "INTERNAL_SERVER_ERROR" } });
     await expect(collect(new PlaidConnector().sync(ctx()))).rejects.toThrow(
       /investments_holdings_get failed: 500/,
     );
@@ -734,6 +780,138 @@ describe("PlaidConnector.sync — holdings gate + snapshot reconcile (#36)", () 
     expect(snap.holdings).toHaveLength(2);
     expect(snap.securities.map((s) => s.security_id).sort()).toEqual(["sec-cash-usd", "sec-ctso"]);
   });
+});
+
+// ── the account list: /accounts/get (a-brokerage-by-plaid-links-as-empty) ──────────────────────────────
+
+describe("PlaidConnector.sync — every account of the link, from /accounts/get", () => {
+  const savedEnv = { ...process.env };
+  beforeEach(() => {
+    process.env.PLAID_CLIENT_ID = "test-client-id";
+    process.env.PLAID_SECRET = "test-secret";
+    process.env.PLAID_ENV = "sandbox";
+    reconcileMock.mockClear();
+  });
+  afterEach(() => {
+    process.env = { ...savedEnv };
+  });
+
+  const ctx = (over: Partial<SyncContext> = {}): SyncContext => ({
+    userId: "00000000-0000-0000-0000-000000000001",
+    connectionId: "11111111-1111-1111-1111-111111111111",
+    secretRef: "sec_x",
+    secret: "access-token-SECRET",
+    ...over,
+  });
+
+  /** A Plaid that lists `listed` in /accounts/get and sends `pages` from /transactions/sync. */
+  function mockLink(opts: {
+    listed: unknown;
+    listedStatus?: number;
+    pages?: PlaidSyncPage[];
+    item?: unknown;
+    institution?: unknown;
+  }) {
+    let i = 0;
+    const pages = opts.pages ?? [{ accounts: [], added: [], modified: [], removed: [], next_cursor: "cursor-empty-1", has_more: false }];
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes("/transactions/sync")) return new Response(JSON.stringify(pages[i++]), { status: 200 });
+      if (url.includes("/accounts/get")) return new Response(JSON.stringify(opts.listed), { status: opts.listedStatus ?? 200 });
+      if (url.includes("/investments/holdings/get"))
+        return new Response(JSON.stringify({ accounts: [], holdings: [], securities: [], item: {} }), { status: 200 });
+      if (url.includes("/item/get")) return new Response(JSON.stringify(opts.item ?? ITEM_GET_RESPONSE), { status: 200 });
+      if (url.includes("/institutions/get_by_id"))
+        return new Response(JSON.stringify(opts.institution ?? INSTITUTIONS_GET_RESPONSE), { status: 200 });
+      return new Response("{}", { status: 200 });
+    });
+    globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+    return fetchMock;
+  }
+
+  // Plaid: /transactions/sync's `accounts` hold "Only accounts that have associated transactions" and omit
+  // investment-type accounts. MUTATION: build the list from the sync pages again (the fault) → red.
+  it("every account /accounts/get lists is yielded, including investment accounts the sync pages leave out", async () => {
+    mockLink({ listed: accountsGetResponse([RAW_ACCOUNT_BROKERAGE, RAW_ACCOUNT_RETIREMENT]) });
+    const c = ctx();
+    const recs = await collect(new PlaidConnector().sync(c));
+    expect(recs.filter((r) => r.object === "account").map((r) => r.externalId)).toEqual(["acc_sample_1", "acc_sample_2"]);
+    expect(c.needsPerson).toBeUndefined(); // a link with accounts is not "shares no accounts"
+    // The balances keep the sign rule: an investment account is an asset, passed through.
+    const row = new PlaidConnector().normalize(recs.find((r) => r.externalId === "acc_sample_1") as RawRecord) as AccountRow;
+    expect(row.current_balance).toBe("1250.5");
+    expect(row.account_type).toBe("investment");
+  });
+
+  // MUTATION: drop the drained accounts from the union → an account only the sync pages named is lost → red.
+  it("an account only the sync pages name is still written (never lost); the /accounts/get copy wins on overlap", async () => {
+    const pageCopy = { ...RAW_ACCOUNT, balances: { ...RAW_ACCOUNT.balances, current: 1 } };
+    mockLink({
+      listed: accountsGetResponse([RAW_ACCOUNT]),
+      pages: [
+        {
+          accounts: [pageCopy, RAW_ACCOUNT_CREDIT] as unknown as PlaidSyncPage["accounts"],
+          added: [],
+          modified: [],
+          removed: [],
+          next_cursor: "cursor-1",
+          has_more: false,
+        },
+      ],
+    });
+    const recs = await collect(new PlaidConnector().sync(ctx()));
+    const accounts = recs.filter((r) => r.object === "account");
+    expect(accounts.map((r) => r.externalId).sort()).toEqual(["plaid-acct-checking-001", "plaid-acct-credit-001"]);
+    const checking = accounts.find((r) => r.externalId === "plaid-acct-checking-001");
+    expect((checking?.raw as { balances: { current: number } }).balances.current).toBe(110); // the /accounts/get copy
+  });
+
+  // MUTATION: drop the keepCursor call → a run with no record stores no position (the evidence) → red.
+  it("a run with no record still keeps the cursor Plaid gave it", async () => {
+    mockLink({ listed: accountsGetResponse([]) });
+    let kept: string | null = null;
+    const recs = await collect(new PlaidConnector().sync(ctx({ keepCursor: (cur) => void (kept = cur) })));
+    expect(recs).toHaveLength(0);
+    expect(kept).toBe("cursor-empty-1");
+  });
+
+  // The golden-fixture rule. MUTATION: read a changed answer as an empty list → "shares no accounts" for a link
+  // whose list could not be read → red.
+  it("an /accounts/get answer that could not be read fails the sync; it never reads as no accounts", async () => {
+    mockLink({ listed: { item: {} } }); // a 2xx with no accounts list
+    await expect(collect(new PlaidConnector().sync(ctx()))).rejects.toThrow(/accounts_get failed: the answer has no accounts list/);
+    mockLink({ listed: { error_type: "ITEM_ERROR", error_code: "ITEM_LOGIN_REQUIRED" }, listedStatus: 400 });
+    await expect(collect(new PlaidConnector().sync(ctx()))).rejects.toThrow(/accounts_get failed: 400 ITEM_LOGIN_REQUIRED/);
+    mockLink({ listed: accountsGetResponse([{ name: "no id" }]) });
+    await expect(collect(new PlaidConnector().sync(ctx()))).rejects.toThrow(/an account has no account_id/);
+  });
+
+  it("accountsGet sends the token to /accounts/get and never leaks it in an error", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      new Response(JSON.stringify({ error_code: "INVALID_ACCESS_TOKEN" }), { status: 400 }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch;
+    const err = (await accountsGet("access-sample-SECRET").then(
+      () => new Error("should have thrown"),
+      (e: unknown) => e as Error,
+    )) as Error;
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/accounts/get");
+    expect(err.message).toBe("plaid accounts_get failed: 400 INVALID_ACCESS_TOKEN");
+    expect(err.message).not.toContain("access-sample-SECRET");
+  });
+
+  // MUTATION: name the bank from /institutions/get_by_id only (ignore item.institution_name) → red.
+  // MUTATION: skip the get_by_id fallback → a bank whose Item carries no name is unnamed → red.
+  it("the bank is named by the Item's own institution_name, else by /institutions/get_by_id", async () => {
+    const named = mockLink({ listed: accountsGetResponse([RAW_ACCOUNT_BROKERAGE]), item: ITEM_GET_NAMED_RESPONSE });
+    const recs = await collect(new PlaidConnector().sync(ctx()));
+    expect((new PlaidConnector().normalize(recs[0]) as AccountRow).institution_name).toBe("Sample Brokerage");
+    expect(named.mock.calls.some(([u]) => String(u).includes("/institutions/get_by_id"))).toBe(false); // no second call needed
+
+    mockLink({ listed: accountsGetResponse([RAW_ACCOUNT]) }); // ITEM_GET_RESPONSE carries no institution_name
+    const recs2 = await collect(new PlaidConnector().sync(ctx()));
+    expect((new PlaidConnector().normalize(recs2[0]) as AccountRow).institution_name).toBe("First Platypus Bank");
+  });
+
 });
 
 // ── thin client — secret-free errors ────────────────────────────────────────────────────────────────
@@ -931,6 +1109,31 @@ describe("Plaid thin client", () => {
     const body = JSON.parse((init as RequestInit).body as string) as { access_token?: string; products?: unknown };
     expect(body.access_token).toBe(ACCESS); // update mode
     expect(body.products).toBeUndefined();
+    // The plain re-approval asks for nothing new (a login or a consent that lapsed): no Account Select, no consent.
+    const raw = body as Record<string, unknown>;
+    expect(raw.update).toBeUndefined();
+    expect(raw.additional_consented_products).toBeUndefined();
+  });
+
+  // The owner's decision (26 Dec 2026): no link asks Plaid for Investments in this release (its holdings fee).
+  // MUTATION: add `required_if_supported_products` / `optional_products` / `additional_consented_products` to a
+  // minter → red. The request fields are named in plaid.com/docs/api/link/.
+  it.each([
+    ["linkTokenCreate", () => linkTokenCreate()],
+    ["hostedLinkCreate", () => hostedLinkCreate()],
+    ["relinkTokenCreate (update mode)", () => relinkTokenCreate("access-sample-1")],
+  ] as const)("%s asks Plaid for no product beyond transactions", async (_label, mint) => {
+    const bodies: Array<Record<string, unknown>> = [];
+    globalThis.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(init?.body as string) as Record<string, unknown>);
+      return new Response(JSON.stringify({ link_token: "link-sample-1", hosted_link_url: "https://secure.plaid.com/hl/sample" }), { status: 200 });
+    }) as unknown as typeof globalThis.fetch;
+    await mint();
+    expect(bodies).toHaveLength(1);
+    const asked = ["products", "required_if_supported_products", "optional_products", "additional_consented_products"]
+      .flatMap((k) => (Array.isArray(bodies[0][k]) ? (bodies[0][k] as string[]) : []));
+    expect(asked.filter((p) => p !== "transactions")).toEqual([]);
+    expect(bodies[0].update).toBeUndefined();
   });
 
   it("itemGet surfaces an item.error error_code + consent clock on a 200 (no throw)", async () => {

@@ -588,6 +588,11 @@ alter table connectors add column if not exists needs_person boolean not null de
 -- run will follow. NULL until the person acts. Not served. Keep in sync with migration 0027. Idempotent. ──
 alter table connectors add column if not exists activated_at timestamptz;
 
+-- ── The name Plaid gives a bank link (migration 0029_plaid_item_reading.sql): written by the sync's health
+-- read; a read with no name never erases one. NULL for every non-Plaid provider. Keep in sync with migration
+-- 0029. Idempotent. ──
+alter table provider_credentials add column if not exists institution_name text;
+
 -- ── MCP OAuth bridge + bearer-key expiry (mcp-auth-bridge, migration 0014, ADR 0029) ─────────────
 -- The opt-in same-origin OAuth 2.1 bridge on the MCP HTTP edge (MCP_PUBLIC_URL is the switch).
 -- HASHES ONLY (sha256 of the full prefixed pcgac_/pcgat_/pcgrt_ value); every table FK-cascades
