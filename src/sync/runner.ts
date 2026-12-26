@@ -48,6 +48,8 @@ export interface SyncResult {
   errorClass?: SyncErrorClass;
   /** Set when ok === true but the connector could not read all of it (SyncContext.unfinished, masked). */
   unfinished?: string;
+  /** Set when ok === true but what the source shares needs the person first (SyncContext.needsPerson, masked). */
+  needsPerson?: string;
   /** Set when ok === true and the connector holds entries it could not read (SyncContext.unreadable). */
   unreadable?: number;
 }
@@ -854,6 +856,41 @@ async function attemptSync(
     //    not a failed run either: it ends a run of failures (failing_since = null), and core/freshness.ts
     //    serves it calm, with its reason, never as an attempt that failed.
     const unreadable = ctx.unreadable != null && ctx.unreadable > 0 ? Math.floor(ctx.unreadable) : null;
+    // A run whose source answered but shares nothing readable until the person acts (ctx.needsPerson): what it
+    // read is stored, its cursor saved and last_synced_at stamped (it ran to the end), and the row is left
+    // 'error' with that sentence and needs_person, which core/freshness.ts serves as a complaint the person must
+    // act on (never `delivering`). It is not a failed run: no retry, no classification, no refusal hold, so the
+    // scheduler polls it at its cadence and the next run clears it once the person has acted. The same sentence
+    // keeps its start (failing_since); a new one starts now. Wins over ctx.unfinished.
+    if (ctx.needsPerson != null && ctx.needsPerson !== "") {
+      const reason = maskError(ctx.needsPerson);
+      await pool.query(
+        `update connectors set cursor = case when ${EPOCH_IS_CURRENT.replace("$3", "$5")} then coalesce($2, cursor) else cursor end,
+                last_synced_at = now(), status = 'error', last_error = $3, last_error_at = now(), unreadable_count = $4,
+                failing_since = case when status = 'error' and needs_person and last_error = $3
+                                     then coalesce(failing_since, now()) else now() end,
+                refused_at = null, needs_person = true
+          where id = $1 and status not in ('paused', 'revoked')`,
+        [connectionId, lastCursor, reason, unreadable, read.epoch],
+      );
+      await reconcileFinanceBestEffort(sector, userId);
+      // A read that wrote nothing because the source shares nothing yet is not a full read of the person's data,
+      // so it does not end the first load: what arrives once the person shares is history, not news. A read that
+      // wrote records (the rest of the source was shared) is a finished full read, as a success is.
+      if (upserted > 0 && connector.policy.mode !== "push") {
+        await finishFullRead(pool, read, { historyStillLoading: !historyComplete });
+      }
+      return {
+        connectionId,
+        provider,
+        ok: true,
+        upserted,
+        deleted,
+        newCursor: lastCursor,
+        needsPerson: reason,
+        ...(unreadable != null ? { unreadable } : {}),
+      };
+    }
     if (ctx.unfinished != null && ctx.unfinished !== "") {
       const reason = maskError(ctx.unfinished);
       await pool.query(

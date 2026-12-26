@@ -90,6 +90,18 @@ export interface SyncContext {
    */
   unfinished?: string;
   /**
+   * Set BY THE CONNECTOR during sync(): the source answered, and what it shares cannot be read until the
+   * PERSON acts at the source, in words with no data in them ("this bank link shares no accounts with
+   * Postern; …"). Not a failure of the run: what it yielded is written and its cursor saved, and
+   * `last_synced_at` says it ran to the end. But it is not a plain success either: the runner stores the
+   * connection as `error` with this sentence and `needs_person`, so core/freshness.ts serves it as a
+   * complaint the person must act on and the health word is `needs_person`, never `delivering`. The scheduler
+   * still polls it at its cadence, so the next run clears it once the person has acted. A run that sets it and
+   * writes no live record does not end the connection's first load (the source shares nothing yet). Wins over
+   * `unfinished`. Unset = no such complaint.
+   */
+  needsPerson?: string;
+  /**
    * Set BY THE CONNECTOR during sync(): how many entries the source holds that this connection could
    * not read (a body refused or left out every time, or not calendar or contact data), still being
    * tried or given up (src/connectors/dav-unread.ts). It does not make the run fail: the runner stores
