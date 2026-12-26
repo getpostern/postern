@@ -21,6 +21,7 @@ import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { readArchive, writeArchive, DEFAULT_LIMITS, type ArchiveLimits } from "./archive.js";
 import { BackupRefused } from "./errors.js";
+import { tarHeader, USTAR_MAX_SIZE } from "./tar.js";
 import { FORMAT, FORMAT_VERSION, type Manifest } from "./manifest.js";
 
 const dirs: string[] = [];
@@ -72,6 +73,8 @@ interface RawEntry {
   magic?: string;
   badSum?: boolean;
   size?: number;
+  rawSize?: string;
+  dirtyPad?: boolean;
 }
 
 function header(e: RawEntry): Buffer {
@@ -80,7 +83,7 @@ function header(e: RawEntry): Buffer {
   h.write("0000600\0", 100, 8, "latin1");
   h.write("0000000\0", 108, 8, "latin1");
   h.write("0000000\0", 116, 8, "latin1");
-  h.write(`${(e.size ?? e.body.length).toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+  h.write(e.rawSize ?? `${(e.size ?? e.body.length).toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
   h.write("00000000000\0", 136, 12, "latin1");
   h.write(e.type ?? "0", 156, 1, "latin1");
   if (e.linkname) h.write(e.linkname, 157, 100, "latin1");
@@ -99,7 +102,7 @@ function tar(entries: RawEntry[], tail: Buffer = Buffer.alloc(1024, 0)): Buffer 
   for (const e of entries) {
     parts.push(header(e), e.body);
     const rest = e.body.length % 512;
-    if (rest) parts.push(Buffer.alloc(512 - rest, 0));
+    if (rest) parts.push(Buffer.alloc(512 - rest, e.dirtyPad ? 1 : 0));
   }
   parts.push(tail);
   return Buffer.concat(parts);
@@ -191,6 +194,33 @@ describe("the backup archive: what is accepted", () => {
     );
     if (!out.ok) throw out.e;
     expect(out.r.key).toBeNull();
+  });
+});
+
+describe("the backup archive: what the writer refuses to make", () => {
+  // Mutation: drop the length check after a table's file is copied.
+  it("a table file whose length is not the one declared", async () => {
+    const dir = scratch();
+    const f = path.join(dir, "a.copy");
+    writeFileSync(f, T1);
+    const m = manifestFor([{ name: "alpha", body: T1 }]);
+    await expect(
+      writeArchive(new PassThrough().resume(), {
+        manifest: json(m),
+        key: null,
+        tables: [{ name: "alpha", file: f, bytes: T1.length + 1 }],
+        mtimeSec: 0,
+      }),
+    ).rejects.toThrow(/changed while it was archived/);
+  });
+
+  // Mutations: drop the size bound or the name check of tarHeader.
+  it("an entry larger than ustar can say, and a name it cannot store", () => {
+    expect(() => tarHeader("data/a.copy", USTAR_MAX_SIZE + 1, 0)).toThrow(
+      /larger than a backup archive can hold/,
+    );
+    expect(() => tarHeader("data/a b.copy", 1, 0)).toThrow(/cannot store/);
+    expect(tarHeader("data/a.copy", USTAR_MAX_SIZE, 0).length).toBe(512);
   });
 });
 
@@ -336,11 +366,23 @@ describe("the backup archive: what is refused", () => {
 
   // Mutation: treat the end of the stream as the end of the archive.
   it("an archive cut short, and a file that is not gzip", async () => {
-    const whole = tar(validEntries());
+    const entries = validEntries();
+    const whole = tar(entries);
     expect(await refusal([])).toMatch(/archive is empty/);
-    const cut = await readGz(gzipSync(whole.subarray(0, 1500)));
-    expect(cut.ok).toBe(false);
-    if (!cut.ok) expect(cut.e.message).toMatch(/ends in the middle|ends before/);
+    // Cut inside the manifest, and cut inside the first table's data.
+    const manifestBlocks = 512 + Math.ceil(entries[0].body.length / 512) * 512;
+    const insideData = manifestBlocks + 1024 + 512 + 10;
+    for (const at of [600, insideData]) {
+      const cut = await readGz(gzipSync(whole.subarray(0, at)));
+      expect(cut.ok).toBe(false);
+      if (!cut.ok) expect(cut.e.message).toMatch(/ends in the middle of an entry/);
+    }
+    // The end blocks where a table belongs.
+    const early = entries.slice(0, 2);
+    expect(await refusal(early)).toMatch(/ends before "data\/alpha\.copy"/);
+    // One zero block, then something that is not.
+    const half = Buffer.concat([Buffer.alloc(512, 0), Buffer.alloc(512, 9)]);
+    expect(await refusal(entries, half)).toMatch(/does not end where its manifest says/);
     const plain = await readGz(whole);
     expect(plain.ok).toBe(false);
     if (!plain.ok) expect(plain.e.message).toMatch(/not a gzip archive/);
@@ -367,6 +409,27 @@ describe("the backup archive: what is refused", () => {
     const msg = await refusal(e);
     expect(msg.includes("\x1b")).toBe(false);
     expect(msg).toMatch(/data\/\?\[2Jx\.copy/);
+  });
+
+  // Mutation: accept any size text (parseInt reads a prefix and ignores the rest).
+  it("a size field that is not an octal number", async () => {
+    const e = validEntries();
+    e[3] = { ...e[3], rawSize: "2x\0" };
+    expect(await refusal(e)).toMatch(/size field is not a number/);
+  });
+
+  // Mutation: skip the padding without looking at it.
+  it("padding that is not zero", async () => {
+    const e = validEntries();
+    e[2] = { ...e[2], dirtyPad: true };
+    expect(await refusal(e)).toMatch(/padding is not zero/);
+  });
+
+  // Mutation: drop the character check of the header's name.
+  it("a name with characters Postern never writes", async () => {
+    const e = validEntries();
+    e[2] = { ...e[2], name: "data/al pha.copy" };
+    expect(await refusal(e)).toMatch(/has a name Postern never writes/);
   });
 
   // Mutation: open the staged file without the exclusive flag (it would write through the link).

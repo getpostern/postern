@@ -25,8 +25,8 @@ import { listRelations, posternSchema, qi, setPortableSession, tableColumns } fr
 
 /** Test seams only. */
 export interface LoadHooks {
-  /** After one table is loaded, inside the load's transaction. */
-  afterTable?: (table: string) => Promise<void>;
+  /** After one table is loaded, inside the load's transaction, on the load's own client. */
+  afterTable?: (table: string, client: ClientBase) => Promise<void>;
 }
 
 export interface Loaded {
@@ -153,7 +153,7 @@ export async function loadSnapshot(
         );
       }
       rows += copy.rowCount;
-      await opts.hooks?.afterTable?.(t.name);
+      await opts.hooks?.afterTable?.(t.name, client);
     }
     for (const s of manifest.sequences) {
       await client.query("select setval($1::regclass, $2::bigint, $3)", [

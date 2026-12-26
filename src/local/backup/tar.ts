@@ -79,7 +79,6 @@ export interface TarEntryHeader {
  * Decode and check one header block (not a zero block). Refuses whatever this writer does not make.
  */
 export function readTarHeader(h: Buffer): TarEntryHeader {
-  if (h.length !== BLOCK) throw new BackupRefused("the archive is damaged: a header is cut short");
   const stored = parseOctal(field(h, 148, 8), "checksum");
   let sum = 0;
   for (let i = 0; i < BLOCK; i++) sum += i >= 148 && i < 156 ? 0x20 : h[i];

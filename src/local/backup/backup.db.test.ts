@@ -44,7 +44,6 @@ import { readArchive, writeArchive } from "./archive.js";
 import { backup, BackupRefused, keyNotice, restore, runBackup, runRestore } from "./index.js";
 import { moveRecordWitness } from "./load.js";
 import type { Manifest } from "./manifest.js";
-import { setPortableSession } from "./session.js";
 
 const HAS_DB = !!process.env.DATABASE_URL;
 const baseUrl = process.env.DATABASE_URL ?? "";
@@ -239,7 +238,16 @@ async function fingerprint(
   url: string,
 ): Promise<{ tables: Record<string, string>; sequences: Record<string, string> }> {
   return withClient(url, async (c) => {
-    await setPortableSession(c);
+    // The comparison's own fixed settings (not the module's), so that a change there cannot hide itself.
+    for (const set of [
+      "datestyle = 'ISO, YMD'",
+      "intervalstyle = 'postgres'",
+      "extra_float_digits = 3",
+      "timezone = 'UTC'",
+      "bytea_output = 'hex'",
+    ]) {
+      await c.query(`set ${set}`);
+    }
     const names = (
       await c.query<{ n: string; k: string }>(
         `select c.relname as n, c.relkind::text as k from pg_class c join pg_namespace s on s.oid = c.relnamespace
@@ -866,6 +874,44 @@ describe.skipIf(!HAS_DB)("the record of changes after a load: the witness", () =
   }, 60_000);
 });
 
+describe.skipIf(!HAS_DB)(
+  "the record of changes after a restore, when the transaction ids meet by chance",
+  () => {
+    // Mutation: remove the call of moveRecordWitness from the load.
+    it("even when the load's own transaction id is the one the backup witnessed, the next start detects the restore", async () => {
+      const db = await createDb();
+      await withClient(db.url, async (c) => {
+        await applyMigrations({ client: c, dir: REAL_DIR });
+        await ensureChangeCapture(c);
+      });
+      const home = newHome();
+      const r = await runBackup(runtime({ source: db.url }).rt, {
+        home,
+        out: archiveIn(home),
+        fromEnvironment: false,
+      });
+      const dst = newHome();
+      // Inside the load, make row 2 witness the load's own transaction id: the chance case, made certain.
+      await restore(
+        runtime().rt,
+        { home: dst, file: r.file },
+        {
+          hooks: {
+            afterTable: async (t, c) => {
+              if (t !== "change_log_meta") return;
+              await c.query(
+                "update change_log_meta set witness = (select xmin::text from change_log_meta where id = 1) where id = 2",
+              );
+            },
+          },
+        },
+      );
+      const url = restoredUrl(dst);
+      expect((await withClient(url, (c) => ensureChangeCapture(c))).record).toBe("restore-detected");
+    }, 120_000);
+  },
+);
+
 describe.skipIf(!HAS_DB)("backup and restore across versions of Postern", () => {
   // Mutation: apply every migration of the package (drop `through`): the schema then differs and the
   // ledger check refuses; or skip the ledger check.
@@ -906,6 +952,28 @@ describe.skipIf(!HAS_DB)("backup and restore across versions of Postern", () => 
   }, 120_000);
 
   // Mutation: drop the check of the backup's migrations against the package's.
+  // Mutation: drop the check of the rebuilt ledger against the backup's.
+  it("a package whose migrations below the backup's head are not the backup's is refused, and nothing stays", async () => {
+    const db = await createDb();
+    await withClient(db.url, (c) => applyMigrations({ client: c, dir: REAL_DIR }));
+    const home = newHome();
+    const r = await runBackup(runtime({ source: db.url }).rt, {
+      home,
+      out: archiveIn(home),
+      fromEnvironment: false,
+    });
+    const dir = tempDir("gap");
+    for (const f of readdirSync(REAL_DIR)) copyFileSync(path.join(REAL_DIR, f), path.join(dir, f));
+    writeFileSync(path.join(dir, "0020_in_a_gap.sql"), "create table if not exists in_a_gap (id int);\n");
+    const dst = newHome();
+    const d = runtime();
+    await expect(restore(d.rt, { home: dst, file: r.file }, { migrationsDir: dir })).rejects.toThrow(
+      /^restore refused: the migrations of the schema that this Postern rebuilt are not the ones in the backup \(only in the backup: none; only here: 0020_in_a_gap/,
+    );
+    expect(existsSync(dst.dataDir)).toBe(false);
+    expect(await dbExists(d.fresh!.name)).toBe(false);
+  }, 120_000);
+
   it("a backup of a newer schema into an older package: update Postern first, and nothing is created", async () => {
     const dir = extrasDir();
     const db = await createDb();
@@ -1092,6 +1160,60 @@ describe.skipIf(!HAS_DB)("a backup is consistent or refused", () => {
     expect(d.calls.openForBackup).toBe(0);
   }, 120_000);
 
+  // Mutation: drop the second listing of the tables inside the snapshot.
+  it("refused when a table appears between the listing and the snapshot", async () => {
+    const s = await smallSource();
+    await expect(
+      backup(
+        runtime({ source: s.url }).rt,
+        { home: s.home, out: archiveIn(s.home), fromEnvironment: false },
+        {
+          hooks: {
+            beforeLocks: async () => {
+              await withClient(s.url, (c) => c.query("create table zz_late (id int)"));
+            },
+          },
+        },
+      ),
+    ).rejects.toThrow(/^backup refused: the tables of the database changed while the backup began/);
+    expect(readdirSync(s.home.backupDir)).toEqual([]);
+  }, 60_000);
+
+  // Mutations: drop the refusal of relations the format does not carry, of a non-UTF-8 database, of a
+  // database with no Postern schema.
+  it("refused: a materialized view, a database that is not UTF-8, a database with no Postern schema", async () => {
+    const s = await smallSource();
+    await withClient(s.url, (c) =>
+      c.query("create materialized view mv_counts as select count(*) from users"),
+    );
+    await expect(
+      backup(runtime({ source: s.url }).rt, { home: s.home, out: archiveIn(s.home), fromEnvironment: false }),
+    ).rejects.toThrow(/^backup refused: this format does not carry .*\(mv_counts\)/);
+
+    const ascii = `pci_bk_${HOST_TAG}_${process.pid}_${dbSeq++}_test`;
+    await admin((c) =>
+      c.query(
+        `create database "${ascii}" encoding 'SQL_ASCII' template template0 lc_collate 'C' lc_ctype 'C'`,
+      ),
+    );
+    createdDbs.push(ascii);
+    await withClient(urlWithDb(ascii), (c) => applyMigrations({ client: c, dir: REAL_DIR }));
+    const h = newHome();
+    await expect(
+      backup(runtime({ source: urlWithDb(ascii) }).rt, {
+        home: h,
+        out: archiveIn(h),
+        fromEnvironment: false,
+      }),
+    ).rejects.toThrow(/^backup refused: the database's encoding is SQL_ASCII/);
+
+    const empty = await createDb();
+    await expect(
+      backup(runtime({ source: empty.url }).rt, { home: h, out: archiveIn(h), fromEnvironment: false }),
+    ).rejects.toThrow(/^backup refused: this database holds no Postern schema/);
+    expect(readdirSync(h.backupDir)).toEqual([]);
+  }, 120_000);
+
   it("never over an existing file, and never into a folder that does not exist", async () => {
     const s = await smallSource();
     mkdirSync(s.home.backupDir, { recursive: true });
@@ -1248,14 +1370,19 @@ describe.skipIf(!HAS_DB)("a backup inside a container install, and a key given a
     const saved = process.env.DATABASE_URL;
     delete process.env.DATABASE_URL;
     try {
-      await expect(runBackup(runtime().rt, { home: null, out: "-", fromEnvironment: true })).rejects.toThrow(
+      const out = path.join(tempDir("nodb"), "b.tar.gz");
+      await expect(runBackup(runtime().rt, { home: null, out, fromEnvironment: true })).rejects.toThrow(
         /DATABASE_URL, and this process has none/,
       );
     } finally {
       process.env.DATABASE_URL = saved;
     }
     await expect(
-      runBackup(runtime().rt, { home: newHome(), out: "-", fromEnvironment: true }),
+      runBackup(runtime().rt, {
+        home: newHome(),
+        out: path.join(tempDir("withhome"), "b.tar.gz"),
+        fromEnvironment: true,
+      }),
     ).rejects.toThrow(/not from a home/);
   });
 

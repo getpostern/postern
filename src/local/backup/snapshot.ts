@@ -31,6 +31,8 @@ import { checkVault, vaultRefusal, type VaultKeys } from "./vault.js";
 
 /** Test seams only. Each runs inside the snapshot's transaction. */
 export interface SnapshotHooks {
+  /** After the tables are listed, before the transaction begins. */
+  beforeLocks?: () => Promise<void>;
   /** After the locks and the snapshot are taken, before any table is read. */
   afterSnapshot?: () => Promise<void>;
   /** After one table's file is complete. */
@@ -93,6 +95,7 @@ export async function takeSnapshot(client: ClientBase, opts: SnapshotOptions): P
       );
     }
 
+    await opts.hooks?.beforeLocks?.();
     await client.query("begin isolation level repeatable read read only");
     try {
       const ms = Math.max(1, Math.floor(opts.lockTimeoutMs));
@@ -152,12 +155,6 @@ export async function takeSnapshot(client: ClientBase, opts: SnapshotOptions): P
         );
         const meter = new Meter();
         await pipeline(copy, meter, createWriteStream(file, { flags: "wx", mode: 0o600 }));
-        // Two counts of one thing: the server's own ("COPY n") and the lines written. They must agree.
-        if (copy.rowCount !== meter.lines) {
-          throw new Error(
-            `backup: table ${name}: the server sent ${copy.rowCount} rows in ${meter.lines} lines`,
-          );
-        }
         tables.push({
           name,
           columns,
