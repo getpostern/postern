@@ -69,10 +69,9 @@ describe("catalog", () => {
     expect(providerBySlug("whoop")!.confidential).toBe(true);
   });
 
-  // Our own packaging says an mDNS `.local` name will not resolve from inside the container
-  // (docker-compose.yml: "LAN IP, NOT mDNS .local"; .env.example: HA_URL=http://192.168.1.50:8123),
-  // and Home Assistant is the read-AND-act sector — the self-hoster's headline reason to try
-  // Postern. The card taught the address that does not work (#96 §3).
+  // An mDNS `.local` name may not resolve where the gateway runs (never inside a container; on the npm install
+  // only with an mDNS resolver), and Home Assistant is the read-AND-act sector — the self-hoster's headline
+  // reason to try Postern. The card taught the address that does not work (#96 §3).
   it("the Home Assistant instance-URL example is a LAN IP, never an mDNS name", () => {
     const field = providerBySlug("home-assistant")!.fields.find((f) => f.wire === "instanceUrl")!;
     // The negative alone passes for an empty string, so pin the exact value too.
@@ -83,14 +82,16 @@ describe("catalog", () => {
   // The exact pin stays exact. Its string moved with docs/specs/console-first-user-dead-ends.md §3
   // (the hint now also says where Home Assistant lists the address and which one to take); the
   // sentence this cell exists for is pinned on its own as well, so the rewrite cannot drop it.
-  // Cut with a Console that says less (4.3): "usually 8123" is the ghost text, and the container
-  // condition stays (outside Docker a .local name does resolve, so the hint names the container).
+  // Cut with a Console that says less (4.3): "usually 8123" is the ghost text. Postern is installed with npm
+  // now, so the condition no longer names a container the person does not have: on the npm install a .local
+  // name resolves only where the machine runs an mDNS resolver. MUTATION: put back "inside the container" → RED.
   it("the Home Assistant instance-URL field explains why mDNS won't resolve", () => {
     const field = providerBySlug("home-assistant")!.fields.find((f) => f.wire === "instanceUrl")!;
     expect(field.hint).toBe(
-      "Use the connected adapter’s IPv4 address and port, from Settings → System → Network. A .local name does not resolve inside the container.",
+      "Use the connected adapter’s IPv4 address and port, from Settings → System → Network. A .local name may not resolve where Postern runs.",
     );
-    expect(field.hint).toContain("A .local name does not resolve inside the container.");
+    expect(field.hint).toContain("A .local name may not resolve where Postern runs.");
+    expect(field.hint).not.toMatch(/container|docker|\.env\b/i);
   });
 
   /**
