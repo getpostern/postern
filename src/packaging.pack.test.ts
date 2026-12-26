@@ -17,7 +17,16 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -208,6 +217,14 @@ describe("the tarball check can fail", () => {
         );
       },
       /package\.json: a postinstall script/,
+    ],
+    [
+      "bin-not-executable",
+      (d) => {
+        write(path.join(d, "dist/cli/main.js"), "#!/usr/bin/env node\n");
+        chmodSync(path.join(d, "dist/cli/main.js"), 0o644);
+      },
+      /dist\/cli\/main\.js: is not executable in the tarball/,
     ],
     [
       "no-bin-shebang",

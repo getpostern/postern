@@ -159,6 +159,9 @@ export function checkUnpacked(root, repo) {
         problems.push(`${target}: missing (the target of bin.${name})`);
         continue;
       }
+      if ((lstatSync(path.join(root, target)).mode & 0o111) === 0) {
+        problems.push(`${target}: is not executable in the tarball`);
+      }
       if (!readText(target).startsWith("#!/usr/bin/env node\n")) {
         problems.push(
           `${target}: does not start with "#!/usr/bin/env node" (a bin link would not run it with node)`,

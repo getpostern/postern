@@ -17,13 +17,14 @@
 //               on 26 December 2026 with npm 11, a project install of a package whose shrinkwrap held
 //               them (what `npx postern` does) brought in 106 development packages besides the 55 the
 //               gateway runs on. A global install did not; a person should not depend on which one ran.
+//             3. Makes every bin target executable (tsc writes it as 0644).
 //   postpack  Removes npm-shrinkwrap.json again. In a checkout, `npm ci` and `npm install` prefer a
 //             shrinkwrap to the lockfile, and `npm install` would then update the shrinkwrap and leave
 //             the lockfile stale. src/packaging.pack.test.ts fails when a pack leaves it behind.
 //
 // No dependency: only node: modules. Run from the package root (npm sets the working folder to it).
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -82,6 +83,12 @@ function prepack() {
   rmSync(path.join(ROOT, "apps", "web", "dist"), { recursive: true, force: true });
   run(["run", "build"]);
   run(["run", "build", "--prefix", "apps/web"]);
+  // tsc writes the command file as 0644. npm makes a bin target executable when it links it, but the
+  // tarball should not depend on that: it carries the command as 0755.
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  for (const target of Object.values(pkg.bin ?? {})) {
+    if (existsSync(path.join(ROOT, target))) chmodSync(path.join(ROOT, target), 0o755);
+  }
   writeFileSync(SHRINKWRAP, shrinkwrapFrom(readFileSync(LOCK, "utf8")));
 }
 
