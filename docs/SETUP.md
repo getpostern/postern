@@ -18,7 +18,7 @@ Postern installs with npm. It brings its own Postgres and keeps everything in on
 
 | on | do this |
 |---|---|
-| Windows | not supported. Postern's message points to WSL, which is not tested |
+| Windows | not supported yet. Linux under WSL is not tested |
 | Alpine, or another Linux without glibc | use your own Postgres (below) |
 | the root user | Postgres does not run as root. Run Postern as a normal user, or use your own Postgres |
 | Node older than 22 | install Node 22 or later |
