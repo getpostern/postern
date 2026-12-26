@@ -1,3 +1,7 @@
+# THE CONTAINER IMAGE IS NO LONGER PUBLISHED. Version 0.1.4 is the last image: Postern is installed
+# with npm (docs/SETUP.md, which also says how to move a container install to it). This file is kept
+# for the container installs that still run, and for contributors.
+#
 # Postern — the contributor overlay. Builds the image from THIS checkout instead of pulling the
 # published one, and adds a log viewer behind a profile.
 #
