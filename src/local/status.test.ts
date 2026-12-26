@@ -48,7 +48,9 @@ describe("missing database programs read as that, not as a crash (acceptance 19)
     );
     await expect(p).rejects.toThrow(LocalRefusal);
     await expect(p).rejects.toThrow(
-      /@embedded-postgres\/linux-x64.*not installed.*container image.*own Postgres/s,
+      /@embedded-postgres\/linux-x64.*not installed.*your own Postgres \(DATABASE_URL in settings\.env\)/s,
     );
+    // MUTATION: send the person to the container image, which is no longer published → red.
+    await expect(p).rejects.not.toThrow(/image|container|docker/i);
   });
 });

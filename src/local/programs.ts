@@ -57,8 +57,8 @@ export async function locatePrograms(
     throw new LocalRefusal(
       `The database programs for this machine (${name}) are not installed. The package manager left out an ` +
         `optional dependency of Postern. Install Postern again with optional dependencies on, for example ` +
-        `"npm install -g postern". Two ways that work without them: the container image (docs/SETUP.md), or ` +
-        `your own Postgres (DATABASE_URL in settings.env). Nothing was changed.`,
+        `"npm install -g postern". What works without them: your own Postgres (DATABASE_URL in settings.env). ` +
+        `Nothing was changed.`,
     );
   }
   const pkgRoot = path.resolve(path.dirname(paths.postgres), "..", "..");

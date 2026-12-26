@@ -1,7 +1,16 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
-import { parseSettings, gatewayEnv, inheritedEnv, SETTING_KEYS, REFUSED_KEYS } from "./settings.js";
-import { LocalRefusal } from "./home.js";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  parseSettings,
+  gatewayEnv,
+  inheritedEnv,
+  writeSettingsTemplate,
+  SETTING_KEYS,
+  REFUSED_KEYS,
+} from "./settings.js";
+import { LocalRefusal, resolveHome } from "./home.js";
 
 const decided = {
   databaseUrl: "postgres://pci:x@localhost:54321/pci?host=%2Fh%2Frun",
@@ -133,6 +142,27 @@ describe("what a process of this install inherits is an allow-list (security rev
       "LD_PRELOAD",
     ]) {
       expect(env[k]).toBeUndefined();
+    }
+  });
+});
+
+// The commented file a first start writes is the person's first view of the settings. No image is published any
+// more, so it must not describe the settings as the image's. MUTATION: put back "Every other setting the
+// container image takes from its .env", or drop the pointer to docs/SETUP.md → red.
+describe("the settings file a first start writes", () => {
+  it("parses to no setting, lists every other key, and points at docs/SETUP.md, not at an image or its .env", () => {
+    const dir = mkdtempSync(join(tmpdir(), "postern-settings-template-"));
+    try {
+      const home = resolveHome({ home: dir });
+      writeSettingsTemplate(home);
+      const text = readFileSync(home.settingsFile, "utf8");
+      expect(parseSettings(text, home.settingsFile).values).toEqual({});
+      expect(text).toContain("docs/SETUP.md");
+      for (const k of SETTING_KEYS) expect(text).toContain(k);
+      expect(text).not.toMatch(/image|container|docker|compose/i);
+      expect(text.replace(/settings\.env/g, "")).not.toContain(".env");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

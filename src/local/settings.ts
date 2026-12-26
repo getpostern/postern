@@ -138,7 +138,8 @@ const TEMPLATE = `# Postern settings. One KEY=VALUE per line. A line that starts
 # Your own Postgres. When set, Postern starts no database of its own.
 #DATABASE_URL=postgres://user:password@host:5432/dbname
 #
-# Every other setting the container image takes from its .env works here too:
+# The other settings. docs/SETUP.md in the Postern repository describes them:
+# https://github.com/getpostern/postern/blob/main/docs/SETUP.md
 # ${SETTING_KEYS.filter((k) => !["DATABASE_URL", "REST_PORT", "MCP_HTTP_PORT"].includes(k)).join(", ")}
 `;
 
