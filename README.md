@@ -2,9 +2,9 @@
 
 **The Personal Context Gateway.** Connect the sectors of your life once — finance, health, mail, contacts, calendar, home — and reach them from *any* agent through one surface. Read them, and act on them where the source allows.
 
-Postern runs on your own machine, and there is nothing in the middle: no account, no sign-up, no model provider in the loop, no correlation across your domains behind your back. Nothing leaves the box unless you ask it to.
+Postern runs on your own machine, and there is nothing in the middle: no account, no sign-up, no model provider in the loop, no correlation across your domains behind your back. Each agent gets its own key, and a key reaches only the sectors you grant it.
 
-**[getpostern.com](https://getpostern.com)** is the front door — the live demo, and a field guide for every provider.
+**[getpostern.com](https://getpostern.com)** has the live demo. **[docs.getpostern.com](https://docs.getpostern.com)** has a guide for each source, screen by screen.
 
 ## Set it up
 
@@ -54,6 +54,34 @@ Postern is best understood by what stops being your problem.
 
 What it deliberately does **not** do: no LLM runs inside the gateway, no cross-domain correlation, no derived facts written back into your store. It is a faithful cache and a dispatcher. The agent reasons; Postern authenticates, normalizes, stores, serves, and dispatches.
 
+## Your agent can ask what changed, or be told
+
+Your agent no longer has to read everything again to find the difference. It can ask Postern what changed since it last looked. It can also ask to be told when something changes.
+
+**Ask.** `get_changes` lists the records that appeared, changed, were removed or came back since the agent's last call. For a changed record, it gives the old and new value of each field that changed. The agent keeps the cursor from each answer and sends it back next time.
+
+**Be told.** Postern tells the agent with a message called a wake-up. The agent asks for wake-ups with the methods of the MCP Events extension, in one of three ways:
+
+- It polls with `events/poll`, and gets a wake-up only when there is something to tell.
+- It holds a stream open with `events/stream`.
+- It saves a request with `events/subscribe`, and Postern calls an `https` address that the agent names.
+
+It can ask for wake-ups about two things:
+
+- `changes.matched` says that records the agent's key lets it read have changed. The agent can narrow it to some sectors, some kinds of change, or a condition written as a `query` filter, such as mail from one sender.
+- `connections.health` says that a source stopped delivering, needs you to act, or delivers again. The agent gets one word for each connection, such as `stopped` or `needs_person`.
+
+**What it is told.** A wake-up never carries the content: no amount, no subject, no sender, no account name. A wake-up about changes says how many there are, of which kinds, and in which sectors. A health wake-up gives each connection's id and its word. The agent reads the rest itself, with `get_changes` and `describe_context`. It reads under its own key, and it sees only what that key allows.
+
+**The limits.**
+
+- Nothing here is real time. Postern sees a change when it syncs the source. It sends at most one wake-up per interval, and the agent chooses the interval.
+- Postern tries to tell, and does not promise that the agent heard. If the agent misses a wake-up, it still finds the change at its next `get_changes`.
+- To be told, an agent client must support the MCP Events extension on MCP revision `2026-07-28`. Any agent client can ask with `get_changes`.
+- Postern calls only public `https` addresses. It calls an address on your own network only when you list its origin in the Console. You see every saved request in the Console, and you can pause or remove it. When you revoke a key, its requests and streams end.
+
+[`docs/SETUP.md`](docs/SETUP.md#see-and-stop-what-an-agent-asked-to-be-told) shows your side of this. [`SECURITY.md`](SECURITY.md#postern-now-calls-addresses-that-an-agent-names) states every rule for the calls that Postern makes.
+
 ## Three properties
 
 - **One place.** One surface, one grant. A granted sector covers reading *and* acting across every provider in it.
@@ -66,16 +94,16 @@ Eight primitives, not a tool per question. The MCP adapter maps 1:1 onto them; t
 
 | primitive | what it does |
 |---|---|
-| `describe_context()` | connected sectors + per-connection freshness |
+| `describe_context()` | connected sectors + per-connection freshness and one health word |
 | `get_schema(sector?)` | the queryable objects and fields per sector, with the semantics notes |
 | `query({sector, where?, select?, limit?})` | structured read, fields validated against the schema, results capped |
 | `get_record(sector, id)` | drill to the raw source record |
-| `get_changes({cursor?, since?, sectors?, kinds?})` | what changed since your last call: records that appeared, changed or were removed, from a bounded record of changes |
+| `get_changes({cursor?, since?, sectors?, kinds?})` | what changed since your last call: records that appeared, changed, were removed, came back or got a new id, from a bounded record of changes |
 | `fetch_live` | bounded live pull beyond the cache — sector sync-now or per-record drill |
 | `list_actions(sector?)` | the cache-served action catalog (connectors that support acting) |
 | `invoke_action(...)` | dispatch one action to the source (deterministic target resolution) |
 
-`query`, `get_record` and `get_changes` are always cache-only. `get_changes` is new: an agent keeps the cursor from each answer and asks again later. An agent on MCP revision `2026-07-28` can also ask to be told. It asks for the event `changes.matched` with `events/poll` (it asks again later) or `events/stream` (it holds a stream open), or it saves a request with `events/subscribe` and Postern calls the agent's own public `https` address. It can narrow the question to records that satisfy a condition, in the grammar `query` takes ("transactions over 500", "mail from this sender", "this lock"), and read with the same condition. A wake-up carries counts and a position to read from, never the data itself. It can also ask for `connections.health`, by poll, stream or a saved request: a wake-up when a connection it can read stops delivering, needs the person, or delivers again, with one word per connection and nothing else. Nothing here is real time: Postern sees a change when it syncs, and tells at most once per interval the agent chose. `query` reads **one** sector — there are no cross-sector joins, by design; an agent fans out and correlates on its own side.
+`query`, `get_record` and `get_changes` are always cache-only. `query` reads **one** sector — there are no cross-sector joins, by design; an agent fans out and correlates on its own side. Being told uses the methods of MCP Events, which are not tools. [Your agent can ask what changed, or be told](#your-agent-can-ask-what-changed-or-be-told) describes them.
 
 From the agent's side it looks like this — one gate, three agents each holding its own key, every read landing in the owner's ledger:
 
