@@ -1111,3 +1111,38 @@ describe("a Plaid bank whose link is gone, and a Disconnect that Plaid did not c
     expect(await screen.findByText("sources list")).toBeTruthy();
   });
 });
+
+// a-brokerage-by-plaid-links-as-empty, acceptance 4 as decided: a Plaid link that lists an investment account says,
+// calmly, that its holdings are not read here, and what reads them. Not an alarm, not an ask.
+// MUTATION: drop the Holdings field from PlaidMiddle → red. MUTATION: show it whatever `read` says → the cell
+// with read:true goes red. MUTATION: point the link elsewhere than the SimpleFIN connect screen → red.
+describe("a Plaid link's investment accounts whose holdings are not read", () => {
+  const plaidBank = (holdings: ConnectorDetail["holdings"]) => {
+    h.detail = detail({ connectionId: "plaid-sample", provider: "plaid", sector: "finance", holdings });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    h.banks = [];
+    h.creds = {};
+  };
+  const NOT_READ = "Investment accounts are listed without their holdings.";
+
+  it("are said beside the bank's controls, with the SimpleFIN way to read them, and no alarm", () => {
+    plaidBank({ investment_accounts: 2, read: false, message: "served sentence" });
+    renderDetail();
+    expect(byWholeText(new RegExp(`^${NOT_READ}`))).toHaveLength(1);
+    const link = screen.getByRole("link", { name: /SimpleFIN reads the holdings it sends/ });
+    expect(link.getAttribute("href")).toBe("/connect/simplefin");
+    expect(screen.getByRole("button", { name: /why holdings are not read here/ }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/needs re-approving/)).toBeNull();
+  });
+
+  it.each([
+    ["read", { investment_accounts: 1, read: true, message: null }],
+    ["no investment account", null],
+    ["a gateway that predates the fact", undefined],
+  ] as const)("say nothing when %s", (_label, holdings) => {
+    plaidBank(holdings);
+    renderDetail();
+    expect(screen.queryByText(new RegExp(NOT_READ))).toBeNull();
+  });
+});

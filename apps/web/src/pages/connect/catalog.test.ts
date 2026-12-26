@@ -552,3 +552,17 @@ describe("the Google-connect parts of README.md, docs/SETUP.md and setup-with-yo
     }
   });
 });
+
+// a-brokerage-by-plaid-links-as-empty (the owner's decision, 26 Dec 2026): where the person decides to link a bank by
+// Plaid, the screen says what the link reads. Holdings through Plaid are not read in this release, so it must not
+// promise them. MUTATION: put back "— read-only, and each bank you link becomes its own connection." → red.
+describe("the Plaid connect screen says what a Plaid link reads", () => {
+  it("bank and card accounts with transactions, and investment accounts without holdings, in one short line", () => {
+    const line = providerBySlug("plaid")!.createsLine;
+    expect(line).toMatch(/Bank and card accounts with transactions/);
+    expect(line).toMatch(/investment accounts without holdings/);
+    for (const sentence of line.replace(/^— /, "").split(/(?<=\.)\s+/)) {
+      expect(sentence.split(/\s+/).filter(Boolean).length, sentence).toBeLessThanOrEqual(14);
+    }
+  });
+});

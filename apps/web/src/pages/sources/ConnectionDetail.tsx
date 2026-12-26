@@ -835,6 +835,24 @@ function PlaidMiddle({
           ) : null}
         </div>
 
+        {/* A listed investment account whose holdings are not read: a fact about the link, said calmly, with what
+            reads them (served `holdings`, src/connectors/plaid.ts plaidHoldingsFacts). Not served: nothing said. */}
+        {c.holdings != null && !c.holdings.read ? (
+          <div className={styles.field}>
+            <div className={styles.fieldLabel}>Holdings</div>
+            <div className={styles.gloss}>
+              Investment accounts are listed without their holdings.{" "}
+              <Link className={styles.crumbLink} to="/connect/simplefin">
+                SimpleFIN reads the holdings it sends →
+              </Link>
+              <FoldedNote about="why holdings are not read here">
+                Postern does not read holdings through Plaid. Through SimpleFIN, it reads the holdings its Bridge
+                sends for an account.
+              </FoldedNote>
+            </div>
+          </div>
+        ) : null}
+
         <StateControls
           broken={broken}
           failed={failed}
