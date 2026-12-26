@@ -9,11 +9,106 @@ The key without the database decrypts nothing; the database without the key is a
 
 So a backup is **one archive containing both**, and that archive is as sensitive as the key itself. Write it `0600`, keep it off the box, and treat it exactly like the credentials it contains — because that is what it is.
 
+This runbook has three parts. On the npm install, Postern makes and reads the archive itself, with one command each way. On the container install, you make it by hand. The third part moves a container install to the npm install.
+
 ---
 
-## ⚠️ Read this before you back anything up
+## The npm install
 
-**The master key lives inside a Docker volume, not in your checkout.**
+Postern's own commands make the backup and restore it. They need no Docker and no program that is not in the package.
+
+### Back up the npm install
+
+```bash
+postern backup
+```
+
+It works while Postern runs and while it is stopped. It writes one file, `postern-backup-<UTC time>.tar.gz`, that only your user can read. The file goes into the `backups` folder of the home folder; `--out <file>` names another file, and `--stdout` writes the archive to standard output.
+
+**It is consistent, or it is not made.** The backup reads the whole database as one snapshot. In that snapshot it checks that the vault key opens the stored credentials. If the key does not open them, it refuses and writes nothing.
+
+**The file holds the vault key, so it is a secret.** It is as sensitive as every credential in it. Copy it off the machine, to a place that is private. A backup that stays in the home folder is lost with the machine, and it is deleted with the home folder.
+
+**If you hold the key yourself** (`PCI_MASTER_KEY` in `settings.env`), the archive does not hold it. It records that the key must come from that setting. Keep the value yourself, apart from the archive.
+
+Scheduling and off-box storage are yours to arrange: Postern ships no schedule and no remote target.
+
+### What the npm archive holds
+
+- `manifest.json`: the format version, the Postern version, the database changes that were applied (each with its checksum), the tables with their columns and row counts, the sequences, where the key comes from, and whether the archive holds it
+- `vault/master.key`, when the key is a file
+- `data/<table>.copy`: one file for each table, in the text format of Postgres's `COPY`
+
+The format is the same on every system and chip. A backup made on a Mac restores on Linux, and a backup made on Linux restores on a Mac.
+
+### Restore the npm install
+
+`postern restore` works only into a home folder that has no database yet, and only while Postern is stopped. It never writes over a data folder or a vault key. On a new machine:
+
+```bash
+npm install -g postern                        # the version of the backup, or a newer one
+postern restore postern-backup-<stamp>.tar.gz
+postern start
+```
+
+What `postern restore` does, in order:
+
+1. It checks that this version of Postern knows every database change in the backup. If it does not, it says to update Postern first, and changes nothing.
+2. It builds the database in a staging folder and loads the data into it.
+3. Only then does it move the database into place and write the key. A failure before this step leaves the home folder as it was.
+
+At the start after it, Postern applies any newer database changes, and the vault gate checks the key. A wrong key is refused loudly, and Postern does not start ([ADR 0033](../specs/decisions/0033-vault-key-fail-closed-boot.md)).
+
+**If you already started Postern on that machine,** the restore refuses, because the home folder has a database. If you connected nothing there, stop it and move that home folder aside (`mv ~/.postern ~/.postern-unused`). Then restore, and delete the folder you moved only once the restored install works. Or restore into another home folder with `--home <folder>`.
+
+**The archive does not hold `settings.env`.** If you changed settings, put the same lines into `settings.env` in the new home folder before `postern start`. If the file is not there yet, create it with only your lines, readable by you alone (`umask 077` first). Keep `REST_PORT` as it was, or the OAuth redirect address changes ([`../SETUP.md`](../SETUP.md) §3.2). If you hold the key yourself, `PCI_MASTER_KEY` must be in the file before the first start.
+
+**Verify.** `postern status --json` must report `"running": true` and `"healthy": true`. Then do what [Verify](#verify--do-not-trust-a-clean-boot) says for the container install: in the Console, sync one connection now. That is the only end-to-end proof that the key and the data belong together. The note there about agents that follow changes is true here too.
+
+**Your own Postgres.** `postern restore` restores only into the database that Postern starts. To restore into your own Postgres, use `pg_dump` and `pg_restore` as the container install below does, with the vault key beside the dump.
+
+---
+
+## Move from a container install to the npm install
+
+Your data, your credentials, your agent keys and grants, and your agents' wake-up requests all move. They are rows in the database, and the vault key travels in the archive. The new install can be on the same machine or on another one, of another system or chip.
+
+1. **Update the container install** to the same version as the npm package that you will install: `docker compose pull`, then `docker compose up -d`, as [`../SETUP.md`](../SETUP.md) shows. An older image has no backup command.
+2. **Make the archive inside the container.** From the folder that holds your `docker-compose.yml`:
+
+   ```bash
+   umask 077
+   docker compose exec -T app node dist/cli/main.js backup --stdout --env </dev/null > postern-move.tar.gz
+   ```
+
+   It must exit 0; a refused backup leaves an empty file. `--env` takes the database address and the vault key from the container's own settings, so the key comes from the volume that the gateway reads, never from a stale copy on the host. `umask 077` makes the file readable by you alone, because it holds the key.
+3. **Stop the container install right away**, so that it does not sync again and two installs never use your sources at the same time:
+
+   ```bash
+   docker compose stop
+   ```
+
+   Leave its volumes alone. **Never `docker compose down -v`:** the volume holds the other copy of your vault key, and the stopped install is your way back.
+4. **Install and restore** on the machine that will run Postern. If that is another machine, copy the archive there in a private way, for example with `scp`.
+
+   ```bash
+   npm install -g postern
+   postern restore postern-move.tar.gz
+   ```
+
+5. **Carry your settings over.** Put the lines that you set in `.env` into `settings.env` in the home folder, as [Restore the npm install](#restore-the-npm-install) says, except `POSTGRES_*` and `POSTERN_VERSION`. Keep `REST_PORT` and `MCP_HTTP_PORT` as they were. Then the OAuth redirect address and the agent address stay the same, and nothing changes at your providers or in your agents' settings.
+6. **Start and verify:** `postern start`, then the checks in [Restore the npm install](#restore-the-npm-install).
+7. **Keep the container install, stopped, until you are sure.** To go back, `postern stop`, then `docker compose start`. Remove the container install only after the new one has run for a while and you have a fresh `postern backup` off the machine.
+
+---
+
+## The container install
+
+Everything from here to the end is the container install.
+
+### ⚠️ Read this before you back anything up
+
+**On the container install, the master key lives inside a Docker volume, not in your checkout.**
 
 `docker-compose.yml` mounts the named volume `pci_master_key` at `/app/.pci`, and the gateway writes its key to `/app/.pci/master.key` (32 bytes, mode `0600`) on first boot. That file is the only copy.
 
@@ -24,14 +119,14 @@ Two ways this goes wrong, both of them quiet:
 
 The gateway now refuses to boot when the key it resolves cannot open the vault, rather than starting green and failing later at the first sync ([ADR 0033](../specs/decisions/0033-vault-key-fail-closed-boot.md)). That turns a silent restore failure into a loud one — but its scope is deliberately narrow, so a real read is still the verification that counts. See "Verify" below.
 
-### Which custody are you in?
+#### Which custody are you in?
 
 - **Gateway-managed (the default).** You never set `PCI_MASTER_KEY`, so the gateway generated a key and persists it in the `pci_master_key` volume. **The volume is the key.** Everything below assumes this case.
 - **Self-managed.** You set `PCI_MASTER_KEY` in `.env` (base64 of exactly 32 bytes). There is nothing in the volume to capture: the key is the value in your `.env`, and backing it up means **storing that value out of band** — in a password manager, not beside the dump. Skip the key-capture step below and skip the key-seeding step on restore; just make sure `PCI_MASTER_KEY` (and `PCI_MASTER_KEY_ID`, if you set one) are in `.env` before the gateway's first boot on the new machine.
 
 ---
 
-## Take a backup
+### Take a backup
 
 Run these from the directory holding your `docker-compose.yml` and `.env`. The gateway can stay up; see "Consistency" for when it must not.
 
@@ -82,7 +177,7 @@ pci.dump      # pg_dump -Fc
 
 ---
 
-## Restore
+### Restore
 
 The order matters: **the key must be in the volume before the gateway's first boot**, because boot opens the vault.
 
@@ -142,7 +237,7 @@ The schema migrations run inside boot and will see an already-current schema, so
 
 ---
 
-## Verify — do not trust a clean boot
+### Verify — do not trust a clean boot
 
 A healthy `/healthz` proves the database is reachable, not that the key matches the vault. Force a real secret open:
 
@@ -159,7 +254,7 @@ An agent that follows changes with `get_changes` is told after a restore that it
 
 ---
 
-## Consistency — the rule that makes an archive restorable
+### Consistency — the rule that makes an archive restorable
 
 An archive only restores if the key and the dump describe the **same vault state**. A [master-key rotation](key-rotation.md) re-seals every row under a new key and changes `secrets.key_id`, so the two can drift apart in exactly one way:
 
