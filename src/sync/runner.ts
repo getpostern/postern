@@ -862,7 +862,7 @@ async function attemptSync(
     // act on (never `delivering`). It is not a failed run: no retry, no classification, no refusal hold, so the
     // scheduler polls it at its cadence and the next run clears it once the person has acted. The same sentence
     // keeps its start (failing_since); a new one starts now. Wins over ctx.unfinished.
-    if (ctx.needsPerson != null && ctx.needsPerson !== "") {
+    if (ctx.needsPerson != null) {
       const reason = maskError(ctx.needsPerson);
       await pool.query(
         `update connectors set cursor = case when ${EPOCH_IS_CURRENT.replace("$3", "$5")} then coalesce($2, cursor) else cursor end,

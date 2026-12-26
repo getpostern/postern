@@ -30,7 +30,7 @@ import {
   intervalFloorSec,
   type SyncResult,
 } from "../sync/index.js";
-import { plaidHoldingsFacts, removePlaidItem, type PlaidHoldingsFact } from "../connectors/plaid.js";
+import { PLAID_NO_ACCOUNTS_MESSAGE, plaidHoldingsFacts, removePlaidItem, type PlaidHoldingsFact } from "../connectors/plaid.js";
 import { deleteSecret } from "../secrets/store.js";
 import { lockGoogleAccounts, otherGooglePath, readByBothPaths, sectorsReadBy } from "./google-accounts.js";
 import { audit, type AuditTool } from "../audit/index.js";
@@ -433,7 +433,7 @@ export async function listConnectorsEnriched(ctx: AuthContext): Promise<Connecto
 export async function getConnectionDetail(
   ctx: AuthContext,
   connectionId: string,
-): Promise<ConnectorStatus & { counts: Record<string, number>; holdings: PlaidHoldingsFact | null }> {
+): Promise<ConnectorStatus & { counts: Record<string, number>; holdings: PlaidHoldingsFact | null; shares_no_accounts: boolean }> {
   if (!UUID_RE.test(connectionId)) throw new NotFoundError(`no connection with id '${connectionId}'`);
   const res = await pool.query(`${STATUS_SELECT} where c.id = $1 and c.user_id = $2`, [
     connectionId,
@@ -468,7 +468,11 @@ export async function getConnectionDetail(
   // A Plaid link that lists an investment account says whether its holdings are read (plaidHoldingsFacts): the
   // Console tells the person beside the bank's controls. null for every other connection.
   const holdings = row.provider === "plaid" ? ((await plaidHoldingsFacts(ctx.userId, [connectionId])).get(connectionId) ?? null) : null;
-  return { ...status, counts, holdings };
+  // The complaint is the Plaid connector's own named sentence for a link that shares no account (the runner stored
+  // it as written): the Console then says that, and offers only what works for certain (disconnect; SimpleFIN).
+  const sharesNoAccounts =
+    row.provider === "plaid" && row.status === "error" && row.needs_person === true && row.last_error === PLAID_NO_ACCOUNTS_MESSAGE;
+  return { ...status, counts, holdings, shares_no_accounts: sharesNoAccounts };
 }
 
 // ── Lifecycle verbs ─────────────────────────────────────────────────────────────

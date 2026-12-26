@@ -899,17 +899,44 @@ describe("PlaidConnector.sync — every account of the link, from /accounts/get"
     expect(err.message).not.toContain("access-sample-SECRET");
   });
 
-  // MUTATION: name the bank from /institutions/get_by_id only (ignore item.institution_name) → red.
-  // MUTATION: skip the get_by_id fallback → a bank whose Item carries no name is unnamed → red.
-  it("the bank is named by the Item's own institution_name, else by /institutions/get_by_id", async () => {
-    const named = mockLink({ listed: accountsGetResponse([RAW_ACCOUNT_BROKERAGE]), item: ITEM_GET_NAMED_RESPONSE });
+  // The name is read in the order it was read before this change (review S1): /institutions/get_by_id first, the
+  // Item's own institution_name only as a fallback. Two differing strings make the order visible.
+  // MUTATION: prefer item.institution_name → "Sample Brokerage" → red. MUTATION: drop the Item fallback → a bank
+  // whose institution lookup gives nothing is unnamed → red.
+  it("a link with no known name is named by /institutions/get_by_id first, the Item's own name only as a fallback", async () => {
+    const named = mockLink({
+      listed: accountsGetResponse([RAW_ACCOUNT_BROKERAGE]),
+      item: ITEM_GET_NAMED_RESPONSE, // "Sample Brokerage"
+      institution: { institution: { name: "Sample Brokerage Inc." } },
+    });
     const recs = await collect(new PlaidConnector().sync(ctx()));
-    expect((new PlaidConnector().normalize(recs[0]) as AccountRow).institution_name).toBe("Sample Brokerage");
-    expect(named.mock.calls.some(([u]) => String(u).includes("/institutions/get_by_id"))).toBe(false); // no second call needed
+    expect((new PlaidConnector().normalize(recs[0]) as AccountRow).institution_name).toBe("Sample Brokerage Inc.");
+    expect(named.mock.calls.some(([u]) => String(u).includes("/institutions/get_by_id"))).toBe(true);
 
-    mockLink({ listed: accountsGetResponse([RAW_ACCOUNT]) }); // ITEM_GET_RESPONSE carries no institution_name
+    mockLink({ listed: accountsGetResponse([RAW_ACCOUNT_BROKERAGE]), item: ITEM_GET_NAMED_RESPONSE, institution: { institution: {} } });
     const recs2 = await collect(new PlaidConnector().sync(ctx()));
-    expect((new PlaidConnector().normalize(recs2[0]) as AccountRow).institution_name).toBe("First Platypus Bank");
+    expect((new PlaidConnector().normalize(recs2[0]) as AccountRow).institution_name).toBe("Sample Brokerage");
+  });
+
+  // Review S2 (M9): "no accounts" only when the sync pages name none either. MUTATION: test `listed.length` → red.
+  it("an empty /accounts/get answer beside sync pages that name an account is not 'shares no accounts'", async () => {
+    mockLink({
+      listed: accountsGetResponse([]),
+      pages: [{ accounts: [RAW_ACCOUNT] as unknown as PlaidSyncPage["accounts"], added: [], modified: [], removed: [], next_cursor: "c-1", has_more: false }],
+    });
+    const c = ctx();
+    const recs = await collect(new PlaidConnector().sync(c));
+    expect(recs.filter((r) => r.object === "account")).toHaveLength(1);
+    expect(c.needsPerson).toBeUndefined();
+  });
+
+  // Review S2 (M29): `brokerage` is an investment-type account too, so a link listing only one is not "a link with no
+  // investment account", whose positions an empty-set sweep would remove. MUTATION: drop `brokerage` → swept → red.
+  it("a link listing only a `brokerage`-type account sweeps no positions", async () => {
+    mockLink({ listed: accountsGetResponse([RAW_ACCOUNT_RETIREMENT]) });
+    reconcileMock.mockClear();
+    await collect(new PlaidConnector().sync(ctx()));
+    expect(reconcileMock).not.toHaveBeenCalled();
   });
 
 });

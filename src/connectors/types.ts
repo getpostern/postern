@@ -30,6 +30,17 @@ export interface RawRecord {
   claim?: ClaimKind;
 }
 
+/**
+ * Every sentence a connector may store as a needs-person complaint (SyncContext.needsPerson): named here, so no
+ * run can store a sentence built from source data. Secret-free, no account detail; agents read them in
+ * describe_context (freshness.error.message) and the Console draws them as a banner's detail.
+ */
+export const NEEDS_PERSON_SENTENCES = {
+  /** A Plaid link that shares no account at all (src/connectors/plaid.ts). */
+  plaidNoAccounts: "this bank link shares no accounts; disconnect it, or use SimpleFIN for a brokerage",
+} as const;
+export type NeedsPersonSentence = (typeof NEEDS_PERSON_SENTENCES)[keyof typeof NEEDS_PERSON_SENTENCES];
+
 export interface SyncContext {
   userId: string;
   connectionId: string;
@@ -91,8 +102,7 @@ export interface SyncContext {
   unfinished?: string;
   /**
    * Set BY THE CONNECTOR during sync(): the source answered, and what it shares cannot be read until the
-   * PERSON acts at the source, in words with no data in them ("this bank link shares no accounts with
-   * Postern; …"). Not a failure of the run: what it yielded is written and its cursor saved, and
+   * PERSON acts at the source, as one of the named NEEDS_PERSON_SENTENCES (never a sentence built from data). Not a failure of the run: what it yielded is written and its cursor saved, and
    * `last_synced_at` says it ran to the end. But it is not a plain success either: the runner stores the
    * connection as `error` with this sentence and `needs_person`, so core/freshness.ts serves it as a
    * complaint the person must act on and the health word is `needs_person`, never `delivering`. The scheduler
@@ -100,7 +110,7 @@ export interface SyncContext {
    * writes no live record does not end the connection's first load (the source shares nothing yet). Wins over
    * `unfinished`. Unset = no such complaint.
    */
-  needsPerson?: string;
+  needsPerson?: NeedsPersonSentence;
   /**
    * Set BY THE CONNECTOR during sync(): how many entries the source holds that this connection could
    * not read (a body refused or left out every time, or not calendar or contact data), still being

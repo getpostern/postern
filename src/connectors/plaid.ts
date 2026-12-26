@@ -44,6 +44,7 @@
 // credentials — NEVER logged. Every client failure throws a clean error carrying status (+ a non-secret
 // Plaid error_code at most), never token material.
 
+import { NEEDS_PERSON_SENTENCES } from "./types.js";
 import type {
   Connector,
   RawRecord,
@@ -475,11 +476,11 @@ export function isInvestmentAccount(a: { type?: string | null }): boolean {
 
 /**
  * The complaint of a link that shares no account at all (SyncContext.needsPerson; plan acceptance 5): never
- * told as healthy. Secret-free, no account detail. The Console draws it as the banner's detail beside its
- * "Reconnect at Plaid"; describe_context serves it in freshness.error.message.
+ * told as healthy. Secret-free, no account detail. It names only what works for certain: disconnecting the
+ * link (an empty link still carries Plaid's Transactions fee), and SimpleFIN for a brokerage. Not "reconnect":
+ * Plaid's reference does not show that update mode shares an account a link made for transactions left out.
  */
-export const PLAID_NO_ACCOUNTS_MESSAGE =
-  "this bank link shares no accounts with Postern; reconnect it at Plaid to share an account, or disconnect it";
+export const PLAID_NO_ACCOUNTS_MESSAGE = NEEDS_PERSON_SENTENCES.plaidNoAccounts;
 
 /**
  * The fact a Plaid link with an investment account is served with while its holdings are not read (plan
@@ -790,16 +791,53 @@ function plaidDateToIso(date?: string | null, datetime?: string | null): string 
  * code reads `action_required`, which would offer an update-mode Reconnect that cannot work). Only a new
  * exchange of the same Item (exchangeAndStore) makes it live again.
  */
-async function persistItemHealth(connectionId: string, info: PlaidItemGet, institutionName: string | null): Promise<void> {
+async function persistItemHealth(
+  connectionId: string,
+  info: PlaidItemGet,
+  knownName: string | null,
+  freshName: string | null,
+): Promise<void> {
   const status = classifyItemError(info.errorCode, info.consentExpirationTime);
+  // The name: the credential's own, once set, is never changed; else the name the link's accounts already
+  // carry; else a freshly read one. Never null over a known name (see sync(), THE BANK'S NAME).
   await pool.query(
     `update provider_credentials pc
         set item_status = $2, item_error_code = $3, consent_expiration_time = $4,
-            institution_name = coalesce($6, pc.institution_name)
+            institution_name = coalesce(pc.institution_name, $6, $7)
        from connectors c
-      where c.id = $1 and c.credential_id = pc.id and pc.item_status is distinct from $5`,
-    [connectionId, status, info.errorCode, info.consentExpirationTime, ITEM_REMOVED, institutionName],
+      where c.id = $1 and c.credential_id = pc.id and pc.user_id = c.user_id and pc.item_status is distinct from $5`,
+    [connectionId, status, info.errorCode, info.consentExpirationTime, ITEM_REMOVED, knownName, freshName],
   );
+}
+
+/**
+ * The names this link already carries: the credential's (migration 0029), else the first name its accounts
+ * carry (by source id, deterministic), and each account's own. A merged (`union:`) row is not the link's own.
+ * Best-effort: a failed read knows no name (the sync then reads one, as before this change).
+ */
+async function storedNames(connectionId: string): Promise<{ link: string | null; byAccount: Map<string, string> }> {
+  try {
+    const r = await pool.query<{ link_name: string | null; source_object_id: string | null; institution_name: string | null }>(
+      `select pc.institution_name as link_name, fa.source_object_id, fa.institution_name
+         from connectors c
+         join provider_credentials pc on pc.id = c.credential_id and pc.user_id = c.user_id
+         left join finance_accounts fa
+           on fa.connection_id = c.id and fa.user_id = c.user_id and fa.source_object_id not like 'union:%'
+          and fa.institution_name is not null and btrim(fa.institution_name) <> ''
+        where c.id = $1
+        order by fa.source_object_id`,
+      [connectionId],
+    );
+    const byAccount = new Map<string, string>();
+    for (const row of r.rows) {
+      if (row.source_object_id != null && row.institution_name != null) byAccount.set(row.source_object_id, row.institution_name);
+    }
+    const credential = r.rows[0]?.link_name;
+    const link = credential != null && credential.trim() !== "" ? credential : ([...byAccount.values()][0] ?? null);
+    return { link, byAccount };
+  } catch {
+    return { link: null, byAccount: new Map() };
+  }
 }
 
 // ── The connector ────────────────────────────────────────────────────────────────────────────────
@@ -855,25 +893,32 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
     // combined call), BEST-EFFORT, BEFORE reading the Item's data. Persisting health UP FRONT means
     // a broken Item is detected even when the subsequent reads go QUIET or throw — so describe_context's
     // health is honest and last_synced_at can't lie. Never breaks the sync (a health/enrichment failure is
-    // swallowed). The name is Plaid's `item.institution_name`, else /institutions/get_by_id's; it is stored
-    // on the credential too (migration 0029), so a bank with no account is still named.
+    // swallowed). The persistItemHealth DB-write is in its OWN inner try/catch, SEPARATE from the network
+    // enrichment: the two are independent best-efforts.
     //
-    // The persistItemHealth DB-write is in its OWN inner try/catch, SEPARATE from the network enrichment: a
-    // health-persist DB hiccup must NOT suppress institution enrichment (nor make the network-only unit path
-    // DB-dependent). The two are independent best-efforts. /institutions/get_by_id is asked only when the
-    // Item carries no name of its own.
-    let institutionName: string | null = null;
+    // THE BANK'S NAME, a KNOWN name first (every account is now written on every sync, and for Plaid the
+    // name is the only cross-provider merge key, so a changed name re-keys the merge and tells every account
+    // as changed): an account row that already carries a name keeps it, exactly; any other account takes the
+    // link's known name (the credential's, migration 0029; else the first name its accounts already carry).
+    // Only a link that has no name at all takes a freshly read one, in the order the name was read before
+    // this change: /institutions/get_by_id first, the Item's own `institution_name` as the fallback. A read
+    // that gives no name, or fails, never changes or erases a known one.
+    const stored = await storedNames(ctx.connectionId);
+    let freshName: string | null = null;
     try {
       const info = await itemGet(accessToken);
-      institutionName = info.institutionName ?? (info.institutionId ? await institutionsGet(info.institutionId) : null);
+      if (stored.link == null) {
+        freshName = (info.institutionId ? await institutionsGet(info.institutionId) : null) ?? info.institutionName;
+      }
       try {
-        await persistItemHealth(ctx.connectionId, info, institutionName);
+        await persistItemHealth(ctx.connectionId, info, stored.link, freshName);
       } catch {
         // best-effort health persist — a DB hiccup here never blocks the enrichment or the sync.
       }
     } catch {
-      institutionName = null;
+      freshName = null;
     }
+    const institutionName = stored.link ?? freshName;
 
     // THE account list. A failure here fails the sync: an account list that could not be read must never
     // read as "this link shares no accounts" (accountsGet fails loud on a changed shape too).
@@ -915,7 +960,7 @@ export class PlaidConnector implements Connector<AccountRow | TransactionRow | H
     }
 
     for (const a of accountsById.values()) {
-      const raw: AccountRaw = { ...a, institution_name: institutionName };
+      const raw: AccountRaw = { ...a, institution_name: stored.byAccount.get(a.account_id) ?? institutionName };
       yield { object: "account", externalId: a.account_id, raw, cursor: finalCursor };
     }
     for (const t of txnsById.values()) {

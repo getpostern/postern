@@ -337,9 +337,14 @@ async function describeContextInner(
     const financeIds = rows.filter((r) => r.sector === "finance").map((r) => r.id);
     const labels = await institutionLabels(ctx.userId, financeIds);
     // What each Plaid link holds of investments (one query, only when a Plaid connection is present). Best-effort
-    // like the labels: a fact beside the connection, never a reason to blank the list.
+    // like the labels: a fact beside the connection, never a reason to blank the list. A failed read is not
+    // silent: one line on stderr (the operator's log), with the masked error and no account detail, and the
+    // connections are then served without the fact.
     const plaidIds = rows.filter((r) => r.provider === "plaid").map((r) => r.id);
-    const holdingsFacts = await plaidHoldingsFacts(ctx.userId, plaidIds).catch(() => new Map<string, PlaidHoldingsFact>());
+    const holdingsFacts = await plaidHoldingsFacts(ctx.userId, plaidIds).catch((err: unknown) => {
+      console.error(JSON.stringify({ label: "describeContext.plaidHoldingsFacts", failed: true, error: maskError(String(err)) }));
+      return new Map<string, PlaidHoldingsFact>();
+    });
     const loading = await historyLoading(
       ctx.userId,
       rows.map((r) => r.id),

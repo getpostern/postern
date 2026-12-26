@@ -32,13 +32,17 @@ let listed: unknown[] = [];
 let pages: Array<Record<string, unknown>> = [];
 let pageIndex = 0;
 let calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+/** /item/get's answer (default: the Item names "Sample Brokerage"); /institutions/get_by_id's (default: refused). */
+let itemAnswer: { status: number; body: unknown } = { status: 200, body: ITEM_GET_NAMED_RESPONSE };
+let institutionAnswer: { status: number; body: unknown } = { status: 400, body: { error_code: "NOT_MOCKED" } };
 
 function installPlaid(): void {
   globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const path = new URL(String(url)).pathname;
     const body = init?.body ? (JSON.parse(init.body as string) as Record<string, unknown>) : {};
     calls.push({ path, body });
-    if (path === "/item/get") return new Response(JSON.stringify(ITEM_GET_NAMED_RESPONSE), { status: 200 });
+    if (path === "/item/get") return new Response(JSON.stringify(itemAnswer.body), { status: itemAnswer.status });
+    if (path === "/institutions/get_by_id") return new Response(JSON.stringify(institutionAnswer.body), { status: institutionAnswer.status });
     if (path === "/accounts/get") return new Response(JSON.stringify(accountsGetResponse(listed)), { status: 200 });
     if (path === "/transactions/sync") {
       const page = pages[Math.min(pageIndex++, pages.length - 1)];
@@ -97,6 +101,41 @@ async function told(connectionId: string): Promise<string[]> {
   return r.rows.map((x) => `${x.kind} ${x.object} ${x.source_object_id}`);
 }
 
+/** The live, served accounts of the test user with this mask (what query() serves: shadowed rows hidden). */
+async function servedFor(mask: string): Promise<Array<{ source_object_id: string }>> {
+  const pool = await db();
+  const r = await pool.query(
+    `select source_object_id from finance_accounts where user_id = $1 and mask = $2 and deleted_at is null and shadowed_by_id is null`,
+    [TEST_USER, mask],
+  );
+  return r.rows as Array<{ source_object_id: string }>;
+}
+
+/**
+ * A SimpleFIN account (as that connector stores one) and a loaded Plaid link that lists the same investment account
+ * (same institution name and last 4): after one sync the dedup merges them. Returns the Plaid link.
+ */
+async function seedMergedPair(itemId: string): Promise<{ connectionId: string; credentialId: string }> {
+  const pool = await db();
+  const sfCred = await pool.query(
+    `insert into provider_credentials (user_id, provider, custody, status) values ($1, 'simplefin', 'static_token', 'active') returning id`,
+    [TEST_USER],
+  );
+  const sfConn = await pool.query(
+    `insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, 'finance', 'simplefin', 'active') returning id`,
+    [TEST_USER, sfCred.rows[0].id],
+  );
+  await pool.query(
+    `insert into finance_accounts (connection_id, user_id, source_object_id, name, currency, current_balance, institution_name, mask, raw)
+     values ($1, $2, 'ACT-sample-4321', 'Sample Individual Brokerage (4321)', 'USD', 1250.5, 'Sample Brokerage', '4321', $3)`,
+    [sfConn.rows[0].id, TEST_USER, JSON.stringify({ id: "ACT-sample-4321", holdings: [{ id: "HOL-sample-1", symbol: "SMPL" }] })],
+  );
+  const link = await seedLink({ itemId, loaded: true });
+  listed = [RAW_ACCOUNT_BROKERAGE];
+  expect((await sync(link.connectionId)).ok).toBe(true);
+  return link;
+}
+
 describe.skipIf(!HAS_DB)("a Plaid link read through the runner (DB)", () => {
   beforeAll(async () => {
     process.env.PLAID_CLIENT_ID = "test-client-id";
@@ -113,6 +152,8 @@ describe.skipIf(!HAS_DB)("a Plaid link read through the runner (DB)", () => {
     pages = [page([], "cursor-sample-1")];
     pageIndex = 0;
     calls = [];
+    itemAnswer = { status: 200, body: ITEM_GET_NAMED_RESPONSE };
+    institutionAnswer = { status: 400, body: { error_code: "NOT_MOCKED" } };
     installPlaid();
     const pool = await db();
     await pool.query(`delete from finance_accounts where user_id = $1`, [TEST_USER]);
@@ -172,6 +213,7 @@ describe.skipIf(!HAS_DB)("a Plaid link read through the runner (DB)", () => {
     expect(dc.label).toBe("Sample Brokerage");
     const detail = await getConnectionDetail(ctx, connectionId);
     expect(detail.holdings).toEqual(fact);
+    expect(detail.shares_no_accounts).toBe(false);
   });
 
   // Acceptance 8 + the trap of replayed history. MUTATION: send no cursor on the second run (restart the drain)
@@ -233,6 +275,20 @@ describe.skipIf(!HAS_DB)("a Plaid link read through the runner (DB)", () => {
     const card = summarizeBanks([], await loadFinanceConnectors(TEST_USER)).find((b) => b.providers[0]?.connectionId === connectionId)!;
     expect(card.institution).toBe("Sample Brokerage");
     expect(card.health).toBe("error");
+    // The Console's connection detail says which complaint it is. MUTATION: serve it as false always → red.
+    const { getConnectionDetail } = await import("../core/lifecycle.js");
+    expect((await getConnectionDetail(ctx, connectionId)).shares_no_accounts).toBe(true);
+
+    // Review S2 (M13): a read that gives no name never erases a known one. MUTATION: store the fresh read alone
+    // (`institution_name = $7`) → the credential's name goes → red.
+    itemAnswer = { status: 200, body: { item: { item_id: "item_sample_1" } } };
+    await sync(connectionId);
+    const credName = await pool.query(
+      `select pc.institution_name from provider_credentials pc join connectors c on c.credential_id = pc.id where c.id = $1`,
+      [connectionId],
+    );
+    expect(credName.rows[0].institution_name).toBe("Sample Brokerage");
+    itemAnswer = { status: 200, body: ITEM_GET_NAMED_RESPONSE };
 
     // The same sentence on the next run keeps its start; the first load is still not over.
     const since1 = (await pool.query(`select failing_since from connectors where id = $1`, [connectionId])).rows[0].failing_since;
@@ -279,5 +335,109 @@ describe.skipIf(!HAS_DB)("a Plaid link read through the runner (DB)", () => {
     );
     expect(served.rows).toHaveLength(1);
     expect(String(served.rows[0].source_object_id)).toMatch(/^union:/);
+    // Review S2 (M21): the merged row is not the link's own account, so the link still counts one investment
+    // account. MUTATION: count `union:` rows too → 2 → red.
+    const { plaidHoldingsFacts } = await import("./plaid.js");
+    expect((await plaidHoldingsFacts(TEST_USER, [connectionId])).get(connectionId)?.investment_accounts).toBe(1);
+  });
+
+  // Review B1. A failed /item/get used to blank the name on every account written that run; for Plaid the name is
+  // the only merge key, so the merge dropped and every account was told as changed. MUTATION: write accounts with
+  // the fresh name only (drop the stored names) → a null name on every account → change entries, two served rows → red.
+  it("a quiet sync whose /item/get fails changes no name, tells no change, and keeps the merge", async () => {
+    const pool = await db();
+    const { connectionId } = await seedMergedPair("item-b1");
+    const before = await pool.query(`select count(*)::int as n from change_log where user_id = $1`, [TEST_USER]);
+    itemAnswer = { status: 500, body: { error_type: "API_ERROR", error_code: "INTERNAL_SERVER_ERROR" } };
+    expect((await sync(connectionId)).ok).toBe(true);
+    const after = await pool.query(`select count(*)::int as n from change_log where user_id = $1`, [TEST_USER]);
+    expect(after.rows[0].n).toBe(before.rows[0].n);
+    // The link's own row and the merged row it serves through both keep the name.
+    const names = await pool.query(`select institution_name from finance_accounts where connection_id = $1`, [connectionId]);
+    expect(names.rows.map((r) => r.institution_name)).toEqual(["Sample Brokerage", "Sample Brokerage"]);
+    expect(await servedFor("4321")).toHaveLength(1);
+  });
+
+  // Review S1. An existing link's accounts keep the exact name they carry, whatever Plaid's strings say now; the
+  // credential takes that name too. MUTATION: let a fresh name win over the stored ones → the accounts are renamed,
+  // told as changed → red. MUTATION: read the Item's name before get_by_id for a link with no name → red (unit test).
+  it("an existing link's accounts keep their stored name when Plaid's strings differ; nothing is told", async () => {
+    const pool = await db();
+    const { connectionId, credentialId } = await seedLink({ itemId: "item-s1", loaded: true });
+    listed = [RAW_ACCOUNT_BROKERAGE];
+    institutionAnswer = { status: 200, body: { institution: { name: "Sample Brokerage Inc." } } };
+    await sync(connectionId); // as a link synced before this change: its accounts carry get_by_id's name
+    await pool.query(`update provider_credentials set institution_name = null where id = $1`, [credentialId]); // pre-0029
+    const told1 = (await told(connectionId)).length;
+
+    institutionAnswer = { status: 200, body: { institution: { name: "Sample Brokerage Holdings" } } };
+    itemAnswer = { status: 200, body: { item: { item_id: "item_sample_1", institution_id: "ins_sample_1", institution_name: "Sample Brokerage Co" } } };
+    listed = [RAW_ACCOUNT_BROKERAGE, RAW_ACCOUNT_RETIREMENT];
+    await sync(connectionId);
+    const names = await pool.query(
+      `select source_object_id, institution_name from finance_accounts where connection_id = $1 order by source_object_id`,
+      [connectionId],
+    );
+    expect(names.rows).toEqual([
+      { source_object_id: "acc_sample_1", institution_name: "Sample Brokerage Inc." },
+      { source_object_id: "acc_sample_2", institution_name: "Sample Brokerage Inc." }, // a new account takes the link's name
+    ]);
+    const cred = await pool.query(`select institution_name from provider_credentials where id = $1`, [credentialId]);
+    expect(cred.rows[0].institution_name).toBe("Sample Brokerage Inc.");
+    const entries = (await told(connectionId)).slice(told1);
+    expect(entries).toEqual(["appeared account acc_sample_2"]); // the new account only; no rename
+  });
+
+  // Review S2 (M19): the person's pause wins over a needs-person run, as over every other write. MUTATION: drop the
+  // `status not in ('paused', 'revoked')` guard on that write → the paused link reads 'error' → red.
+  it("a paused link whose run finds no account stays paused", async () => {
+    const pool = await db();
+    const { connectionId } = await seedLink({ itemId: "item-paused" });
+    await pool.query(`update connectors set status = 'paused' where id = $1`, [connectionId]);
+    await sync(connectionId);
+    const row = await pool.query(`select status, last_error from connectors where id = $1`, [connectionId]);
+    expect(row.rows[0]).toEqual({ status: "paused", last_error: null });
+  });
+
+  // Review S2 (M20): a link whose holdings ARE read says so. MUTATION: serve read=false always → red.
+  it("a link whose positions were read is served read=true, with no message", async () => {
+    const pool = await db();
+    const { connectionId } = await seedLink({ itemId: "item-read", loaded: true });
+    listed = [RAW_ACCOUNT_BROKERAGE];
+    await sync(connectionId);
+    await pool.query(
+      `insert into finance_holdings (connection_id, user_id, source_object_id, account_source_id, symbol, as_of)
+       values ($1, $2, 'acc_sample_1:sec_sample_1', 'acc_sample_1', 'SMPL', now())`,
+      [connectionId, TEST_USER],
+    );
+    const { plaidHoldingsFacts } = await import("./plaid.js");
+    expect((await plaidHoldingsFacts(TEST_USER, [connectionId])).get(connectionId)).toEqual({
+      investment_accounts: 1,
+      read: true,
+      message: null,
+    });
+  });
+
+  // Review S2 (M25): the Plaid poll view names a bank with no account by the name stored on its credential.
+  // MUTATION: drop the credential's name from the view → null → red. The view reads the local operator's rows.
+  it("the poll view names a bank with no account by its stored name", async () => {
+    const pool = await db();
+    const { LOCAL_USER_ID } = await import("../auth/sectors.js");
+    const cred = await pool.query(
+      `insert into provider_credentials (user_id, provider, custody, external_item_id, item_status, status, institution_name)
+       values ($1, 'plaid', 'byo_app', 'item-view-sample', 'ok', 'active', 'Sample Brokerage') returning id`,
+      [LOCAL_USER_ID],
+    );
+    try {
+      const conn = await pool.query(
+        `insert into connectors (user_id, credential_id, sector, provider, status) values ($1, $2, 'finance', 'plaid', 'active') returning id`,
+        [LOCAL_USER_ID, cred.rows[0].id],
+      );
+      const { loadPlaidConnectionViews } = await import("../rest/plaid-routes.js");
+      const [view] = await loadPlaidConnectionViews([conn.rows[0].id as string]);
+      expect(view.institutionName).toBe("Sample Brokerage");
+    } finally {
+      await pool.query(`delete from provider_credentials where id = $1`, [cred.rows[0].id]);
+    }
   });
 });

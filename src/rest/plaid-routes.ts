@@ -70,7 +70,7 @@ interface PlaidConnectionView {
  * the Item (provider_credentials.institution_name, migration 0029), null until the first sync resolves it.
  * Order is preserved to match the exchange order. NO token/secret is read.
  */
-async function loadPlaidConnectionViews(connectionIds: string[]): Promise<PlaidConnectionView[]> {
+export async function loadPlaidConnectionViews(connectionIds: string[]): Promise<PlaidConnectionView[]> {
   if (connectionIds.length === 0) return [];
   const res = await pool.query(
     `select c.id as connection_id,
