@@ -364,4 +364,50 @@ describe.skipIf(SKIP)(`backup and restore through the command (skipped when ${wh
     expect(await read(target, ownKey)).toBe(200);
     expect(postern(["stop"], target).code).toBe(0);
   }, 300_000);
+
+  it("a Ctrl-C during the snapshot, and during the archive write, leaves nothing in the output folder or the home", async () => {
+    const h = await newHome("ab");
+    expect(postern(["start"], h).code).toBe(0);
+    const pw = readFileSync(path.join(h.root, "pg", "password"), "utf8").trim();
+    const { default: pg } = await import("pg");
+    const c = new pg.Client({
+      host: path.join(h.root, "run"),
+      port: 54321,
+      user: "pci",
+      password: pw,
+      database: "pci",
+    });
+    await c.connect();
+    // Enough rows that the snapshot and the archive each take a moment.
+    await c.query(
+      `insert into audit_log (tool, decision, args)
+       select 'query', 'allow', jsonb_build_object('n', g, 'pad', repeat(md5(g::text), 8)) from generate_series(1, 400000) g`,
+    );
+    await c.end();
+    expect(postern(["stop"], h).code).toBe(0);
+
+    for (const moment of [/^\.postern-backup-\d+-/, /^\.postern-archive-\d+-[0-9a-f]{12}\.tmp$/]) {
+      const outDir = mkdtempSync(path.join(base, "out-"));
+      const child = spawn(
+        process.execPath,
+        ["--import", TSX, MAIN, "backup", "--out", path.join(outDir, "b.tar.gz"), "--home", h.root],
+        {
+          cwd,
+          stdio: ["ignore", "ignore", "pipe"],
+        },
+      );
+      let stderr = "";
+      child.stderr.on("data", (d) => (stderr += d));
+      const exited = new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
+      await until(`the moment ${moment}`, 120_000, () => readdirSync(outDir).some((f) => moment.test(f)), 5);
+      child.kill("SIGINT");
+      const code = await exited;
+      expect(stderr).toContain("Stopping (SIGINT)");
+      expect(code).toBe(1);
+      expect(readdirSync(outDir)).toEqual([]); // no archive, no temporary file, no staging folder
+      expect(readdirSync(h.root).filter((f) => f.startsWith(".postern-"))).toEqual([]);
+      expect(servers(h)).toEqual([]); // the database it started for the call is stopped
+      expect(existsSync(path.join(h.root, "run", "postern.lock"))).toBe(false);
+    }
+  }, 300_000);
 });

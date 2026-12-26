@@ -331,18 +331,15 @@ export async function backup(
     );
   }
   if (!opts.env) preflightFor(ctx);
-  const { runBackup, keyNotice } = await backupPart();
-  const r = await runBackup(localRuntime, {
-    home: opts.env ? null : ctx.home,
-    out,
-    fromEnvironment: opts.env,
-  });
+  const part = await backupPart();
+  const r = await stoppable(ctx, (signal) =>
+    part.backup(localRuntime, { home: opts.env ? null : ctx.home, out, fromEnvironment: opts.env, signal }),
+  );
   // Never on stdout: with --stdout, stdout is the archive.
   ctx.err(
     `Backup written: ${r.file === "-" ? "to stdout" : r.file} (${r.bytes} bytes, ${r.tables} tables, ${r.rows} rows).`,
   );
-  const key = keyNotice(r);
-  if (key) ctx.err(key);
+  for (const line of part.closingLines(r)) ctx.err(line); // the key line is last
   return 0;
 }
 
@@ -352,13 +349,37 @@ export async function restore(ctx: Context, file: string | undefined): Promise<n
     return 2;
   }
   preflightFor(ctx); // before the backup part creates the home
-  const { runRestore, keyNotice } = await backupPart();
-  const r = await runRestore(localRuntime, { home: ctx.home, file: path.resolve(file) });
+  const part = await backupPart();
+  const r = await stoppable(ctx, (signal) =>
+    part.restore(localRuntime, { home: ctx.home, file: path.resolve(file), signal }),
+  );
   ctx.err(`Restored ${r.tables} tables, ${r.rows} rows, made at migration ${r.backupMigrationHead}.`);
   ctx.err("Start it with: postern start");
-  const key = keyNotice(r);
-  if (key) ctx.err(key);
+  for (const line of part.closingLines(r)) ctx.err(line); // what the install now holds, the trust line; the key line last
   return 0;
+}
+
+/**
+ * Run a backup or a restore that a Ctrl-C, a SIGTERM or a hangup stops cleanly: the signal aborts it, the
+ * backup part removes what it wrote, and the command waits for that before it exits (an exit right away
+ * would leave half an archive or half a home). The abort rejects with the signal's reason.
+ */
+async function stoppable<T>(ctx: Context, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ac = new AbortController();
+  const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const handlers = signals.map((sig) => {
+    const h = (): void => {
+      if (!ac.signal.aborted) ctx.err(`Stopping (${sig}): removing what was written so far.`);
+      ac.abort(new DOMException(`stopped by ${sig}`, "AbortError"));
+    };
+    process.on(sig, h);
+    return [sig, h] as const;
+  });
+  try {
+    return await work(ac.signal);
+  } finally {
+    for (const [sig, h] of handlers) process.removeListener(sig, h);
+  }
 }
 
 export { LocalRefusal };

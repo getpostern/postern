@@ -21,6 +21,7 @@
 // no `_meta`), the answers to wrong calls that the new package changed, and the refusal of a request
 // that asks for task-augmented execution (kept from the 1.x package; see server.ts).
 
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi } from "vitest";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import type { AuthContext } from "../auth/index.js";
@@ -119,7 +120,12 @@ describe("the published surface matches the stored copy, in full", () => {
     const listed = (await peer.call("tools/list")).result;
     const modern = await modernAnswers([{ method: "server/discover" }, { method: "events/list" }]);
     const published = { note: NOTE, initialize: init.result, toolsList: listed, modern: { discover: modern.get(1)?.result, eventsList: modern.get(2)?.result } };
-    await expect(JSON.stringify(published, null, 2) + "\n").toMatchFileSnapshot("./published-tools.json");
+    // The server's identity carries the installed package's version, which every release moves: it is
+    // checked against package.json here and stored as a placeholder, so that a release changes no pin.
+    const text = JSON.stringify(published, null, 2);
+    const version = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+    expect(text).toContain(`"version": "${version}"`);
+    await expect(text.replaceAll(`"version": "${version}"`, '"version": "<package version>"') + "\n").toMatchFileSnapshot("./published-tools.json");
   });
 
   it("the legacy era shows none of the Events extension: not on initialize, and events/* is an unknown method there", async () => {

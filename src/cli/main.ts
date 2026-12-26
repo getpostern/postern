@@ -128,6 +128,10 @@ export async function cli(argv: string[]): Promise<number> {
       err(e.message);
       return 2;
     }
+    if (e instanceof Error && e.name === "AbortError") {
+      err(`Stopped: ${e.message}. Nothing of it was left behind.`);
+      return 1;
+    }
     err(`postern: ${e instanceof Error ? e.message : String(e)}`);
     return 1;
   }
