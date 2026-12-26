@@ -9,8 +9,8 @@ on:
     branches: [main]
   pull_request:
 
-# Least privilege. This job reads the repository and writes nothing; the only workflow here that
-# needs more is release-image.yml, which asks for `packages: write` at its own job level.
+# Least privilege. These jobs read the repository and write nothing; the only workflow here that
+# needs more is release.yml, whose two publish jobs ask for what they need at their own level.
 permissions:
   contents: read
 
@@ -97,3 +97,52 @@ jobs:
 
       - name: Audit production dependencies (high severity and above)
         run: npm audit --omit=dev --audit-level=high
+
+  # The database suite on the database programs that the npm package ships (ADR 0048), not on the
+  # container above: a socket-only Postgres from the pinned platform package, made and removed by
+  # scripts/test-db-bundled.sh in a temporary folder. It needs no service and no address.
+  db-bundled:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      # Optional packages ARE installed here: the Linux database programs are one.
+      - name: Install dependencies (clean, lockfile-exact)
+        run: npm ci
+
+      - name: Install Console dependencies (apps/web has its own lockfile)
+        run: npm ci --prefix apps/web
+
+      - name: The database suite on the shipped Postgres programs
+        run: npm run test:db:bundled
+
+  # The suite on macOS, without a database address (the database-gated files skip themselves). It is
+  # here for the tests of the one-command install that start the real database programs (src/local):
+  # macOS is half of the systems that install has to work on, and its database package differs.
+  test-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies (clean, lockfile-exact)
+        run: npm ci
+
+      - name: Install Console dependencies (apps/web has its own lockfile)
+        run: npm ci --prefix apps/web
+
+      - name: Test
+        run: npm test

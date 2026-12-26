@@ -9,7 +9,7 @@
 // there.
 
 import { describe, it, expect, afterEach, vi, type MockInstance } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -462,5 +462,134 @@ describe("third-party licence obligations", () => {
     expect(notices).toContain("CC-BY-4.0");
     // …and points at the font texts, so the fonts are discoverable from the repository root.
     for (const rel of FONT_LICENSES) expect(notices).toContain(rel);
+  });
+});
+
+// The release workflow is the only thing that publishes, and the order of its jobs is the control: a
+// proof that failed, was cancelled or was skipped must keep BOTH publishes from running (plan,
+// acceptance 23). That property lives entirely in the workflow's text, so the text is pinned here. No
+// YAML parser (no new dependency): jobs are the two-space keys under `jobs:`, which is how every
+// workflow in this repository is written, and each slice is guarded against matching nothing.
+describe("the release workflow publishes both ways, and only after every proof", () => {
+  const releasePath = ".github/workflows/release.yml";
+  const release = read(releasePath);
+
+  /** The jobs of a workflow: id -> the text of its block. */
+  function jobsOf(workflow: string): Map<string, string> {
+    const body = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
+    const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
+    const jobs = new Map<string, string>();
+    heads.forEach((m, i) => jobs.set(m[1], body.slice(m.index, heads[i + 1]?.index ?? body.length)));
+    return jobs;
+  }
+  /** The `needs` of one job block, in any of the three forms YAML allows. */
+  function needsOf(job: string): string[] {
+    const line = /^ {4}needs:[ \t]*(.*)$/m.exec(job);
+    if (!line) return [];
+    if (line[1].startsWith("["))
+      return line[1]
+        .replace(/[[\]\s]/g, "")
+        .split(",")
+        .filter(Boolean);
+    if (line[1]) return [line[1].trim()];
+    const names: string[] = [];
+    for (const l of job.slice(line.index + line[0].length + 1).split("\n")) {
+      const m = /^ {6}- ([a-z0-9-]+)\s*$/.exec(l);
+      if (!m) break;
+      names.push(m[1]);
+    }
+    return names;
+  }
+
+  const jobs = jobsOf(release);
+  const PUBLISH = ["publish-npm", "publish-image"];
+
+  it("replaces release-image.yml, and runs on a version tag or by hand, never on a pull request", () => {
+    expect(existsSync(new URL("../.github/workflows/release-image.yml", import.meta.url))).toBe(false);
+    expect(release).toMatch(/^on:\n {2}push:\n {4}tags: \["v\*"\]\n {2}workflow_dispatch:\n/m);
+    expect(release).not.toMatch(/pull_request/);
+  });
+
+  it("each publish job needs every other job, and nothing lets it look past a need", () => {
+    expect(jobs.size).toBeGreaterThan(8); // guard: the jobs were found
+    for (const p of PUBLISH) expect(jobs.has(p)).toBe(true);
+    const others = [...jobs.keys()].filter((j) => !PUBLISH.includes(j)).sort();
+    expect(others).toEqual(
+      expect.arrayContaining([
+        "version",
+        "pack",
+        "proof",
+        "proof-scripts-off",
+        "proof-root",
+        "container-move",
+        "db-bundled",
+      ]),
+    );
+    for (const p of PUBLISH) {
+      const job = jobs.get(p)!;
+      expect(needsOf(job).sort()).toEqual(others);
+      // A job-level `if:` (always(), !cancelled(), failure()) would run it past a need that failed.
+      expect(job).not.toMatch(/^ {4}if:/m);
+      // …and each one refuses on its own when a need did not succeed.
+      expect(job).toContain('n.result !== "success"');
+    }
+    // Guard for needsOf: a job with a one-name `needs` is read too.
+    expect(needsOf(jobs.get("pack")!)).toEqual(["version"]);
+  });
+
+  it("refuses a run that is not on a tag, and a tag that is not the package's version, before anything", () => {
+    const version = jobs.get("version")!;
+    expect(needsOf(version)).toEqual([]);
+    expect(version).toContain("refs/tags/v*)");
+    expect(version).toContain('require("./package.json").version');
+    expect(version).toMatch(/if \[ "\$pkg" != "\$tag" \]; then[\s\S]*?exit 1/);
+  });
+
+  it("publishes to npm by trusted publishing, with provenance, and stores no token", () => {
+    const npm = jobs.get("publish-npm")!;
+    expect(npm).toMatch(/^ {6}id-token: write$/m);
+    expect(npm).toMatch(/npm publish "\$tgz" --provenance/);
+    // The proven bytes, not a rebuild: the tarball from `pack`, checked against its sha256.
+    expect(npm).toContain("needs.pack.outputs.sha256");
+    expect(npm).not.toMatch(/npm pack|npm run build/);
+    // No stored npm token anywhere in the workflow.
+    expect(release).not.toMatch(/NODE_AUTH_TOKEN\s*:|NPM_TOKEN|secrets\.NPM/);
+  });
+
+  it("keeps the image publish as it was: both platforms, the tags, provenance, the SBOM and the attestation", () => {
+    const image = jobs.get("publish-image")!;
+    expect(image).toContain("platforms: linux/amd64,linux/arm64");
+    expect(image).toContain("type=raw,value=latest,enable=${{ github.event_name == 'push' }}");
+    for (const p of ["{{version}}", "{{major}}.{{minor}}", "{{major}}"])
+      expect(image).toContain(`pattern=${p}`);
+    expect(image).toContain("org.opencontainers.image.licenses=Apache-2.0");
+    expect(image).toContain("provenance: mode=max");
+    expect(image).toContain("sbom: true");
+    expect(image).toContain("actions/attest-build-provenance@");
+    expect(image).toMatch(/^ {6}packages: write$/m);
+    expect(image).toContain("Refuse an empty tag list");
+  });
+
+  it("proves the packed file on four systems and three Node lines", () => {
+    const proof = jobs.get("proof")!;
+    expect(proof).toContain("os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]");
+    expect(proof).toContain('node: ["22", "24", "26"]');
+    expect(proof).toContain("prove.mjs lifecycle");
+    expect(jobs.get("proof-root")!).toMatch(/sudo .*prove\.mjs root-refusal/);
+  });
+
+  it("CI runs the database suite on the shipped programs, and the whole suite on macOS", () => {
+    const ci = jobsOf(read(".github/workflows/ci.yml"));
+    expect(ci.get("db-bundled")).toContain("npm run test:db:bundled");
+    expect(ci.get("test-macos")).toMatch(/runs-on: macos-/);
+    // The lifecycle tests start the real database programs: no job may install without them.
+    for (const job of ci.values()) expect(job).not.toContain("--omit=optional");
+  });
+
+  it("the image does not mark itself as the npm install", () => {
+    // The npm path sets POSTERN_INSTALL=npm for its gateway, so that the vault's words name the home
+    // folder instead of the Docker volume. The image must never set it.
+    for (const text of [dockerfile, read("docker-compose.yml")])
+      expect(text).not.toContain("POSTERN_INSTALL");
   });
 });
