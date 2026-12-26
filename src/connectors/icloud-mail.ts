@@ -526,7 +526,7 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
     const windowed = typeof windowDays === "number" && Number.isFinite(windowDays) && windowDays > 0;
     const runStartedAt = new Date();
     // The sweep's fence, apart from the window's clock: sweepFence orders it against the rows' stamps
-    // (src/sync/fence.ts), and it must not move where the window starts. Taken before the first record.
+    // (src/sync/fence.ts). The window and both its bounds stay on the wall clock. Taken before the first record.
     const sweptFrom = sweepFence();
     const windowStartMs = windowed ? runStartedAt.getTime() - windowDays * DAY_MS : 0;
     // The 1-day pad absorbs INTERNALDATE date-granularity (RFC 3501 SINCE is date-granular).
@@ -719,7 +719,7 @@ export class IcloudMailConnector implements Connector<MailMessageRow> {
           {
             column: "received_at",
             from: new Date(windowStartMs + DAY_MS),
-            to: sweptFrom,
+            to: runStartedAt,
             resurrectPresent: true,
           },
         );

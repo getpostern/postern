@@ -1218,7 +1218,8 @@ describe("GmailConnector.sync — daily census + window-scoped sweep", () => {
     expect(window!.column).toBe("received_at");
     expect(Math.abs(window!.from.getTime() - (Date.now() - 179 * DAY_MS))).toBeLessThan(TOL_MS);
     expect(Math.abs(window!.to.getTime() - Date.now())).toBeLessThan(TOL_MS);
-    expect(window!.to.getTime()).toBe((startedAt as Date).getTime());
+    // The fence is its own clock (src/sync/fence.ts), taken just after the window's: never before its end.
+    expect((startedAt as Date).getTime()).toBeGreaterThanOrEqual(window!.to.getTime());
     // BLOCK fold #2: the sweep is self-healing — a census sighting resurrects a stale tombstone.
     expect(window!.resurrectPresent).toBe(true);
 

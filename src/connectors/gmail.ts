@@ -634,7 +634,7 @@ export class GmailConnector implements Connector<MailMessageRow> {
     const windowed = typeof windowDays === "number" && Number.isFinite(windowDays) && windowDays > 0;
     const runStartedAt = new Date();
     // The sweep's fence, apart from the window's clock: sweepFence orders it against the rows' stamps
-    // (src/sync/fence.ts), and it must not move where the window starts. Taken before the first record.
+    // (src/sync/fence.ts). The window and both its bounds stay on the wall clock. Taken before the first record.
     const sweptFrom = sweepFence();
     const windowStartMs = windowed ? runStartedAt.getTime() - windowDays * DAY_MS : 0;
     // The 1-day pad absorbs Gmail's documented INTERNALDATE quirks (fixed-Pacific day boundary;
@@ -877,7 +877,7 @@ export class GmailConnector implements Connector<MailMessageRow> {
         await reconcileObjectSnapshot(ctx.connectionId, "mail", "message", censusSoids, sweptFrom, {
           column: "received_at",
           from: new Date(windowStartMs + DAY_MS),
-          to: sweptFrom,
+          to: runStartedAt,
           resurrectPresent: true,
         });
         // Stamp ONLY after a successful sweep (a sweep failure throws past this — the clock never
