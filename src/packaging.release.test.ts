@@ -9,7 +9,7 @@
 // there.
 
 import { describe, it, expect, afterEach, vi, type MockInstance } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -210,7 +210,7 @@ describe("the image says how to publish it safely", () => {
 });
 
 describe("package identity and license", () => {
-  it("the gateway package is Postern, Apache-2.0, node>=22 — and still private", () => {
+  it("the gateway package is Postern, Apache-2.0, node>=22 — and publishable", () => {
     expect(pkg.name).toBe("postern");
     // The tree relicensed AGPL-3.0-or-later -> Apache-2.0: an AGPL SDK cannot be linked by a
     // commercial connector or agent author without opening their source, which forecloses the
@@ -218,10 +218,99 @@ describe("package identity and license", () => {
     // must agree; the three drifting apart is how a repo ends up claiming two licences at once.
     expect(pkg.license).toBe("Apache-2.0");
     expect((pkg.engines as Record<string, string>).node).toBe(">=22");
-    expect((pkg.repository as Record<string, string>).url).toContain("getpostern/postern");
-    // npm publication is deliberately out of scope — private:true is what keeps an accidental
-    // `npm publish` from shipping a package whose `files`/.npmignore nobody has designed yet.
-    expect(pkg.private).toBe(true);
+    // Exactly this string: npm's provenance and trusted publishing compare it with the repository the
+    // release workflow runs in, and refuse the publish when they differ.
+    expect((pkg.repository as Record<string, string>).url).toBe(
+      "git+https://github.com/getpostern/postern.git",
+    );
+    // This claim changed with install-with-one-command (design note, section 4). The package used to be
+    // `private: true`, which kept an accidental `npm publish` from shipping a package whose files nobody
+    // had designed. Now the files are designed (below, and the packed tarball is checked by
+    // src/packaging.pack.test.ts), and publishing is the release workflow's job alone.
+    expect("private" in pkg).toBe(false);
+    expect(pkg.bin).toEqual({ postern: "dist/cli/main.js" });
+    // No `os`/`cpu` field: on Windows the install must succeed so that Postern's own message can say
+    // what works, instead of npm's EBADPLATFORM.
+    expect("os" in pkg).toBe(false);
+    expect("cpu" in pkg).toBe(false);
+  });
+
+  it("`files` is exactly the shipped set, and every dependency is bundled", () => {
+    // Test helpers are compiled into dist/ by the build config and are taken out here.
+    expect(pkg.files).toEqual([
+      "dist/",
+      "!dist/test-support/",
+      "apps/web/dist/",
+      "db/migrations/",
+      "THIRD-PARTY-NOTICES.md",
+      "NOTICE",
+      "SECURITY.md",
+    ]);
+    // ADR 0048, point 8: the package carries the full tested tree. It is bundled, because npm 12 reads
+    // no npm-shrinkwrap.json (scripts/release-proof/pack-hooks.mjs). `true` bundles every dependency,
+    // so a dependency added later cannot be left out of the bundle by a list that was not updated.
+    expect(pkg.bundleDependencies).toBe(true);
+    // The lockfile says which packages that is; the packed tarball is checked against it.
+    const lock = JSON.parse(read("package-lock.json")) as {
+      packages: Record<string, { inBundle?: boolean; dev?: boolean }>;
+    };
+    const inBundle = Object.entries(lock.packages).filter(([, e]) => e.inBundle);
+    expect(inBundle.length).toBeGreaterThan(Object.keys(pkg.dependencies as object).length); // guard
+    for (const dep of Object.keys(pkg.dependencies as object)) {
+      expect(lock.packages[`node_modules/${dep}`]?.inBundle).toBe(true);
+    }
+    expect(inBundle.filter(([k, e]) => e.dev || k.includes("@embedded-postgres/"))).toEqual([]);
+  });
+
+  it("the npm package's database programs are four exact pins of one version, on the image's Postgres major", () => {
+    const opt = pkg.optionalDependencies as Record<string, string>;
+    expect(Object.keys(opt).sort()).toEqual([
+      "@embedded-postgres/darwin-arm64",
+      "@embedded-postgres/darwin-x64",
+      "@embedded-postgres/linux-arm64",
+      "@embedded-postgres/linux-x64",
+    ]);
+    const versions = new Set(Object.values(opt));
+    expect(versions.size).toBe(1);
+    const [version] = [...versions];
+    // Every published version carries a `-beta.N` label, so a range such as `^16.16.0-beta.19` would
+    // also take a later beta of the same version without a word (evidence page, trap 8). Exact only.
+    expect(version).toMatch(/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
+    // ADR 0048: the same Postgres major as the image, so one schema and one suite cover both ways.
+    const compose = read("docker-compose.yml");
+    const imageMajor = /^\s*image:\s*postgres:(\d+)\s*$/m.exec(compose)?.[1];
+    expect(imageMajor).toBeDefined(); // guard: the compose file's database image was found
+    expect(version.split(".")[0]).toBe(imageMajor);
+    // …and the lockfile holds the same exact versions (a hand edit of package.json alone is caught).
+    const lock = JSON.parse(read("package-lock.json")) as { packages: Record<string, { version?: string }> };
+    for (const name of Object.keys(opt)) expect(lock.packages[`node_modules/${name}`]?.version).toBe(version);
+  });
+
+  it("the version lives in package.json; the lockfile agrees, and nothing runs at install", () => {
+    // The release workflow refuses a tag that is not `v` + this version before anything is published.
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
+    const lock = JSON.parse(read("package-lock.json")) as {
+      version: string;
+      packages: Record<string, { version?: string }>;
+    };
+    expect(lock.version).toBe(pkg.version);
+    expect(lock.packages[""].version).toBe(pkg.version);
+    // Acceptance 16: it works when no install script runs, so it must not need one of its own.
+    const scripts = pkg.scripts as Record<string, string>;
+    for (const s of ["preinstall", "install", "postinstall"]) expect(scripts[s]).toBeUndefined();
+    // A pack in the checkout is refused: it would bundle the checkout's node_modules, where build tools
+    // and install scripts run. The one way to pack is scripts/release-proof/pack.mjs, which installs the
+    // bundle in a folder of its own (src/packaging.pack.test.ts proves what it makes).
+    expect(scripts.prepack).toBe("node scripts/release-proof/pack.mjs --refuse");
+    expect(scripts["pack:release"]).toBe("node scripts/release-proof/pack.mjs");
+  });
+
+  it("the image does not carry the npm package's database programs", () => {
+    // The image keeps its own Postgres (the compose file's). Its runner installs production
+    // dependencies without the optional ones, so the Linux platform package (about 58 MB) stays out.
+    const runner = dockerfile.slice(dockerfile.indexOf("AS runner"));
+    expect(runner.length).toBeGreaterThan(100); // guard: the runner stage was found
+    expect(runner).toMatch(/^RUN npm ci --omit=dev --omit=optional\s*$/m);
   });
 
   it("the Console package matches it", () => {
@@ -385,5 +474,139 @@ describe("third-party licence obligations", () => {
     expect(notices).toContain("CC-BY-4.0");
     // …and points at the font texts, so the fonts are discoverable from the repository root.
     for (const rel of FONT_LICENSES) expect(notices).toContain(rel);
+  });
+});
+
+// The release workflow is the only thing that publishes, and the order of its jobs is the control: a
+// proof that failed, was cancelled or was skipped must keep BOTH publishes from running (plan,
+// acceptance 23). That property lives entirely in the workflow's text, so the text is pinned here. No
+// YAML parser (no new dependency): jobs are the two-space keys under `jobs:`, which is how every
+// workflow in this repository is written, and each slice is guarded against matching nothing.
+describe("the release workflow publishes both ways, and only after every proof", () => {
+  const releasePath = ".github/workflows/release.yml";
+  const release = read(releasePath);
+
+  /** The jobs of a workflow: id -> the text of its block. */
+  function jobsOf(workflow: string): Map<string, string> {
+    const body = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
+    const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
+    const jobs = new Map<string, string>();
+    heads.forEach((m, i) => jobs.set(m[1], body.slice(m.index, heads[i + 1]?.index ?? body.length)));
+    return jobs;
+  }
+  /** The `needs` of one job block, in any of the three forms YAML allows. */
+  function needsOf(job: string): string[] {
+    const line = /^ {4}needs:[ \t]*(.*)$/m.exec(job);
+    if (!line) return [];
+    if (line[1].startsWith("["))
+      return line[1]
+        .replace(/[[\]\s]/g, "")
+        .split(",")
+        .filter(Boolean);
+    if (line[1]) return [line[1].trim()];
+    const names: string[] = [];
+    for (const l of job.slice(line.index + line[0].length + 1).split("\n")) {
+      const m = /^ {6}- ([a-z0-9-]+)\s*$/.exec(l);
+      if (!m) break;
+      names.push(m[1]);
+    }
+    return names;
+  }
+
+  const jobs = jobsOf(release);
+  const PUBLISH = ["publish-npm", "publish-image"];
+
+  it("replaces release-image.yml, and runs on a version tag or by hand, never on a pull request", () => {
+    expect(existsSync(new URL("../.github/workflows/release-image.yml", import.meta.url))).toBe(false);
+    expect(release).toMatch(/^on:\n {2}push:\n {4}tags: \["v\*"\]\n {2}workflow_dispatch:\n/m);
+    expect(release).not.toMatch(/pull_request/);
+  });
+
+  it("each publish job needs every other job, and nothing lets it look past a need", () => {
+    expect(jobs.size).toBeGreaterThan(8); // guard: the jobs were found
+    for (const p of PUBLISH) expect(jobs.has(p)).toBe(true);
+    const others = [...jobs.keys()].filter((j) => !PUBLISH.includes(j)).sort();
+    expect(others).toEqual(
+      expect.arrayContaining([
+        "version",
+        "pack",
+        "proof",
+        "proof-scripts-off",
+        "proof-root",
+        "container-move",
+        "db-bundled",
+      ]),
+    );
+    for (const p of PUBLISH) {
+      const job = jobs.get(p)!;
+      expect(needsOf(job).sort()).toEqual(others);
+      // A job-level `if:` (always(), !cancelled(), failure()) would run it past a need that failed.
+      expect(job).not.toMatch(/^ {4}if:/m);
+      // …and each one refuses on its own when a need did not succeed.
+      expect(job).toContain('n.result !== "success"');
+    }
+    // Guard for needsOf: a job with a one-name `needs` is read too.
+    expect(needsOf(jobs.get("pack")!)).toEqual(["version"]);
+  });
+
+  it("refuses a run that is not on a tag, and a tag that is not the package's version, before anything", () => {
+    const version = jobs.get("version")!;
+    expect(needsOf(version)).toEqual([]);
+    expect(version).toContain("refs/tags/v*)");
+    expect(version).toContain('require("./package.json").version');
+    expect(version).toMatch(/if \[ "\$pkg" != "\$tag" \]; then[\s\S]*?exit 1/);
+  });
+
+  it("publishes to npm by trusted publishing, with provenance, and stores no token", () => {
+    const npm = jobs.get("publish-npm")!;
+    expect(npm).toMatch(/^ {6}id-token: write$/m);
+    expect(npm).toMatch(/npm publish "\$tgz" --provenance/);
+    // The proven bytes, not a rebuild: the tarball from `pack`, checked against its sha256.
+    expect(npm).toContain("needs.pack.outputs.sha256");
+    expect(npm).not.toMatch(/npm pack|npm run build/);
+    // No stored npm token anywhere in the workflow.
+    expect(release).not.toMatch(/NODE_AUTH_TOKEN\s*:|NPM_TOKEN|secrets\.NPM/);
+  });
+
+  it("keeps the image publish as it was: both platforms, the tags, provenance, the SBOM and the attestation", () => {
+    const image = jobs.get("publish-image")!;
+    expect(image).toContain("platforms: linux/amd64,linux/arm64");
+    expect(image).toContain("type=raw,value=latest,enable=${{ github.event_name == 'push' }}");
+    for (const p of ["{{version}}", "{{major}}.{{minor}}", "{{major}}"])
+      expect(image).toContain(`pattern=${p}`);
+    expect(image).toContain("org.opencontainers.image.licenses=Apache-2.0");
+    expect(image).toContain("provenance: mode=max");
+    expect(image).toContain("sbom: true");
+    expect(image).toContain("actions/attest-build-provenance@");
+    expect(image).toMatch(/^ {6}packages: write$/m);
+    expect(image).toContain("Refuse an empty tag list");
+  });
+
+  it("proves the packed file on four systems and three Node lines", () => {
+    const proof = jobs.get("proof")!;
+    expect(proof).toContain("os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]");
+    expect(proof).toContain('node: ["22", "24", "26"]');
+    expect(proof).toContain("prove.mjs lifecycle");
+    expect(jobs.get("proof-root")!).toMatch(/sudo .*prove\.mjs root-refusal/);
+  });
+
+  it("CI runs the database suite on the shipped programs, and the whole suite on macOS", () => {
+    const ci = jobsOf(read(".github/workflows/ci.yml"));
+    expect(ci.get("db-bundled")).toContain("npm run test:db:bundled");
+    expect(ci.get("test-macos")).toMatch(/runs-on: macos-/);
+    // The lifecycle tests start the real database programs: no job may install without them.
+    for (const job of ci.values()) expect(job).not.toContain("--omit=optional");
+  });
+
+  it("the image marks itself as the image install, and nothing marks it as the npm install", () => {
+    // The npm path sets POSTERN_INSTALL=npm for its gateway, so that the vault's words name the home
+    // folder instead of the Docker volume. The image sets `image`: `postern backup --env` runs only where
+    // that marker is set, because on an npm install it would read the shell's database address and a
+    // key path relative to the working folder.
+    const runner = dockerfile.slice(dockerfile.indexOf("AS runner"));
+    expect(runner.length).toBeGreaterThan(100); // guard: the runner stage was found
+    expect(runner).toMatch(/^ENV POSTERN_INSTALL=image\s*$/m);
+    for (const text of [dockerfile, read("docker-compose.yml")])
+      expect(text).not.toMatch(/POSTERN_INSTALL[=:]\s*"?npm/);
   });
 });

@@ -1,0 +1,66 @@
+/* global Buffer */
+// SPDX-License-Identifier: Apache-2.0
+//
+// A registry of one package, on 127.0.0.1, for the release proof.
+//
+// It serves the packed file, byte for byte, as `postern@<version>`, so the proof installs it the way a
+// person does (`npm install -g postern`, `npx postern`), by name from a registry, and not by a path.
+// npm treats a path differently: on 26 December 2026 an install of the tarball by its path ignored the
+// npm-shrinkwrap.json that the package then carried, which a registry install took. (The package now
+// bundles its dependencies instead; see pack.mjs.) Every other request goes on to the public
+// registry, which is what a person's npm reaches. npm sends them here because it rewrites the public
+// registry's tarball addresses to the configured registry; npm 12 refuses a tarball address of another
+// host than the configured registry (EALLOWREMOTE), so that rewrite must stay on.
+
+import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+
+const UPSTREAM = "https://registry.npmjs.org";
+
+/** Starts the registry. Resolves { url, name, version, close() }. */
+export async function startRegistry(tgz) {
+  const bytes = readFileSync(tgz);
+  const pkg = JSON.parse(execFileSync("tar", ["-xzOf", tgz, "package/package.json"], { encoding: "utf8" }));
+  const integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64");
+  const shasum = createHash("sha1").update(bytes).digest("hex");
+  const file = `/${pkg.name}/-/${pkg.name}-${pkg.version}.tgz`;
+
+  const server = createServer((req, res) => {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const url = (req.url ?? "/").split("?")[0];
+    if (url === `/${pkg.name}`) {
+      const version = {
+        ...pkg,
+        _id: `${pkg.name}@${pkg.version}`,
+        // What the public registry records for a version: whether its tarball holds a shrinkwrap.
+        _hasShrinkwrap: false,
+        dist: { tarball: base + file, integrity, shasum },
+      };
+      const body = JSON.stringify({
+        name: pkg.name,
+        "dist-tags": { latest: pkg.version },
+        versions: { [pkg.version]: version },
+      });
+      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (url === file) {
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": bytes.length });
+      res.end(bytes);
+      return;
+    }
+    res.writeHead(302, { location: UPSTREAM + req.url });
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    name: pkg.name,
+    version: pkg.version,
+    integrity,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
