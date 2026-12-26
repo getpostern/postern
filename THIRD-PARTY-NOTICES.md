@@ -3,7 +3,7 @@
 Postern itself is licensed under the **Apache License, Version 2.0** — the full
 text is in [`LICENSE`](LICENSE). This file covers everything Postern *redistributes* that somebody
 else wrote: the vendored font binaries, and the npm packages that ride along in the published Docker
-image and in the built Console bundle.
+image, in the npm package and in the built Console bundle.
 
 It also records the database programs that the npm package brings in as dependencies, with what they bundle and their licences. Postern does not redistribute those; [Database programs](#database-programs--the-npm-install-only) says why.
 
@@ -16,8 +16,8 @@ Four artefacts leave this repository, and they carry different third-party paylo
 | artefact | third-party content |
 |---|---|
 | the git repository | the six `.woff2` font binaries (committed); no vendored npm code — only `package-lock.json` references |
-| the Docker image | the fonts, the **54**-package production npm tree (with seven packages compiled into one of them, see below), the built Console bundle, and this file |
-| the npm package | the built Console bundle (with the fonts and their licence texts) and this file. Its `dist/` is Postern's own code. It holds no `node_modules`: npm installs the dependencies from the registry, the tree that `npm-shrinkwrap.json` pins |
+| the Docker image | the fonts, the **53**-package production npm tree (with seven packages compiled into one of them, see below), the built Console bundle, and this file |
+| the npm package | the fonts, the **54**-package production npm tree bundled in its own `node_modules` (the image's 53, and `pg-cloudflare`), the built Console bundle, and this file. Its `dist/` is Postern's own code. It holds none of the database programs: npm fetches the one for the machine (below) |
 | `apps/web/dist` (the Console bundle) | the fonts, plus **6** MIT packages compiled into the JS |
 
 Build-time tooling (TypeScript, Vite, ESLint, Vitest and their trees) is **not** redistributed: the runner stage installs with `npm ci --omit=dev --omit=optional`, so none of it exists in the image, and neither do the database programs of the npm install. It is surveyed below anyway, because it is resolved from the lockfile a reader of this repository will install.
@@ -52,17 +52,17 @@ licence field — which is precisely why the standalone texts are required.
 
 ## npm packages
 
-Every dependency was surveyed from the installed trees on 2026-12-26. Reproduce with:
+Every dependency was surveyed on 2026-12-26, from the installed tree and from the packed npm package. Reproduce with:
 
 ```
-npm ls --omit=dev --omit=optional --all --parseable      # the 54 packages that ship in the image
+npm ls --omit=dev --omit=optional --all --parseable      # 54 paths: the packages bundled in the npm package
 ```
 
 then read the `license` field of each resolved `package.json`.
 
-### Production tree — ships in the Docker image (54 packages)
+### Production tree — bundled in the npm package (54 packages), and in the Docker image (53)
 
-A global install of the npm package installs the same 54 packages, and one database package for the machine (below).
+The npm package bundles all 54 in its own `node_modules`. The image installs with `--omit=optional`, which leaves out `pg-cloudflare` (MIT), an optional package that Node never loads: so the image holds 53, and 43 of them are MIT. The table counts the 54.
 
 | licence | count |
 |---|---|
@@ -75,7 +75,9 @@ A global install of the npm package installs the same 54 packages, and one datab
 
 The tree was 134 packages until the MCP adapter moved from `@modelcontextprotocol/sdk` 1.x to `@modelcontextprotocol/server` 2.x and `@modelcontextprotocol/node` 2.x (2026-12-20). The 1.x package and its own tree (85 packages, among them `express`, `cors`, `jose` and `ajv`) are now development dependencies only: the 1.x client is kept to prove that clients of older protocol revisions still work.
 
-The tree became 54 packages on 2026-12-26 with one new dependency, `pg-copy-streams` 7.0.0 (MIT, no dependencies of its own). Postern's backup reads and writes the database through it. Its notices are [below](#pg-copy-streams-700--the-backups-copy-streams).
+The tree grew by one on 2026-12-26: `pg-copy-streams` 7.0.0 (MIT, no dependencies of its own), through which Postern's backup reads and writes the database.
+
+Every one of the 54 carries its licence text in its own folder, except three that ship none: `pg-copy-streams`, `pg-types` and `pgpass`. Their texts are [below](#three-bundled-packages-that-ship-no-licence-file).
 
 ### Code compiled into `@modelcontextprotocol/server` — ships in the image, inside that package's files
 
@@ -259,9 +261,9 @@ The complete list of contributors can be found at:
 - https://github.com/garycourt/uri-js/graphs/contributors
 ```
 
-### `pg-copy-streams` 7.0.0 — the backup's copy streams
+### Three bundled packages that ship no licence file
 
-MIT. It ships in the image and is installed with the npm package. The published package has no separate licence file: its licence text is at the end of its `README.md`, which ships beside its code. Its file `obuf.js` is a modified copy of the package `obuf`, as that `README.md` says, and carries no notice of its own. So both notices are here, verbatim from the published tarballs.
+`pg-copy-streams` 7.0.0, `pg-types` 2.2.0 and `pgpass` 1.0.5 are MIT, and all three ship in the image and in the npm package. None of them has a licence file: each one's licence text is in its `README.md`, which ships beside its code. `pg-copy-streams` also carries a modified copy of the package `obuf` as its file `obuf.js`, as its `README.md` says, with no notice of its own. So the four notices are here, verbatim: the first three from the `README.md` in each published tarball, the fourth from the `LICENSE` file of `obuf`'s own published tarball (1.1.2, the version that `pg-copy-streams` 6 depended on).
 
 #### `pg-copy-streams` 7.0.0, from its `README.md`
 
@@ -312,6 +314,44 @@ NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+#### `pg-types` 2.2.0, from its `README.md`
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2014 Brian M. Carlson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+#### `pgpass` 1.0.5, from its `README.md`
+
+```text
+Copyright (c) 2013-2016 Hannes Hörl
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ### Console bundle — compiled into `apps/web/dist` (6 packages, all MIT)
