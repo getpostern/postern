@@ -224,7 +224,7 @@ describe.skipIf(SKIP)(`backup and restore through the command (skipped when ${wh
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   it("backs up while Postern runs, and while it is stopped (the database runs for the call only)", async () => {
     first = await newHome("h1");

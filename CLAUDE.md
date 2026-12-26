@@ -19,9 +19,9 @@ A push publishes, and so does an issue, a pull request, a branch name or a comme
 
 The things that are expensive to learn the hard way. Most were.
 
-- **Tests run ONLY against a `*_test` database.** The `*.db.test.ts` suite issues real `INSERT`/`DELETE`. A run against a live application DB wiped ~700 finance rows on 2026-06-17. A fail-closed guard in `vitest.globalSetup.ts` aborts unless `DATABASE_URL` matches `/_test$/`; **`PCI_TEST_DB=1` is a full bypass of that guard** and must never be set against a real database. Use `npm run test:db` — it brings its own throwaway Postgres and cannot touch a running gateway.
+- **Tests run ONLY against a `*_test` database.** The `*.db.test.ts` suite issues real `INSERT`/`DELETE`. A run against a live application DB wiped ~700 finance rows on 2026-06-17. A fail-closed guard in `vitest.globalSetup.ts` aborts unless `DATABASE_URL` matches `/_test$/`; **`PCI_TEST_DB=1` is a full bypass of that guard** and must never be set against a real database. Use `npm run test:db` — it brings its own throwaway Postgres and cannot touch a running gateway. `npm run test:db:bundled` does the same on the Postgres programs that the npm package ships, and needs no Docker.
 - **`npm test` needs `apps/web` deps installed** — root vitest collects the Console's `.test.tsx` files but a root-only install does not install them. Without `npm ci --prefix apps/web` (i.e. `npm run setup`) you get a wall of red suites and "Cannot find package 'react'". Never "fix" that by excluding `apps/web` from `vitest.config.ts`: it drops real tests and makes a loud failure silent.
-- **The vault master key lives in the container volume, NOT in a `./.pci/master.key` on the host.** Backing up a host copy yields a tarball that fails at restore with a silent `SecretAuthError`. Extract the key from the *running* container. **Never `docker compose down -v`** — removing the volume orphans every stored credential.
+- **The vault master key is `vault/master.key` in the install's home folder** (`~/.postern`, or `--home` / `POSTERN_HOME`), always resolved from the home and never from the working folder. It is the one thing that cannot be replaced: `postern backup` holds it, and that file is a secret. Never delete, move or print it, and never delete a home folder you did not create. A development or test run gets a `--home` of its own, never `~/.postern`. (On the old container install, which is no longer published, the key lives in the `pci_master_key` volume: take it from the running container, never from a host copy, and never run `docker compose down -v`.)
 - **Relative imports need `.js` extensions** (ESM + NodeNext). `npm run typecheck` enforces it.
 - **`amount` is signed, negative = money out** — so `spending = amount < 0` is the provider-agnostic predicate. Plaid is positive-out and gets **negated on write**; SimpleFIN passes through. Account balances follow the same rule (a liability owed is negative everywhere). `available_balance` is left as each provider reports it.
 - **`union:%` is a reserved `source_object_id` namespace** for dedup synthetics. `applyRecords` fail-closed rejects any provider record that plants or tombstones one.
@@ -52,6 +52,7 @@ Violating these is how a *helpful* agent breaks the product. They change only by
 - **A new sector is a new table plus a REGISTRY entry — never a control-plane change.** No joins between domains.
 - `src/core/` is the API core: eight primitives — `describeContext`, `getSchema`, `query`, `getRecord`, `getChanges`, `fetchLive`, `listActions`, `invokeAction`. **Everything else is an adapter over core.** MCP (`src/mcp/`) maps its tools 1:1 onto them and its Events methods onto `countChanges` (`changes.matched`) and `readHealth` (`connections.health`); REST mirrors the reads plus the onboarding/admin contract. Never a second implementation.
 - `query`/`get_record`/`get_changes` are always cache-only and instant. `fetch_live` is the one read-time upstream path.
+- **Postern is installed with npm** (ADR 0048): `src/cli/` is the `postern` command and `src/local/` the local runtime (one home folder, a bundled Postgres that it starts and stops, backup and restore). The command starts the same server; it is never a second implementation of anything the server does.
 
 ## Where the detail lives
 
@@ -66,6 +67,8 @@ Load these when the work calls for them, not before.
 | Finance cross-provider dedup | `src/core/finance-dedup.ts`, ADR 0021 / ADR 0022 |
 | Why something is the way it is | `docs/specs/decisions/` — the ADRs, indexed in that directory's README |
 | Installing and connecting sources | `docs/SETUP.md` |
+| The install, the home folder, the bundled database | `docs/specs/decisions/0048-an-npm-install-that-brings-its-own-postgres.md`, `src/local/` |
+| Cutting a release | `docs/runbooks/releasing.md` |
 | The trust boundary | `SECURITY.md` |
 | Plan a feature or a larger fix | skill `write-plan` (`.claude/skills/write-plan/`) |
 | Review a branch or a pull request | skill `review-change` (`.claude/skills/review-change/`) |
@@ -76,5 +79,5 @@ Load these when the work calls for them, not before.
 - **The order is: plan, branch, build, review, merge.** A larger change starts with a short plan. Every change goes through a pull request. Somebody other than the author reviews it; a second agent with a fresh context counts. A maintainer merges, and only when CI is green and no blocker is open.
 - **Decisions are written down before they are built.** Anything that binds the build — a shape, a constraint, a rejected alternative — belongs in an ADR under `docs/specs/decisions/`, numbered next after the highest. An ADR states the *why* and what may not change without a new decision; it is not a tutorial.
 - **A claim in a doc that the code has made false is a defect,** not a chore. Fix it in the same change that made it false.
-- **Verify before you report done:** `npm run typecheck`, `npm test`, `npm run lint`, and `npm run test:db` for anything database-backed. Run the mutation on any test you added.
+- **Verify before you report done:** `npm run typecheck`, `npm test`, `npm run lint`, and `npm run test:db` (or `npm run test:db:bundled`, which needs no Docker) for anything database-backed. Run the mutation on any test you added.
 - **Optimize for the person.** Measure every decision against the three properties above and "the most convenient thing for the user."

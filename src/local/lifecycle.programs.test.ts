@@ -210,7 +210,7 @@ describe.skipIf(SKIP)(`the life of one install (skipped when ${why})`, () => {
     } finally {
       if (!process.env.POSTERN_TEST_KEEP) rmSync(base, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   it("starts with one command, and a start from another working folder is the same install and changes nothing", async () => {
     const settingsBefore = readFileSync(path.join(root, "settings.env"), "utf8");

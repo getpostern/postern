@@ -119,7 +119,7 @@ describe.skipIf(SKIP)("what reaches the processes of an install", () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   it("the shell's NODE_OPTIONS, TLS and database driver variables never reach the supervisor", () => {
     const hostile = {

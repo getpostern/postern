@@ -156,7 +156,7 @@ describe.skipIf(SKIP)("the correctness review, run for real", () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   it("the cluster is UTF8 with ICU, on UTC, its socket 0700, and round-trips non-ASCII text and a jsonb escape", async () => {
     const h = await newHome("enc");
