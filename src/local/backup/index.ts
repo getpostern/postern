@@ -130,6 +130,9 @@ export function keyNotice(result: BackupResult | RestoreResult): string {
 
 /** What a restored install holds that lets someone in, and the lines that say it. Sanitized. */
 export interface RestoreReport extends RestoredAccess {
+  /** The Postern version that made the backup, and when, from its manifest, sanitized. */
+  readonly madeBy: string;
+  readonly madeAt: string;
   readonly trust: string;
   readonly lines: readonly string[];
 }
@@ -149,9 +152,11 @@ function plural(n: number, one: string, many: string): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-function makeReport(access: RestoredAccess): RestoreReport {
+function makeReport(access: RestoredAccess, manifest: Manifest): RestoreReport {
   return {
     ...access,
+    madeBy: printable(manifest.postern),
+    madeAt: printable(manifest.createdAt),
     trust: RESTORE_TRUST,
     lines: [
       RESTORE_TRUST,
@@ -595,7 +600,7 @@ export async function restore(
       backupMigrationHead: migrationHead(manifest).version,
     };
     keyLines.set(result, restoreKeyLine(manifest, home));
-    reports.set(result, makeReport(loaded.access));
+    reports.set(result, makeReport(loaded.access, manifest));
     return result;
   } catch (e) {
     // Nothing half-restored: the key this call wrote goes again, and the fresh store is thrown away. Not
