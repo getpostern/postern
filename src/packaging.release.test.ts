@@ -210,7 +210,7 @@ describe("the image says how to publish it safely", () => {
 });
 
 describe("package identity and license", () => {
-  it("the gateway package is Postern, Apache-2.0, node>=22 — and still private", () => {
+  it("the gateway package is Postern, Apache-2.0, node>=22 — and publishable", () => {
     expect(pkg.name).toBe("postern");
     // The tree relicensed AGPL-3.0-or-later -> Apache-2.0: an AGPL SDK cannot be linked by a
     // commercial connector or agent author without opening their source, which forecloses the
@@ -218,10 +218,87 @@ describe("package identity and license", () => {
     // must agree; the three drifting apart is how a repo ends up claiming two licences at once.
     expect(pkg.license).toBe("Apache-2.0");
     expect((pkg.engines as Record<string, string>).node).toBe(">=22");
-    expect((pkg.repository as Record<string, string>).url).toContain("getpostern/postern");
-    // npm publication is deliberately out of scope — private:true is what keeps an accidental
-    // `npm publish` from shipping a package whose `files`/.npmignore nobody has designed yet.
-    expect(pkg.private).toBe(true);
+    // Exactly this string: npm's provenance and trusted publishing compare it with the repository the
+    // release workflow runs in, and refuse the publish when they differ.
+    expect((pkg.repository as Record<string, string>).url).toBe(
+      "git+https://github.com/getpostern/postern.git",
+    );
+    // This claim changed with install-with-one-command (design note, section 4). The package used to be
+    // `private: true`, which kept an accidental `npm publish` from shipping a package whose files nobody
+    // had designed. Now the files are designed (below, and the packed tarball is checked by
+    // src/packaging.pack.test.ts), and publishing is the release workflow's job alone.
+    expect("private" in pkg).toBe(false);
+    expect(pkg.bin).toEqual({ postern: "dist/cli/main.js" });
+    // No `os`/`cpu` field: on Windows the install must succeed so that Postern's own message can say
+    // what works, instead of npm's EBADPLATFORM.
+    expect("os" in pkg).toBe(false);
+    expect("cpu" in pkg).toBe(false);
+  });
+
+  it("`files` is exactly the shipped set, and the shrinkwrap is in it", () => {
+    // `npm pack` leaves npm-shrinkwrap.json out unless `files` names it, and a registry install takes
+    // the tested dependency tree only from that file (ADR 0048, point 8). Test helpers are compiled into
+    // dist/ by the build config and are taken out here.
+    expect(pkg.files).toEqual([
+      "dist/",
+      "!dist/test-support/",
+      "apps/web/dist/",
+      "db/migrations/",
+      "THIRD-PARTY-NOTICES.md",
+      "NOTICE",
+      "SECURITY.md",
+      "npm-shrinkwrap.json",
+    ]);
+  });
+
+  it("the npm package's database programs are four exact pins of one version, on the image's Postgres major", () => {
+    const opt = pkg.optionalDependencies as Record<string, string>;
+    expect(Object.keys(opt).sort()).toEqual([
+      "@embedded-postgres/darwin-arm64",
+      "@embedded-postgres/darwin-x64",
+      "@embedded-postgres/linux-arm64",
+      "@embedded-postgres/linux-x64",
+    ]);
+    const versions = new Set(Object.values(opt));
+    expect(versions.size).toBe(1);
+    const [version] = [...versions];
+    // Every published version carries a `-beta.N` label, so a range such as `^16.16.0-beta.19` would
+    // also take a later beta of the same version without a word (evidence page, trap 8). Exact only.
+    expect(version).toMatch(/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
+    // ADR 0048: the same Postgres major as the image, so one schema and one suite cover both ways.
+    const compose = read("docker-compose.yml");
+    const imageMajor = /^\s*image:\s*postgres:(\d+)\s*$/m.exec(compose)?.[1];
+    expect(imageMajor).toBeDefined(); // guard: the compose file's database image was found
+    expect(version.split(".")[0]).toBe(imageMajor);
+    // …and the lockfile holds the same exact versions (a hand edit of package.json alone is caught).
+    const lock = JSON.parse(read("package-lock.json")) as { packages: Record<string, { version?: string }> };
+    for (const name of Object.keys(opt)) expect(lock.packages[`node_modules/${name}`]?.version).toBe(version);
+  });
+
+  it("the version lives in package.json; the lockfile agrees, and nothing runs at install", () => {
+    // The release workflow refuses a tag that is not `v` + this version before anything is published.
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
+    const lock = JSON.parse(read("package-lock.json")) as {
+      version: string;
+      packages: Record<string, { version?: string }>;
+    };
+    expect(lock.version).toBe(pkg.version);
+    expect(lock.packages[""].version).toBe(pkg.version);
+    // Acceptance 16: it works when no install script runs, so it must not need one of its own.
+    const scripts = pkg.scripts as Record<string, string>;
+    for (const s of ["preinstall", "install", "postinstall"]) expect(scripts[s]).toBeUndefined();
+    // The tarball is built fresh, with its shrinkwrap, by these two hooks (src/packaging.pack.test.ts
+    // proves what they do; this only pins that npm runs them).
+    expect(scripts.prepack).toBe("node scripts/release-proof/pack-hooks.mjs prepack");
+    expect(scripts.postpack).toBe("node scripts/release-proof/pack-hooks.mjs postpack");
+  });
+
+  it("the image does not carry the npm package's database programs", () => {
+    // The image keeps its own Postgres (the compose file's). Its runner installs production
+    // dependencies without the optional ones, so the Linux platform package (about 58 MB) stays out.
+    const runner = dockerfile.slice(dockerfile.indexOf("AS runner"));
+    expect(runner.length).toBeGreaterThan(100); // guard: the runner stage was found
+    expect(runner).toMatch(/^RUN npm ci --omit=dev --omit=optional\s*$/m);
   });
 
   it("the Console package matches it", () => {

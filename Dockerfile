@@ -58,9 +58,10 @@ LABEL org.opencontainers.image.title="Postern" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.vendor="Postern"
 
-# Production-only deps (omit dev: no tsx, no compilers in the runtime image).
+# Production-only deps (omit dev: no tsx, no compilers in the runtime image). Omit optional too: those
+# are the npm package's own Postgres programs (about 58 MB on Linux); the image uses the compose file's.
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev --omit=optional
 
 # Compiled gateway, the built Console, and the SQL the migrator applies (db/ holds schema.sql +
 # the forward-only db/migrations the entrypoint runs via dist/db/migrate.js).

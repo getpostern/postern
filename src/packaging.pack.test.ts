@@ -1,0 +1,214 @@
+// The PACKED package, not the checkout: this file runs `npm pack` for real and reads the tarball it
+// made. Its sibling src/packaging.release.test.ts reads package.json as text; that says what the
+// package CLAIMS. This says what npm actually PUTS IN IT, which is a different thing, and the gap has
+// already been paid for twice:
+//   - `npm pack` leaves npm-shrinkwrap.json out unless `files` names it, and a registry install then
+//     resolves every dependency afresh instead of taking the tested tree (ADR 0048, point 8).
+//   - `files` listed apps/web/dist/, and the tarball still held no Console, because apps/web/.gitignore
+//     ignores `dist` and an ignore file in a subfolder wins over `files`. Nothing in npm said so.
+//
+// The rules themselves live in scripts/release-proof/check-tarball.mjs, because the release workflow
+// runs the same check on the very tarball it publishes. This file runs that script on a fresh pack,
+// and then proves each of its rules can fail, by adding one bad thing at a time to the real tree.
+//
+// Slow on purpose (it builds the gateway and the Console): about ten seconds, once per run.
+
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
+const CHECKER = path.join(REPO_ROOT, "scripts", "release-proof", "check-tarball.mjs");
+const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
+
+/** Files a build of another day could have left; prepack must remove them before it builds. */
+const STALE = ["dist/stale-from-an-older-build.js", "apps/web/dist/stale-from-an-older-build.js"];
+
+interface CheckResult {
+  ok: boolean;
+  problems: string[];
+  files: string[];
+}
+
+function check(tgz: string, repo: string | null): CheckResult {
+  const r = spawnSync(process.execPath, [CHECKER, tgz, ...(repo ? ["--repo", repo] : [])], {
+    encoding: "utf8",
+  });
+  // Exit 2 means the checker could not check at all; that must never read as a result.
+  expect(r.status === 0 || r.status === 1, `check-tarball exited ${r.status}: ${r.stderr}`).toBe(true);
+  return JSON.parse(r.stdout) as CheckResult;
+}
+
+let work: string;
+let tgz: string;
+let packed: CheckResult;
+
+beforeAll(() => {
+  work = mkdtempSync(path.join(tmpdir(), "postern-pack-test-"));
+  for (const rel of STALE) {
+    mkdirSync(path.dirname(path.join(REPO_ROOT, rel)), { recursive: true });
+    writeFileSync(path.join(REPO_ROOT, rel), "// left by an older build\n");
+  }
+  const out = execFileSync(NPM, ["pack", "--json", "--pack-destination", work], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const answer = JSON.parse(out) as { filename: string }[];
+  expect(answer).toHaveLength(1);
+  tgz = path.join(work, answer[0].filename);
+  packed = check(tgz, REPO_ROOT);
+}, 300_000);
+
+afterAll(() => {
+  if (work) rmSync(work, { recursive: true, force: true });
+});
+
+describe("the packed tarball", () => {
+  it("is named for the package's version", () => {
+    const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string };
+    expect(path.basename(tgz)).toBe(`postern-${pkg.version}.tgz`);
+  });
+
+  it("holds what the plan requires and nothing private: no problem at all", () => {
+    // Guard: the checker really walked the tarball (a walk of nothing has no problems either).
+    expect(packed.files.length).toBeGreaterThan(100);
+    expect(packed.files).toContain("dist/index.js");
+    expect(packed.files).toContain("apps/web/dist/index.html");
+    expect(packed.files).toContain("npm-shrinkwrap.json");
+    expect(packed.files.filter((f) => f.startsWith("db/migrations/")).length).toBeGreaterThan(20);
+    expect(packed.problems).toEqual([]);
+  });
+
+  it("was built from this commit: a file an older build left does not reach it", () => {
+    for (const rel of STALE) {
+      expect(packed.files).not.toContain(rel);
+      // …because prepack removed the old build before it built again (guard: the file was planted).
+      expect(existsSync(path.join(REPO_ROOT, rel))).toBe(false);
+    }
+  });
+
+  it("leaves no shrinkwrap in the checkout, so `npm ci` there still reads the lockfile", () => {
+    expect(existsSync(path.join(REPO_ROOT, "npm-shrinkwrap.json"))).toBe(false);
+  });
+});
+
+// Each case takes the REAL unpacked tree, adds one defect, packs it again and asks the checker. A case
+// passes only when the checker names that defect; so a rule that cannot fire is a red test here.
+describe("the tarball check can fail", () => {
+  let tree: string;
+  beforeAll(() => {
+    tree = path.join(work, "tree");
+    mkdirSync(tree, { recursive: true });
+    execFileSync("tar", ["-xzf", tgz, "-C", tree]);
+  });
+
+  function variant(name: string, change: (pkgDir: string) => void): CheckResult {
+    const dir = path.join(work, `variant-${name}`);
+    cpSync(tree, dir, { recursive: true });
+    change(path.join(dir, "package"));
+    const file = path.join(work, `variant-${name}.tgz`);
+    execFileSync("tar", ["-czf", file, "-C", dir, "package"]);
+    return check(file, REPO_ROOT);
+  }
+  const write = (p: string, text: string) => {
+    mkdirSync(path.dirname(p), { recursive: true });
+    writeFileSync(p, text);
+  };
+
+  const cases: [string, (d: string) => void, RegExp][] = [
+    [
+      "test",
+      (d) => write(path.join(d, "dist/core/query.test.js"), "x"),
+      /dist\/core\/query\.test\.js: a test/,
+    ],
+    [
+      "fixture",
+      (d) => write(path.join(d, "dist/connectors/gmail.fixtures.js"), "x"),
+      /gmail\.fixtures\.js: a test/,
+    ],
+    [
+      "helper",
+      (d) => write(path.join(d, "dist/test-support/tls.js"), "x"),
+      /dist\/test-support\/tls\.js: a test helper/,
+    ],
+    [
+      "map",
+      (d) => write(path.join(d, "apps/web/dist/assets/index.js.map"), "{}"),
+      /index\.js\.map: a source map/,
+    ],
+    [
+      "plan",
+      (d) => write(path.join(d, "docs/specs/a-plan.md"), "x"),
+      /docs\/specs\/a-plan\.md: not part of the shipped set/,
+    ],
+    [
+      "source",
+      (d) => write(path.join(d, "src/index.ts"), "x"),
+      /src\/index\.ts: not part of the shipped set/,
+    ],
+    [
+      "no-console",
+      (d) => rmSync(path.join(d, "apps/web/dist"), { recursive: true }),
+      /apps\/web\/dist\/index\.html: missing/,
+    ],
+    ["no-shrinkwrap", (d) => rmSync(path.join(d, "npm-shrinkwrap.json")), /npm-shrinkwrap\.json: missing/],
+    [
+      "drifted-shrinkwrap",
+      (d) => {
+        const p = path.join(d, "npm-shrinkwrap.json");
+        const sw = JSON.parse(readFileSync(p, "utf8")) as { packages: Record<string, { version?: string }> };
+        sw.packages["node_modules/pg"].version = "8.0.0";
+        writeFileSync(p, JSON.stringify(sw, null, 2) + "\n");
+      },
+      /npm-shrinkwrap\.json: is not byte for byte the committed package-lock\.json/,
+    ],
+    [
+      "no-migration",
+      (d) => rmSync(path.join(d, "db/migrations/0001_baseline.sql")),
+      /db\/migrations: the tarball has/,
+    ],
+    [
+      "local-path",
+      (d) => write(path.join(d, "dist/leak.js"), `export const where = ${JSON.stringify(REPO_ROOT)};\n`),
+      /dist\/leak\.js: holds a path of the machine that packed it/,
+    ],
+    [
+      "private",
+      (d) => {
+        const p = path.join(d, "package.json");
+        writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, "utf8")), private: true }, null, 2));
+      },
+      /package\.json: has a private field/,
+    ],
+    [
+      "install-script",
+      (d) => {
+        const p = path.join(d, "package.json");
+        const pkg = JSON.parse(readFileSync(p, "utf8")) as { scripts: Record<string, string> };
+        writeFileSync(
+          p,
+          JSON.stringify({ ...pkg, scripts: { ...pkg.scripts, postinstall: "node x" } }, null, 2),
+        );
+      },
+      /package\.json: a postinstall script/,
+    ],
+    [
+      "no-bin-shebang",
+      (d) => write(path.join(d, "dist/cli/main.js"), "console.log('no shebang');\n"),
+      /dist\/cli\/main\.js: does not start with "#!\/usr\/bin\/env node"/,
+    ],
+  ];
+
+  for (const [name, change, problem] of cases) {
+    it(`names the defect: ${name}`, () => {
+      const r = variant(name, change);
+      expect(r.ok).toBe(false);
+      expect(r.problems.some((p) => problem.test(p))).toBe(true);
+    });
+  }
+});

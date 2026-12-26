@@ -1,0 +1,12 @@
+# Read by `npm pack` of the ROOT package only (the Console itself is never published).
+#
+# WHY THIS FILE EXISTS. The root package.json lists `apps/web/dist/` in `files`. npm honours `files` at
+# the root, but inside a subfolder an ignore file still wins over it, and with no .npmignore here npm
+# falls back to this folder's .gitignore, which ignores `dist`. The result was a tarball with no
+# Console in it, and nothing in npm said so. A .npmignore here replaces that .gitignore for packing.
+# src/packaging.pack.test.ts packs the package and fails when the Console is missing.
+#
+# Only `apps/web/dist/` is packed from this folder (the root `files` decides that); this file just
+# keeps a few files out of it that never belong in a published Console.
+*.map
+.DS_Store
