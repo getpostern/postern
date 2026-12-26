@@ -1305,7 +1305,7 @@ describe.skipIf(!HAS_DB)("a backup is consistent or refused", () => {
     const ascii = `pci_bk_${HOST_TAG}_${process.pid}_${dbSeq++}_test`;
     await admin((c) =>
       c.query(
-        `create database "${ascii}" encoding 'SQL_ASCII' template template0 lc_collate 'C' lc_ctype 'C'`,
+        `create database "${ascii}" encoding 'SQL_ASCII' template template0 locale_provider 'libc' lc_collate 'C' lc_ctype 'C'`,
       ),
     );
     createdDbs.push(ascii);

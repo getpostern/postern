@@ -13,6 +13,7 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
+  fchmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -117,6 +118,7 @@ describe("an archive on stdout", () => {
   it("a regular file the shell opened is made 0600 before the first byte", () => {
     const file = path.join(scratch(), "backup.tar.gz");
     const fd = openSync(file, "w", 0o644);
+    fchmodSync(fd, 0o644); // as the shell makes it, whatever the umask of the test run
     try {
       expect(fstatSync(fd).mode & 0o777).toBe(0o644);
       expect(prepareStdout(fd, () => false)).toBe("file");
