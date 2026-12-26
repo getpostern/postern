@@ -426,10 +426,11 @@
     changes/          <span class="c">← the bounded record of what changed (capture triggers, positions, prune)</span>
     mcp/  rest/       <span class="c">← the adapters: MCP (tools + Events), REST (reads mirror, onboarding, admin)</span>
     auth/  secrets/  audit/  sync/  oauth/  plaid/
+    cli/  local/      <span class="c">← the postern command: the home folder, its own Postgres, start at login, backup and restore</span>
   db/                 <span class="c">← schema.sql + forward-only migrations</span>
   apps/
     web/              <span class="c">← the Console UI (Vite + React, over REST)</span>
-  docker-compose.yml  <span class="c">← Postgres + the gateway (which serves the Console), one command</span></pre>
+  package.json        <span class="c">← one npm package: npx postern starts the gateway, the Console and its Postgres</span></pre>
     <p class="narrow">Everything in the tree is Apache-2.0. A split into separately published packages (<code class="inl">@pci/sdk</code> first) is a possible later step, not a rewrite.</p>
   </section>
 
