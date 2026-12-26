@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
 #
+# THE CONTAINER IMAGE IS NO LONGER PUBLISHED. Version 0.1.4 is the last image: Postern is installed
+# with npm (docs/SETUP.md, which also says how to move a container install to it). This file is kept
+# for the container installs that still run, and for contributors.
+#
 # Multi-stage build for the Postern gateway's durable container.
 #  - builder: install ALL deps (incl. tsc), compile the gateway TS -> dist/, and build the Console SPA.
 #  - runner:  production deps only (no tsx / no build toolchain), compiled artifacts, non-root.

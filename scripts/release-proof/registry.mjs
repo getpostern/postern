@@ -22,8 +22,12 @@ import { Readable } from "node:stream";
 
 const UPSTREAM = "https://registry.npmjs.org";
 
-/** Starts the registry. Resolves { url, name, version, close() }. */
-export async function startRegistry(tgz) {
+/**
+ * Starts the registry on `host` (127.0.0.1 unless told otherwise: the move from a container install
+ * gives the address of the containers' network on Linux, where a container cannot reach the host's
+ * loopback). Resolves { url, name, version, close() }.
+ */
+export async function startRegistry(tgz, { host = "127.0.0.1" } = {}) {
   const bytes = readFileSync(tgz);
   const pkg = JSON.parse(execFileSync("tar", ["-xzOf", tgz, "package/package.json"], { encoding: "utf8" }));
   const integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64");
@@ -31,7 +35,12 @@ export async function startRegistry(tgz) {
   const file = `/${pkg.name}/-/${pkg.name}-${pkg.version}.tgz`;
 
   const server = createServer((req, res) => {
-    const base = `http://127.0.0.1:${server.address().port}`;
+    // The tarball's address is the one this client reached the registry by: a container knows the host
+    // by another name than the host itself does.
+    const asked = req.headers.host ?? "";
+    const base = /^[A-Za-z0-9.:[\]-]{1,200}$/.test(asked)
+      ? `http://${asked}`
+      : `http://${host}:${server.address().port}`;
     const url = (req.url ?? "/").split("?")[0];
     if (url === `/${pkg.name}`) {
       const version = {
@@ -74,9 +83,10 @@ export async function startRegistry(tgz) {
         res.end();
       });
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => server.listen(0, host, resolve));
   return {
-    url: `http://127.0.0.1:${server.address().port}/`,
+    url: `http://${host}:${server.address().port}/`,
+    port: server.address().port,
     name: pkg.name,
     version: pkg.version,
     integrity,
