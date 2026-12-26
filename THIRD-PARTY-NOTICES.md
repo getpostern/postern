@@ -5,21 +5,22 @@ text is in [`LICENSE`](LICENSE). This file covers everything Postern *redistribu
 else wrote: the vendored font binaries, and the npm packages that ride along in the published Docker
 image and in the built Console bundle.
 
+It also records the database programs that the npm package brings in as dependencies, with what they bundle and their licences. Postern does not redistribute those; [Database programs](#database-programs--the-npm-install-only) says why.
+
 Nothing here overrides or is overridden by `LICENSE`. Each component below stays under its own terms.
 
 ## What is actually redistributed
 
-Three artefacts leave this repository, and they carry different third-party payloads:
+Four artefacts leave this repository, and they carry different third-party payloads:
 
 | artefact | third-party content |
 |---|---|
 | the git repository | the six `.woff2` font binaries (committed); no vendored npm code — only `package-lock.json` references |
-| the Docker image | the fonts, the **53**-package production npm tree (with seven packages compiled into one of them, see below), the built Console bundle, and this file |
+| the Docker image | the fonts, the **54**-package production npm tree (with seven packages compiled into one of them, see below), the built Console bundle, and this file |
+| the npm package | the built Console bundle (with the fonts and their licence texts) and this file. Its `dist/` is Postern's own code. It holds no `node_modules`: npm installs the dependencies from the registry, the tree that `npm-shrinkwrap.json` pins |
 | `apps/web/dist` (the Console bundle) | the fonts, plus **6** MIT packages compiled into the JS |
 
-Build-time tooling (TypeScript, Vite, ESLint, Vitest and their trees) is **not** redistributed: the
-runner stage installs with `npm ci --omit=dev`, so none of it exists in the image. It is surveyed
-below anyway, because it is resolved from the lockfile a reader of this repository will install.
+Build-time tooling (TypeScript, Vite, ESLint, Vitest and their trees) is **not** redistributed: the runner stage installs with `npm ci --omit=dev --omit=optional`, so none of it exists in the image, and neither do the database programs of the npm install. It is surveyed below anyway, because it is resolved from the lockfile a reader of this repository will install.
 
 ## Fonts (vendored binaries)
 
@@ -51,19 +52,21 @@ licence field — which is precisely why the standalone texts are required.
 
 ## npm packages
 
-Every dependency was surveyed from the installed trees on 2026-12-20. Reproduce with:
+Every dependency was surveyed from the installed trees on 2026-12-26. Reproduce with:
 
 ```
-npm ls --omit=dev --all --parseable      # the 53 packages that ship in the image
+npm ls --omit=dev --omit=optional --all --parseable      # the 54 packages that ship in the image
 ```
 
 then read the `license` field of each resolved `package.json`.
 
-### Production tree — ships in the Docker image (53 packages)
+### Production tree — ships in the Docker image (54 packages)
+
+A global install of the npm package installs the same 54 packages, and one database package for the machine (below).
 
 | licence | count |
 |---|---|
-| MIT | 43 |
+| MIT | 44 |
 | Apache-2.0 | 4 (`@modelcontextprotocol/server`, `@modelcontextprotocol/core`, `@modelcontextprotocol/node`, `@opentelemetry/api`) |
 | ISC | 3 |
 | MPL-2.0 | 1 (`ical.js`) |
@@ -71,6 +74,8 @@ then read the `license` field of each resolved `package.json`.
 | MIT OR EUPL-1.1+ | 1 (`@zone-eu/mailsplit`, taken under MIT) |
 
 The tree was 134 packages until the MCP adapter moved from `@modelcontextprotocol/sdk` 1.x to `@modelcontextprotocol/server` 2.x and `@modelcontextprotocol/node` 2.x (2026-12-20). The 1.x package and its own tree (85 packages, among them `express`, `cors`, `jose` and `ajv`) are now development dependencies only: the 1.x client is kept to prove that clients of older protocol revisions still work.
+
+The tree became 54 packages on 2026-12-26 with one new dependency, `pg-copy-streams` 7.0.0 (MIT, no dependencies of its own). Postern's backup reads and writes the database through it. Its notices are [below](#pg-copy-streams-700--the-backups-copy-streams).
 
 ### Code compiled into `@modelcontextprotocol/server` — ships in the image, inside that package's files
 
@@ -254,6 +259,61 @@ The complete list of contributors can be found at:
 - https://github.com/garycourt/uri-js/graphs/contributors
 ```
 
+### `pg-copy-streams` 7.0.0 — the backup's copy streams
+
+MIT. It ships in the image and is installed with the npm package. The published package has no separate licence file: its licence text is at the end of its `README.md`, which ships beside its code. Its file `obuf.js` is a modified copy of the package `obuf`, as that `README.md` says, and carries no notice of its own. So both notices are here, verbatim from the published tarballs.
+
+#### `pg-copy-streams` 7.0.0, from its `README.md`
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2013 Brian M. Carlson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+#### `obuf` 1.1.2, inside `pg-copy-streams` as `obuf.js`
+
+```text
+Copyright Fedor Indutny, 2015.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
 ### Console bundle — compiled into `apps/web/dist` (6 packages, all MIT)
 
 `react`, `react-dom`, `scheduler`, `react-router`, `@tanstack/react-query`, `@tanstack/query-core`.
@@ -263,8 +323,8 @@ Console installs leave no code in the bundle: `react-router-dom` only re-exports
 
 ### Development tree — resolved from the lockfile, not redistributed
 
-The two lockfiles hold 496 distinct packages, counted as name and version, including the builds of the
-tooling for other operating systems. Besides MIT and ISC, the licences seen are Apache-2.0 (24),
+The two lockfiles hold 502 distinct packages, counted as name and version, including the builds of the
+tooling for other operating systems and the four database packages below. Besides MIT and ISC, the licences seen are Apache-2.0 (24),
 MPL-2.0 (13), BSD-2-Clause (9), BSD-3-Clause (5), BlueOak-1.0.0 (4), MIT-0 (2), Python-2.0 (1,
 `argparse`), CC0-1.0 (1, `mdn-data`), CC-BY-4.0 (1, `caniuse-lite`) and MIT OR EUPL-1.1+ (1). None is
 copyleft over Postern's own source. Twelve of the MPL-2.0 entries are `lightningcss` and its builds,
@@ -287,6 +347,59 @@ attribution wherever the *data* is redistributed. Postern redistributes the buil
 database, and the runner image never installs it — but it is named here because it is the one entry
 in the tree whose licence is a content licence rather than a software licence, and a reader auditing
 the lockfile should find it accounted for rather than have to work out whether it was missed.
+
+## Database programs — the npm install only
+
+The npm package lists four platform packages as optional dependencies, each pinned to exactly `16.16.0-beta.19`: `@embedded-postgres/darwin-arm64`, `@embedded-postgres/darwin-x64`, `@embedded-postgres/linux-x64` and `@embedded-postgres/linux-arm64`. npm installs only the one for the machine. Each holds the PostgreSQL 16.16 server (`postgres`) and the two programs that create and control it (`initdb` and `pg_ctl`), with the libraries that they load. None holds `pg_dump`, `pg_restore`, `pg_upgrade` or `psql`.
+
+**Postern does not redistribute them.** It names them as dependencies, and npm fetches them from the registry. Postern copies none of their files into its own package or into the image, and does not link them: they run as separate programs. The duty to pass on their licence texts, and to offer source where a licence asks for it, falls on whoever distributes those binaries, which is their publisher on the npm registry. The image has none of them: it installs with `--omit=optional` and uses its own Postgres image.
+
+Each package holds one licence file, `LICENSE.md`: MIT, "Copyright (c) 2022 Lei Nelissen", for the packaging. The programs and libraries inside are under the licences of their upstream projects, as the tables below give them. None of them is under the GPL alone, the AGPL or the SSPL. The one library under the LGPL, and the one that offers the GPL as a choice, are named in the tables.
+
+| component | licence |
+|---|---|
+| PostgreSQL 16.16: `postgres`, `initdb`, `pg_ctl`, its modules, and its own libraries (`libpq` on both systems; also `libecpg`, `libecpg_compat` and `libpgtypes` on Linux) | PostgreSQL Licence |
+
+Both systems' packages also hold the procedural-language modules for Perl and Python. Postgres loads them only after a `CREATE EXTENSION`, which Postern never runs, and they need a Perl or a Python that the package does not hold.
+
+### macOS: `darwin-arm64` and `darwin-x64`
+
+A repackaged vendor build of PostgreSQL: universal binaries (x86_64 and arm64), signed, with the hardened runtime. The two packages hold a byte-identical `native/` tree. They need macOS 12 or later. The libraries in it, read from the installed `darwin-arm64` package:
+
+| library | licence |
+|---|---|
+| ICU 68 (`libicudata`, `libicui18n`, `libicuuc`) | Unicode licence (ICU) |
+| OpenSSL 3 (`libssl`, `libcrypto`) | Apache-2.0 |
+| MIT Kerberos (`libkrb5`, `libkrb5support`, `libk5crypto`, `libgssapi_krb5`, `libcom_err`) | MIT-style (the Kerberos notice) |
+| `libedit` | BSD-3-Clause |
+| `libxml2` | MIT |
+| `libiconv` | LGPL-2.1-or-later |
+| `liblz4` | BSD-2-Clause |
+| `libzstd` | BSD-3-Clause, or GPL-2.0, at the recipient's choice |
+| `libz` (zlib) | Zlib |
+| `libuuid` | BSD-3-Clause |
+
+`libiconv` is the one library under the LGPL. `libxml2` links it dynamically, inside the `postgres` program. This build has no `libintl`.
+
+Two extras ship as modules that Postgres loads only after a `CREATE EXTENSION`, which Postern never runs:
+
+- `system_stats`: the package has no licence text for it. Its upstream source is under the PostgreSQL Licence.
+- `plugin_debugger` (with its SQL extension `pldbgapi`): "Licensed under the Artistic License v2.0", as its own SQL files and its upstream project say. Artistic-2.0 is not copyleft in the GPL sense.
+
+### Linux: `linux-x64` and `linux-arm64`
+
+Built from the PostgreSQL source by the project `zonkyio/embedded-postgres-binaries` (Apache-2.0), in an old Ubuntu image. They need glibc, not musl. The two packages bundle the same fourteen libraries, read from their published tarballs:
+
+| library | licence |
+|---|---|
+| ICU 60 (`libicudata`, `libicui18n`, `libicuuc`) | Unicode licence (ICU) |
+| OpenSSL 1.1.1 (`libssl`, `libcrypto`) | the OpenSSL and SSLeay licences (BSD-style) |
+| `libxml2` | MIT |
+| `libxslt` | MIT |
+| `libz` (zlib) | Zlib |
+| `liblzma` (XZ Utils) | public domain |
+| `libossp-uuid` (OSSP uuid) | MIT-style (the OSSP notice) |
+| `libpq`, `libecpg`, `libecpg_compat`, `libpgtypes` | PostgreSQL Licence (in the table above) |
 
 ## Corrections
 
