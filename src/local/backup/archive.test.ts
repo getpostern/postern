@@ -144,6 +144,7 @@ async function refusal(entries: RawEntry[], tail?: Buffer, limits?: ArchiveLimit
   const out = await readGz(gzipSync(tar(entries, tail)), limits);
   if (out.ok) throw new Error("the archive was accepted");
   expect(out.e).toBeInstanceOf(BackupRefused);
+  expect((out.e as BackupRefused).code).toBe(2); // the command line's exit code for a refusal
   // Whatever it refused, it wrote nothing outside its staging folder.
   expect(readdirSync(out.dir).sort()).toEqual(["backup.tar.gz", path.basename(out.staging)].sort());
   return out.e.message;
