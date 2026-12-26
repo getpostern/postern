@@ -72,3 +72,11 @@ Write a design note first (`a-brokerage-by-plaid-links-as-empty.design.md`): whe
 - Investment transactions (buys, sells, dividends) as records. Holdings and accounts are the scope.
 - Any change to how other finance providers are read.
 - The agent's side: how an agent should treat a large first batch of changes.
+
+## Changed after the design note
+
+By the owner's decision of 26 December 2026, holdings through Plaid are not part of this release. Reading them adds Plaid's monthly Investments Holdings fee to a link, and a brokerage's holdings already arrive through another provider (SimpleFIN). So:
+
+- **Acceptance 2 and 3 are deferred.** No link asks Plaid for Investments, and the holdings call is made no more often than before (only through issue 36's gate, which Plaid's reference says does not open). The design note's "Holdings through Plaid, later" records what a later unit needs.
+- **Acceptance 4 becomes:** a listed investment account says, to the person and to an agent, that its holdings are not read here and that SimpleFIN reads the holdings it sends. A fact, not an error and not an ask. A link with no account at all is still told as such (Acceptance 5).
+- **Acceptance 9 becomes: no new cost.** The Plaid connect screen says what a Plaid link reads instead.
