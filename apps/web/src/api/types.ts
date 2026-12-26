@@ -263,6 +263,11 @@ export interface ConnectorDetail extends ConnectorStatus {
    * then nothing is said). `read: false` is a fact, never a fault: Postern does not read holdings through Plaid.
    */
   holdings?: { investment_accounts: number; read: boolean; message: string | null } | null;
+  /**
+   * Plaid only: the served complaint is that this link shares no account at all. The page then says so and
+   * offers only what works for certain (disconnect it; SimpleFIN for a brokerage). Absent: not served.
+   */
+  shares_no_accounts?: boolean;
 }
 
 /** DELETE /api/connectors/:id — connectionId-scoped hard disconnect (#18). */

@@ -1146,3 +1146,44 @@ describe("a Plaid link's investment accounts whose holdings are not read", () =>
     expect(screen.queryByText(new RegExp(NOT_READ))).toBeNull();
   });
 });
+
+// Review S3: a Plaid link that shares no account at all. The headline says that; the page offers only what works for
+// certain (Disconnect; SimpleFIN for a brokerage), never "Reconnect at Plaid", which Plaid's reference does not show
+// can share an account such a link left out. MUTATION: drop `sharesNone` from the headline → "needs re-approving" → red.
+// MUTATION: offer Reconnect at Plaid as the banner's action → red. MUTATION: drop the SimpleFIN link → red.
+describe("a Plaid link that shares no accounts", () => {
+  it("says so, offers Disconnect and SimpleFIN, and no reconnect", async () => {
+    const message = "this bank link shares no accounts; disconnect it, or use SimpleFIN for a brokerage";
+    h.detail = detail({
+      connectionId: "plaid-empty", provider: "plaid", sector: "finance", status: "error",
+      freshness: fresh("error", { error: { message, since: "2026-07-23T12:00:00Z", retrying: true, needs_person: true }, alarm: true }),
+      health_word: "needs_person", shares_no_accounts: true, cached_count: 0,
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    h.banks = [];
+    h.creds = {};
+    renderDetail();
+    expect(screen.getByText("This bank link shares no accounts with Postern.")).toBeTruthy();
+    expect(screen.queryByText("This bank needs re-approving.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect at Plaid" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Connect SimpleFIN →" }).getAttribute("href")).toBe("/connect/simplefin");
+    // The banner's action is Disconnect (the first such button on the page; the lifecycle row's is the second), and
+    // it opens the typed confirm.
+    expect(screen.queryByText(/Type disconnect to confirm/)).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Disconnect" })[0]);
+    expect(screen.getByText(/Type disconnect to confirm/)).toBeTruthy();
+  });
+
+  it("a Plaid bank that needs re-approving for another reason keeps its headline and its Reconnect", () => {
+    h.detail = detail({
+      connectionId: "plaid-login", provider: "plaid", sector: "finance", status: "error",
+      freshness: fresh("error", { error: { message: "plaid transactions_sync failed: 400 ITEM_LOGIN_REQUIRED", since: null, retrying: false, needs_person: true }, alarm: true }),
+      health_word: "needs_person", shares_no_accounts: false,
+    });
+    h.all = [{ ...h.detail } as ConnectorStatus];
+    h.banks = [];
+    renderDetail();
+    expect(screen.getByText("This bank needs re-approving.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect at Plaid" })).toBeTruthy();
+  });
+});

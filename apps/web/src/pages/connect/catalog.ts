@@ -500,7 +500,7 @@ const PLAID: CardDef = {
   cta: "Save & add a bank",
   // What a Plaid link reads, where the person decides to link (a-brokerage-by-plaid-links-as-empty): holdings
   // through Plaid are not read in this release (src/connectors/plaid.ts HOLDINGS_GATE_READS_LISTED_ACCOUNTS).
-  createsLine: "— read-only. Bank and card accounts with transactions; investment accounts without holdings.",
+  createsLine: "— read-only: bank and card accounts with their transactions. No holdings.",
 };
 
 // ── Apple Health (on-device push) ──
