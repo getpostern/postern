@@ -48,6 +48,7 @@ Each line guards against something that has actually destroyed data or published
 1. **Which way to install.** The npm install is the default: one command, no Docker. It needs Node 22 or later; macOS 12 or later, or a Linux with glibc; an x64 or arm64 chip; and a user that is not root. Check:
    - `node --version` prints `v22` or higher, and `npm --version` answers.
    - `uname -sm` names `Darwin` or `Linux`, and `x86_64`, `arm64` or `aarch64`.
+   - On macOS, `sw_vers -productVersion` prints 12 or higher.
    - `id -u` does not print `0`.
    - On Linux, `ldd --version 2>&1 | head -n 1` names glibc or GNU libc, not musl.
    - `curl --version` must succeed.
