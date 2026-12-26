@@ -9,7 +9,7 @@
 // there.
 
 import { describe, it, expect, afterEach, vi, type MockInstance } from "vitest";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -530,9 +530,11 @@ describe("the release workflow publishes both ways, and only after every proof",
       expect.arrayContaining([
         "version",
         "pack",
+        "check-package",
         "proof",
         "proof-scripts-off",
         "proof-root",
+        "image-build",
         "container-move",
         "db-bundled",
       ]),
@@ -540,6 +542,8 @@ describe("the release workflow publishes both ways, and only after every proof",
     for (const p of PUBLISH) {
       const job = jobs.get(p)!;
       expect(needsOf(job).sort()).toEqual(others);
+      // Both publish in the one protected environment; the owner limits it to tags v*.
+      expect(job).toMatch(/^ {4}environment: release$/m);
       // A job-level `if:` (always(), !cancelled(), failure()) would run it past a need that failed.
       expect(job).not.toMatch(/^ {4}if:/m);
       // …and each one refuses on its own when a need did not succeed.
@@ -555,6 +559,13 @@ describe("the release workflow publishes both ways, and only after every proof",
     expect(version).toContain("refs/tags/v*)");
     expect(version).toContain('require("./package.json").version');
     expect(version).toMatch(/if \[ "\$pkg" != "\$tag" \]; then[\s\S]*?exit 1/);
+    // A plain version only: it reaches file names and registry tags.
+    expect(version).toContain(
+      "plain='^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$'",
+    );
+    expect(version).toContain('if ! [[ "$pkg" =~ $plain ]]; then');
+    // The tag's commit must be on the default branch.
+    expect(version).toContain('git merge-base --is-ancestor "$GITHUB_SHA" "origin/${DEFAULT_BRANCH}"');
   });
 
   it("publishes to npm by trusted publishing, with provenance, and stores no token", () => {
@@ -568,18 +579,44 @@ describe("the release workflow publishes both ways, and only after every proof",
     expect(release).not.toMatch(/NODE_AUTH_TOKEN\s*:|NPM_TOKEN|secrets\.NPM/);
   });
 
-  it("keeps the image publish as it was: both platforms, the tags, provenance, the SBOM and the attestation", () => {
+  it("keeps the image as it was (both platforms, the tags, the labels, provenance, the SBOM, the attestation)", () => {
+    const build = jobs.get("image-build")!;
+    expect(build).toContain("platform: linux/amd64");
+    expect(build).toContain("platform: linux/arm64");
+    expect(build).toContain("org.opencontainers.image.licenses=Apache-2.0");
+    expect(build).toContain("labels: ${{ steps.meta.outputs.labels }}");
+    expect(build).toContain("provenance: mode=max");
+    expect(build).toContain("sbom: true");
     const image = jobs.get("publish-image")!;
-    expect(image).toContain("platforms: linux/amd64,linux/arm64");
     expect(image).toContain("type=raw,value=latest,enable=${{ github.event_name == 'push' }}");
     for (const p of ["{{version}}", "{{major}}.{{minor}}", "{{major}}"])
       expect(image).toContain(`pattern=${p}`);
-    expect(image).toContain("org.opencontainers.image.licenses=Apache-2.0");
-    expect(image).toContain("provenance: mode=max");
-    expect(image).toContain("sbom: true");
     expect(image).toContain("actions/attest-build-provenance@");
+    expect(image).toContain("subject-digest: ${{ steps.publish.outputs.digest }}");
     expect(image).toMatch(/^ {6}packages: write$/m);
     expect(image).toContain("Refuse an empty tag list");
+  });
+
+  it("publishes the image that was tested: built once per platform, the tags put on the tested digests", () => {
+    // Built once, pushed by digest to the private staging package, and never built again.
+    expect(jobs.get("image-build")!).toContain("push-by-digest=true");
+    expect(jobs.get("image-build")!).toContain("name=ghcr.io/${{ github.repository }}-proof");
+    expect(jobs.get("publish-image")!).not.toContain("docker/build-push-action");
+    expect(jobs.get("publish-image")!).toContain(
+      'docker buildx imagetools create "${tagargs[@]}" "${sources[@]}"',
+    );
+    // The container move runs on each platform, on the very digest that image-build pushed.
+    const move = jobs.get("container-move")!;
+    expect(needsOf(move)).toEqual(["pack", "image-build"]);
+    expect(move).toContain("arch: amd64");
+    expect(move).toContain("arch: arm64");
+    expect(move).toContain('--image "$IMAGE"');
+    // A version that is already out is never overwritten: npm compares the integrity, the image the
+    // revision label.
+    expect(jobs.get("publish-npm")!).toContain('if [ "$have" = "$want" ]; then');
+    expect(jobs.get("publish-image")!).toContain('if [ "$revision" != "$GITHUB_SHA" ]; then');
+    // No build cache is read in a release.
+    expect(release).not.toMatch(/cache-from|cache-to|type=gha|^\s+cache:/m);
   });
 
   it("proves the packed file on four systems and three Node lines", () => {
@@ -596,6 +633,53 @@ describe("the release workflow publishes both ways, and only after every proof",
     expect(ci.get("test-macos")).toMatch(/runs-on: macos-/);
     // The lifecycle tests start the real database programs: no job may install without them.
     for (const job of ci.values()) expect(job).not.toContain("--omit=optional");
+  });
+
+  // Every workflow of the repository, as text: the hardening rules that hold for all of them.
+  const workflowDir = new URL("../.github/workflows/", import.meta.url);
+  const workflows = readdirSync(workflowDir)
+    .filter((f) => f.endsWith(".yml"))
+    .map((f) => [f, readFileSync(new URL(f, workflowDir), "utf8")] as const);
+
+  it("every action is pinned to a full commit SHA, in every workflow", () => {
+    expect(workflows.length).toBeGreaterThan(2); // guard
+    for (const [file, text] of workflows) {
+      const uses = [...text.matchAll(/^\s*(?:- )?uses:\s*(\S+)/gm)].map((m) => m[1]);
+      expect(uses.length, file).toBeGreaterThan(0);
+      for (const u of uses)
+        expect(u, `${file}: ${u}`).toMatch(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/);
+    }
+  });
+
+  it("every checkout keeps no credentials, in every workflow", () => {
+    for (const [file, text] of workflows) {
+      const steps = text.split(/\n(?=\s*- name:)/).filter((s) => s.includes("uses: actions/checkout@"));
+      expect(steps.length, file).toBeGreaterThan(0);
+      for (const step of steps) expect(step, file).toMatch(/\n\s+persist-credentials: false(\n|$)/);
+    }
+  });
+
+  it("no expression is written into a script in the release and CI workflows (values go through env:)", () => {
+    for (const [file, text] of workflows.filter(([f]) => f === "release.yml" || f === "ci.yml")) {
+      const lines = text.split("\n");
+      let scripts = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const m = /^(\s*)(?:- )?run:\s*(.*)$/.exec(lines[i]);
+        if (!m) continue;
+        scripts += 1;
+        const indent = m[1].length;
+        const body = [m[2]];
+        for (
+          let j = i + 1;
+          j < lines.length && (lines[j].trim() === "" || /^\s*/.exec(lines[j])![0].length > indent);
+          j++
+        ) {
+          body.push(lines[j]);
+        }
+        expect(body.join("\n"), `${file}:${i + 1}`).not.toContain("${{");
+      }
+      expect(scripts, file).toBeGreaterThan(3); // guard: the scripts were found
+    }
   });
 
   it("the image marks itself as the image install, and nothing marks it as the npm install", () => {
