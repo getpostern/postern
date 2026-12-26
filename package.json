@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "description": "Postern \u2014 the Personal Context Gateway: connect the sectors of your life once, then read them and act on them from any agent through one neutral surface.",
+  "description": "Postern — the Personal Context Gateway: connect the sectors of your life once, then read them and act on them from any agent through one neutral surface.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/getpostern/postern#readme",
   "repository": {
@@ -41,6 +41,7 @@
     "ical.js": "^2.2.1",
     "imapflow": "^1.4.0",
     "pg": "^8.13.0",
+    "pg-copy-streams": "7.0.0",
     "tsdav": "^2.3.1",
     "vcard4": "^4.0.5",
     "ws": "^8.18.0",
@@ -51,6 +52,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
+    "@types/pg-copy-streams": "^1.2.5",
     "@types/ws": "^8.5.0",
     "eslint": "^9.39.4",
     "globals": "^17.7.0",
@@ -60,5 +62,11 @@
     "typescript-eslint": "^8.61.0",
     "vite": "^8.4.5",
     "vitest": "^5.1.2"
+  },
+  "optionalDependencies": {
+    "@embedded-postgres/darwin-arm64": "16.16.0-beta.19",
+    "@embedded-postgres/darwin-x64": "16.16.0-beta.19",
+    "@embedded-postgres/linux-arm64": "16.16.0-beta.19",
+    "@embedded-postgres/linux-x64": "16.16.0-beta.19"
   }
 }
