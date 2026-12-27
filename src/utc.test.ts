@@ -7,7 +7,7 @@
 // `toJSDate`, the call that stored all-day events a day early). Both must be UTC midnight.
 //
 // MUTATIONS: remove `import "../utc.js"` from src/cli/main.ts, or `import "./utc.js"` from src/index.ts → the
-// behaviour cases go red; put any other import above it → the order cases go red.
+// behaviour cases go red; put any other import, or an `export … from`, above it → the order cases go red.
 
 import { describe, it, expect } from "vitest";
 import { spawnSync } from "node:child_process";
@@ -79,10 +79,15 @@ describe("every entry of the program runs on UTC, in the login entry's environme
   });
 });
 
-/** The module specifiers of a file's import statements, in order (static imports only). */
+/**
+ * The module specifiers of a file's static imports AND re-exports (`export … from`), in order: a re-export loads
+ * its module as an import does, and one above the zone import would run first.
+ */
 function importsOf(file: string): string[] {
   const text = readFileSync(path.join(ROOT, file), "utf8");
-  return [...text.matchAll(/^import\s+(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']/gms)].map((m) => m[1]);
+  return [...text.matchAll(/^(?:import|export)\s+(?:[^"';]*?\sfrom\s+)?["']([^"']+)["']/gms)].map(
+    (m) => m[1],
+  );
 }
 
 describe("the zone module is the FIRST import of each entry (a later merge must not put one above it)", () => {

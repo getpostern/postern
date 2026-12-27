@@ -5,7 +5,7 @@
 //
 // THIS MODULE IS THE FIRST IMPORT of every entry of the program (src/cli/main.ts and src/index.ts): ESM runs
 // the body of the first import before any other module, so no date is made before the zone is set. A test
-// (src/utc.test.ts) fails when another import comes before it.
+// (src/utc.test.ts) fails when another import, or an `export … from`, comes before it.
 //
 // Node takes a change of process.env.TZ at once, and a DELETE of it puts the process back on the machine's
 // zone at once. So the environment rewrites of the npm install keep TZ=UTC (src/local/settings.ts,
