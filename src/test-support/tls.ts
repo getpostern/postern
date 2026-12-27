@@ -15,11 +15,22 @@ export interface TestCerts {
 
 const made = new Map<string, TestCerts>();
 
-// The same certificates from OpenSSL and from LibreSSL (the `openssl` of macOS). LibreSSL's own defaults
-// differ in two ways that Node refuses: it writes an EC key with the curve's explicit parameters, not
-// its name ("Certificate public key has explicit ECC parameters"), and `x509 -req` signs with SHA-1
-// ("ca md too weak"). Both are therefore stated here, for both programs.
+// The same certificates from whichever `openssl` is first on PATH: OpenSSL 3, OpenSSL 1.1.1 (the one of
+// GitHub's macOS runners) or LibreSSL (the one of macOS itself). Their defaults differ in three ways that
+// Node refuses, so nothing is left to them:
+//   - LibreSSL writes an EC key with the curve's explicit parameters, not its name ("Certificate public
+//     key has explicit ECC parameters"), and its `x509 -req` signs with SHA-1 ("ca md too weak").
+//   - OpenSSL 1.1.1 adds its default config's CA extensions to `req -x509` AND any `-addext`, so the root
+//     had basicConstraints twice; OpenSSL 3 then holds the root invalid, and every handshake failed with
+//     UNABLE_TO_VERIFY_LEAF_SIGNATURE. A config of our own, the only one read, names each extension once.
 const EC_KEY = ["-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve"];
+const CONFIG = `[req]
+distinguished_name = dn
+[dn]
+[root]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign
+`;
 
 /** A root, and a certificate signed by it for `names` (DNS) and `ips`. Cached per process. */
 export function testCerts(names: string[], ips: string[] = []): TestCerts {
@@ -28,9 +39,14 @@ export function testCerts(names: string[], ips: string[] = []): TestCerts {
   if (had) return had;
   const dir = mkdtempSync(join(tmpdir(), "wake-tls-"));
   const run = (args: string[]) => execFileSync("openssl", args, { cwd: dir, stdio: "pipe" });
+  writeFileSync(join(dir, "openssl.cnf"), CONFIG);
   run([
     "req",
+    "-config",
+    "openssl.cnf",
     "-x509",
+    "-extensions",
+    "root",
     "-newkey",
     "ec",
     ...EC_KEY,
@@ -44,13 +60,11 @@ export function testCerts(names: string[], ips: string[] = []): TestCerts {
     "2",
     "-subj",
     "/CN=wake test root",
-    "-addext",
-    "basicConstraints=critical,CA:TRUE",
-    "-addext",
-    "keyUsage=critical,keyCertSign",
   ]);
   run([
     "req",
+    "-config",
+    "openssl.cnf",
     "-newkey",
     "ec",
     ...EC_KEY,
