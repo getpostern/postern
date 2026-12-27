@@ -140,6 +140,30 @@ function procOf(ctx: Context): ProcDeps {
   return ctx.proc ?? realProc;
 }
 
+/**
+ * What brings Postern back after a crash or a restart of the computer, and what does not
+ * (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 4). The container install was restarted by
+ * its compose file; here only the login entry does that, and only for the run that it started itself: a start
+ * by hand is not its job, also when the entry is on. `start` says so, and names the command.
+ */
+export function comebackLines(autostart: "on" | "off" | "broken", homeHint: string): string[] {
+  const on = `postern autostart on${homeHint}`;
+  if (autostart === "on") {
+    return [
+      "It starts again when you log in. This start was made by hand, so until then nothing restarts it after a crash.",
+    ];
+  }
+  if (autostart === "broken") {
+    return [
+      `Its login entry is broken, so nothing starts it at login or after a crash. Make it again: ${on}`,
+    ];
+  }
+  return [
+    "Nothing starts it again after a crash or a restart of this computer.",
+    `To start it at login and after a crash: ${on}`,
+  ];
+}
+
 export async function start(ctx: Context): Promise<number> {
   const { home } = ctx;
   const settings = readSettings(home);
@@ -221,6 +245,7 @@ export async function start(ctx: Context): Promise<number> {
           ctx.out(`  Agent:   ${r.agent}  (an agent needs a key: mint one in the Console, Agents & keys)`);
         ctx.out(`  Home:    ${home.root}`);
         ctx.out(`  Stop it with: ${hint(ctx, "stop")}    Status: ${hint(ctx, "status")}`);
+        for (const l of comebackLines(r.autostart, ctx.homeHint ?? "")) ctx.out(l);
         return 0;
       }
     }
