@@ -1842,6 +1842,9 @@ describe.skipIf(!HAS_DB)("get_changes: a position tells nothing about what the c
       made.push([`a byte inserted at ${n}, at the real length`, Buffer.concat([bytes.subarray(0, n), Buffer.of(0), bytes.subarray(n, bytes.length - 1)])]);
     }
     for (const extra of [1, 2, 3, 75]) made.push([`made longer by ${extra} bytes`, Buffer.concat([bytes, Buffer.alloc(extra, 7)])]);
+    // A cut that is filled back with zeros, or a zero inserted near the end, IS the honest cursor whenever the bytes
+    // it replaces were zero already (the seal's last byte is zero in one run of 256). That one is not a made cursor.
+    for (let i = made.length - 1; i >= 0; i--) if (made[i]![1].equals(bytes)) made.splice(i, 1);
     const atRealLength = made.filter(([, b]) => b.length === bytes.length && b[0] === bytes[0]).length;
     expect(atRealLength).toBeGreaterThan(600); // most of them reach the seal
 
