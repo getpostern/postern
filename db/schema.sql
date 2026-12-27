@@ -798,6 +798,9 @@ create table if not exists wake_requests (
   created_at        timestamptz not null default now(),
   refreshed_at      timestamptz
 );
+-- Why the address rules refused the last delivery, for the person only (migration 0030_wake_refused_by_rule.sql).
+alter table wake_requests add column if not exists refused_by_rule text
+  check (refused_by_rule is null or refused_by_rule in ('not_listed', 'never'));
 create index if not exists wake_requests_user on wake_requests (user_id);
 create index if not exists wake_requests_grant on wake_requests (agent_grant_id);
 create index if not exists wake_requests_live on wake_requests (user_id)

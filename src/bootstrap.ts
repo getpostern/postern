@@ -21,6 +21,7 @@ import { AppleHealthConnector } from "./connectors/apple-health.js";
 import { AppleConnector } from "./connectors/apple.js";
 import type { Connector, SyncContext } from "./connectors/types.js";
 import { createRestApp } from "./rest/index.js";
+import { recordListener } from "./gateway/listeners.js";
 import { audit } from "./audit/index.js";
 import { open, assertVaultKey, ensureVaultKey, vaultBackupNotice } from "./secrets/index.js";
 import { pool } from "./db.js";
@@ -102,6 +103,7 @@ export function startRestEdge(): { port: number; ready: Promise<boolean>; close(
   const host = process.env.REST_HOST || REST_DEFAULT_HOST;
 
   const server = createServer(createRestApp({ audit }));
+  recordListener(server); // an edge of this process: the sender never calls its address and port
 
   // Settles on EITHER outcome so close() never hangs out a bind that already failed — and carries
   // WHICH outcome, so the caller can report the bind honestly.

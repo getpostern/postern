@@ -18,6 +18,7 @@ import { signedPost } from "./deliver.js";
 import { deliveryId, newWebhookId, secretKey } from "./sign.js";
 import { parseCallbackUrl, type CallbackUrl } from "./url.js";
 import type { WakeArgs } from "./event.js";
+import type { RuleRefusal } from "./address.js";
 
 /**
  * The vault contexts of a saved request: the signing secret and the callback URL (its path may carry the
@@ -49,6 +50,11 @@ export const WAKE_CODES = { invalidParams: -32602, notFound: -32023, forbidden: 
 
 /** A refusal the adapter answers as it is: an Events code, plain words, and data from a closed list. */
 export class WakeRefusal extends Error {
+  /**
+   * Why the address rules refused the callback, for the person's audit line only. It is never on the wire:
+   * the caller gets `code`, the message and `data`, which never carry it (src/mcp/events.ts).
+   */
+  refused?: RuleRefusal;
   constructor(
     readonly code: number,
     message: string,
@@ -179,9 +185,11 @@ const untilMonotonic = async (t: number): Promise<void> => {
   if (left > 0) await new Promise((r) => setTimeout(r, left));
 };
 
-/** The one answer for an address that has not proven it wants the calls. */
-function notVerified(): WakeRefusal {
-  return new WakeRefusal(WAKE_CODES.callbackEndpointError, "The callback could not be verified");
+/** The one answer for an address that has not proven it wants the calls; `refused` is for the audit only. */
+function notVerified(refused?: RuleRefusal): WakeRefusal {
+  const e = new WakeRefusal(WAKE_CODES.callbackEndpointError, "The callback could not be verified");
+  if (refused) e.refused = refused;
+  return e;
 }
 
 /**
@@ -203,18 +211,20 @@ async function verifyEndpoint(grantId: string, u: CallbackUrl, subscriptionId: s
     throw verificationLimit(1);
   }
   let echoed = false;
+  let refused: RuleRefusal | undefined;
   try {
     await spendAttempt(grantId); // over budget: refused at once, no call made (it tells nothing of a target)
     const challenge = randomBytes(32).toString("base64url");
     const outcome = await signedPost(u.href, subscriptionId, [key], newWebhookId("verification"), JSON.stringify({ type: "verification", challenge }));
     echoed = categoryOf(outcome) === null && "body" in outcome && echoes(outcome.body, challenge);
+    if ("error" in outcome) refused = outcome.refused;
   } catch (e) {
     release();
     throw e;
   }
   if (!echoed) await untilMonotonic(answerAt);
   release();
-  if (!echoed) throw notVerified();
+  if (!echoed) throw notVerified(refused);
 }
 
 /** Did the answer echo the challenge (a 2xx, JSON `{"challenge": …}`, compared in constant time)? */

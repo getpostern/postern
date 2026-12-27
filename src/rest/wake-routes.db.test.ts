@@ -16,6 +16,7 @@ import { LOCAL_USER_ID } from "../auth/sectors.js";
 import { createRestApp } from "./index.js";
 import { __setWakeNetworkForTests } from "../wake/network.js";
 import { __setOwnInterfacesForTests } from "../wake/address.js";
+import { __setListenersForTests } from "../gateway/listeners.js";
 import { __setAttemptMsForTests } from "../wake/sender.js";
 import { __betweenCountAndQueueForTests, tick } from "../wake/matcher.js";
 import { __beforePostForTests, __setRetryDelaysForTests, MAX_ATTEMPTS, sendDue } from "../wake/queue.js";
@@ -153,10 +154,10 @@ class Clock {
     await sendDue(this.at());
   }
   /** Steps until `pred` holds (a write held open elsewhere on the shared cluster can hold the gate). */
-  async until(pred: () => boolean | Promise<boolean>, steps = 40): Promise<void> {
+  async until(pred: () => boolean | Promise<boolean>, steps = 40, ms = 5_000): Promise<void> {
     for (let i = 0; i < steps; i++) {
       if (await pred()) return;
-      await this.step();
+      await this.step(ms);
       await sleep(30);
     }
   }
@@ -217,6 +218,7 @@ afterEach(async () => {
   __setRetryDelaysForTests(null);
   net.endHangingLookups();
   __setOwnInterfacesForTests(null);
+  __setListenersForTests(null);
   await receiver.close();
   await pool.query(`update wake_settings set private_origins = '{}'`);
 });
@@ -377,10 +379,112 @@ describe.skipIf(!HAS_DB)("GET /api/wake-ups lists what agents asked for, and not
     const clock = new Clock();
     await clock.until(async () => (await rowOf(id)).failing_since !== null);
     const [r] = await list(g.agentId);
-    expect(r.failing).toEqual({ category: "http_5xx", since: (await rowOf(id)).failing_since.toISOString() });
+    expect(r.failing).toEqual({ category: "http_5xx", since: (await rowOf(id)).failing_since.toISOString(), notAllowed: null });
     expect(r.lastMatchAt).not.toBeNull();
     expect(answers.at(-1)).not.toContain("invented upstream message");
   }, 60_000);
+});
+
+// ── 1b. Refused by the address rules (docs/specs/an-agent-on-the-same-machine-is-told.design.md, tests 9 and 11) ─
+
+/** A port on loopback that nothing listens on: a connection to it is refused. */
+async function closedPort(): Promise<number> {
+  const s = createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const port = (s.address() as AddressInfo).port;
+  await new Promise<void>((r) => s.close(() => r()));
+  return port;
+}
+
+describe.skipIf(!HAS_DB)("a delivery the address rules refuse: the person sees not allowed, the agent sees a closed port", () => {
+  // MUTATIONS: write the word into last_error, or map it into the agent's renewal answer → RED (the agent's
+  // answers differ); do not write it, or do not read it in the list → RED (the Console's word).
+  it("not listed, never and a closed port: the Console tells them apart; the agent's renewal answers and the retry times are the same", async () => {
+    const [ga, gb, gc] = [await localGrant(["mail"]), await localGrant(["mail"]), await localGrant(["mail"])];
+    const conn = await localMail();
+    net.answer("b.hooks.test", [PUBLIC_B]);
+    net.answer("c.hooks.test", [PUBLIC_C]);
+    const ids = {
+      notListed: await saved(ga.key, { url: hookUrl("a.hooks.test") }),
+      closed: await saved(gb.key, { url: hookUrl("b.hooks.test") }),
+      never: await saved(gc.key, { url: hookUrl("c.hooks.test") }),
+    };
+    // After the save: one name moves to a private address that is not listed, one to loopback; one address stops answering.
+    net.answer("a.hooks.test", ["10.20.30.40"]);
+    net.answer("c.hooks.test", ["127.0.0.1"]);
+    net.route(PUBLIC_B, await closedPort());
+    await mail(LOCAL_USER_ID, conn, 2);
+    const clock = new Clock();
+    await clock.until(async () => {
+      for (const id of Object.values(ids)) if ((await rowOf(id)).failing_since === null) return false;
+      return true;
+    });
+    const rows = await list();
+    const view = (id: string) => rows.find((r) => r.id === id)!.failing;
+    expect(view(ids.notListed)).toMatchObject({ category: "connection_refused", notAllowed: "not_listed" });
+    expect(view(ids.never)).toMatchObject({ category: "connection_refused", notAllowed: "never" });
+    expect(view(ids.closed)).toMatchObject({ category: "connection_refused", notAllowed: null });
+    // The queue treats them alike: the same attempt count and the same next attempt, in the same round.
+    const delivery = async (id: string) => (await pool.query(`select attempts, next_attempt_at, last_error from wake_deliveries where request_id = $1`, [id])).rows[0];
+    const [dn, dc, dv] = [await delivery(ids.notListed), await delivery(ids.closed), await delivery(ids.never)];
+    expect(dn).toEqual(dc);
+    expect(dv).toEqual(dc);
+    // The agent's renewal answer: field by field the same as for the closed port (only its own times differ).
+    const renewed = async (key: string, name: string) => (await subscribe(key, { url: hookUrl(name) })).result!.deliveryStatus as Record<string, unknown>;
+    const [rn, rc, rv] = [await renewed(ga.key, "a.hooks.test"), await renewed(gb.key, "b.hooks.test"), await renewed(gc.key, "c.hooks.test")];
+    const shape = (d: Record<string, unknown>) => ({ ...d, failedSince: typeof d.failedSince });
+    expect(shape(rn)).toEqual(shape(rc));
+    expect(shape(rv)).toEqual(shape(rc));
+    expect(rc).toMatchObject({ active: true, lastError: "connection_refused", failedSince: expect.any(String) });
+    expect(JSON.stringify([rn, rv])).not.toMatch(/not_listed|never|refused_by_rule/);
+    // And the words are gone once a delivery goes through again.
+    net.answer("a.hooks.test", [PUBLIC_A]);
+    await clock.until(async () => (await rowOf(ids.notListed)).last_delivery_at !== null, 120, 60_000);
+    expect((await rowOf(ids.notListed)).refused_by_rule).toBeNull();
+  }, 120_000);
+
+  // The moved install (plan, acceptance 1). A request saved while its address was not this machine's own (the
+  // container), with its origin listed, then failing BY THE RULES several times on this machine, a round given
+  // up, and not suspended; the upgrade alone makes it deliver at its next round, with no renewal by the agent
+  // and no act by the person. The refusals are made here by an edge of this process at the callback's port, the
+  // rule this build keeps; the state they leave is the state the old rule left. MUTATION: refuse an own
+  // address that is listed, as the old rule did → RED (it never delivers).
+  it("saved in the container, refused on this machine, delivers at the next round after the upgrade, with no act by anyone", async () => {
+    __setRetryDelaysForTests([10, 10, 10, 10]);
+    const g = await localGrant(["mail"]);
+    const conn = await localMail();
+    // The container: the host's network address is not one of its own.
+    __setOwnInterfacesForTests(() => [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+      { address: "172.17.0.2", cidr: "172.17.0.2/16" },
+    ]);
+    net.answer("c.hooks.test", ["192.168.7.20"]);
+    net.route("192.168.7.20", receiver.port);
+    await pool.query(`update wake_settings set private_origins = $1`, [["https://c.hooks.test"]]);
+    const id = await saved(g.key, { url: hookUrl("c.hooks.test") });
+    const refreshed = (await rowOf(id)).refreshed_at;
+    // The move: the same address is now this machine's own, and the calls to it are refused by the rules.
+    __setOwnInterfacesForTests(() => [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+      { address: "192.168.7.20", cidr: "192.168.7.20/24" },
+    ]);
+    __setListenersForTests([{ address: "0.0.0.0", port: 443 }]);
+    const seen = events(receiver).length;
+    await mail(LOCAL_USER_ID, conn, 1);
+    const clock = new Clock();
+    await clock.until(async () => (await rowOf(id)).failed_rounds >= 1, 80);
+    let row = await rowOf(id);
+    expect(row).toMatchObject({ failed_rounds: 1, suspended: false, last_error: "connection_refused", refused_by_rule: "never" });
+    expect(events(receiver).length).toBe(seen);
+    // The upgrade: the rule of this build. Nothing else changes: no renewal, the list as it was.
+    __setListenersForTests(null);
+    await clock.until(async () => events(receiver).length > seen, 40, 60_000);
+    expect(events(receiver).length).toBe(seen + 1);
+    row = await rowOf(id);
+    expect(row).toMatchObject({ suspended: false, failing_since: null, last_error: null, refused_by_rule: null, failed_rounds: 0 });
+    expect(row.refreshed_at).toEqual(refreshed);
+    expect(await call("GET", "/api/private-origins").then((x) => x.json.origins)).toEqual(["https://c.hooks.test"]);
+  }, 120_000);
 });
 
 // ── 2. Pause and resume ────────────────────────────────────────────────────────────────────────────
@@ -693,10 +797,9 @@ describe.skipIf(!HAS_DB)("the private callback origins: off by default, exact or
     });
   }
 
-  it("refuses a name that resolves to this machine, to loopback or to metadata, at save; one that does not resolve is kept", async () => {
-    __setOwnInterfacesForTests(() => [{ address: "192.168.7.20", cidr: "192.168.7.20/24" }]);
-    net.answer("a.hooks.test", ["192.168.7.20"]);
-    expect((await save(["https://a.hooks.test"])).json.error).toBe("https://a.hooks.test resolves to 192.168.7.20, an address of this machine. Postern never calls one, listed or not.");
+  it("refuses a name that resolves to loopback or to metadata, at save; one that does not resolve is kept", async () => {
+    net.answer("a.hooks.test", ["127.0.0.1"]);
+    expect((await save(["https://a.hooks.test"])).json.error).toBe("https://a.hooks.test resolves to 127.0.0.1, this machine (loopback). Postern never calls one, listed or not.");
     net.answer("b.hooks.test", ["10.0.0.9", "127.0.0.1"]);
     expect((await save(["https://b.hooks.test"])).json.error).toMatch(/resolves to 127\.0\.0\.1, this machine \(loopback\)/);
     net.answer("c.hooks.test", ["169.254.169.254"]);
@@ -713,6 +816,56 @@ describe.skipIf(!HAS_DB)("the private callback origins: off by default, exact or
     await save(["https://slow.hooks.test", "https://rebind.hooks.test"]);
     await save(["https://slow.hooks.test", "https://rebind.hooks.test", "https://10.9.9.9"]);
     expect(net.lookupCalls.get("rebind.hooks.test")).toBe(1);
+  });
+
+  // Test 8 of docs/specs/an-agent-on-the-same-machine-is-told.design.md. MUTATIONS: store a new entry of this
+  // computer without its confirmation → RED; let a confirmation lift loopback or an edge's port → RED; check an
+  // entry already listed again → RED (the moved install).
+  it("an entry that is this computer is told first and stored only once confirmed; loopback and an edge's own port never, confirmed or not", async () => {
+    __setOwnInterfacesForTests(() => [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+      { address: "192.168.7.20", cidr: "192.168.7.20/24" },
+    ]);
+    const post = (origins: string[], confirmed?: string[]) => call("POST", "/api/private-origins", confirmed ? { origins, confirmed } : { origins });
+    net.answer("a.hooks.test", ["192.168.7.20"]);
+    // A name of this computer: the entry and its address, a sentence, and nothing stored.
+    let r = await post(["https://a.hooks.test"]);
+    expect(r.status).toBe(409);
+    expect(r.json.confirm).toEqual([{ origin: "https://a.hooks.test", address: "192.168.7.20" }]);
+    expect(r.json.error).toMatch(/^https:\/\/a\.hooks\.test is this computer \(192\.168\.7\.20\)\./);
+    expect(await read()).toEqual([]);
+    // A confirmation of another origin confirms nothing.
+    expect((await post(["https://a.hooks.test"], ["https://b.hooks.test"])).status).toBe(409);
+    expect(await read()).toEqual([]);
+    // Confirmed, in any spelling of its origin: stored.
+    r = await post(["https://a.hooks.test"], ["https://A.hooks.test:443/"]);
+    expect([r.status, r.json]).toEqual([200, { origins: ["https://a.hooks.test"] }]);
+    // A literal address of this computer, and an IPv6 form that carries one, are asked about too.
+    r = await post(["https://a.hooks.test", "https://192.168.7.20:8443", "https://[::ffff:192.168.7.20]:8444"]);
+    expect(r.status).toBe(409);
+    expect(r.json.confirm).toEqual([
+      { origin: "https://192.168.7.20:8443", address: "192.168.7.20" },
+      { origin: "https://[::ffff:c0a8:714]:8444", address: "::ffff:c0a8:714" },
+    ]);
+    expect(await read()).toEqual(["https://a.hooks.test"]);
+    // Loopback, confirmed: never.
+    r = await post(["https://127.0.0.1:8443"], ["https://127.0.0.1:8443"]);
+    expect([r.status, r.json.error]).toEqual([400, "https://127.0.0.1:8443 is this machine (loopback). Postern never calls one, listed or not."]);
+    // An address of this computer at a port where an edge of this process listens: never, confirmed or not.
+    __setListenersForTests([{ address: "0.0.0.0", port: 9443 }]);
+    r = await post(["https://192.168.7.20:9443"], ["https://192.168.7.20:9443"]);
+    expect([r.status, r.json.error]).toEqual([400, "https://192.168.7.20:9443 is Postern's own port on this computer. Postern never calls one, listed or not."]);
+    net.answer("b.hooks.test", ["192.168.7.20"]);
+    r = await post(["https://b.hooks.test:9443"], ["https://b.hooks.test:9443"]);
+    expect([r.status, r.json.error]).toEqual([400, "https://b.hooks.test:9443 resolves to 192.168.7.20, Postern's own port on this computer. Postern never calls one, listed or not."]);
+    expect(await read()).toEqual(["https://a.hooks.test"]);
+    // The moved install: an entry listed while its address was not this computer's own stays, with no new
+    // confirmation and no new lookup, when the list changes.
+    const lookups = net.lookupCalls.get("a.hooks.test");
+    net.answer("c.hooks.test", ["10.0.0.9"]);
+    r = await post(["https://a.hooks.test", "https://c.hooks.test"]);
+    expect([r.status, r.json]).toEqual([200, { origins: ["https://a.hooks.test", "https://c.hooks.test"] }]);
+    expect(net.lookupCalls.get("a.hooks.test")).toBe(lookups);
   });
 
   it("a save waits 2 s in all for name lookups, on the sender's own bound, and says what to do", async () => {

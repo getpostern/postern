@@ -1,24 +1,36 @@
-// Which addresses Postern may call when an agent named the callback (ADR 0046 decision 6; design note §8).
+// Which addresses Postern may call when an agent named the callback (ADR 0046 decision 6 and its addendum of
+// 27 December 2026; docs/specs/an-agent-on-the-same-machine-is-told.design.md §2).
 //
 // Three classes, decided on the address itself, never on the name:
 //   - public: may be called.
 //   - private (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7): only for an origin the person listed
 //     (src/wake/settings.ts), for that name and port only.
 //   - never: loopback, unspecified, link-local (cloud metadata lives there), multicast, broadcast and the
-//     reserved ranges, documentation and benchmarking ranges, the transition prefixes that carry an IPv4
+//     reserved ranges, documentation and benchmarking ranges, and the transition prefixes that carry an IPv4
 //     address (an IPv4-mapped, IPv4-compatible, IPv4-translated, NAT64 or ISATAP address is judged by what
-//     it carries; 6to4, Teredo and local-use NAT64 are never allowed), and every address of this
-//     machine's own interfaces (Postern's admin API trusts loopback and, in a container, listens on all
-//     addresses). No setting allows these.
+//     it carries; 6to4, Teredo and local-use NAT64 are never allowed). No setting allows these.
 //   - the home network: an address in a prefix that is on-link for one of this machine's interfaces is
 //     treated like a private range (only for a listed origin). What this cannot know: a network behind
 //     another router, or this host's public address on an interface it does not have.
+//   - this machine: an address that one of its interfaces holds, and that is not loopback, is treated like
+//     a private range too (only for a listed origin), but it is NEVER called at a port where one of the
+//     edges of this Postern process listens on that address or on all addresses (src/gateway/listeners.ts):
+//     Postern's admin API has no sign-in. A proxy on this machine that forwards to an edge is refused by
+//     the edge itself, on the callback mark (src/gateway/callback-mark.ts).
 //
 // Only literal addresses come here: the caller resolves a name first and judges every address it got.
 
 import { networkInterfaces } from "node:os";
+import { ownListeners } from "../gateway/listeners.js";
 
 export type AddressClass = "public" | "private" | "never";
+
+/**
+ * Why the rules refuse an address, for the person only (the Console and the audit; never an agent, which is
+ * told `connection_refused` as for a closed port). `not_listed`: private, the home network or this machine,
+ * and its origin is not listed. `never`: a class that is never called, or a port of Postern's own edges.
+ */
+export type RuleRefusal = "not_listed" | "never";
 
 const OCTET = String.raw`(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)`;
 const IPV4 = new RegExp(String.raw`^${OCTET}\.${OCTET}\.${OCTET}\.${OCTET}$`);
@@ -232,11 +244,6 @@ export function onLink(ip: string): boolean {
   return links.some((l) => l.v6 && b >> l.shift === l.prefix);
 }
 
-/**
- * Whether Postern may connect to `ip` for a callback. `listed`: the callback's origin is on the person's
- * list of private origins. Loopback, link-local, metadata, unspecified, multicast, the reserved ranges and
- * this machine's own addresses are refused whatever the list says.
- */
 /** The IPv4 address an IPv6 form carries (mapped, compatible, translated, NAT64, ISATAP), as text. */
 function carriedV4(ip: string): string | undefined {
   if (parseIpv4(ip) !== undefined) return undefined;
@@ -246,18 +253,56 @@ function carriedV4(ip: string): string | undefined {
   return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
 }
 
-export function mayConnect(ip: string, listed: boolean): boolean {
-  // An IPv4 address carried in an IPv6 form is judged in full as itself too: its class, this machine's own
-  // addresses and the on-link prefixes.
-  const v4 = carriedV4(ip);
-  if (v4 !== undefined && !mayConnect(v4, listed)) return false;
+/** The two canonical forms an edge bound to "all addresses" reports (`0.0.0.0`, `::`); each covers both families. */
+const ALL_ADDRESSES = new Set([canonicalAddress("0.0.0.0"), canonicalAddress("::")]);
+
+/**
+ * Whether `ip`:`port` is where an edge of THIS process listens: an edge bound to exactly that address, or one
+ * bound to all addresses when `ip` is an address of this machine.
+ */
+export function isOwnEdge(ip: string, port: number): boolean {
   const c = canonicalAddress(ip);
-  if (c === undefined || ownAddresses().has(c)) return false;
+  if (c === undefined) return false;
+  return ownListeners().some((l) => {
+    if (l.port !== port) return false;
+    const bound = canonicalAddress(l.address);
+    return ALL_ADDRESSES.has(bound) ? ownAddresses().has(c) : bound === c;
+  });
+}
+
+/** Whether `ip`, or the IPv4 address an IPv6 form of it carries, is held by one of this machine's interfaces. */
+export function isThisMachine(ip: string): boolean {
+  const c = canonicalAddress(ip);
+  if (c !== undefined && ownAddresses().has(c)) return true;
+  const v4 = carriedV4(ip);
+  return v4 !== undefined && isThisMachine(v4);
+}
+
+/**
+ * Why Postern may not connect to `ip`:`port` for a callback, or null when it may. `listed`: the callback's
+ * origin is on the person's list of private origins. Loopback, link-local, metadata, unspecified, multicast,
+ * the reserved ranges and a port of this process's own edges are refused whatever the list says.
+ */
+export function refusalOf(ip: string, listed: boolean, port: number): RuleRefusal | null {
+  // An IPv4 address carried in an IPv6 form is judged in full as itself too: its class, this machine's own
+  // addresses and edges, and the on-link prefixes.
+  const v4 = carriedV4(ip);
+  if (v4 !== undefined) {
+    const carried = refusalOf(v4, listed, port);
+    if (carried !== null) return carried;
+  }
+  if (canonicalAddress(ip) === undefined) return "never";
   const k = classOfAddress(ip);
-  if (k === "never") return false;
-  // The home network, as this machine sees it (an on-link prefix of any interface, IPv4 or IPv6, a global
-  // IPv6 /64 included: a home device's global address is shielded from outside, reachable from inside):
-  // only for a listed origin, like a private range.
-  if (k === "private" || onLink(ip)) return listed;
-  return true;
+  if (k === "never") return "never";
+  if (isOwnEdge(ip, port)) return "never";
+  // This machine, and the home network as this machine sees it (an on-link prefix of any interface, IPv4 or
+  // IPv6, a global IPv6 /64 included: a home device's global address is shielded from outside, reachable
+  // from inside): only for a listed origin, like a private range.
+  if (k === "private" || isThisMachine(ip) || onLink(ip)) return listed ? null : "not_listed";
+  return null;
+}
+
+/** Whether Postern may connect to `ip`:`port` for a callback (see `refusalOf`). */
+export function mayConnect(ip: string, listed: boolean, port: number): boolean {
+  return refusalOf(ip, listed, port) === null;
 }

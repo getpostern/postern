@@ -32,6 +32,8 @@ import {
 } from "./router.js";
 import { localOnly } from "./host-allowlist.js";
 import { assertNotCrossSite, CrossSiteRequestError, isFramedByAnotherSite, refuseFraming } from "./cross-site.js";
+import { CALLBACK_REFUSAL, carriesCallbackMark } from "../gateway/callback-mark.js";
+import { recordListener } from "../gateway/listeners.js";
 import { serveStatic } from "./static.js";
 import { logInternalError } from "../core/errors.js";
 import { pool } from "../db.js";
@@ -446,6 +448,9 @@ interface Admitted {
 /**
  * Decide, before any handler, static file or 404 can answer, whether another site may send this
  * request (ADR 0044). Every response is marked unframeable first, so even a refusal carries it.
+ *   - A request that carries the mark of Postern's own callbacks is refused before anything else, on
+ *     every path and method, whatever the route names (src/gateway/callback-mark.ts): a proxy on this
+ *     machine that forwards a listed callback origin here must get nothing done.
  *   - A route that names its own gate at registration (bearer, webhook secret, OAuth state, health
  *     probe) is left to that gate.
  *   - A GET for a Console page or asset (no /api, no route) may come from a link anywhere — the
@@ -457,6 +462,7 @@ interface Admitted {
  */
 function gate(router: Router, req: IncomingMessage, res: ServerResponse): Admitted {
   refuseFraming(res);
+  if (carriesCallbackMark(req.headers)) throw new CallbackMarkError();
   const method = (req.method ?? "GET").toUpperCase();
   let url: URL;
   try {
@@ -478,7 +484,16 @@ function gate(router: Router, req: IncomingMessage, res: ServerResponse): Admitt
   return { url, isApi, matched };
 }
 
+/** A request carrying the callback mark. REST: 403 with CALLBACK_REFUSAL, the same on every path. */
+class CallbackMarkError extends Error {
+  override name = "CallbackMarkError";
+}
+
 function sendError(res: ServerResponse, err: unknown, call?: string): void {
+  if (err instanceof CallbackMarkError) {
+    sendJson(res, 403, { error: CALLBACK_REFUSAL });
+    return;
+  }
   const { status, body } = errorToStatus(err);
   // A 500 answers with the fixed sentence only (src/core/errors.ts); its detail goes to stderr here.
   if (status === 500) logInternalError("rest", call ?? "request", null, err);
@@ -537,6 +552,7 @@ export function startRestServer(
 ): { port: number; close(): Promise<void> } {
   const { host = DEFAULT_HOST, port = DEFAULT_PORT, ...deps } = opts;
   const server = createServer(createRestApp(deps));
+  recordListener(server); // an edge of this process: the sender never calls its address and port
 
   // Resolves once the socket is bound — so close() can wait out an in-flight listen (e.g. port 0).
   const ready = new Promise<void>((resolve) => server.once("listening", () => resolve()));

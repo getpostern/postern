@@ -4,7 +4,9 @@
 // touches nothing of another.
 //
 //   - list: every live saved request of the user, with what it asks for (its stored arguments verbatim),
-//     its origin (never the callback path, which is sealed in the vault), and how its delivery is going.
+//     its origin (never the callback path, which is sealed in the vault), and how its delivery is going,
+//     including why the address rules refused it (`notAllowed`): this list is the ONLY reader of that word,
+//     which an agent is never told (it hears `connection_refused`, as for a closed port).
 //   - pause: delivery stops and the request stays. Its queued wake-up goes, and it is re-armed, so that on
 //     resume what it would have told is told (the matcher skips a paused request; the sender drops a
 //     paused request's wake-up at its last look).
@@ -19,6 +21,7 @@
 import { pool } from "../db.js";
 import { NotFoundError } from "../core/errors.js";
 import { CATEGORIES, type Category } from "./sender.js";
+import type { RuleRefusal } from "./address.js";
 import { endRequest } from "./requests.js";
 import { nudgeSender } from "./nudge.js";
 
@@ -43,8 +46,12 @@ export interface WakeUpRequest {
   lastDeliveryAt: string | null;
   pausedAt: string | null;
   suspended: boolean;
-  /** Its wake-ups are failing: the category of the last failure (never a status or a message), and since when. */
-  failing: { category: Category | null; since: string } | null;
+  /**
+   * Its wake-ups are failing: the category of the last failure (never a status or a message), since when, and
+   * whether the address rules refused it (`not_listed`: its address is private, the home network or this
+   * computer, and its origin is not listed; `never`: an address Postern never calls), for the person only.
+   */
+  failing: { category: Category | null; since: string; notAllowed: RuleRefusal | null } | null;
 }
 
 interface Row {
@@ -63,10 +70,12 @@ interface Row {
   suspended: boolean;
   failing_since: Date | null;
   last_error: string | null;
+  refused_by_rule: string | null;
 }
 
 const COLUMNS = `r.id, r.name, g.agent_id, r.via_bridge, r.origin, r.arguments, r.created_at, r.refreshed_at, r.expires_at,
-                 r.last_match_at, r.last_delivery_at, r.paused_at, r.suspended, r.failing_since, r.last_error`;
+                 r.last_match_at, r.last_delivery_at, r.paused_at, r.suspended, r.failing_since, r.last_error,
+                 r.refused_by_rule`;
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
@@ -87,7 +96,11 @@ function viewOf(r: Row): WakeUpRequest {
     pausedAt: iso(r.paused_at),
     suspended: r.suspended,
     failing: r.failing_since
-      ? { category: (CATEGORIES as readonly string[]).includes(r.last_error ?? "") ? (r.last_error as Category) : null, since: r.failing_since.toISOString() }
+      ? {
+          category: (CATEGORIES as readonly string[]).includes(r.last_error ?? "") ? (r.last_error as Category) : null,
+          since: r.failing_since.toISOString(),
+          notAllowed: r.refused_by_rule === "not_listed" || r.refused_by_rule === "never" ? r.refused_by_rule : null,
+        }
       : null,
   };
 }

@@ -702,6 +702,11 @@ function auditFailure(
   requestId: string | null,
 ): void {
   const sector = changesAuditSector({ sectors: args?.sectors });
+  // Why the address rules refused a callback that was not verified: for the person's audit line only. The
+  // caller's answer is the same one answer, at the same moment, whatever this says.
+  if (e instanceof WakeRefusal && e.refused && auditArgs !== null && typeof auditArgs === "object") {
+    auditArgs = { ...(auditArgs as Record<string, unknown>), refused: e.refused };
+  }
   if (e instanceof AccessDenied) {
     deps.audit({ userId: ctx?.userId ?? null, agentId: ctx?.agentId ?? null, tool, sector: e.sector ?? sector, decision: "deny", denyReason: e.reason ?? e.message, args: auditArgs, requestId });
   } else {

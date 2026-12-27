@@ -11,7 +11,8 @@ import { verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { createRestApp } from "../rest/index.js";
 import { __setWakeNetworkForTests } from "./network.js";
 import { __setAttemptMsForTests, ATTEMPT_MS, LOOKUPS_AT_ONCE, CALLS_PER_KEY, CALLS_PER_ORIGIN, CALLS_PER_PROCESS, CATEGORIES, callsInFlight, categoryOf, post, READ_BYTES, takeSlot, type Outcome } from "./sender.js";
-import { __setOwnInterfacesForTests, classOfAddress, mayConnect } from "./address.js";
+import { __setOwnInterfacesForTests, classOfAddress, mayConnect, refusalOf, type RuleRefusal } from "./address.js";
+import { __setListenersForTests } from "../gateway/listeners.js";
 import { parseCallbackUrl, type CallbackUrl } from "./url.js";
 import { newWebhookId, secretKey, signature } from "./sign.js";
 import { NAMES, PUBLIC_A, PUBLIC_B, startCounter, startReceiver, TestNet, type Counter, type Receiver } from "../test-support/wake-net.js";
@@ -29,6 +30,8 @@ const url = (text: string): CallbackUrl => {
   return u;
 };
 const send = (text: string, listed = false, body = "{}"): Promise<Outcome> => post({ url: url(text), listed }, {}, body);
+/** A refusal by the address rules: `connection_refused` to every caller, and why, for the person only. */
+const refused = (why: RuleRefusal): Outcome => ({ error: "connection_refused", refused: why });
 
 beforeAll(async () => {
   counter = await startCounter();
@@ -48,6 +51,7 @@ afterEach(async () => {
   __setWakeNetworkForTests(null);
   __setAttemptMsForTests(null);
   __setOwnInterfacesForTests(null);
+  __setListenersForTests(null);
   await receiver.close();
 });
 
@@ -59,26 +63,27 @@ describe("the address checked is the address connected to", () => {
     expect(net.dials).toEqual([{ address: PUBLIC_A, port: counter.port }]); // exactly what was checked
     expect(receiver.connections).toBe(1);
     const second = await send(`https://rebind.hooks.test:${counter.port}/in`);
-    expect(second).toEqual({ error: "connection_refused" });
+    expect(second).toEqual(refused("never"));
     expect(net.dials).toHaveLength(1); // no dial for the second attempt
     expect(counter.connections).toBe(0); // and the loopback listener the name pointed at saw nothing
     expect(net.resolvesOf("rebind.hooks.test")).toBe(2); // one lookup per attempt, never a second one before the connect
   });
 
   it("a name with one public and one private address is refused, whichever comes first, with no connection", async () => {
-    for (const answers of [[PUBLIC_A, "10.0.0.7"], ["192.168.1.7", PUBLIC_A], [PUBLIC_A, "::1"]]) {
-      net.answer("mixed.hooks.test", answers);
-      expect(await send("https://mixed.hooks.test/in"), answers.join(" ")).toEqual({ error: "connection_refused" });
+    for (const [answers, why] of [[[PUBLIC_A, "10.0.0.7"], "not_listed"], [["192.168.1.7", PUBLIC_A], "not_listed"], [[PUBLIC_A, "::1"], "never"], [["10.0.0.7", "::1"], "never"]] as const) {
+      net.answer("mixed.hooks.test", [...answers]);
+      expect(await send("https://mixed.hooks.test/in"), answers.join(" ")).toEqual(refused(why));
     }
     expect(net.dials).toEqual([]);
   });
 
-  it("a name that does not resolve and a private one answer alike, before any connection", async () => {
+  it("a name that does not resolve and a private one answer alike, before any connection; only the person's word differs", async () => {
     net.answer("private.hooks.test", ["10.1.2.3"]);
     const none = await send("https://nowhere.hooks.test/in");
     const priv = await send("https://private.hooks.test/in");
-    expect(none).toEqual(priv);
-    expect(none).toEqual({ error: "connection_refused" });
+    expect(categoryOf(none)).toBe(categoryOf(priv));
+    expect(none).toEqual({ error: "connection_refused" }); // nobody answered: not a refusal by rule
+    expect(priv).toEqual(refused("not_listed"));
     expect(net.dials).toEqual([]);
   });
 });
@@ -102,13 +107,13 @@ describe("private, loopback, link-local, metadata, unspecified, multicast, mappe
   it("each form, as a name's answer: no connection without the list, and none with it for what is never allowed", async () => {
     for (const a of NEVER) {
       net.answer("x.hooks.test", [a]);
-      expect(await send(`https://x.hooks.test:${counter.port}/`), a).toEqual({ error: "connection_refused" });
-      expect(await send(`https://x.hooks.test:${counter.port}/`, true), `${a}, listed`).toEqual({ error: "connection_refused" });
+      expect(await send(`https://x.hooks.test:${counter.port}/`), a).toEqual(refused("never"));
+      expect(await send(`https://x.hooks.test:${counter.port}/`, true), `${a}, listed`).toEqual(refused("never"));
       expect(classOfAddress(a), a).toBe("never");
     }
     for (const a of PRIVATE) {
       net.answer("x.hooks.test", [a]);
-      expect(await send(`https://x.hooks.test:${counter.port}/`), a).toEqual({ error: "connection_refused" });
+      expect(await send(`https://x.hooks.test:${counter.port}/`), a).toEqual(refused("not_listed"));
       expect(classOfAddress(a), a).toBe("private");
     }
     expect(net.dials).toEqual([]);
@@ -118,7 +123,7 @@ describe("private, loopback, link-local, metadata, unspecified, multicast, mappe
   it("a private address IS called for a listed origin (the list's meaning), and only then", async () => {
     net.answer("c.hooks.test", ["10.0.0.9"]);
     net.route("10.0.0.9", receiver.port);
-    expect(await send("https://c.hooks.test/in")).toEqual({ error: "connection_refused" });
+    expect(await send("https://c.hooks.test/in")).toEqual(refused("not_listed"));
     expect(net.dials).toEqual([]);
     expect(await send("https://c.hooks.test/in", true)).toMatchObject({ status: 200 });
     expect(net.dials).toEqual([{ address: "10.0.0.9", port: 443 }]);
@@ -132,45 +137,52 @@ describe("private, loopback, link-local, metadata, unspecified, multicast, mappe
     for (const text of LITERALS) {
       const u = parseCallbackUrl(text);
       expect(typeof u, text).toBe("object");
-      expect(await send(text), text).toEqual({ error: "connection_refused" });
-      expect(await send(text, true), `${text}, listed`).toEqual(classOfAddress((u as CallbackUrl).hostname) === "private" ? { error: "tls_error" } : { error: "connection_refused" });
+      const isPrivate = classOfAddress((u as CallbackUrl).hostname) === "private";
+      expect(await send(text), text).toEqual(refused(isPrivate ? "not_listed" : "never"));
+      expect(await send(text, true), `${text}, listed`).toEqual(isPrivate ? { error: "tls_error" } : refused("never"));
     }
     // A listed private literal reaches only the dial (routed nowhere here); never-allowed ones never do.
     expect(net.dials.every((d) => classOfAddress(d.address) === "private")).toBe(true);
   });
 
-  it("every address of this machine's own interfaces is never called, listed or not", async () => {
+  it("this machine's own addresses, as its interfaces really are: loopback and link-local never; the others only for a listed origin", async () => {
     const own = Object.values(networkInterfaces()).flat().filter((i): i is NonNullable<typeof i> => !!i).map((i) => i.address);
     expect(own.length).toBeGreaterThan(0);
     for (const a of own) {
-      expect(mayConnect(a, false), a).toBe(false);
-      expect(mayConnect(a, true), `${a}, listed`).toBe(false);
+      const never = classOfAddress(a) === "never";
+      expect(mayConnect(a, false, 443), a).toBe(false);
+      expect(mayConnect(a, true, 443), `${a}, listed`).toBe(!never);
       net.answer("own.hooks.test", [a]);
-      expect(await send(`https://own.hooks.test:${counter.port}/`, true), a).toEqual({ error: "connection_refused" });
+      const before = net.dials.length;
+      expect(await send(`https://own.hooks.test:${counter.port}/`), a).toEqual(refused(never ? "never" : "not_listed"));
+      expect(net.dials.length, `${a}: no dial when not listed`).toBe(before);
     }
-    expect(net.dials).toEqual([]);
+    // Loopback never reaches the counting listener, listed or not.
+    expect(counter.connections).toBe(0);
   });
 });
 
 describe("the home network as this machine sees it, and every IPv6 form that carries an IPv4 address", () => {
-  it("an address in an on-link prefix of any interface (IPv4 and IPv6, by the interface's own mask) is called only for a listed origin; own addresses never", async () => {
+  it("an address in an on-link prefix of any interface (IPv4 and IPv6, by the interface's own mask) is called only for a listed origin; own addresses too", async () => {
     __setOwnInterfacesForTests(() => [
       { address: "127.0.0.1", cidr: "127.0.0.1/8" },
       { address: "81.2.69.10", cidr: "81.2.69.10/24" }, // a public address on the LAN
       { address: "2a02:1810:0:1::10", cidr: "2a02:1810:0:1::10/64" }, // a global IPv6 /64, shielded from outside
     ]);
     for (const a of ["81.2.69.20", "81.2.69.254", "::ffff:81.2.69.20", "2a02:1810:0:1::99", "2a02:1810:0:1:ffff::1"]) {
-      expect(mayConnect(a, false), a).toBe(false);
-      expect(mayConnect(a, true), `${a}, listed`).toBe(true);
+      expect(mayConnect(a, false, 443), a).toBe(false);
+      expect(mayConnect(a, true, 443), `${a}, listed`).toBe(true);
     }
     for (const a of ["81.2.69.10", "2a02:1810:0:1::10"]) {
-      expect(mayConnect(a, false), a).toBe(false);
-      expect(mayConnect(a, true), `${a}, listed`).toBe(false);
+      // This machine's own addresses: like the home network, only for a listed origin.
+      expect(mayConnect(a, false, 443), a).toBe(false);
+      expect(mayConnect(a, true, 443), `${a}, listed`).toBe(true);
     }
-    for (const a of ["81.2.70.1", "2a02:1810:0:2::1"]) expect(mayConnect(a, false), a).toBe(true); // the next prefix: the internet
+    expect(mayConnect("127.0.0.1", true, 443)).toBe(false); // its loopback: never
+    for (const a of ["81.2.70.1", "2a02:1810:0:2::1"]) expect(mayConnect(a, false, 443), a).toBe(true); // the next prefix: the internet
     // Through the sender: the name answers a LAN address; no connection without the list.
     net.answer("lan.hooks.test", ["81.2.69.20"]);
-    expect(await send(`https://lan.hooks.test:${counter.port}/`)).toEqual({ error: "connection_refused" });
+    expect(await send(`https://lan.hooks.test:${counter.port}/`)).toEqual(refused("not_listed"));
     expect(net.dials).toEqual([]);
   });
 
@@ -191,8 +203,8 @@ describe("the home network as this machine sees it, and every IPv6 form that car
     ] as const) {
       expect(classOfAddress(a), a).toBe(k);
     }
-    expect(mayConnect("::ffff:0:10.1.2.3", true)).toBe(true); // listed, like the private address it carries
-    expect(mayConnect("2a02:1810::5efe:10.1.2.3", true)).toBe(false); // an ISATAP form of a private address: never
+    expect(mayConnect("::ffff:0:10.1.2.3", true, 443)).toBe(true); // listed, like the private address it carries
+    expect(mayConnect("2a02:1810::5efe:10.1.2.3", true, 443)).toBe(false); // an ISATAP form of a private address: never
   });
 });
 
@@ -201,28 +213,28 @@ describe("metadata addresses, and an IPv4 carried in any IPv6 form judged in ful
     const metadata = ["169.254.169.254", "169.254.170.2", "169.254.0.23", "100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254", "fd20:ce::254"];
     for (const a of [...metadata, "::ffff:100.100.100.200", "::ffff:0:168.63.129.16", "64:ff9b::6464:64c8", "2a02:1810::5efe:100.100.100.200"]) {
       expect(classOfAddress(a), a).toBe("never");
-      expect(mayConnect(a, true), `${a}, listed`).toBe(false);
+      expect(mayConnect(a, true, 443), `${a}, listed`).toBe(false);
     }
     net.answer("md.hooks.test", ["fd00:ec2::254"]);
     net.route("fd00:ec2::254", receiver.port);
-    expect(await send("https://md.hooks.test/in", true)).toEqual({ error: "connection_refused" });
+    expect(await send("https://md.hooks.test/in", true)).toEqual(refused("never"));
     expect(net.dials).toEqual([]);
     // Their neighbours in a listable range stay listable.
-    expect(mayConnect("100.100.100.201", true)).toBe(true);
-    expect(mayConnect("fd00:ec2::253", true)).toBe(true);
+    expect(mayConnect("100.100.100.201", true, 443)).toBe(true);
+    expect(mayConnect("fd00:ec2::253", true, 443)).toBe(true);
   });
 
   it("an IPv4 address carried in an ISATAP or translated form is judged against this machine's own and on-link addresses too", () => {
     __setOwnInterfacesForTests(() => [{ address: "81.2.69.10", cidr: "81.2.69.10/24" }]);
     for (const a of ["2a02:1810::5efe:81.2.69.10", "2a02:1810::200:5efe:81.2.69.10", "::ffff:0:81.2.69.10"]) {
-      expect(mayConnect(a, false), a).toBe(false);
-      expect(mayConnect(a, true), `${a}, listed`).toBe(false); // this machine: never
+      expect(mayConnect(a, false, 443), a).toBe(false);
+      expect(mayConnect(a, true, 443), `${a}, listed`).toBe(true); // this machine: only for a listed origin
     }
     for (const a of ["2a02:1810::5efe:81.2.69.20", "::ffff:0:81.2.69.20"]) {
-      expect(mayConnect(a, false), a).toBe(false); // the home network
-      expect(mayConnect(a, true), `${a}, listed`).toBe(true);
+      expect(mayConnect(a, false, 443), a).toBe(false); // the home network
+      expect(mayConnect(a, true, 443), `${a}, listed`).toBe(true);
     }
-    expect(mayConnect("2a02:1810::5efe:81.2.70.20", false)).toBe(true);
+    expect(mayConnect("2a02:1810::5efe:81.2.70.20", false, 443)).toBe(true);
   });
 });
 
@@ -263,8 +275,93 @@ describe("redirects, schemes, credentials", () => {
   });
 });
 
+/** Invented interfaces of this machine, in the two shapes: as a native process, and inside a container. */
+const NATIVE = [
+  { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+  { address: "::1", cidr: "::1/128" },
+  { address: "192.168.77.5", cidr: "192.168.77.5/24" }, // its network address
+  { address: "2a02:1810:0:1::10", cidr: "2a02:1810:0:1::10/64" }, // a global IPv6 address
+  { address: "100.101.102.103", cidr: "100.101.102.103/32" }, // a VPN address
+  { address: "81.2.69.10", cidr: null }, // a public address with no mask known: not on-link, still this machine
+];
+const CONTAINER = [
+  { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+  { address: "172.17.0.2", cidr: "172.17.0.2/16" }, // the container's own bridge address
+];
+const OWN_NATIVE = ["192.168.77.5", "2a02:1810:0:1::10", "100.101.102.103", "81.2.69.10"];
+const host = (a: string) => (a.includes(":") ? `[${a}]` : a);
+
+describe("an address of this machine: called only for a listed origin, never loopback, never an edge's own port", () => {
+  it("each own address that is not loopback, in both shapes, is dialled for a listed origin and refused with no dial when not listed", async () => {
+    for (const [shape, ifaces, own] of [["native", NATIVE, OWN_NATIVE], ["container", CONTAINER, ["172.17.0.2"]]] as const) {
+      __setOwnInterfacesForTests(() => [...ifaces]);
+      for (const a of own) {
+        expect(refusalOf(a, false, 443), `${shape} ${a}`).toBe("not_listed");
+        expect(refusalOf(a, true, 443), `${shape} ${a}, listed`).toBeNull();
+        net.answer("own.hooks.test", [a]);
+        net.dials.length = 0;
+        expect(await send("https://own.hooks.test/in"), `${shape} ${a}`).toEqual(refused("not_listed"));
+        expect(await send(`https://${host(a)}/in`), `${shape} ${a} literal`).toEqual(refused("not_listed"));
+        expect(net.dials, `${shape} ${a}: no dial unlisted`).toEqual([]);
+        await send("https://own.hooks.test/in", true);
+        await send(`https://${host(a)}/in`, true);
+        expect(net.dials.map((d) => d.address), `${shape} ${a}: dialled when listed`).toEqual([a, a]);
+      }
+    }
+  });
+
+  it("loopback stays never, listed or not, also when this machine names it as one of its interfaces", () => {
+    __setOwnInterfacesForTests(() => [...NATIVE]);
+    for (const a of ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "::127.0.0.1", "64:ff9b::7f00:1"]) {
+      expect(refusalOf(a, false, 443), a).toBe("never");
+      expect(refusalOf(a, true, 443), `${a}, listed`).toBe("never");
+    }
+  });
+
+  it("an IPv6 form that carries an own address is judged as that address; an ISATAP form of an own private address stays never", () => {
+    __setOwnInterfacesForTests(() => [...NATIVE]);
+    // 192.168.77.5 is c0a8:4d05; 81.2.69.10 (no mask: only the own rule makes it this machine) is 5102:450a.
+    for (const a of ["::ffff:192.168.77.5", "::ffff:0:192.168.77.5", "::192.168.77.5", "64:ff9b::c0a8:4d05", "::ffff:81.2.69.10", "64:ff9b::5102:450a", "2a02:1810::5efe:81.2.69.10"]) {
+      expect(refusalOf(a, false, 443), a).toBe("not_listed");
+      expect(refusalOf(a, true, 443), `${a}, listed`).toBeNull();
+    }
+    for (const a of ["2a02:1810::5efe:192.168.77.5", "2a02:1810::200:5efe:192.168.77.5"]) {
+      expect(refusalOf(a, true, 443), `${a}, listed`).toBe("never");
+    }
+  });
+
+  it("never at a port where an edge of this process listens on that address or on all addresses; at another port it is called", async () => {
+    __setOwnInterfacesForTests(() => [...NATIVE]);
+    __setListenersForTests([
+      { address: "0.0.0.0", port: 8443 },
+      { address: "::", port: 9443 },
+      { address: "192.168.77.5", port: 7443 },
+    ]);
+    for (const a of OWN_NATIVE) {
+      expect(refusalOf(a, true, 8443), `${a}:8443 (0.0.0.0)`).toBe("never");
+      expect(refusalOf(a, true, 9443), `${a}:9443 (::)`).toBe("never");
+      expect(refusalOf(a, true, 443), `${a}:443`).toBeNull();
+    }
+    expect(refusalOf("192.168.77.5", true, 7443)).toBe("never"); // the exact address an edge is bound to
+    expect(refusalOf("2a02:1810:0:1::10", true, 7443)).toBeNull(); // another own address at that port
+    for (const a of ["::ffff:192.168.77.5", "64:ff9b::c0a8:4d05", "2a02:1810::5efe:81.2.69.10", "::ffff:81.2.69.10"]) {
+      expect(refusalOf(a, true, 8443), `${a}:8443`).toBe("never");
+      expect(refusalOf(a, true, 9443), `${a}:9443`).toBe("never");
+    }
+    expect(refusalOf("::ffff:192.168.77.5", true, 7443)).toBe("never");
+    // Another machine at an edge's port is not that edge.
+    expect(refusalOf(PUBLIC_A, false, 8443)).toBeNull();
+    expect(refusalOf("192.168.77.6", true, 8443)).toBeNull();
+    // Through the sender: a listed name that answers an own address at an edge's port is never dialled.
+    net.answer("own.hooks.test", ["192.168.77.5"]);
+    expect(await send("https://own.hooks.test:8443/in", true)).toEqual(refused("never"));
+    expect(await send("https://[2a02:1810:0:1::10]:9443/in", true)).toEqual(refused("never"));
+    expect(net.dials).toEqual([]);
+  });
+});
+
 describe("Postern's own admin API is never reached", () => {
-  it("by loopback, by this machine's address, by a name for either, by a redirect, or by a listed origin: the REST app counts zero", async () => {
+  it("by loopback, by this machine's address at the edge's port, by a name for either, by a carried form, by a redirect, or by a listed origin: the REST app counts zero", async () => {
     let requests = 0;
     let connections = 0;
     const app = createRestApp();
@@ -277,21 +374,45 @@ describe("Postern's own admin API is never reached", () => {
     const port = (rest.address() as { port: number }).port;
     net.ownLoopback(port); // a wrong dial to loopback would reach the real admin app, and be counted
     try {
-      const own = Object.values(networkInterfaces()).flat().filter((i): i is NonNullable<typeof i> => !!i && !i.internal).map((i) => i.address);
+      // 1. As the npm install: the app on loopback, and here as another process's edge (not recorded), so that
+      // only the loopback rule stands between a callback and it.
+      __setOwnInterfacesForTests(() => [...NATIVE]);
       net.answer("admin.hooks.test", ["127.0.0.1"]);
-      const tries: [string, boolean][] = [
+      net.answer("admin6.hooks.test", ["::1"]);
+      for (const [text, listed] of [
         [`https://127.0.0.1:${port}/api/agents`, false],
         [`https://127.0.0.1:${port}/api/agents`, true],
         [`https://[::ffff:127.0.0.1]:${port}/api/agents`, true],
         [`https://admin.hooks.test:${port}/api/agents`, false],
         [`https://admin.hooks.test:${port}/api/agents`, true],
-        ...own.map((a): [string, boolean] => [`https://${a.includes(":") ? `[${a.split("%")[0]}]` : a}:${port}/api/agents`, true]),
-      ];
-      for (const [text, listed] of tries) expect(await send(text, listed), `${text} ${listed}`).toEqual({ error: "connection_refused" });
-      for (const a of own) {
-        net.answer("mine.hooks.test", [a]);
-        expect(await send(`https://mine.hooks.test:${port}/api/agents`, true), a).toEqual({ error: "connection_refused" });
+        [`https://admin6.hooks.test:${port}/api/agents`, true],
+      ] as const) {
+        expect(await send(text, listed), `${text} ${listed}`).toEqual(refused("never"));
       }
+      expect(net.dials).toEqual([]);
+      // 2. As an image, or a checkout with a bind setting: the app listens on all addresses, so every own
+      // address reaches it (routed here as the kernel would), and only the edge-port rule stands between.
+      __setListenersForTests([
+        { address: "0.0.0.0", port },
+        { address: "::", port },
+      ]);
+      for (const [shape, ifaces, own] of [["native", NATIVE, OWN_NATIVE], ["container", CONTAINER, ["172.17.0.2"]]] as const) {
+        __setOwnInterfacesForTests(() => [...ifaces]);
+        for (const a of own) {
+          net.route(a, port);
+          net.answer("mine.hooks.test", [a]);
+          expect(await send(`https://${host(a)}:${port}/api/agents`, true), `${shape} ${a}`).toEqual(refused("never"));
+          expect(await send(`https://mine.hooks.test:${port}/api/agents`, true), `${shape} name for ${a}`).toEqual(refused("never"));
+        }
+      }
+      __setOwnInterfacesForTests(() => [...NATIVE]);
+      for (const a of ["::ffff:192.168.77.5", "2a02:1810::5efe:81.2.69.10"]) {
+        net.route(a, port);
+        expect(await send(`https://[${a}]:${port}/api/agents`, true), a).toEqual(refused("never"));
+      }
+      expect(net.dials).toEqual([]);
+      // 3. A redirect to the app is never followed.
+      __setListenersForTests(null);
       receiver.behave = (_s, res) => res.writeHead(302, { location: `https://127.0.0.1:${port}/api/agents` }).end();
       net.answer("a.hooks.test", [PUBLIC_A]);
       expect(await send("https://a.hooks.test/in")).toMatchObject({ status: 302 });
