@@ -35,7 +35,13 @@ vi.stubGlobal("fetch", async (input: unknown): Promise<Response> => {
 });
 
 /** How the proxy treats a request: pass Host on, replace it, and drop the user agent or the webhook headers. */
-type Shape = { name: string; replaceHost: boolean; dropAgent: boolean; dropHeaders: boolean };
+type Shape = {
+  name: string;
+  replaceHost: boolean;
+  dropAgent: boolean;
+  dropHeaders: boolean;
+  replaceAgent?: string;
+};
 const SHAPES: Shape[] = [
   { name: "passes Host on", replaceHost: false, dropAgent: false, dropHeaders: false },
   { name: "replaces Host", replaceHost: true, dropAgent: false, dropHeaders: false },
@@ -165,6 +171,7 @@ describe.skipIf(!HAS_DB)("a callback through a TLS proxy on this machine to Post
         const s = upstream.shape;
         if (s.replaceHost) headers.host = `127.0.0.1:${upstream.port}`;
         if (s.dropAgent) delete headers["user-agent"];
+        if (s.replaceAgent) headers["user-agent"] = s.replaceAgent;
         if (s.dropHeaders) for (const h of CALLBACK_HEADERS) delete headers[h];
         const out = httpRequest(
           {
@@ -255,19 +262,38 @@ describe.skipIf(!HAS_DB)("a callback through a TLS proxy on this machine to Post
     }
   }, 60_000);
 
-  it("control, the stated limit: a proxy that drops the whole mark lets the same request act, so the refusal above was the mark", async () => {
-    const { pool } = await import("../db.js");
+  // Shape S6 of the security review: a proxy that replaces the user agent and drops the four headers, so
+  // nothing of the mark is left. The body is what still arrives: every route that reads no body refuses one
+  // (refuseBody), and every route that reads a body refuses the body Postern sends. MUTATION: remove the
+  // refuseBody call from the REST dispatch → RED (the five routes act again: agent_grants, connectors and
+  // provider_credentials change).
+  it("S6: a proxy that strips the whole mark: every route refuses, and the store is unchanged", async () => {
+    const { BODY_NOT_TAKEN } = await import("../rest/router.js");
     upstream.port = restPort;
-    upstream.shape = { name: "drops the whole mark", replaceHost: true, dropAgent: true, dropHeaders: true };
-    const revoked = async () =>
-      (
-        await pool.query(
-          `select revoked_at from agent_grants where user_id = $1 and agent_id = 'lp-victim'`,
-          [LOCAL_USER],
-        )
-      ).rows[0].revoked_at;
-    expect(await revoked()).toBeNull();
-    expect(await callback(`/api/agents/lp-victim/revoke`)).toMatchObject({ status: 200 });
-    expect(await revoked()).not.toBeNull();
-  });
+    upstream.shape = {
+      name: "S6 replaces Host and the user agent, drops the webhook headers",
+      replaceHost: true,
+      dropAgent: false,
+      dropHeaders: true,
+      replaceAgent: "invented-proxy/1.0",
+    };
+    const before = await fingerprint();
+    for (const route of app.routes.filter((r) => r.method === "POST")) {
+      const answer = await callback(fill(route.pattern));
+      if (!route.readsBody) {
+        expect(answer, route.pattern).toEqual({
+          status: 400,
+          body: JSON.stringify({ error: BODY_NOT_TAKEN }),
+        });
+      } else {
+        expect(
+          "status" in answer && [400, 401, 403, 404, 415].includes(answer.status),
+          `${route.pattern}: ${JSON.stringify(answer)}`,
+        ).toBe(true);
+      }
+    }
+    await new Promise((r) => setTimeout(r, 150));
+    const after = await fingerprint();
+    expect(tables.filter((t) => before[t] !== after[t])).toEqual([]);
+  }, 120_000);
 });

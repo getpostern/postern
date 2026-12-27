@@ -14,6 +14,7 @@ import { __setAttemptMsForTests, ATTEMPT_MS, LOOKUPS_AT_ONCE, CALLS_PER_KEY, CAL
 import { __setOwnInterfacesForTests, classOfAddress, mayConnect, refusalOf, type RuleRefusal } from "./address.js";
 import { __setListenersForTests } from "../gateway/listeners.js";
 import { parseCallbackUrl, type CallbackUrl } from "./url.js";
+import { CALLBACK_USER_AGENT, carriesCallbackMark } from "../gateway/callback-mark.js";
 import { newWebhookId, secretKey, signature } from "./sign.js";
 import { NAMES, PUBLIC_A, PUBLIC_B, startCounter, startReceiver, TestNet, type Counter, type Receiver } from "../test-support/wake-net.js";
 import { testCerts } from "../test-support/tls.js";
@@ -29,7 +30,7 @@ const url = (text: string): CallbackUrl => {
   if (typeof u === "string") throw new Error(`test URL refused: ${u}`);
   return u;
 };
-const send = (text: string, listed = false, body = "{}"): Promise<Outcome> => post({ url: url(text), listed }, {}, body);
+const send = (text: string, listed = false, body = '{"type":"invented"}'): Promise<Outcome> => post({ url: url(text), listed }, {}, body);
 /** A refusal by the address rules: `connection_refused` to every caller, and why, for the person only. */
 const refused = (why: RuleRefusal): Outcome => ({ error: "connection_refused", refused: why });
 
@@ -521,6 +522,28 @@ describe("slow, endless and huge receivers", () => {
     expect(await send("https://b.hooks.test/in")).toMatchObject({ status: 200 });
     expect(Date.now() - t0).toBeLessThan(1_000);
     expect(await Promise.all(slow)).toEqual([{ error: "timeout" }, { error: "timeout" }]);
+  });
+});
+
+describe("the callback mark and the body, on the sender's own request", () => {
+  // MUTATIONS: drop the user agent, or let a caller's header replace it → RED; let an empty body or `{}`
+  // through → RED (the REST edge takes those two on a route that reads no body).
+  it("every request carries the sender's user agent, which no caller's header replaces", async () => {
+    net.answer("a.hooks.test", [PUBLIC_A]);
+    await post({ url: url("https://a.hooks.test/in"), listed: false }, { "user-agent": "invented/1.0", "User-Agent": "invented/2.0" }, '{"type":"invented"}');
+    expect(receiver.seen).toHaveLength(1);
+    expect(receiver.seen[0].headers["user-agent"]).toBe(CALLBACK_USER_AGENT);
+    expect(carriesCallbackMark(receiver.seen[0].headers)).toBe(true);
+  });
+
+  it("never sends an empty body or exactly {}: it refuses before any lookup or dial", async () => {
+    net.answer("a.hooks.test", [PUBLIC_A]);
+    for (const body of ["", "{}"]) {
+      await expect(post({ url: url("https://a.hooks.test/in"), listed: false }, {}, body), JSON.stringify(body)).rejects.toThrow(/never empty/);
+    }
+    expect(net.resolvesOf("a.hooks.test")).toBe(0);
+    expect(net.dials).toEqual([]);
+    expect(receiver.seen).toEqual([]);
   });
 });
 

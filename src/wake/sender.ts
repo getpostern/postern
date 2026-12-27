@@ -137,6 +137,11 @@ function refusal(addresses: string[], listed: boolean, port: number): RuleRefusa
  * (read by the caller at this attempt). The caller holds a slot (takeSlot) for the target's origin.
  */
 export async function post(target: { url: CallbackUrl; listed: boolean }, headers: Record<string, string>, body: string): Promise<Outcome> {
+  // Never an empty body and never exactly `{}`: Postern's own REST edge takes those two, and only those, on a
+  // route that reads no body (refuseBody in src/rest/router.ts), so a call of this sender can never pass
+  // there, even through a proxy that strips the callback mark. Every body Postern sends is an object with
+  // members (a verification, a wake-up, `terminated`); anything else is a defect of the caller.
+  if (body === "" || body === "{}") throw new Error("internal: a callback body is never empty");
   const { url, listed } = target;
   const net = wakeNetwork();
   const ac = new AbortController();
@@ -200,7 +205,8 @@ export async function post(target: { url: CallbackUrl; listed: boolean }, header
           host: url.host,
           "content-type": "application/json",
           "content-length": String(Buffer.byteLength(body)),
-          ...headers,
+          // A caller's user agent, in any spelling, never replaces the mark.
+          ...Object.fromEntries(Object.entries(headers).filter(([k]) => k.toLowerCase() !== "user-agent")),
           "user-agent": CALLBACK_USER_AGENT,
         },
       });

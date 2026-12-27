@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import {
   Router,
   readJson,
+  refuseBody,
   sendJson,
   errorToStatus,
   ValidationError,
@@ -238,6 +239,9 @@ async function healthz(ctx: RouteContext): Promise<void> {
 function buildRouter(deps: RestDeps): Router {
   const audit = deps.audit;
   const router = new Router();
+  // A route that reads a request body says so; every other route refuses a request that carries one
+  // (RouteOptions.readsBody, refuseBody in router.ts), before it acts.
+  const reads = { readsBody: true } as const;
 
   // ── Health probe (bare: no bearer, no Host-allowlist — must be probe-reachable). Reads nothing and
   //    writes nothing, so a page elsewhere gains nothing by reaching it. ──
@@ -247,16 +251,16 @@ function buildRouter(deps: RestDeps): Router {
   //    loopback Host-header allowlist (DNS-rebinding guard), so a rebound evil.com page can't reach
   //    the key-minting/onboarding routes. Not auth — a same-origin guard; rejects non-loopback -> 403.
   //    The listener's gate guards every route below from another site, with no action here.
-  router.post("/api/credentials", localOnly((ctx) => withBody(ctx, postCredential)));
-  router.post("/api/connectors", localOnly((ctx) => withBody(ctx, postConnector)));
+  router.post("/api/credentials", localOnly((ctx) => withBody(ctx, postCredential)), reads);
+  router.post("/api/connectors", localOnly((ctx) => withBody(ctx, postConnector)), reads);
   // Apple / iCloud one-step fan-out (#26): one ASP credential → mail + calendar + contacts connectors.
-  router.post("/api/onboard/apple", localOnly((ctx) => withBody(ctx, postAppleOnboard)));
+  router.post("/api/onboard/apple", localOnly((ctx) => withBody(ctx, postAppleOnboard)), reads);
   // Google by one app password (ADR 0043): checks with Google, asks before a sector is read twice.
-  router.post("/api/onboard/google", localOnly((ctx) => withBody(ctx, postGoogleOnboard)));
+  router.post("/api/onboard/google", localOnly((ctx) => withBody(ctx, postGoogleOnboard)), reads);
   router.get("/api/connectors", localOnly(listConnectorsEnrichedRoute));
-  router.post("/api/agents", localOnly((ctx) => withBody(ctx, postAgent)));
+  router.post("/api/agents", localOnly((ctx) => withBody(ctx, postAgent)), reads);
   router.get("/api/agents", localOnly(listAgents));
-  router.patch("/api/agents/:agentId", localOnly((ctx) => withBody(ctx, patchAgent)));
+  router.patch("/api/agents/:agentId", localOnly((ctx) => withBody(ctx, patchAgent)), reads);
   router.post("/api/agents/:agentId/revoke", localOnly(revokeAgent));
   router.delete("/api/agents/:agentId", localOnly(deleteAgent)); // #24 Remove a revoked agent (revoke-then-remove gate)
   router.get("/api/audit", localOnly(getAudit));
@@ -270,30 +274,32 @@ function buildRouter(deps: RestDeps): Router {
   //    fat-finger guard, NOT authorization; the loopback Host-allowlist is the ONLY authz here. The
   //    export bundle returns the WHOLE store (unscoped by grant), so it is operator-loopback-only too.
   router.get("/api/connectors/:connectionId", localOnly(connectionDetailRoute));
-  router.delete("/api/connectors/:connectionId", localOnly((ctx) => withBody(ctx, deleteConnectorRoute))); // #18 Disconnect (destructive; confirm-token in body)
+  router.delete("/api/connectors/:connectionId", localOnly((ctx) => withBody(ctx, deleteConnectorRoute)), reads); // #18 Disconnect (destructive; confirm-token in body)
   router.post("/api/connectors/:connectionId/pause", localOnly(pauseRoute));
-  router.post("/api/connectors/:connectionId/resume", localOnly((ctx) => withBody(ctx, resumeRoute)));
+  router.post("/api/connectors/:connectionId/resume", localOnly((ctx) => withBody(ctx, resumeRoute)), reads);
   router.post("/api/connectors/:connectionId/sync", localOnly(syncNowRoute));
   router.post(
     "/api/connectors/:connectionId/sync-window",
     localOnly((ctx) => withBody(ctx, setSyncWindowRoute)),
+    reads,
   ); // wave 12a — set the per-connection mail recency window
   router.post(
     "/api/connectors/:connectionId/sync-interval",
     localOnly((ctx) => withBody(ctx, setSyncIntervalRoute)),
+    reads,
   ); // ADR 0025 — set the per-connection poll cadence (floor-bounded; null = connector default)
   router.post("/api/credentials/:credentialId/revoke", localOnly(revokeCredentialRoute));
-  router.post("/api/erase", localOnly((ctx) => withBody(ctx, (c, b) => eraseRoute(c, b, audit))));
+  router.post("/api/erase", localOnly((ctx) => withBody(ctx, (c, b) => eraseRoute(c, b, audit))), reads);
   router.get("/api/export", exportRoute); // exportRoute is ALREADY localOnly-wrapped — register directly
   // The vault key's backup state (ADR 0033's Console card): its path and state, and the person's statement that
   // they hold a copy. Neither route reads the key; the acknowledgement's one body is read only when declared JSON.
   router.get("/api/vault-key", localOnly(getVaultKeyRoute));
-  router.post("/api/vault-key/acknowledge", localOnly((ctx) => withBody(ctx, acknowledgeVaultKeyRoute)));
+  router.post("/api/vault-key/acknowledge", localOnly((ctx) => withBody(ctx, acknowledgeVaultKeyRoute)), reads);
 
   // ── Operator data read (the Console inspector; operator-loopback, all-sectors, no grant filter) ──
   //    Reuses core query()/getRecord() as the operator. Register the localOnly-WRAPPED versions
   //    (dataQueryRoute/dataRecordRoute) — NOT the bare postDataQuery/getDataRecord (test seams).
-  router.post("/api/data/:sector", dataQueryRoute);
+  router.post("/api/data/:sector", dataQueryRoute, reads);
   router.get("/api/data/:sector/:id", dataRecordRoute);
 
   // ── Action catalog mirror (#89 item 2 / #58; operator-loopback, cache-only, dispatches NOTHING) ──
@@ -314,6 +320,7 @@ function buildRouter(deps: RestDeps): Router {
   router.post(
     "/api/operator/fetch_live",
     localOnly((ctx) => withBody(ctx, (c, body) => operatorFetchLive(c, body, audit))),
+    reads,
   );
 
   // ── Finance banks-by-institution (#33; operator-local, read-only over the #34b deduped data) ──
@@ -323,7 +330,7 @@ function buildRouter(deps: RestDeps): Router {
   // ── Finance dedup trust (flag + confirm-merge; operator-local like the rest of admin). The core
   //    fns own validation/ownership/audit; these are thin wrappers (dedup-trust-batch child C). ──
   router.get("/api/finance/dedup-candidates", localOnly(financeDedupCandidatesRoute));
-  router.post("/api/finance/dedup-confirmations", localOnly((ctx) => withBody(ctx, financeDedupConfirmRoute)));
+  router.post("/api/finance/dedup-confirmations", localOnly((ctx) => withBody(ctx, financeDedupConfirmRoute)), reads);
   router.delete("/api/finance/dedup-confirmations/:id", localOnly(financeDedupUnconfirmRoute));
 
   // ── OAuth (local-trusted; first-party PKCE) ── same Host-allowlist guard.
@@ -335,7 +342,7 @@ function buildRouter(deps: RestDeps): Router {
   // BYO-app config (oauth-onboarding): GET status / POST client_id (+ client_secret, sealed). POST
   // accepts a secret over loopback, so both MUST stay behind localOnly (Host-allowlist).
   router.get("/api/oauth/:provider/app", localOnly(oauthAppStatus));
-  router.post("/api/oauth/:provider/app", localOnly(oauthAppSet));
+  router.post("/api/oauth/:provider/app", localOnly(oauthAppSet), reads);
   router.delete("/api/oauth/:provider/app", localOnly(oauthAppDelete)); // #20 Clear a configured BYO app + its sealed secret
 
   // ── Plaid onboarding (local-trusted). EVERY handler reads its OWN body (readJson), so they are
@@ -344,20 +351,20 @@ function buildRouter(deps: RestDeps): Router {
   //    hosted-link surface (#14): BYO app creds + hosted-link mint + multi-Item poll + update-relink;
   //    the legacy single-Item link-token/exchange pair is kept below. ──
   router.get("/api/plaid/app", localOnly(getPlaidAppRoute));
-  router.post("/api/plaid/app", localOnly(setPlaidAppRoute));
+  router.post("/api/plaid/app", localOnly(setPlaidAppRoute), reads);
   router.delete("/api/plaid/app", localOnly(deletePlaidAppRoute));
   router.post("/api/plaid/hosted-link", localOnly(postPlaidHostedLink));
-  router.post("/api/plaid/poll", localOnly(postPlaidPoll));
-  router.post("/api/plaid/relink", localOnly(postPlaidRelink));
-  router.post("/api/plaid/relink/poll", localOnly(postPlaidRelinkPoll));
+  router.post("/api/plaid/poll", localOnly(postPlaidPoll), reads);
+  router.post("/api/plaid/relink", localOnly(postPlaidRelink), reads);
+  router.post("/api/plaid/relink/poll", localOnly(postPlaidRelinkPoll), reads);
   router.post("/api/plaid/link-token", localOnly(postPlaidLinkToken));
-  router.post("/api/plaid/exchange", localOnly(postPlaidExchange));
+  router.post("/api/plaid/exchange", localOnly(postPlaidExchange), reads);
 
   // ── Public exposure (ADR 0035 §D1; console-exposure-surface). The setting that publishes this
   //    gateway to the internet — localOnly like the rest of admin, and the last route that may ever be
   //    reachable from a rebound origin. Handlers read their OWN body, so registered DIRECTLY. ──
   router.get("/api/exposure", localOnly(getExposureRoute));
-  router.post("/api/exposure", localOnly(setExposureRoute));
+  router.post("/api/exposure", localOnly(setExposureRoute), reads);
   router.delete("/api/exposure", localOnly(clearExposureRoute));
 
   // ── Wake-ups (ADR 0046; design note §17): what agents asked to be told, the person's hand on each saved
@@ -369,28 +376,29 @@ function buildRouter(deps: RestDeps): Router {
   router.delete("/api/wake-ups/:id", localOnly(removeWakeUpRoute));
   router.delete("/api/wake-ups/streams/:id", localOnly(endStreamRoute));
   router.get("/api/private-origins", localOnly(getPrivateOriginsRoute));
-  router.post("/api/private-origins", localOnly((ctx) => withBody(ctx, setPrivateOriginsRoute)));
+  router.post("/api/private-origins", localOnly((ctx) => withBody(ctx, setPrivateOriginsRoute)), reads);
 
   // ── Agent read-mirror (bearer-gated + audited). The bearer is resolved before anything else, and a
   //    page cannot attach one without a preflight that is never approved — so the bearer, not the
   //    cross-site guard, is the gate here, and the mirror's parsing is left exactly as it was. ──
   const bearer = { crossSiteAllowed: "bearer" } as const;
+  const bearerReads = { crossSiteAllowed: "bearer", readsBody: true } as const;
   const anyType: ReadJsonOptions = { anyDeclaredType: true };
   router.get("/api/context", (ctx) => mirrorContext(ctx, audit), bearer);
   router.get("/api/schema", (ctx) => mirrorSchema(ctx, audit), bearer);
-  router.post("/api/query", (ctx) => withBody(ctx, (c, body) => mirrorQuery(c, body, audit), anyType), bearer);
+  router.post("/api/query", (ctx) => withBody(ctx, (c, body) => mirrorQuery(c, body, audit), anyType), bearerReads);
   router.get("/api/records/:sector/:id", (ctx) => mirrorGetRecord(ctx, audit), bearer);
-  router.post("/api/changes", (ctx) => withBody(ctx, (c, body) => mirrorChanges(c, body, audit), anyType), bearer);
+  router.post("/api/changes", (ctx) => withBody(ctx, (c, body) => mirrorChanges(c, body, audit), anyType), bearerReads);
   router.post(
     "/api/fetch_live",
     (ctx) => withBody(ctx, (c, body) => mirrorFetchLive(c, body, audit), anyType),
-    bearer,
+    bearerReads,
   );
 
   // ── Push-ingest (intentionally EXTERNAL: NO Host-allowlist, NO bearer). Registered BARE — the
   //    per-connection webhook secret verified inside ingestPush is its gate (mirroring how the bearer
   //    mirror routes are bare). Exempting this does not unguard admin/OAuth/Plaid (still localOnly). ──
-  router.post("/api/ingest/:connectionId", (ctx) => ingestPush(ctx, audit), { crossSiteAllowed: "webhook-secret" });
+  router.post("/api/ingest/:connectionId", (ctx) => ingestPush(ctx, audit), { crossSiteAllowed: "webhook-secret", readsBody: true });
 
   return router;
 }
@@ -537,6 +545,8 @@ async function dispatch(
       params: matched.params,
       query: url.searchParams,
     };
+    // A route that reads no body acts on its path alone: a request that came with one is refused first.
+    if (!matched.readsBody) await refuseBody(req);
     await matched.handler(ctx);
   } catch (err) {
     sendError(res, err, `${(req.method ?? "GET").toUpperCase()} ${url.pathname}`);
