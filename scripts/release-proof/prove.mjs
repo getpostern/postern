@@ -1101,7 +1101,9 @@ async function containerMove(ctx, a) {
             `not ${LAST_IMAGE_MIGRATIONS} ending at ${LAST_IMAGE_HEAD}`,
         );
         check(
-          newer.length === shipped.length - LAST_IMAGE_MIGRATIONS && newer.length > 0 && newer[0] > LAST_IMAGE_HEAD,
+          newer.length === shipped.length - LAST_IMAGE_MIGRATIONS &&
+            newer.length > 0 &&
+            newer[0] > LAST_IMAGE_HEAD,
           `0.1.4 is ${newer.length} migrations behind, not the ${shipped.length - LAST_IMAGE_MIGRATIONS} this package adds after ${LAST_IMAGE_HEAD}`,
         );
       }
