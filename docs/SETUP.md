@@ -166,6 +166,13 @@ The container image is no longer published and gets no updates: 0.1.4 is the las
 
 **`docker compose down -v` deletes the old data and the old vault key.** Run it only after you have checked the new install and hold the backup file off the machine. Until then, the stopped Docker install is your way back.
 
+**`contains` folds case by other rules after the move.** In a query, `contains` matches text without regard to case. The database of the Docker install folded case by the rules of its system's C library. The database that the npm install brings uses Unicode's rules (ICU), the same on every Mac and Linux machine. For most text the two agree, but a few letters differ:
+
+- `contains: "istanbul"` finds "İstanbul" (with a dotted capital İ) on the Docker install, and does not find it on the npm install.
+- `contains: "σ"` finds "ΟΔΟΣ", a word that ends in a capital Σ, on the Docker install, and does not find it on the npm install, where that Σ folds to the final form ς.
+
+This comes from the database, not from your data: nothing is lost in the move. If an agent searches names in Turkish or in Greek, it can search for both forms.
+
 ## 2. The shape of a connection
 
 Three nouns, and the Console does all of it for you — but knowing them makes every error message legible.
