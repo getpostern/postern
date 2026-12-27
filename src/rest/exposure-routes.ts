@@ -40,6 +40,7 @@ import {
 import { getExposure, setExposure, clearExposure } from "../gateway/exposure-config.js";
 import { observedAtAddress } from "../gateway/reached-at.js";
 import { readJson, sendJson, ValidationError, type RouteContext } from "./router.js";
+import { installKind, type InstallKind } from "../secrets/key.js";
 
 /** The frozen Console contract. Every one of the three routes responds with exactly this shape. */
 export interface ExposureStatus {
@@ -245,6 +246,37 @@ function publishedByEnvAfterClear(): { source: BridgeSource; publicUrl: string }
  * On the success path the response still reports `serving` truthfully: until the gateway restarts the
  * edge IS still published, and saying otherwise is the one dishonesty with a real safety cost.
  */
+/**
+ * Why the Console cannot stop a gate that MCP_PUBLIC_URL publishes, and where the person acts. The place is the
+ * install's own (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 11): on the npm install the
+ * setting lives in the home's settings.env and `postern restart` applies it; no message there names a container
+ * file. The image's is its .env; a run from a checkout names only its environment.
+ */
+export function envSourcedRefusal(publicUrl: string, kind: InstallKind): string {
+  const why =
+    `not by this setting, so the Console cannot stop it: with the row gone the ` +
+    `${kind === "npm" ? "setting" : "environment variable"} would simply win again.`;
+  if (kind === "npm") {
+    return (
+      `this gate is published by MCP_PUBLIC_URL in Postern's settings.env (${publicUrl}), ${why} Remove ` +
+      `MCP_PUBLIC_URL from settings.env in the Postern home folder (postern status shows where it is), then ` +
+      `run postern restart, to hand control of the public address to the Console.`
+    );
+  }
+  if (kind === "image") {
+    return (
+      `this gate is published by MCP_PUBLIC_URL in the box's own .env (${publicUrl}), ${why} Remove ` +
+      `MCP_PUBLIC_URL from the box's .env and restart the gateway to hand control of the public address to ` +
+      `the Console.`
+    );
+  }
+  return (
+    `this gate is published by MCP_PUBLIC_URL in this gateway's environment (${publicUrl}; a .env file, if ` +
+    `one sets it), ${why} Remove MCP_PUBLIC_URL from that environment and restart the gateway to hand ` +
+    `control of the public address to the Console.`
+  );
+}
+
 export async function clearExposureRoute(ctx: RouteContext): Promise<void> {
   const envSourced = publishedByEnvAfterClear();
   if (envSourced) {
@@ -254,13 +286,7 @@ export async function clearExposureRoute(ctx: RouteContext): Promise<void> {
       { refused: "env_sourced", publicUrl: envSourced.publicUrl },
       "error",
     );
-    sendJson(ctx.res, 409, {
-      error:
-        `this gate is published by MCP_PUBLIC_URL in the box's own .env (${envSourced.publicUrl}), ` +
-        "not by this setting, so the Console cannot stop it: with the row gone the environment " +
-        "variable would simply win again. Remove MCP_PUBLIC_URL from the box's .env and restart the " +
-        "gateway to hand control of the public address to the Console.",
-    });
+    sendJson(ctx.res, 409, { error: envSourcedRefusal(envSourced.publicUrl, installKind()) });
     return;
   }
 
