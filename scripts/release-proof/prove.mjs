@@ -790,6 +790,8 @@ async function seedBackup(ctx, a) {
   await proveAgentReads(r.agentUrl, key, value);
   const keySha = sha256File(path.join(home, "vault", "master.key"));
   const out = path.resolve(a.out);
+  // The proof makes the folders of its own output: `postern backup` refuses a folder that does not exist.
+  for (const f of [out, path.resolve(a.facts)]) mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
   await step("seed: back up", async () => {
     const b = await postern(ctx, inst, ["backup", "--out", out, "--home", home]);
     check(b.code === 0, `backup exited ${b.code}: ${b.stderr.slice(-400)}`);
