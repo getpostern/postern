@@ -273,9 +273,10 @@ export function autostartState(home: PosternHome, deps: AutostartDeps): "on" | "
  * Bring this home's login entry up to date, when an older Postern made it (item 7): a unit of 0.3.0 has no
  * KillMode and no TimeoutStopSec, a plist of 0.3.0 no ExitTimeOut. Only the missing lines are added, where `on`
  * writes them now; every other line stays as it is (its command, its paths, a line the person added). Run by a
- * `run` that the service manager started, so the entry keeps working through the update. systemd is told to
- * read the unit again (`daemon-reload`), which applies the new lines to the running service. A plist is only
- * rewritten: launchd reads it at the next login, and to load it now it would have to stop the job.
+ * `run` that the service manager started, once it serves (after every refusal: commands.ts run), so the entry
+ * keeps working through the update. systemd is told to read the unit again (`daemon-reload`), which applies the
+ * new lines to the running service. A plist file is only rewritten, never loaded: launchd reads it at the next
+ * login, and to load it now it would have to stop the job.
  * Returns the file when it was changed, else null. Never throws for a missing or foreign entry.
  */
 export function refreshLoginEntry(home: PosternHome, deps: AutostartDeps): string | null {

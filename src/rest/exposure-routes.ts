@@ -229,24 +229,6 @@ function publishedByEnvAfterClear(): { source: BridgeSource; publicUrl: string }
 }
 
 /**
- * DELETE /api/exposure — stop publishing at the next restart (idempotent), or refuse.
- *
- * §Decision 5 (operator ruling, 2026-07-26). Exposure has TWO storage states (row / no row) but the
- * product needs THREE — published by the Console, explicitly off, and defer to env. Because "no row"
- * means "fall back to MCP_PUBLIC_URL", there is no way to express OFF on a box whose env var is set —
- * and that is what prod is. Deleting a row there removes nothing, env still wins, and reporting 200
- * with `outcome: "ok"` tells the operator they stopped publishing when nothing stopped, and nothing
- * stops after a restart either. So: **a 409 that names the variable and the escape**, never a
- * success-reporting no-op. An explicit-off row was considered and rejected for this wave (a schema
- * change plus a precedence rewrite immediately before beta).
- *
- * The audit row records the REFUSAL, not `outcome: "ok"` — and stays async/detective, fire-and-forget
- * off the response path (CLAUDE.md). Audit is never the thing doing the refusing.
- *
- * On the success path the response still reports `serving` truthfully: until the gateway restarts the
- * edge IS still published, and saying otherwise is the one dishonesty with a real safety cost.
- */
-/**
  * Why the Console cannot stop a gate that MCP_PUBLIC_URL publishes, and where the person acts. The place is the
  * install's own (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 11): on the npm install the
  * setting lives in the home's settings.env and `postern restart` applies it; no message there names a container
@@ -277,6 +259,24 @@ export function envSourcedRefusal(publicUrl: string, kind: InstallKind): string 
   );
 }
 
+/**
+ * DELETE /api/exposure — stop publishing at the next restart (idempotent), or refuse.
+ *
+ * §Decision 5 (operator ruling, 2026-07-26). Exposure has TWO storage states (row / no row) but the
+ * product needs THREE — published by the Console, explicitly off, and defer to env. Because "no row"
+ * means "fall back to MCP_PUBLIC_URL", there is no way to express OFF on a box whose env var is set —
+ * and that is what prod is. Deleting a row there removes nothing, env still wins, and reporting 200
+ * with `outcome: "ok"` tells the operator they stopped publishing when nothing stopped, and nothing
+ * stops after a restart either. So: **a 409 that names the variable and the escape**, never a
+ * success-reporting no-op. An explicit-off row was considered and rejected for this wave (a schema
+ * change plus a precedence rewrite immediately before beta).
+ *
+ * The audit row records the REFUSAL, not `outcome: "ok"` — and stays async/detective, fire-and-forget
+ * off the response path (CLAUDE.md). Audit is never the thing doing the refusing.
+ *
+ * On the success path the response still reports `serving` truthfully: until the gateway restarts the
+ * edge IS still published, and saying otherwise is the one dishonesty with a real safety cost.
+ */
 export async function clearExposureRoute(ctx: RouteContext): Promise<void> {
   const envSourced = publishedByEnvAfterClear();
   if (envSourced) {
