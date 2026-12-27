@@ -13,9 +13,11 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -142,5 +144,41 @@ describe.skipIf(SKIP)("a foreground run whose terminal closes", () => {
       .split("\n")
       .filter((l) => l.includes(`-D ${path.join(root, "pg", "data")}`));
     expect(servers).toEqual([]);
+  }, 300_000);
+  // Review point 3: the case above holds also when the process simply exits on the signal (its exit handler stops
+  // the database and frees the lock). This one keeps the lines: stdout is lost as before, stderr goes to a file,
+  // and the gateway's drain must end BEFORE the database is stopped. MUTATION: make the SIGHUP handler
+  // `process.exit(0)` → red (no drain line).
+  it("drains the gateway first, and only then stops the database", async () => {
+    const logFile = path.join(base, "hangup-stderr.log");
+    const fd = openSync(logFile, "a", 0o600);
+    child = spawn(process.execPath, ["--import", TSX, MAIN, "run", "--home", root], {
+      env: { ...process.env, POSTERN_HOME: root },
+      stdio: ["ignore", "pipe", fd],
+    });
+    closeSync(fd);
+    const c = child;
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+      c.once("exit", (code, signal) => resolve({ code, signal })),
+    );
+    const stateFile = path.join(root, "run", "state.json");
+    await until("the run to serve", 180_000, () => {
+      if (c.exitCode !== null)
+        throw new Error(`the run ended early (${c.exitCode}):\n${readFileSync(logFile, "utf8")}`);
+      try {
+        const s = JSON.parse(readFileSync(stateFile, "utf8")) as { phase: string; pid: number };
+        return s.phase === "serving" && s.pid === c.pid;
+      } catch {
+        return false;
+      }
+    });
+    c.stdout!.destroy();
+    c.kill("SIGHUP");
+    expect(await exited).toEqual({ code: 0, signal: null });
+    const text = readFileSync(logFile, "utf8");
+    const drained = text.indexOf("graceful shutdown complete");
+    const stopped = text.indexOf("the database server is stopped");
+    expect(drained, text).toBeGreaterThanOrEqual(0);
+    expect(stopped, text).toBeGreaterThan(drained);
   }, 300_000);
 });
