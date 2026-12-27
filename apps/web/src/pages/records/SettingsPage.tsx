@@ -61,7 +61,7 @@ import {
   routeSentence,
 } from "../../api/exposure";
 import { ago } from "../../api/format";
-import type { BridgeRouteDescriptor, VaultKeyStatus } from "../../api/types";
+import type { BridgeRouteDescriptor, ThisComputerOrigin, VaultKeyStatus } from "../../api/types";
 // The one remote-access guide URL, derived beside the other field guides (#136) — never typed here.
 import { REMOTE_ACCESS_GUIDE_URL } from "../connect/catalog";
 import { downloadExport } from "./download";
@@ -74,6 +74,7 @@ import {
   PRIVATE_ORIGINS_ADD,
   PRIVATE_ORIGINS_OFF,
   PRIVATE_ORIGINS_ON,
+  PRIVATE_ORIGINS_OWN_ABOUT,
   PRIVATE_ORIGINS_OWN_WHY,
   PRIVATE_ORIGINS_TEXT,
   PRIVATE_ORIGINS_UNREAD,
@@ -81,6 +82,9 @@ import {
   privateOriginAdded,
   privateOriginNotRemoved,
   privateOriginRemoved,
+  THIS_COMPUTER_CANCEL,
+  THIS_COMPUTER_CONFIRM,
+  thisComputerWords,
   REACH_NOTE,
   REACH_NOTE_NOTHING_WHY,
   SETUP_COMMAND_LABEL,
@@ -783,8 +787,21 @@ function RemoteAccessSection(): JSX.Element {
  * and the input wait behind the toggle (a-console-that-says-less, Acceptance 8); a listed origin is
  * a plain row with an inline Remove, always visible, because it changes what the gate calls. The gateway
  * is the ONE validator: its refusal is shown verbatim, because it names the entry and why (plain http,
- * a path, this machine, a metadata address…).
+ * a path, loopback, a metadata address…). A new origin that is this computer is stored only once the person
+ * confirms it: the gateway answers 409 with the entry and its address, and the section says what listing it
+ * means, with List it and Cancel (docs/specs/an-agent-on-the-same-machine-is-told.design.md §5).
  */
+
+/** The 409 of a save that holds a new origin of this computer: its entries, or null for any other failure. */
+function thisComputerOf(e: unknown): ThisComputerOrigin[] | null {
+  if (!(e instanceof RestError) || e.status !== 409) return null;
+  const confirm = (e.body as { confirm?: unknown } | null)?.confirm;
+  if (!Array.isArray(confirm)) return null;
+  const out = confirm.filter(
+    (c): c is ThisComputerOrigin => typeof c === "object" && c !== null && typeof c.origin === "string" && typeof c.address === "string",
+  );
+  return out.length > 0 ? out : null;
+}
 function PrivateOriginsSection(): JSX.Element {
   const toast = useToast();
   const qc = useQueryClient();
@@ -798,21 +815,33 @@ function PrivateOriginsSection(): JSX.Element {
   // A refused Remove is said under the list, open or closed the Add section: the origin is still listed,
   // and the gate may still call it (fix round S1). The Add section's field error is for an Add only.
   const [removeError, setRemoveError] = useState<{ origin: string; message: string } | null>(null);
+  // A new origin that is this computer, asked about before it is stored: the list to save, and what to confirm.
+  const [asking, setAsking] = useState<{ next: string[]; entries: ThisComputerOrigin[] } | null>(null);
   const origins = q.data?.origins ?? [];
 
-  async function save(next: string[], done: (saved: string[]) => void, fail: (message: string) => void) {
+  async function save(next: string[], done: (saved: string[]) => void, fail: (message: string) => void, confirmed?: string[]) {
     setBusy(true);
     setFormError(null);
     setRemoveError(null);
+    setAsking(null);
     try {
-      const saved = await api.setPrivateOrigins(next);
+      const saved = confirmed ? await api.setPrivateOrigins(next, confirmed) : await api.setPrivateOrigins(next);
       qc.setQueryData(qk.privateOrigins(), saved);
       done(saved.origins);
     } catch (e) {
-      fail((e as Error).message);
+      const entries = thisComputerOf(e);
+      if (entries !== null && confirmed === undefined) setAsking({ next, entries });
+      else fail((e as Error).message);
     } finally {
       setBusy(false);
     }
+  }
+
+  function added(saved: string[]) {
+    setDraft("");
+    // The origin as the gateway wrote it (lower case, no default port); an entry already listed adds nothing.
+    const one = saved.find((o) => !origins.includes(o));
+    toast.show({ message: one ? privateOriginAdded(one) : "That origin is listed already.", tone: "ok" });
   }
 
   function onAdd() {
@@ -821,12 +850,12 @@ function PrivateOriginsSection(): JSX.Element {
       setFormError("Enter an origin, such as https://hooks.example.com:8443.");
       return;
     }
-    void save([...origins, entry], (saved) => {
-      setDraft("");
-      // The origin as the gateway wrote it (lower case, no default port); an entry already listed adds nothing.
-      const added = saved.find((o) => !origins.includes(o));
-      toast.show({ message: added ? privateOriginAdded(added) : "That origin is listed already.", tone: "ok" });
-    }, setFormError);
+    void save([...origins, entry], added, setFormError);
+  }
+
+  function onConfirm() {
+    if (asking === null) return;
+    void save(asking.next, added, setFormError, asking.entries.map((e) => e.origin));
   }
 
   function onRemove(origin: string) {
@@ -894,7 +923,7 @@ function PrivateOriginsSection(): JSX.Element {
         <div className={styles.rowPanel} id={addId}>
           <p className={styles.publishSentence}>
             {PRIVATE_ORIGINS_TEXT}
-            <FoldedNote about="this gateway’s own addresses">{PRIVATE_ORIGINS_OWN_WHY}</FoldedNote>
+            <FoldedNote about={PRIVATE_ORIGINS_OWN_ABOUT}>{PRIVATE_ORIGINS_OWN_WHY}</FoldedNote>
           </p>
           <label className={styles.publishLabel} htmlFor={fieldId}>
             Origin
@@ -909,11 +938,30 @@ function PrivateOriginsSection(): JSX.Element {
             spellCheck={false}
           />
           {formError != null ? <FieldError kind="shape" message={formError} /> : null}
-          <span className={styles.rowRight}>
-            <button type="button" className={styles.btn} disabled={busy} onClick={onAdd}>
-              {busy ? "Saving…" : "Add"}
-            </button>
-          </span>
+          {asking !== null ? (
+            // Nothing is stored yet: the person decides, knowing what an origin on this computer allows.
+            <div role="alert">
+              {asking.entries.map((e) => (
+                <p key={e.origin} className={styles.publishSentence}>
+                  {thisComputerWords(e.origin, e.address)}
+                </p>
+              ))}
+              <span className={styles.rowRight}>
+                <button type="button" className={styles.linkAction} disabled={busy} onClick={() => setAsking(null)}>
+                  {THIS_COMPUTER_CANCEL}
+                </button>
+                <button type="button" className={styles.btn} disabled={busy} onClick={onConfirm}>
+                  {busy ? "Saving…" : THIS_COMPUTER_CONFIRM}
+                </button>
+              </span>
+            </div>
+          ) : (
+            <span className={styles.rowRight}>
+              <button type="button" className={styles.btn} disabled={busy} onClick={onAdd}>
+                {busy ? "Saving…" : "Add"}
+              </button>
+            </span>
+          )}
         </div>
       ) : null}
     </div>

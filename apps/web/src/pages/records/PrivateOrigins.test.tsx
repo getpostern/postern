@@ -16,12 +16,16 @@ import {
   PRIVATE_ORIGINS_ADD,
   PRIVATE_ORIGINS_OFF,
   PRIVATE_ORIGINS_ON,
+  PRIVATE_ORIGINS_OWN_ABOUT,
   PRIVATE_ORIGINS_OWN_WHY,
   PRIVATE_ORIGINS_TEXT,
   PRIVATE_ORIGINS_UNREAD,
   privateOriginAdded,
   privateOriginNotRemoved,
   privateOriginRemoved,
+  THIS_COMPUTER_CANCEL,
+  THIS_COMPUTER_CONFIRM,
+  thisComputerWords,
 } from "./settings";
 
 const OFF: ExposureStatus = { configured: null, serving: null, restartRequired: false, localEndpoint: "http://localhost:9191/mcp", publishedRoutes: [], problem: null };
@@ -82,10 +86,11 @@ describe("Settings — private callback origins", () => {
     // Fix round F8: open, the toggle names the section it opened; closed, it named nothing (above).
     // MUTATION: drop `aria-controls` or the section's `id` → RED.
     expect(document.getElementById(toggle().getAttribute("aria-controls") ?? "")?.contains(input())).toBe(true);
-    expect(PRIVATE_ORIGINS_TEXT).toMatch(/Never allowed: plain http, loopback, this gateway’s own addresses, link-local or cloud metadata\./);
+    expect(PRIVATE_ORIGINS_TEXT).toMatch(/Never allowed: plain http, loopback, link-local, cloud metadata or Postern’s own ports\./);
     expect(PRIVATE_ORIGINS_TEXT).not.toMatch(/\b(simply|just|seamless)\b/i);
-    // The container case is the proof of "this gateway’s own addresses", folded under it.
-    const why = screen.getByRole("button", { name: "Why? this gateway’s own addresses" });
+    expect(PRIVATE_ORIGINS_TEXT).not.toMatch(/own addresses/); // this computer is allowed now, after a confirmation
+    // What an origin on this computer means is folded under the text.
+    const why = screen.getByRole("button", { name: `Why? ${PRIVATE_ORIGINS_OWN_ABOUT}` });
     expect(why.getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByText(PRIVATE_ORIGINS_OWN_WHY).hidden).toBe(true);
     expect(input()).toBeTruthy();
@@ -115,6 +120,47 @@ describe("Settings — private callback origins", () => {
     expect(await screen.findByText("https://nas.hooks.example.com:8443")).toBeTruthy();
     expect(screen.getByText(privateOriginAdded("https://nas.hooks.example.com:8443"))).toBeTruthy();
     expect(input().value).toBe("");
+  });
+
+  // A new origin that is this computer is stored only once the person confirms it (the gateway answers 409
+  // until `confirmed` names it). MUTATION: send the confirmation with the first save, or store on the 409 →
+  // RED; drop the words → RED; Cancel that still saves → RED.
+  it("an origin on this computer: the words come first, nothing is stored until List it, and Cancel stores nothing", async () => {
+    vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: [] });
+    const entry = "https://agent.hooks.example.com:8443";
+    const set = vi.spyOn(api, "setPrivateOrigins").mockImplementation(async (origins, confirmed) => {
+      if (!confirmed?.includes(entry)) {
+        throw new RestError(409, "needs a confirmation", { error: "needs a confirmation", confirm: [{ origin: entry, address: "192.168.77.5" }] });
+      }
+      return { origins };
+    });
+    renderSettings();
+    await screen.findByText(PRIVATE_ORIGINS_OFF);
+    await openAdd();
+    fireEvent.change(input(), { target: { value: entry } });
+    fireEvent.click(within(section()).getByRole("button", { name: "Add" }));
+    const words = thisComputerWords(entry, "192.168.77.5");
+    expect(await screen.findByText(words)).toBeTruthy();
+    expect(set).toHaveBeenCalledTimes(1);
+    expect(set).toHaveBeenLastCalledWith([entry]);
+    // Nothing is listed yet, and the gateway's own 409 sentence is not what the person reads.
+    expect(screen.getByText(PRIVATE_ORIGINS_OFF)).toBeTruthy();
+    expect(screen.queryByText("needs a confirmation")).toBeNull();
+    // Cancel: nothing is sent, the words go, the field keeps the entry.
+    fireEvent.click(within(section()).getByRole("button", { name: THIS_COMPUTER_CANCEL }));
+    expect(screen.queryByText(words)).toBeNull();
+    expect(set).toHaveBeenCalledTimes(1);
+    expect(input().value).toBe(entry);
+    // Ask again, then List it: the same list, now with the confirmation.
+    fireEvent.click(within(section()).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText(words)).toBeTruthy();
+    fireEvent.click(within(section()).getByRole("button", { name: THIS_COMPUTER_CONFIRM }));
+    await waitFor(() => expect(set).toHaveBeenLastCalledWith([entry], [entry]));
+    expect(await screen.findByText(privateOriginAdded(entry))).toBeTruthy();
+    expect(screen.getByText(PRIVATE_ORIGINS_ON)).toBeTruthy();
+    // The words are short: no sentence longer than 14 words (a-console-that-says-less).
+    for (const sentence of words.split(/(?<=\.) /)) expect(sentence.split(/\s+/).length, sentence).toBeLessThanOrEqual(14);
+    for (const sentence of PRIVATE_ORIGINS_OWN_WHY.split(/(?<=\.) /)) expect(sentence.split(/\s+/).length, sentence).toBeLessThanOrEqual(14);
   });
 
   // Mutation: paraphrase the gateway's refusal, or clear the field on a refusal.

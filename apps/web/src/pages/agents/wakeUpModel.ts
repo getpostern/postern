@@ -5,7 +5,7 @@
 // the gateway did not send is "none yet", an argument this Console does not know is printed as it is.
 
 import { ago } from "../../api/format";
-import { isSector, type Sector, type WakeFailureCategory, type WakeUpRequest, type WakeUpStream } from "../../api/types";
+import { isSector, type Sector, type WakeFailureCategory, type WakeNotAllowed, type WakeUpRequest, type WakeUpStream } from "../../api/types";
 
 /** The arguments this Console reads in words. Any other key is shown as it is stored (`otherArguments`). */
 const KNOWN = new Set(["sectors", "kinds", "intervalSeconds", "object", "where"]);
@@ -236,12 +236,19 @@ export const FAILURE_WORDS: Record<WakeFailureCategory, string> = {
   challenge_failed: "the address did not confirm",
 };
 
-export type WakeState = "delivering" | "failing" | "suspended" | "paused";
+/** Why the gate's own address rules refused the calls, and what the person can do. The agent is never told. */
+export const NOT_ALLOWED_WORDS: Record<WakeNotAllowed, { why: string; act: string }> = {
+  not_listed: { why: "its address is private and not on your list", act: "list its origin in Settings to allow it" },
+  never: { why: "Postern never calls its address", act: "the agent must give another address" },
+};
 
-/** Paused is the person's own act and comes first; then a suspension; then failing calls. */
+export type WakeState = "delivering" | "failing" | "not_allowed" | "suspended" | "paused";
+
+/** Paused is the person's own act and comes first; then a suspension; then calls the rules refuse; then failing calls. */
 export function stateOf(r: WakeUpRequest): WakeState {
   if (r.pausedAt !== null) return "paused";
   if (r.suspended) return "suspended";
+  if (r.failing?.notAllowed) return "not_allowed";
   if (r.failing !== null) return "failing";
   return "delivering";
 }
@@ -254,18 +261,22 @@ export function stateOf(r: WakeUpRequest): WakeState {
  */
 export const STATE_WORD: Record<Exclude<WakeState, "delivering">, string> = {
   failing: "Failing",
+  not_allowed: "Not allowed",
   suspended: "Suspended",
   paused: "Paused",
 };
 
 /** The line under the state word: why, and since when. A healthy request has neither word nor line: null. */
 export function stateDetail(r: WakeUpRequest, now: Date = new Date()): string | null {
-  const failure = r.failing?.category ? FAILURE_WORDS[r.failing.category] : "its calls fail";
+  const refused = r.failing?.notAllowed ? NOT_ALLOWED_WORDS[r.failing.notAllowed] : null;
+  const failure = refused ? refused.why : r.failing?.category ? FAILURE_WORDS[r.failing.category] : "its calls fail";
   switch (stateOf(r)) {
     case "paused":
       return `by you, ${ago(r.pausedAt, now)}${r.suspended ? " · also suspended" : ""}`;
     case "suspended":
       return `${failure}, since ${ago(r.failing?.since ?? null, now)} · until the agent renews it`;
+    case "not_allowed":
+      return `${failure}, since ${ago(r.failing?.since ?? null, now)} · ${refused?.act ?? ""}`;
     case "failing":
       return `${failure}, since ${ago(r.failing?.since ?? null, now)} · tried again later`;
     case "delivering":

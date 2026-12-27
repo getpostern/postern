@@ -528,9 +528,20 @@ export const SETUP_WHY_443 =
  * and the gateway refuses the never-classes at every call whatever the list holds (`src/wake/address.ts`).
  */
 export const PRIVATE_ORIGINS_TEXT =
-  "Let your gate wake an agent at home: list its https origin. Never allowed: plain http, loopback, this gateway’s own addresses, link-local or cloud metadata.";
-/** Folded behind "this gateway’s own addresses". */
-export const PRIVATE_ORIGINS_OWN_WHY = "In a container, that includes the container’s own addresses.";
+  "Let your gate wake an agent at home: list its https origin. Never allowed: plain http, loopback, link-local, cloud metadata or Postern’s own ports.";
+/** Folded behind "an origin on this computer" (docs/specs/an-agent-on-the-same-machine-is-told.design.md §5). */
+export const PRIVATE_ORIGINS_OWN_WHY = "An origin on this computer needs your confirmation. Then any program answering there can be called.";
+/** The fold's name, for a screen reader. */
+export const PRIVATE_ORIGINS_OWN_ABOUT = "an origin on this computer";
+
+/**
+ * Asked before a new origin that is this computer is stored: the gateway stores it only once you confirm.
+ * What it means is said in two short sentences, then the two choices.
+ */
+export const thisComputerWords = (origin: string, address: string): string =>
+  `${origin} is this computer (${address}). Your gate can then call any program that answers there. List it only for your agent’s own receiver.`;
+export const THIS_COMPUTER_CONFIRM = "List it";
+export const THIS_COMPUTER_CANCEL = "Cancel";
 
 /** The section rule's state, beside its label. Off is the default: the gate calls public addresses only. */
 export const PRIVATE_ORIGINS_OFF = "off until you list one";

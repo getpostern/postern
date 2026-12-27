@@ -27,6 +27,7 @@ import { ToastProvider } from "../../kit";
 import { WakeUpsSection } from "./WakeUps";
 import {
   FAILURE_WORDS,
+  NOT_ALLOWED_WORDS,
   resumedToast,
   HOW_WAKE_UPS_WORK,
   NO_WAKE_UPS,
@@ -193,6 +194,8 @@ describe("the words of a request (wakeUpModel)", () => {
     expect(stateOf(req({ pausedAt: at(MIN), suspended: true, failing }))).toBe("paused");
     expect(stateOf(req({ suspended: true, failing }))).toBe("suspended");
     expect(stateOf(req({ failing }))).toBe("failing");
+    expect(stateOf(req({ failing: { ...failing, notAllowed: "not_listed" } }))).toBe("not_allowed");
+    expect(stateOf(req({ suspended: true, failing: { ...failing, notAllowed: "never" } }))).toBe("suspended");
     expect(stateOf(req())).toBe("delivering");
     expect(stateDetail(req({ failing }), new Date(NOW))).toBe(`${FAILURE_WORDS.timeout}, since 2h ago · tried again later`);
     expect(stateDetail(req({ suspended: true, failing: { category: null, since: at(DAY + HOUR) } }), new Date(NOW))).toBe(
@@ -386,6 +389,30 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(await screen.findByText("Failing")).toBeTruthy();
     expect(screen.getByText(`${FAILURE_WORDS.http_5xx}, since 2h ago · tried again later`)).toBeTruthy();
     expect(container.querySelector('[data-state="failing"]')).not.toBeNull();
+  });
+
+  // The gate's own address rules refused the calls: the person is told so, and what to do, never "the address
+  // refused the connection". MUTATION: rank not allowed below failing, or show the category's words for it →
+  // RED; drop the action → RED.
+  it("not allowed by the rules: its own word and dot, why, and what the person can do", async () => {
+    served([
+      req({ agentId: "agent-one", failing: { category: "connection_refused", since: at(2 * HOUR), notAllowed: "not_listed" } }),
+      req({ agentId: "agent-two", failing: { category: "connection_refused", since: at(3 * HOUR), notAllowed: "never" } }),
+    ]);
+    const { container } = ui(<WakeUpsSection />);
+    expect(await screen.findAllByText("Not allowed")).toHaveLength(2);
+    expect(screen.getByText(`${NOT_ALLOWED_WORDS.not_listed.why}, since 2h ago · ${NOT_ALLOWED_WORDS.not_listed.act}`)).toBeTruthy();
+    expect(screen.getByText(`${NOT_ALLOWED_WORDS.never.why}, since 3h ago · ${NOT_ALLOWED_WORDS.never.act}`)).toBeTruthy();
+    expect(screen.queryByText(new RegExp(FAILURE_WORDS.connection_refused))).toBeNull();
+    expect(container.querySelectorAll('[data-state="not_allowed"]')).toHaveLength(2);
+    // Suspended keeps its own word, and says why with the rules' words.
+    expect(stateDetail(req({ suspended: true, failing: { category: "connection_refused", since: at(DAY + HOUR), notAllowed: "not_listed" } }), new Date(NOW))).toBe(
+      `${NOT_ALLOWED_WORDS.not_listed.why}, since 1d1h ago · until the agent renews it`,
+    );
+    // A gateway that sends no word: failing, as before.
+    expect(stateOf(req({ failing: { category: "connection_refused", since: at(HOUR) } }))).toBe("failing");
+    // Each half of the line is short, as the line's other parts are.
+    for (const w of Object.values(NOT_ALLOWED_WORDS)) for (const part of [w.why, w.act]) expect(part.split(/\s+/).length, part).toBeLessThanOrEqual(9);
   });
 
   // Mutation: offer Resume for a suspended request (a resume cannot confirm its address again).

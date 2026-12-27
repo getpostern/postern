@@ -82,7 +82,8 @@
   border-radius: 3px;
   background: var(--state-idle);
 }
-.dot[data-state="failing"] {
+.dot[data-state="failing"],
+.dot[data-state="not_allowed"] {
   background: var(--state-attention);
 }
 .dot[data-state="suspended"] {

@@ -14,7 +14,8 @@
 //   - Open streams are the ones THIS gateway process holds (design note §19): a stream lives in the memory of
 //     the one process that serves it. The whole gate's list says so under it (`STREAMS_SCOPE`), and the empty
 //     line is scoped the same way, so that the list never reads as every stream there is.
-//   - A healthy request shows its last delivery time and no word; only Failing, Suspended and Paused are said.
+//   - A healthy request shows its last delivery time and no word; only Failing, Not allowed, Suspended and
+//     Paused are said. Not allowed is the gate's own address rules, which the agent is never told.
 //
 // The list comes first (a-console-that-says-less, Acceptance 8). The mechanism is ONE fold, "How wake-ups
 // work", the same on both views; one agent's page draws its list and that fold, not the help again. What Remove

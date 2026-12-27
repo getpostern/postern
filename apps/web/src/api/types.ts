@@ -971,6 +971,12 @@ export interface HealthzResult {
 /** A delivery failure, as the extension names it. Never a status code, a message or an address. */
 export type WakeFailureCategory = "connection_refused" | "timeout" | "tls_error" | "http_4xx" | "http_5xx" | "challenge_failed";
 
+/** A new origin that is this computer: the gateway stores it only once the person confirms it. */
+export interface ThisComputerOrigin {
+  origin: string;
+  address: string;
+}
+
 /** One saved request: an agent asked to be woken by a call to an address it named. */
 export interface WakeUpRequest {
   /** The wire id the routes name it by. Not shown: it is an identifier, not something to read. */
@@ -997,8 +1003,16 @@ export interface WakeUpRequest {
   pausedAt: string | null;
   /** A day of failed calls suspended it; only the agent's renewal resumes it. */
   suspended: boolean;
-  failing: { category: WakeFailureCategory | null; since: string } | null;
+  /**
+   * Its calls are failing: the category, since when, and whether the gate's address rules refused it
+   * (`not_listed`: private or this computer, and not on the list; `never`: an address Postern never calls).
+   * `notAllowed` is absent from an older gateway.
+   */
+  failing: { category: WakeFailureCategory | null; since: string; notAllowed?: WakeNotAllowed | null } | null;
 }
+
+/** Why the gate's address rules refused a request's calls (the person sees it; the agent never does). */
+export type WakeNotAllowed = "not_listed" | "never";
 
 /**
  * One open stream: an agent holds a connection open to be told (design note §19). Only the streams of the ONE
