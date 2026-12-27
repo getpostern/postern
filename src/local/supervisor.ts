@@ -70,9 +70,15 @@ const defaultLog = (line: string): void => {
   process.stderr.write(`[postern] ${line}\n`);
 };
 
-async function takeInstanceLock(url: string): Promise<pg.Client | null> {
-  const c = new pg.Client({ connectionString: url });
-  c.on("error", () => {}); // a database that dies takes this connection with it; the restart path handles that
+/**
+ * Take the instance lock on a session of its own. `onLost` is called when that session ends or fails: the lock
+ * ends with it (a database that ended every session, a person's own Postgres that restarted), and the watch in
+ * runSupervisor takes it again, or stops loudly.
+ */
+async function takeInstanceLock(url: string, onLost: () => void = () => {}): Promise<pg.Client | null> {
+  const c = new pg.Client({ connectionString: url, connectionTimeoutMillis: 10_000 });
+  c.on("error", onLost);
+  c.on("end", onLost);
   await c.connect();
   const r = await c.query<{ ok: boolean }>("select pg_try_advisory_lock($1) as ok", [INSTANCE_LOCK_KEY]);
   if (r.rows[0]?.ok) return c;
@@ -283,7 +289,19 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
     // Never a key that opens nothing (vault-check.ts): checked before the gateway can make one.
     checkVaultKeyAvailable(home, settings, await holdsLiveCredentials(url));
 
-    instance = await takeInstanceLock(url);
+    // ONE GATEWAY PER DATABASE STAYS TRUE (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 6).
+    // The lock lives in one session. When that session ends while the database stays up (a backend that crashed
+    // makes the server end every session; a person's own Postgres restarts), the lock is gone, and nothing used
+    // to notice. Now its loss is marked, and the watch below takes it again or stops loudly.
+    let instanceLost = false;
+    const takeInstance = async (): Promise<pg.Client | null> => {
+      const taken: { c: pg.Client | null } = { c: null };
+      taken.c = await takeInstanceLock(url, () => {
+        if (taken.c !== null && instance === taken.c) instanceLost = true;
+      });
+      return taken.c;
+    };
+    instance = await takeInstance();
     if (!instance) {
       throw new LocalRefusal(
         "Another Postern gateway already serves this database (it holds the database's instance lock). Two " +
@@ -326,10 +344,54 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
       log(`stopping Postern: ${why}`);
       process.kill(process.pid, "SIGTERM");
     };
+    let restarting = false;
+    // The instance lock's watch (see "ONE GATEWAY PER DATABASE" above), on the home lock's tick: a session that
+    // is lost, or that no longer answers, is replaced, and the lock taken again on the new one. Held by another
+    // session meanwhile: another gateway serves this database, so this one stops loudly. The database away: it
+    // tries again at the next tick, and does not stop (/healthz answers 503 meanwhile).
+    let retaking = false;
+    let saidLost = false;
+    const keepInstance = async (): Promise<void> => {
+      if (shuttingDown || restarting || retaking) return;
+      retaking = true;
+      try {
+        if (instance && !instanceLost) {
+          try {
+            await instance.query("select 1");
+            return;
+          } catch {
+            instanceLost = true;
+          }
+        }
+        if (!saidLost) {
+          log("the database ended the session that holds its instance lock; taking the lock again");
+          saidLost = true;
+        }
+        const old = instance;
+        instance = null;
+        await old?.end().catch(() => {});
+        let next: pg.Client | null;
+        try {
+          next = await takeInstance();
+        } catch {
+          return; // the database is away: the next tick tries again
+        }
+        if (shuttingDown || restarting) {
+          await next?.end().catch(() => {});
+          return;
+        }
+        if (!next) return stopLoudly("another Postern gateway took this database's instance lock");
+        instance = next;
+        instanceLost = false;
+        saidLost = false;
+        log("the database's instance lock is held again");
+      } finally {
+        retaking = false;
+      }
+    };
     if (server) {
       const deaths: number[] = [];
       const srv = server;
-      let restarting = false;
       // ONE restart at a time. A death is a server that was serving and stopped; a start that fails is an
       // attempt of the same restart, never a new death (BundledServer reports deaths of a serving server only).
       srv.onUnexpectedExit = (code, signal) => {
@@ -379,7 +441,8 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
         }
         if (shuttingDown) return;
         if (lastErr) return stopLoudly(`the database server could not be started again: ${lastErr}`);
-        instance = await takeInstanceLock(url).catch(() => null);
+        instance = await takeInstance().catch(() => null);
+        instanceLost = false;
         if (!instance) return stopLoudly("the database's instance lock could not be taken again");
         setPhase("serving");
         log("the database server runs again");
@@ -388,7 +451,8 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
 
     // The lock is this supervisor's for its whole life; if it is not any more, two could serve one home.
     lockWatch = setInterval(() => {
-      if (!lock.stillHeld()) stopLoudly("the home's lock is no longer this supervisor's");
+      if (!lock.stillHeld()) return stopLoudly("the home's lock is no longer this supervisor's");
+      void keepInstance();
     }, LOCK_WATCH_MS);
     lockWatch.unref();
 
