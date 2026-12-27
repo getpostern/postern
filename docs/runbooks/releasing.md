@@ -65,7 +65,7 @@ A manual run without `-f rehearsal=true` is a real release run: it is refused un
 - **proof-scripts-off** — the same with no install script run (npm 12 on Linux).
 - **proof-root** — a start as root is refused and creates nothing.
 - **backup-for-move** and **restore-moved** — a backup made on macOS restores on Linux, and the reverse.
-- **move-from-container** — a throwaway install of the last published image, 0.1.4 (pinned by digest, with the compose file of its tag), moves to the npm install the way `docs/SETUP.md` describes, on Linux x64 and arm64. The restored install must apply the ten migrations that 0.1.4 lacks, open the stored credential, accept the agent key made in the old install, and read its data back through the agent port.
+- **move-from-container** — a throwaway install of the last published image, 0.1.4 (pinned by digest, with the compose file of its tag), moves to the npm install the way `docs/SETUP.md` describes, on Linux x64 and arm64. The restored install must apply every migration that 0.1.4 lacks, open the stored credential, accept the agent key made in the old install, and read its data back through the agent port.
 - **db-bundled** — the whole database suite on the database programs the npm package ships.
 
 **publish-npm** publishes the tarball that the proofs installed (its sha256 is checked). It runs on a pushed tag or a manual run on a tag, never in a rehearsal.

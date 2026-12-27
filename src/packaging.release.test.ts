@@ -1091,7 +1091,13 @@ describe("the release workflow publishes the npm package, and only after every p
     expect(prove).toMatch(/^const LAST_IMAGE =\s*"ghcr\.io\/getpostern\/postern@sha256:[0-9a-f]{64}";$/m);
     expect(prove).toMatch(/^const LAST_COMPOSE_REF = "v0\.1\.4";$/m);
     expect(prove).toMatch(/^const LAST_COMPOSE_SHA256 = "[0-9a-f]{64}";$/m);
-    expect(prove).toMatch(/^const LAST_IMAGE_BEHIND = 10;$/m);
+    // The old image's schema is pinned (it never changes); how far it is behind is read from the files, so
+    // the pin must agree with this repository's own migrations up to that head.
+    expect(prove).toMatch(/^const LAST_IMAGE_MIGRATIONS = 17;$/m);
+    expect(prove).toMatch(/^const LAST_IMAGE_HEAD = 18;$/m);
+    expect(prove).not.toMatch(/LAST_IMAGE_BEHIND/);
+    const upToHead = readdirSync(path.join(REPO_ROOT, "db", "migrations")).filter((f) => /^\d{4}_.+\.sql$/.test(f) && Number(f.slice(0, 4)) <= 18);
+    expect(upToHead).toHaveLength(17);
   });
 
   it("every action is pinned to a full commit SHA, every checkout keeps no credentials, in every workflow", () => {
