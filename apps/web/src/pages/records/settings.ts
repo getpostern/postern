@@ -530,7 +530,8 @@ export const SETUP_WHY_443 =
 export const PRIVATE_ORIGINS_TEXT =
   "Let your gate wake an agent at home: list its https origin. Never allowed: plain http, loopback, link-local, cloud metadata or Postern’s own ports.";
 /** Folded behind "an origin on this computer" (docs/specs/an-agent-on-the-same-machine-is-told.design.md §5). */
-export const PRIVATE_ORIGINS_OWN_WHY = "An origin on this computer needs your confirmation. Then any program answering there can be called.";
+export const PRIVATE_ORIGINS_OWN_WHY =
+  "An origin on this computer needs your confirmation. Then any agent with a key can have it called, at any path. Never list one that leads back to Postern.";
 /** The fold's name, for a screen reader. */
 export const PRIVATE_ORIGINS_OWN_ABOUT = "an origin on this computer";
 
@@ -539,7 +540,7 @@ export const PRIVATE_ORIGINS_OWN_ABOUT = "an origin on this computer";
  * What it means is said in two short sentences, then the two choices.
  */
 export const thisComputerWords = (origin: string, address: string): string =>
-  `${origin} is this computer (${address}). Your gate can then call any program that answers there. List it only for your agent’s own receiver.`;
+  `${origin} is this computer (${address}). Any agent with a key can then have it called, at any path. Never list an origin that leads back to Postern itself.`;
 export const THIS_COMPUTER_CONFIRM = "List it";
 export const THIS_COMPUTER_CANCEL = "Cancel";
 

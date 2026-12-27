@@ -107,6 +107,17 @@ describe("Settings — private callback origins", () => {
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
   });
 
+  // The words keep the two clauses the owner needs: that any agent with a key can then have that origin called,
+  // at any path, and never to list one that leads back to Postern. MUTATION: drop either clause → RED.
+  it("the words for an origin on this computer say any agent, any path, and never back to Postern", () => {
+    for (const words of [thisComputerWords("https://x.example", "192.168.77.5"), PRIVATE_ORIGINS_OWN_WHY]) {
+      expect(words).toMatch(/any agent with a key/i);
+      expect(words).toMatch(/at any path/);
+      expect(words).toMatch(/leads back to Postern/);
+      for (const sentence of words.split(/(?<=\.) /)) expect(sentence.split(/\s+/).length, sentence).toBeLessThanOrEqual(14);
+    }
+  });
+
   // Mutation: send only the new entry (replacing the list), or forget to show the saved list.
   it("Add sends the whole list with the new entry, and shows what the gateway stored", async () => {
     vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com"] });
