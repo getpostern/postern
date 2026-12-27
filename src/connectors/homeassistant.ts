@@ -172,11 +172,14 @@ const OWNER_RETRY_MS = 5_000;
 /**
  * The writer's session settings (all user-settable). No idle timeout: the session that holds the lock
  * is idle between writes. The keepalives make the server notice a client host that vanished without
- * closing its socket in about 25 s, and free the lock (a process that dies closes it at once).
+ * closing its socket in about 25 s, and free the lock (a process that dies closes it at once). The zone is
+ * UTC, as in every session of the gateway (src/db.ts, SESSION_ON_UTC): this session is not the pool's, and
+ * its writes fill the record of changes, which stores a time as text in the session's offset.
  */
-const WRITER_SESSION_SETTINGS =
+export const WRITER_SESSION_SETTINGS =
   "select set_config('idle_session_timeout', '0', false), set_config('tcp_keepalives_idle', '10', false), " +
-  "set_config('tcp_keepalives_interval', '5', false), set_config('tcp_keepalives_count', '3', false)";
+  "set_config('tcp_keepalives_interval', '5', false), set_config('tcp_keepalives_count', '3', false), " +
+  "set_config('TimeZone', 'UTC', false)";
 
 /**
  * The two int4 keys of a connection's writer lock: 8 bytes of a sha256 of its id. No other advisory

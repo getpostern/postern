@@ -5,8 +5,8 @@
 // east or west of UTC, as a server whose `timezone` is that zone would. The process-wide pool of src/db.ts is
 // loaded fresh for each zone, so its own `connect` handler is what is tested.
 //
-// MUTATION: remove `pool.on("connect", …)` in src/db.ts → red (the session keeps its zone: `to_jsonb` of a time
-// is written in its offset, and a day across the change of daylight saving is 23 hours in Los Angeles).
+// MUTATION: remove `verify: verifyOnUtc` from the pool in src/db.ts → red (the session keeps its zone: `to_jsonb` of
+// a time is written in its offset, and a day across the change of daylight saving is 23 hours in Los Angeles).
 
 import { describe, it, expect, vi, afterEach } from "vitest";
 import pg from "pg";
@@ -51,6 +51,19 @@ describe.skipIf(!HAS_DB)(
           expect(r.rows[0].j).toBe('"2026-03-10T00:00:00+00:00"');
           // A day is 24 hours, also across the change of daylight saving on 8 March 2026.
           expect(r.rows[0].plus.toISOString()).toBe("2026-03-08T12:00:00.000Z");
+
+          // The Home Assistant writer opens its own session with the pool's options (not from the pool):
+          // its settings put it on UTC too. MUTATION: drop the TimeZone from WRITER_SESSION_SETTINGS → red.
+          const { WRITER_SESSION_SETTINGS } = await import("./connectors/homeassistant.js");
+          const writer = new pg.Client((pool as unknown as { options: pg.ClientConfig }).options);
+          await writer.connect();
+          try {
+            await writer.query(WRITER_SESSION_SETTINGS);
+            const w = await writer.query<{ z: string }>("select current_setting('TimeZone') as z");
+            expect(w.rows[0].z).toBe("UTC");
+          } finally {
+            await writer.end();
+          }
         } finally {
           await pool.end();
         }
