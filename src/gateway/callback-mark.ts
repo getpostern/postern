@@ -26,7 +26,10 @@ export const CALLBACK_HEADERS = [
   "x-mcp-subscription-id",
 ] as const;
 
-/** The ONE answer to a marked request, on both edges, with status 403. It names no route and no reason. */
+/**
+ * The ONE answer to a marked request, on both edges, with status 403: the same words on every path and method,
+ * so it tells nothing about which routes exist. It says only that Postern refuses its own callbacks.
+ */
 export const CALLBACK_REFUSAL = "refused: Postern does not take calls from its own callbacks.";
 
 const MARK_AGENT = /postern-callback/i;
