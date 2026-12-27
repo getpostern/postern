@@ -23,22 +23,24 @@ import { quietThisTransaction } from "../changes/quiet.js";
 
 // A single constant lock key shared by every replica/boot so concurrent runs serialize and never
 // double-apply. Arbitrary but fixed (must fit in a signed 64-bit int for pg_advisory_lock(bigint)).
-const ADVISORY_LOCK_KEY = 4_242_042_042;
+// Exported for the backup (src/local/backup), which takes it SHARED so that no migration and no start-up
+// change-record step runs while it reads its snapshot.
+export const ADVISORY_LOCK_KEY = 4_242_042_042;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 /** Locate `db/migrations/` relative to THIS module so it resolves from src/ (tsx) and dist/ (node). */
-function migrationsDir(): string {
+export function migrationsDir(): string {
   return path.resolve(__dirname, "..", "..", "db", "migrations");
 }
 
-type MigrationFile = { version: string; name: string; file: string; sql: string; checksum: string };
+export type MigrationFile = { version: string; name: string; file: string; sql: string; checksum: string };
 
 const sha256Hex = (buf: Buffer): string => createHash("sha256").update(buf).digest("hex");
 
 /** Read + parse `NNNN_<slug>.sql` files from `dir`, sorted ascending by numeric prefix. */
-function readMigrationFiles(dir: string): MigrationFile[] {
+export function readMigrationFiles(dir: string): MigrationFile[] {
   return readdirSync(dir)
     .map((file): MigrationFile | null => {
       const m = /^(\d+)_(.+)\.sql$/.exec(file);
@@ -75,13 +77,24 @@ export async function applyMigrations(opts: {
   dir: string;
   markApplied?: string;
   /**
+   * Apply only the pending files whose version is in this set, in their usual order; every other file stays
+   * pending for the next run. A SET, not a ceiling: what is applied is decided by versions, so a file added
+   * later below the highest one (a reserved number filled in) must stay pending, exactly as for a store that
+   * is upgraded in place. The restore (src/local/backup) rebuilds a backup's schema with the backup's own
+   * set before it loads the rows. Every version must name a file in `dir`.
+   */
+  only?: readonly string[];
+  /**
    * Runs after the pending files, on the same client and STILL UNDER the advisory lock, so whatever it
    * changes at start-up is serialized with the migrations and with every other process starting at the
    * same time. `runMigrations` passes the change-record step (src/changes/capture.ts).
    */
   afterApply?: (client: ClientBase) => Promise<void>;
 }): Promise<{ applied: string[]; alreadyAt: string[] }> {
-  const { client, dir, markApplied, afterApply } = opts;
+  const { client, dir, markApplied, only, afterApply } = opts;
+  if (markApplied != null && only != null) {
+    throw new Error("--mark-applied and only cannot be used together");
+  }
   await ensureMigrationsTable(client);
   await client.query("select pg_advisory_lock($1)", [ADVISORY_LOCK_KEY]);
   try {
@@ -113,16 +126,28 @@ export async function applyMigrations(opts: {
       if (appliedChecksums.has(target.version)) {
         return { applied: [], alreadyAt: [target.version] };
       }
-      await client.query(
-        "insert into schema_migrations (version, name, checksum) values ($1, $2, $3)",
-        [target.version, target.name, target.checksum],
-      );
+      await client.query("insert into schema_migrations (version, name, checksum) values ($1, $2, $3)", [
+        target.version,
+        target.name,
+        target.checksum,
+      ]);
       return { applied: [target.version], alreadyAt: [] };
+    }
+
+    // Fail closed on a version that is not a file here: it must not quietly mean "skip it".
+    const wanted = only != null ? new Set(only) : null;
+    if (wanted) {
+      const known = new Set(files.map((f) => f.version));
+      const missing = [...wanted].filter((v) => !known.has(v));
+      if (missing.length > 0) {
+        throw new Error(`only: no migration with version "${missing.join('", "')}" found in ${dir}`);
+      }
     }
 
     const applied: string[] = [];
     const alreadyAt: string[] = [];
     for (const f of files) {
+      if (wanted && !wanted.has(f.version)) continue;
       if (appliedChecksums.has(f.version)) {
         alreadyAt.push(f.version);
         continue;
@@ -133,10 +158,11 @@ export async function applyMigrations(opts: {
         // source changing: it records nothing (ADR 0042; the quiet switch is bound to this transaction).
         await quietThisTransaction(client);
         await client.query(f.sql);
-        await client.query(
-          "insert into schema_migrations (version, name, checksum) values ($1, $2, $3)",
-          [f.version, f.name, f.checksum],
-        );
+        await client.query("insert into schema_migrations (version, name, checksum) values ($1, $2, $3)", [
+          f.version,
+          f.name,
+          f.checksum,
+        ]);
         await client.query("commit");
         applied.push(f.version);
       } catch (e) {
@@ -156,9 +182,9 @@ export async function applyMigrations(opts: {
  * (not the app pool — runs before 9A's pool tuning matters) and the real `db/migrations/` dir.
  * Fail-closed: throws on any error. Signature is frozen (matches the pre-staged stub).
  */
-export async function runMigrations(
-  opts?: { markApplied?: string },
-): Promise<{ applied: string[]; alreadyAt: string[] }> {
+export async function runMigrations(opts?: {
+  markApplied?: string;
+}): Promise<{ applied: string[]; alreadyAt: string[] }> {
   const client = new pg.Client({ connectionString: config.databaseUrl });
   await client.connect();
   try {

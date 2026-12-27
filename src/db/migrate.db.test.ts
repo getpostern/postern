@@ -309,7 +309,9 @@ describe.skipIf(!HAS_DB)("forward-only migrator", () => {
       // Neither call threw (the lock prevented a PK-conflict double-insert).
       const appliedBoth = [...ra.applied, ...rb.applied];
       expect(appliedBoth.filter((v) => v === "0002")).toEqual(["0002"]); // applied exactly once
-      const { rows } = await a.query("select count(*)::int as n from schema_migrations where version = '0002'");
+      const { rows } = await a.query(
+        "select count(*)::int as n from schema_migrations where version = '0002'",
+      );
       expect(rows[0].n).toBe(1);
       expect(await tableExists(a, "mig_test_slow")).toBe(true);
     } finally {
@@ -331,6 +333,35 @@ describe.skipIf(!HAS_DB)("forward-only migrator", () => {
       const r2 = await applyMigrations({ client: c, dir, markApplied: "0001" });
       expect(r2.applied).toEqual([]);
       expect(r2.alreadyAt).toEqual(["0001"]);
+    });
+  }, 30000);
+
+  // Mutations: ignore `only` (0002 applies too); treat it as a ceiling (0002 applies too); drop the
+  // unknown-version refusal (a typo then applies nothing without a word).
+  it("only: applies exactly that set of versions, a gap below the highest included; the next run applies the rest", async () => {
+    const dir = makeTempDir();
+    writeFixture(dir, "0001_baseline.sql", BASELINE);
+    writeFixture(dir, "0002_add_thing.sql", GOOD_0002);
+    writeFixture(dir, "0003_later.sql", "create table if not exists mig_test_0003 (id int);\n");
+    const url = await createEphemeralDb();
+    await withClient(url, async (c) => {
+      await expect(applyMigrations({ client: c, dir, only: ["0001", "0009"] })).rejects.toThrow(/only.*0009/);
+      await expect(applyMigrations({ client: c, dir, only: ["0001"], markApplied: "0001" })).rejects.toThrow(
+        /together/,
+      );
+      expect(await tableExists(c, "mig_test_base")).toBe(false);
+
+      const r = await applyMigrations({ client: c, dir, only: ["0001", "0003"] });
+      expect(r.applied).toEqual(["0001", "0003"]);
+      expect(await appliedVersions(c)).toEqual(["0001", "0003"]);
+      expect(await tableExists(c, "mig_test_0002")).toBe(false);
+
+      const again = await applyMigrations({ client: c, dir, only: ["0001", "0003"] });
+      expect(again).toEqual({ applied: [], alreadyAt: ["0001", "0003"] });
+
+      const rest = await applyMigrations({ client: c, dir });
+      expect(rest.applied).toEqual(["0002"]);
+      expect(await tableExists(c, "mig_test_0002")).toBe(true);
     });
   }, 30000);
 

@@ -117,7 +117,8 @@ export function loadOrCreateKeyFile(path: string, content?: Buffer): { key: Buff
           chmodSync(path, 0o600);
           return { key, created: true };
         } catch (again) {
-          if ((again as NodeJS.ErrnoException).code === "EEXIST") return { key: readKeyFile(path), created: false };
+          if ((again as NodeJS.ErrnoException).code === "EEXIST")
+            return { key: readKeyFile(path), created: false };
           throw again;
         }
       }
@@ -141,11 +142,7 @@ export function keyById(keyId: string): MasterKey {
   if (cached) return cached;
 
   // 'env' / a configured masterKeyId resolves from the env override.
-  if (
-    config.masterKey !== undefined &&
-    config.masterKey !== "" &&
-    keyId === (config.masterKeyId ?? "env")
-  ) {
+  if (config.masterKey !== undefined && config.masterKey !== "" && keyId === (config.masterKeyId ?? "env")) {
     const key = decodeEnvKey(config.masterKey);
     const mk: MasterKey = { keyId, key };
     cache.set(keyId, mk);
@@ -181,7 +178,9 @@ export function purposeKey(purpose: string): Buffer {
   const { key } = activeKey();
   const hit = derived.get(purpose);
   if (hit && hit.from === key) return hit.key;
-  const out = Buffer.from(hkdfSync("sha256", key, Buffer.alloc(0), `postern purpose key: ${purpose}`, KEY_BYTES));
+  const out = Buffer.from(
+    hkdfSync("sha256", key, Buffer.alloc(0), `postern purpose key: ${purpose}`, KEY_BYTES),
+  );
   derived.set(purpose, { from: key, key: out });
   return out;
 }
@@ -222,6 +221,24 @@ function writeKeyFile(path: string, data: Buffer | string): void {
   chmodSync(path, 0o600); // writeFile's mode only applies on create; enforce on a pre-existing file too
 }
 
+/** How this gateway was installed, as far as the process knows: the npm install, the container image, or neither. */
+export type InstallKind = "npm" | "image" | null;
+
+/**
+ * The supervisor of the npm install (src/local/settings.ts gatewayEnv) sets POSTERN_INSTALL=npm; the Dockerfile
+ * sets POSTERN_INSTALL=image. Anything else (a run from a checkout) is null: neither set of words is known true.
+ * The vault key's banners, its boot refusal and the Console's Vault key row choose their words by it.
+ */
+export function installKind(): InstallKind {
+  const v = process.env.POSTERN_INSTALL;
+  return v === "npm" || v === "image" ? v : null;
+}
+
+/** True inside the npm install. Words that name the Docker volume would send that person to the wrong place. */
+function onNpmPath(): boolean {
+  return installKind() === "npm";
+}
+
 let notified = false;
 function notifyGenerated(path: string): void {
   if (notified) return;
@@ -230,8 +247,12 @@ function notifyGenerated(path: string): void {
   // (vaultBackupNotice) is the durable half — this line only marks the moment of generation.
   process.stderr.write(
     `Generated a vault key at ${path}. Back it up; or set PCI_MASTER_KEY to manage it yourself.\n` +
-      `Under Docker this file lives in the \`pci_master_key\` volume: \`docker compose down -v\` ` +
-      `deletes it and every stored credential becomes permanently unopenable.\n`,
+      (onNpmPath()
+        ? `It lives in the Postern home folder: \`postern backup\` writes it into a backup with the ` +
+          `database (keep that file off this machine), and deleting the home folder deletes it and makes ` +
+          `every stored credential unopenable.\n`
+        : `Under Docker this file lives in the \`pci_master_key\` volume: \`docker compose down -v\` ` +
+          `deletes it and every stored credential becomes permanently unopenable.\n`),
   );
 }
 
@@ -346,12 +367,24 @@ export function vaultBackupNotice(): string | null {
     "  ┌─ VAULT KEY IS NOT BACKED UP ────────────────────────────────────────────",
     `  │ Every stored credential in this gateway is sealed under the key at`,
     `  │   ${keyPath}`,
-    "  │ Under Docker that path lives INSIDE the `pci_master_key` volume.",
-    "  │ `docker compose down -v` DELETES that volume. There is no recovery:",
-    "  │ every credential becomes permanently unopenable.",
-    "  │",
-    "  │ Do one of these now:",
-    `  │   * copy ${keyPath} somewhere safe (see docs/runbooks/backup-restore.md), or`,
+    ...(onNpmPath()
+      ? [
+          "  │ That path is inside your Postern home folder. Deleting the folder",
+          "  │ deletes the key. There is no recovery: every credential becomes",
+          "  │ permanently unopenable.",
+          "  │",
+          "  │ Do one of these now:",
+          "  │   * run `postern backup`, then copy the file it writes OFF this",
+          "  │     machine: it is written in the home folder, and goes with it, or",
+        ]
+      : [
+          "  │ Under Docker that path lives INSIDE the `pci_master_key` volume.",
+          "  │ `docker compose down -v` DELETES that volume. There is no recovery:",
+          "  │ every credential becomes permanently unopenable.",
+          "  │",
+          "  │ Do one of these now:",
+          `  │   * copy ${keyPath} somewhere safe (see docs/runbooks/backup-restore.md), or`,
+        ]),
     "  │   * set PCI_MASTER_KEY to a base64 32-byte key you manage yourself.",
     "  │",
     "  │ Then acknowledge in the Console once you have a copy — this banner",

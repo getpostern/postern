@@ -311,10 +311,11 @@ const HOME_ASSISTANT: CardDef = {
   footnote: "The token can do only what your Home Assistant user can do. It is sealed in the local vault.",
   formHeader: "Paste it here",
   fields: [
-    // Our own packaging says an mDNS `.local` name will not resolve from inside the container
-    // (docker-compose.yml, .env.example) — so the example a user copies has to be a LAN IP, and the
-    // constraint has to be beside the input they are typing into (#96 §3). We TEACH it; we do not
-    // reject `.local` in validateShape: a gateway run outside Docker CAN resolve mDNS.
+    // An mDNS `.local` name may not resolve where the gateway runs: never inside a container, and on the npm
+    // install only where the machine runs an mDNS resolver (most Linux servers do not). So the example a user
+    // copies has to be a LAN IP, and the constraint has to be beside the input they are typing into (#96 §3).
+    // We TEACH it; we do not reject `.local` in validateShape: where mDNS resolves, it is a fine address. The
+    // headless fallback for the same address is HA_URL in the npm install's settings.env (src/local/settings.ts).
     // "Your machine's LAN IP" was not enough on its own: Home Assistant's network page lists several
     // addresses, and a first user could not tell which one was meant. So the hint says where to look
     // and which one to take — the same words the setup guide gives an agent.
@@ -323,7 +324,7 @@ const HOME_ASSISTANT: CardDef = {
       placeholder: "http://192.168.1.50:8123",
       wire: "instanceUrl",
       // "usually 8123" is the ghost text.
-      hint: "Use the connected adapter’s IPv4 address and port, from Settings → System → Network. A .local name does not resolve inside the container.",
+      hint: "Use the connected adapter’s IPv4 address and port, from Settings → System → Network. A .local name may not resolve where Postern runs.",
     },
     { label: "Long-lived token", placeholder: "paste the token", mono: true, secret: true, wire: "secret" },
   ],

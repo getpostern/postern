@@ -1,3 +1,7 @@
+# THE CONTAINER IMAGE IS NO LONGER PUBLISHED. Version 0.1.4 is the last image: Postern is installed
+# with npm (docs/SETUP.md, which also says how to move a container install to it). This file is kept
+# for the container installs that still run, and for contributors.
+#
 # Postern — quickstart. Two containers: Postgres, and the gateway.
 #
 #     docker compose up -d
@@ -53,8 +57,8 @@ services:
 
   app:
     # The published multi-arch image (amd64 + arm64), built by this repository's release workflow.
-    # Pin a release in `.env` — `POSTERN_VERSION=v0.1.0` — when you want upgrades to be a decision
-    # rather than a `docker compose pull`.
+    # Pin a release in `.env` when you want upgrades to be a decision rather than a `docker compose pull`.
+    # The image tags carry no `v`: for the release `v1.2.3`, write `POSTERN_VERSION=1.2.3` (or `1.2`).
     image: "ghcr.io/getpostern/postern:${POSTERN_VERSION:-latest}"
     depends_on:
       db:

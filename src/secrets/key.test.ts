@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 // key.ts captures process.env via config.ts at module-load and caches keys in-process. We therefore
 // reset the module graph and configure env per scenario, then dynamically import a fresh key module.
 
-const ENV_KEYS = ["PCI_MASTER_KEY", "PCI_MASTER_KEY_ID", "PCI_MASTER_KEY_PATH"] as const;
+const ENV_KEYS = ["PCI_MASTER_KEY", "PCI_MASTER_KEY_ID", "PCI_MASTER_KEY_PATH", "POSTERN_INSTALL"] as const;
 
 let tmp: string;
 
@@ -190,6 +190,33 @@ describe("vaultKeyStatus / acknowledgeVaultKey / vaultBackupNotice (#97)", () =>
     expect(mod.vaultBackupNotice()).toBeNull();
   });
 
+  it("in an install made with the one command, names the home folder and `postern backup`, never the volume", async () => {
+    // The supervisor of that install (src/local/supervisor.ts) sets POSTERN_INSTALL=npm. There is no Docker
+    // volume there: words that send the person to `pci_master_key` or `down -v` send them to the wrong place.
+    const keyPath = join(tmp, "master.key");
+    process.env.PCI_MASTER_KEY_PATH = keyPath;
+    process.env.POSTERN_INSTALL = "npm";
+    const mod = await freshKeyModule();
+    const errs: string[] = [];
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: any) => {
+      errs.push(String(chunk));
+      return true;
+    });
+    mod.activeKey();
+    spy.mockRestore();
+    const notice = mod.vaultBackupNotice() ?? "";
+    for (const text of [errs.join(""), notice]) {
+      expect(text).toContain("postern backup");
+      expect(text).toMatch(/off this\s*(│\s*)?machine/i); // a backup kept in the home goes with the home
+      expect(text).toContain("home folder");
+      expect(text).not.toContain("pci_master_key");
+      expect(text).not.toContain("down -v");
+      // MUTATION: give either notice the image's words on this install → red.
+      expect(text).not.toMatch(/docker|compose|volume|container/i);
+    }
+    expect(notice).toContain(keyPath);
+  });
+
   it("says nothing for an env-managed key — there is nothing for the gateway to back up", async () => {
     process.env.PCI_MASTER_KEY = randomBytes(32).toString("base64");
     process.env.PCI_MASTER_KEY_PATH = join(tmp, "master.key");
@@ -264,7 +291,9 @@ describe("an acknowledgement belongs to the key file it was made for", () => {
     const keyPath = join(tmp, "master.key");
     const mod = await acknowledged(keyPath);
     const { ino } = statSync(keyPath, { bigint: true });
-    writeFileSync(`${keyPath}.backed-up`, `2026-12-24T00:00:00.000Z\nkey-file ${ino + 1n}\n`, { mode: 0o600 });
+    writeFileSync(`${keyPath}.backed-up`, `2026-12-24T00:00:00.000Z\nkey-file ${ino + 1n}\n`, {
+      mode: 0o600,
+    });
     expect(mod.vaultKeyStatus().backupAcknowledged).toBe(false);
   });
 
@@ -290,7 +319,8 @@ describe("an acknowledgement belongs to the key file it was made for", () => {
     const { ino } = statSync(keyPath, { bigint: true });
     const marker = readFileSync(`${keyPath}.backed-up`, "utf8");
     expect(marker).toMatch(new RegExp(`^\\d{4}-\\d{2}-\\d{2}T[^\\n]+\\nkey-file ${ino}\\n$`));
-    for (const form of [key.toString("hex"), key.toString("base64"), key.toString("base64url")]) expect(marker).not.toContain(form);
+    for (const form of [key.toString("hex"), key.toString("base64"), key.toString("base64url")])
+      expect(marker).not.toContain(form);
   });
 });
 

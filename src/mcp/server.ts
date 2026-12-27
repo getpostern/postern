@@ -1,5 +1,6 @@
 import { McpServer, ProtocolError, ProtocolErrorCode, type ServerCapabilities, type ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { packageVersion } from "../local/version.js";
 import { getSchema } from "../core/schema.js";
 import { query } from "../core/query.js";
 import { describeContext, getRecord, fetchLive } from "../core/context.js";
@@ -342,7 +343,7 @@ export function buildServer(deps: {
   // display-only — clients key their config by a user-chosen alias — so this is the ONE place the
   // pre-Postern codename had to go; package.json, the export manifest and the log prefixes stay.
   const server = new McpServer(
-    { name: "postern", version: "0.0.1" },
+    { name: "postern", version: packageVersion() },
     deps.era === "modern"
       ? {
           instructions: POSTERN_INSTRUCTIONS,

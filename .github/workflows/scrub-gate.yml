@@ -37,6 +37,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       # Both scripts self-report the size of their own harvest and exit 2 — not 0 — when they find
       # nothing to scan. A scanner that silently walks an empty tree passes forever.

@@ -8,6 +8,7 @@
 // resolver, bridge tokens, revoke and expiry against real rows) is http.stateless-edge.db.test.ts.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { packageVersion } from "../local/version.js";
 import { request as httpRequest } from "node:http";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -734,7 +735,8 @@ describe("the eight tools are one implementation for both eras", () => {
   // and schema — and the same instructions; what differs is only what the 2026-07-28 revision itself
   // adds to every answer (`resultType`, the server's identity in `_meta`, cache hints on a list) and the
   // capability Postern sets per era (no list changes on this edge). Each is pinned exactly here.
-  const SERVER_META = { "io.modelcontextprotocol/serverInfo": { name: "postern", version: "0.0.1" } };
+  // The server's identity carries the installed package's version (src/mcp/server.ts).
+  const SERVER_META = { "io.modelcontextprotocol/serverInfo": { name: "postern", version: packageVersion() } };
   async function stored(): Promise<{ initialize: { instructions: string }; toolsList: { tools: unknown[] } }> {
     const { readFileSync } = await import("node:fs");
     return JSON.parse(readFileSync(new URL("./published-tools.json", import.meta.url), "utf8"));

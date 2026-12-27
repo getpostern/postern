@@ -1,0 +1,661 @@
+name: release
+
+# One `v*` tag publishes Postern: the npm package `postern`, to the npm registry (ADR 0048). It is not
+# published unless every proof below passed. No container image is published any more: 0.1.4 is the
+# last one, and no job here may push one or ask for `packages: write` (src/packaging.release.test.ts
+# fails when one does). docs/runbooks/releasing.md says how a release is cut, what this proves, how to
+# finish a release that stopped half way, and the settings that only the owner can make.
+#
+# TRIGGERS. A `v*` tag is the release; `workflow_dispatch` is the manual re-run for when a publish
+# fails on something that is not the code (a registry outage, a permissions change). Nothing here
+# runs on a pull request: a pull request must never be able to publish anything.
+#
+# A REHEARSAL is a manual run with `rehearsal` set to true, on any ref of this repository:
+# `gh workflow run release.yml --ref <branch> -f rehearsal=true`. Every job runs as in a release,
+# except that the version job does not compare the version with a tag (there is none) and only reports
+# whether the commit is on the default branch, and publish-npm does not run at all: its `if:` is false,
+# so it never enters the environment `release`, never asks for a token and publishes nothing.
+# A manual run without the input is a real release run, refused unless its ref is a `v*` tag.
+#
+# THE ORDER. version -> pack -> the checks and proofs, side by side -> publish-npm. publish-npm lists
+# every other job in `needs` and runs only when every one of them succeeded: a proof that failed, was
+# cancelled or was skipped skips the publish. Do not give it an `if:` that looks past a need
+# (`always()`, `!cancelled()`): src/packaging.release.test.ts fails when it has one, and when a job here
+# is missing from its `needs`.
+#
+# WHAT IS PUBLISHED IS WHAT WAS PROVEN. `pack` makes the tarball once, the proofs install that
+# artifact, and publish-npm checks its sha256 before it publishes those very bytes.
+#
+# RULES OF THIS FILE (each one pinned by src/packaging.release.test.ts): every `uses:` is a full commit
+# SHA; every checkout keeps no credentials; no value of an expression is written into a `run:` script
+# (they reach the shell through `env:`); no cache is read; the publish runs in the protected environment
+# `release`.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      rehearsal:
+        description: "Rehearsal: run every proof, publish nothing (any ref)"
+        type: boolean
+        default: false
+
+# Least privilege: the jobs read the repository and nothing else. The jobs that write ask for what
+# they need at their own level.
+permissions:
+  contents: read
+
+# Never two runs on the same ref at once, and never cancel one half-way: a publish cut off between the
+# upload and its check leaves a release that has to be finished by hand.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    # "true" in a rehearsal, "false" in a manual run without it, and empty on a pushed tag (a push has no
+    # inputs). Only "true" is a rehearsal.
+    env:
+      REHEARSAL: ${{ inputs.rehearsal }}
+    steps:
+      # FAIL BEFORE ANYTHING IS BUILT if this run has no version to publish. `workflow_dispatch` can be
+      # launched from any ref, and from a branch there is no version to publish. A rehearsal publishes
+      # nothing, so it may run on any ref.
+      - name: Refuse a run with no version tag to publish
+        run: |
+          if [ "$REHEARSAL" = "true" ]; then
+            echo "::notice::REHEARSAL on ${GITHUB_REF}: every proof runs; publish-npm does not run, nothing is published"
+            exit 0
+          fi
+          case "${GITHUB_REF}" in
+            refs/tags/v*) echo "publishing ${GITHUB_REF#refs/tags/}" ;;
+            *)
+              echo "::error::release publishes a tagged version. This run is on ${GITHUB_REF}."
+              echo "::error::Re-run workflow_dispatch with a v* tag selected as the ref, or push a v* tag."
+              exit 1
+              ;;
+          esac
+
+      # The whole history, so that the tag's commit can be found on the default branch.
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The version lives in package.json, and only there. A release is: set it with
+      # `npm version <x.y.z> --no-git-tag-version` (which also updates package-lock.json), commit, and
+      # tag that commit `v<x.y.z>`. This step refuses a tag that names another version, and a version
+      # that is more than digits, dots and a plain prerelease label: the version reaches file names and
+      # registry tags, and npm itself would accept `1.0.0-a$(id)`.
+      - name: The package version must equal the tag, and be a plain version
+        id: version
+        run: |
+          tag="${GITHUB_REF#refs/tags/v}"
+          pkg="$(node -p 'require("./package.json").version')"
+          lock="$(node -p 'require("./package-lock.json").version')"
+          lockroot="$(node -p 'require("./package-lock.json").packages[""].version')"
+          plain='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ! [[ "$pkg" =~ $plain ]]; then
+            echo "::error::package.json's version is not a plain version: only digits, dots and a [0-9A-Za-z-] prerelease label"
+            exit 1
+          fi
+          if [ "$REHEARSAL" = "true" ]; then
+            echo "::notice::rehearsal: no tag to compare; package.json says ${pkg}"
+          else
+            if [ "$pkg" != "$tag" ]; then
+              echo "::error::the tag says ${tag}, package.json says ${pkg}. Set the version, commit, and tag that commit."
+              exit 1
+            fi
+          fi
+          if [ "$lock" != "$pkg" ] || [ "$lockroot" != "$pkg" ]; then
+            echo "::error::package-lock.json says ${lock}/${lockroot}, package.json says ${pkg}. Run npm version again."
+            exit 1
+          fi
+          echo "version=${pkg}" >> "$GITHUB_OUTPUT"
+
+      # A guard against mistakes, not against an attacker: a tag on a commit that never reached the
+      # default branch (a forgotten local branch) is refused.
+      - name: The tag's commit is on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/${DEFAULT_BRANCH}"; then
+            if [ "$REHEARSAL" = "true" ]; then
+              echo "::notice::rehearsal: ${GITHUB_SHA} is not on ${DEFAULT_BRANCH}; a release of it would stop here"
+              exit 0
+            fi
+            echo "::error::${GITHUB_SHA} is not on ${DEFAULT_BRANCH}. Tag a commit of ${DEFAULT_BRANCH}."
+            exit 1
+          fi
+
+  pack:
+    needs: version
+    runs-on: ubuntu-24.04
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      file: ${{ steps.pack.outputs.file }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # No dependency cache in a release: what is built and published comes from the lockfiles alone.
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies (clean, lockfile-exact)
+        run: npm ci
+
+      - name: Install Console dependencies (apps/web has its own lockfile)
+        run: npm ci --prefix apps/web
+
+      # pack.mjs builds the gateway and the Console from this commit, then installs the bundle in a
+      # folder of its own with `npm ci --omit=dev --ignore-scripts`, which no build step and no install
+      # script touches, and packs that folder.
+      - name: Pack once
+        id: pack
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          node scripts/release-proof/pack.mjs --out "$RUNNER_TEMP/pack" > "$RUNNER_TEMP/pack.json"
+          file="$(node -p 'require(process.argv[1])[0].filename' "$RUNNER_TEMP/pack.json")"
+          if [ "$file" != "postern-${VERSION}.tgz" ]; then
+            echo "::error::the pack made ${file}, not postern-${VERSION}.tgz"
+            exit 1
+          fi
+          echo "file=${file}" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/pack/${file}" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the tarball for the checks, the proofs and the publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/pack/${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14
+
+  # Acceptance 26, on a runner where nothing was installed or built: the build tools of `pack` ran in
+  # its checkout, so the check of what they made runs somewhere they never did.
+  check-package:
+    needs: pack
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      # Every bundled file is proven against the registry's tarball whose sha512 the lockfile holds.
+      - name: Check what the tarball holds
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: node scripts/release-proof/check-tarball.mjs "$RUNNER_TEMP/package/${FILE}" --repo .
+
+      # The scrub check on the files that are published, not on the checkout. scrub-shapes.sh skips
+      # every folder named `dist` (it is built for a source tree), and here the built code IS the
+      # content, so the two built folders are scanned under the names of the source folders they were
+      # built from: the same rules, and the same allowance for fixture identifiers, as their sources.
+      # The Console's .gz copies are binary to grep, so each is scanned unpacked beside it as well.
+      - name: Scrub check on the unpacked files
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: |
+          u="$RUNNER_TEMP/unpacked"
+          mkdir -p "$u"
+          tar -xzf "$RUNNER_TEMP/package/${FILE}" -C "$u"
+          mv "$u/package/dist" "$u/package/src"
+          mv "$u/package/apps/web/dist" "$u/package/apps/web/src"
+          find "$u/package/apps/web/src" -name '*.gz' -type f -exec sh -c 'gunzip -c "$1" > "$1.unpacked.txt"' sh {} \;
+          bash .github/scripts/scrub-shapes.sh "$u/package"
+
+  # Acceptance 24: on every system and every supported Node line, install the packed file into an empty
+  # folder and as a global install whose files are read-only (acceptance 17), and live a whole life:
+  # start, Console, agent key, agent call, stop, start, hard kill, start, backup, restore, wrong key.
+  proof:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub's labels on 26 December 2026: ubuntu-24.04 (x64), ubuntu-24.04-arm (arm64), macos-15
+        # (Apple silicon) and macos-15-intel (the Intel image of macOS 15).
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        node: ["22", "24", "26"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout (the proof scripts only; the proof never runs the checkout's code)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node ${{ matrix.node }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: The life of a folder install
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: >-
+          node scripts/release-proof/prove.mjs lifecycle --label folder
+          --tgz "$RUNNER_TEMP/package/${FILE}"
+          --work "$RUNNER_TEMP/pf" --rest-port 28787 --mcp-port 28788
+
+      - name: The life of a global install whose files are read-only
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: >-
+          node scripts/release-proof/prove.mjs lifecycle --label global --global --read-only
+          --tgz "$RUNNER_TEMP/package/${FILE}"
+          --work "$RUNNER_TEMP/pg" --rest-port 28787 --mcp-port 28788
+
+      - name: Keep the logs of a failed proof
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: proof-logs-${{ matrix.os }}-node${{ matrix.node }}
+          path: ${{ runner.temp }}/p*/h*/logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # Acceptance 16: once per system with no install script run. On Linux with npm 12, which runs no
+  # script of a dependency by default (that is where the trap is: the Linux database package makes its
+  # library links in one); on macOS with --ignore-scripts. The proof checks that the links are absent.
+  proof-scripts-off:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            how: --npm 12.2.3
+          - os: ubuntu-24.04-arm
+            how: --npm 12.2.3
+          - os: macos-15
+            how: --ignore-scripts
+          - os: macos-15-intel
+            how: --ignore-scripts
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout (the proof scripts only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: The life of an install that ran no install script
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+          HOW: ${{ matrix.how }}
+        # $HOW is an option and its value: two words, read into an array.
+        run: |
+          read -ra how <<< "$HOW"
+          node scripts/release-proof/prove.mjs lifecycle --label scripts-off "${how[@]}" \
+            --tgz "$RUNNER_TEMP/package/${FILE}" \
+            --work "$RUNNER_TEMP/ps" --rest-port 28787 --mcp-port 28788
+
+  # Acceptance 19: as root on Linux, the start must end with the refusal and create no data folder.
+  proof-root:
+    needs: pack
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout (the proof scripts only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: A start as root is refused before anything is created
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: >-
+          sudo env "PATH=$PATH" node scripts/release-proof/prove.mjs root-refusal
+          --tgz "$RUNNER_TEMP/package/${FILE}"
+          --work "$RUNNER_TEMP/pr"
+
+  # Acceptance 20: a backup made on one system and chip restores on another. A backup is made on macOS
+  # (Apple silicon) and on Linux (x64); restore-moved restores each one on the other.
+  backup-for-move:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout (the proof scripts only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: Make an install with invented data, and back it up
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: >-
+          node scripts/release-proof/prove.mjs seed-backup
+          --tgz "$RUNNER_TEMP/package/${FILE}"
+          --work "$RUNNER_TEMP/pb" --rest-port 28787 --mcp-port 28788
+          --out "$RUNNER_TEMP/move/backup.tar.gz" --facts "$RUNNER_TEMP/move/facts.json"
+
+      # The backup holds the vault key of this throwaway install and nothing else of value.
+      - name: Keep the backup for the other system
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: move-from-${{ matrix.os }}
+          path: ${{ runner.temp }}/move/
+          if-no-files-found: error
+          retention-days: 1
+
+  restore-moved:
+    needs: [pack, backup-for-move]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - from: macos-15
+            os: ubuntu-24.04
+          - from: ubuntu-24.04
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout (the proof scripts only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: Download the backup made on ${{ matrix.from }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: move-from-${{ matrix.from }}
+          path: ${{ runner.temp }}/move
+
+      - name: Restore it here, and read every fact back
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: >-
+          node scripts/release-proof/prove.mjs restore-check
+          --tgz "$RUNNER_TEMP/package/${FILE}"
+          --work "$RUNNER_TEMP/pm" --rest-port 28787 --mcp-port 28788
+          --backup "$RUNNER_TEMP/move/backup.tar.gz" --facts "$RUNNER_TEMP/move/facts.json"
+
+  # Acceptance 22, with no new image: a throwaway container install of the LAST PUBLISHED image (0.1.4,
+  # pinned by digest in prove.mjs), with the compose file that shipped at v0.1.4, moves to the npm
+  # install. The backup runs through npx in a one-off container of that old image, exactly as
+  # docs/SETUP.md tells a person to do it, except that npx is pointed at the proof's own registry so that
+  # it installs the packed file under test. The restored install must apply the ten newer migrations at
+  # its start, open the sealed credential, accept the old agent key and read the old row back.
+  move-from-container:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # The whole history, for the compose file of the tag v0.1.4.
+      - name: Checkout (the proof scripts, and the compose file of v0.1.4)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: Move a throwaway install of the last published image to the npm install
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+        run: >-
+          node scripts/release-proof/prove.mjs container-move
+          --tgz "$RUNNER_TEMP/package/${FILE}"
+          --work "$RUNNER_TEMP/pc" --rest-port 28787 --mcp-port 28788
+          --project postern-proof-move
+
+  # Acceptance 25: the whole database suite on the database programs the package ships.
+  db-bundled:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies (clean, lockfile-exact)
+        run: npm ci
+
+      - name: Install Console dependencies (apps/web has its own lockfile)
+        run: npm ci --prefix apps/web
+
+      - name: The suite on the shipped Postgres programs
+        run: npm run test:db:bundled
+
+  publish-npm:
+    # NEVER IN A REHEARSAL. A pushed tag, or a manual run whose `rehearsal` is false. A rehearsal makes
+    # this false, so the job is skipped before it enters the environment or asks for a token. It holds
+    # no status function, so GitHub adds its implicit `success()`: a need that failed, was cancelled or
+    # was skipped still skips this job (docs.github.com, "Workflow syntax", jobs.<job_id>.needs; and
+    # "Expressions", status check functions). src/packaging.release.test.ts evaluates it for every way
+    # this workflow can start.
+    if: github.event_name == 'push' || inputs.rehearsal == false
+    needs:
+      - version
+      - pack
+      - check-package
+      - proof
+      - proof-scripts-off
+      - proof-root
+      - backup-for-move
+      - restore-moved
+      - move-from-container
+      - db-bundled
+    runs-on: ubuntu-24.04
+    # npm's trusted publishing: the registry trusts an OIDC token of THIS workflow file of THIS
+    # repository in THIS environment (the trusted publisher names all three). No npm token is stored
+    # anywhere. The environment `release` is protected by the owner (tags v* only;
+    # docs/runbooks/releasing.md). `id-token: write` lets the job ask for the token; nothing else writes.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Every proof succeeded, and this is not a rehearsal
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          REHEARSAL: ${{ inputs.rehearsal }}
+        run: |
+          if [ "$REHEARSAL" = "true" ]; then
+            echo "::error::a rehearsal publishes nothing"
+            exit 1
+          fi
+          node -e '
+            const needs = JSON.parse(process.env.NEEDS);
+            const bad = Object.entries(needs).filter(([, n]) => n.result !== "success");
+            if (Object.keys(needs).length < 10 || bad.length) {
+              console.error("::error::not every proof succeeded:", JSON.stringify(bad));
+              process.exit(1);
+            }'
+
+      - name: Download the packed tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      - name: It is the tarball the proofs installed
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+          WANT: ${{ needs.pack.outputs.sha256 }}
+        run: |
+          got="$(sha256sum "$RUNNER_TEMP/package/${FILE}" | cut -d' ' -f1)"
+          if [ "$got" != "$WANT" ]; then
+            echo "::error::the tarball's sha256 is ${got}; pack made ${WANT}"
+            exit 1
+          fi
+
+      # Trusted publishing needs npm 11.5.1 or later on Node 22.14 or later; Node 24 brings npm 11.
+      - name: Set up Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      # setup-node's registry-url writes an .npmrc whose token is a placeholder, and npm sends that token
+      # with every read of this registry. The reads below use an empty config of their own, as anyone's
+      # npm reads a public package.
+      - name: npm can publish with an OIDC token
+        run: |
+          : > "$RUNNER_TEMP/anonymous.npmrc"
+          v="$(npm --version)"
+          node -e '
+            const [a, b, c] = process.argv[1].split(".").map(Number);
+            if (a < 11 || (a === 11 && (b < 5 || (b === 5 && c < 1)))) {
+              console.error("::error::npm " + process.argv[1] + " is older than 11.5.1, which trusted publishing needs");
+              process.exit(1);
+            }' "$v"
+
+      # THE `latest` RULE: `latest` moves only on a pushed tag that is not a prerelease. A prerelease goes
+      # to `next`. A manual run is a re-run or a repair, often of an older tag, so it never moves `latest`;
+      # the owner moves it by hand if a repair should become the latest (docs/runbooks/releasing.md).
+      - name: Choose the dist-tag
+        id: tag
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          case "$VERSION" in
+            *-*) tag=next ;;
+            *)
+              if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+                tag=latest
+              else
+                tag="release-$(echo "$VERSION" | cut -d. -f1-2)"
+              fi
+              ;;
+          esac
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "dist-tag: ${tag}"
+
+      # A version can be published once, and is never overwritten. A re-run after a publish that
+      # succeeded finds it there with the same bytes and passes without publishing; the same version
+      # with other bytes fails.
+      - name: Publish with provenance, unless this very tarball is already out
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+          VERSION: ${{ needs.version.outputs.version }}
+          DIST_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          tgz="$RUNNER_TEMP/package/${FILE}"
+          want="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
+          have="$(npm view "postern@${VERSION}" dist.integrity --userconfig "$RUNNER_TEMP/anonymous.npmrc" 2>/dev/null || true)"
+          if [ -n "$have" ]; then
+            if [ "$have" = "$want" ]; then
+              echo "postern@${VERSION} is already published with these bytes; nothing to publish"
+              exit 0
+            fi
+            echo "::error::postern@${VERSION} is already published with other bytes (${have})"
+            exit 1
+          fi
+          npm publish "$tgz" --provenance --access public --tag "$DIST_TAG"
+
+      # The registry serves exactly the proven bytes (they carry the bundled dependency tree).
+      - name: The registry serves the proven tarball
+        env:
+          FILE: ${{ needs.pack.outputs.file }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          want="sha512-$(openssl dgst -sha512 -binary "$RUNNER_TEMP/package/${FILE}" | base64 -w0)"
+          have=""
+          for _ in $(seq 1 30); do
+            have="$(npm view "postern@${VERSION}" dist.integrity --userconfig "$RUNNER_TEMP/anonymous.npmrc" 2>/dev/null || true)"
+            if [ -n "$have" ]; then break; fi
+            sleep 10
+          done
+          if [ "$have" != "$want" ]; then
+            echo "::error::the registry serves postern@${VERSION} as ${have:-nothing}; the proven tarball is ${want}"
+            exit 1
+          fi
+          echo "published: postern@${VERSION} ${have}"

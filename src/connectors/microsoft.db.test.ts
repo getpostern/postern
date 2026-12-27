@@ -391,11 +391,13 @@ describe.skipIf(!HAS_DB)("Microsoft calendar DB round-trip (Graph mocked, #26a)"
     const { registerConnector, syncConnection } = await import("../sync/index.js");
     registerConnector(new MicrosoftConnector());
 
-    // Pre-seed two STALE rows a dead chain left behind: one inside the ±365d window, one outside.
+    // Pre-seed two STALE rows a dead chain left behind: one inside the ±365d window, one outside. Written
+    // by an earlier run, so BEFORE this run's fence: the database's now() can fall in the fence's own
+    // millisecond on a fast local server, and the fence reads a tie as "written by this run".
     await pool.query(
       `insert into calendar_events (connection_id, user_id, source_object_id, summary, starts_at, raw, ingested_at)
-       values ($1, $2, 'STALE-IN-WINDOW', 'stale in-window', now(), '{}'::jsonb, now()),
-              ($1, $2, 'STALE-OUT-OF-WINDOW', 'stale out-of-window', now() + interval '600 days', '{}'::jsonb, now())`,
+       values ($1, $2, 'STALE-IN-WINDOW', 'stale in-window', now(), '{}'::jsonb, now() - interval '1 hour'),
+              ($1, $2, 'STALE-OUT-OF-WINDOW', 'stale out-of-window', now() + interval '600 days', '{}'::jsonb, now() - interval '1 hour')`,
       [connectionId, CAL_USER],
     );
 
@@ -573,10 +575,11 @@ describe.skipIf(!HAS_DB)("Microsoft contacts DB round-trip (Graph mocked, #26a)"
     const { registerConnector, syncConnection } = await import("../sync/index.js");
     registerConnector(new MicrosoftConnector());
 
-    // A stale contact the folder no longer contains — the complete fresh chain must tombstone it.
+    // A stale contact the folder no longer contains — the complete fresh chain must tombstone it. Written
+    // by an earlier run, so before this run's fence (see the calendar round 1).
     await pool.query(
       `insert into contacts (connection_id, user_id, source_object_id, display_name, updated_at, raw, ingested_at)
-       values ($1, $2, 'STALE-CONTACT', 'Gone Person', now(), '{}'::jsonb, now())`,
+       values ($1, $2, 'STALE-CONTACT', 'Gone Person', now(), '{}'::jsonb, now() - interval '1 hour')`,
       [connectionId, CT_USER],
     );
 

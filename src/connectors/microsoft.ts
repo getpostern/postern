@@ -57,6 +57,7 @@ import type {
 } from "./types.js";
 import { RetryableError } from "../sync/errors.js";
 import { reconcileObjectSnapshot } from "../sync/runner.js";
+import { sweepFence } from "../sync/fence.js";
 
 // ── Graph constants ─────────────────────────────────────────────────────────────
 const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
@@ -1060,7 +1061,7 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
     // set + fence restart with each fresh chain (a 410 restart resets them — the dead chain's partial
     // enumeration must never feed the sweep).
     let sweepEligible = freshChain;
-    let chainStartedAt = new Date();
+    let chainStartedAt = sweepFence();
     let soids = new Set<string>();
     let completed = false; // terminating deltaLink seen THIS run
 
@@ -1085,7 +1086,7 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
           url = freshUrl(ws, we);
           prior = priorFor(true); // a fresh chain now: the stored window is the one read completely
           sweepEligible = true;
-          chainStartedAt = new Date();
+          chainStartedAt = sweepFence();
           soids = new Set<string>();
           continue;
         }
@@ -1184,7 +1185,7 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
 
     // Sweep-eligible ONLY when the chain's initial request was issued THIS run (one-run rule).
     let sweepEligible = stored?.link == null;
-    let chainStartedAt = new Date();
+    let chainStartedAt = sweepFence();
     let soids = new Set<string>();
     let completed = false;
 
@@ -1205,7 +1206,7 @@ export class MicrosoftConnector implements Connector<MailMessageRow | CalendarEv
           pages = 0;
           url = freshUrl; // an initial request again — $select re-sent, folder id reused
           sweepEligible = true;
-          chainStartedAt = new Date();
+          chainStartedAt = sweepFence();
           soids = new Set<string>();
           continue;
         }

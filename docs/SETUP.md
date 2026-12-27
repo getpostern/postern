@@ -2,20 +2,48 @@
 
 The whole path, from nothing to an agent reading your life. Budget ten minutes for the gateway itself; each source you connect adds a few more, and the ones that need you to register an app with a provider are the slow part.
 
-If you are an agent doing this on someone's behalf, read [`../setup-with-your-agent.md`](../setup-with-your-agent.md) instead — it is this same path expressed as a contract, with every step marked human or automatable, verified end to end on a clean machine.
+If you are an agent doing this on someone's behalf, read [`../setup-with-your-agent.md`](../setup-with-your-agent.md) instead — it is this same path expressed as a contract, with every step marked human or automatable.
 
 ## 1. Run it
 
-You need Docker, and a `.env` file with exactly one line in it. No Node install, no other configuration.
+Postern installs with npm. It brings its own Postgres and keeps everything in one folder in your home. You need no Docker and no settings file.
+
+### Before you start
+
+**What it needs.** macOS 12 or later, on Apple silicon or Intel. Or Linux with the common C library (glibc), on x64 or arm64. Node 22 or later, with its npm. Nothing else.
+
+**What it costs.** Postern itself is about 8 MB to download and 35 MB on disk. It brings real Postgres programs, built for your machine, as a dependency, and they are most of the rest: about 120 MB to download and 300 MB on disk on a Mac, about 23 MB to download and 58 MB on disk on Linux. An empty database adds about 70 MB. After that, your data grows with what you connect.
+
+**Where it does not work.** In each of these cases Postern says so before it changes anything.
+
+| on | do this |
+|---|---|
+| Windows | not supported yet. Linux under WSL is not tested |
+| Alpine, or another Linux without glibc | use your own Postgres (below) |
+| the root user | Postgres does not run as root. Run Postern as a normal user, or use your own Postgres |
+| Node older than 22 | install Node 22 or later |
+| a system or chip that has no database programs in the package | use your own Postgres |
+
+Running the Docker install today? See [Moving from the Docker install](#moving-from-the-docker-install).
+
+### Install and start
+
+To try Postern:
 
 ```bash
-echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
-docker compose up -d
+npx postern
 ```
 
-The compose file pulls the published image, starts Postgres, applies migrations, and serves the gateway plus the Console from one origin. Every port is published on `127.0.0.1` only.
+To keep it:
 
-**Write the password to `.env`; do not put it in front of the command.** Compose reads `.env` for every subcommand, and Postgres bakes the value into its data directory on first boot. An inline `POSTGRES_PASSWORD=… docker compose up` generates a fresh password each time you run it: the second `up` cannot authenticate against the database the first one created, and every other compose subcommand fails on the missing variable before it does anything at all.
+```bash
+npm install -g postern
+postern start
+```
+
+**`npx postern` is for a try. `npm install -g postern` is for keeps.** `npx` runs Postern from a cache that npm may clear at any time, so Postern does not make a login entry from an `npx` copy. Both ways use the same home folder, so what you set up with `npx` is still there after you install, and every copy sees and stops the Postern of that folder. If the `npx` copy runs, run `postern restart` after the install: it stops that copy and starts the installed one. If `npm install -g` fails with a permission error, your Node belongs to the whole system: run the install as an administrator (`sudo npm install -g postern`), then run `postern` as your own user, never with `sudo`.
+
+The first start creates the database. That takes a few seconds, and the command says how long each step should take while it runs. Postern then runs in the background, and the command ends with the Console address, the agent address and the home folder.
 
 - **Console:** <http://localhost:8787> — on the gateway machine itself. Running the gate on a headless box (a Mac mini in a closet, a home server)? The Console deliberately never leaves that machine — so from your laptop, tunnel loopback over SSH and browse the same address locally:
 
@@ -23,21 +51,120 @@ The compose file pulls the published image, starts Postgres, applies migrations,
   ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 <your-box>   # leave it running, then open http://localhost:8787 here
   ```
 
-  That is the supported way in from another device — the tunnel arrives on the box *as* loopback, encrypted and authenticated by your SSH key. Don't bind the port to the LAN or serve it over a tunnel service instead: the owner's surface answering only on loopback **is** the security model, not a limitation (§ Remote access has the full story).
+  That is the supported way in from another device — the tunnel arrives on the box *as* loopback, encrypted and authenticated by your SSH key. Don't serve the port over a tunnel service instead: the owner's surface answering only on loopback **is** the security model, not a limitation (§ Remote access has the full story).
 - **MCP edge for agents:** `http://127.0.0.1:8788/mcp` (bearer-gated — nothing reaches it without a key)
 - **Health:** `curl -s localhost:8787/healthz` → `{"status":"ok"}`
 
-Do not lose that `.env` line. Postgres only honours the password on **first** boot — it initialises the data directory — so changing it later against an existing volume points the app at a role that does not exist rather than renaming anything. Keep it alphanumeric too: it is substituted into a connection URL as literal text, and a `/`, `:`, `@`, `?`, `#` or `&` produces a URL that parses wrong. `openssl rand -hex 24` cannot produce one; `openssl rand -base64 32` frequently does.
+Postern listens on `127.0.0.1` only, and its database listens on no network address at all. No setting changes that ([`../SECURITY.md`](../SECURITY.md) says why).
 
-**Two ports, and they are knobs.** `REST_PORT` (8787) is the Console and the admin surface. `MCP_HTTP_PORT` (8788) is the agent edge. Move either in `.env` if something on your machine already holds it — but read §3.2 first, because moving `REST_PORT` moves the OAuth redirect this gateway sends to providers.
+**Two ports, and they are knobs.** `REST_PORT` (8787) is the Console and the admin surface. `MCP_HTTP_PORT` (8788) is the agent edge. If 8787 or 8788 is already taken, `postern start` says so and changes nothing: set `REST_PORT` or `MCP_HTTP_PORT` in `settings.env` (below) and start again. On a first start the home folder does not exist yet, so make it and the file yourself (`mkdir -p ~/.postern`, then write the line into `~/.postern/settings.env`); Postern keeps a settings file that it finds. Read §3.2 first, because moving `REST_PORT` moves the OAuth redirect this gateway sends to providers.
 
-**Never publish 8787 on `0.0.0.0`.** Everything in [`../SECURITY.md`](../SECURITY.md) turns on that one line. The shipped compose file is safe; a hand-written `docker run -p 8787:8787` is not.
+| command | what it does |
+|---|---|
+| `postern start`, or `postern` alone | starts Postern in the background. If it already runs, it prints the status and changes nothing |
+| `postern stop` | stops the gateway and its database. Nothing of this install keeps running |
+| `postern restart` | stops, then starts |
+| `postern status` | running or not, the version, the addresses, and where the data is. With `--json`, the same as one JSON object for a program to read. It exits with 0 when Postern runs and 3 when it does not |
+| `postern run` | runs Postern in the foreground, in this terminal. The login entry uses it |
+| `postern autostart on`, `postern autostart off` | starts Postern at login, or stops doing so (below) |
+| `postern backup`, `postern restore <file>` | makes a backup into `backups/` (or the file that `--out <file>` names), or restores one ([`runbooks/backup-restore.md`](runbooks/backup-restore.md)) |
+| `postern version` | prints the version |
+
+Every command takes `--home <folder>` (below). A command that refuses before it changes anything exits with 2. Postern's own output goes to the `logs` folder of the home folder.
+
+If the database stops by itself, Postern starts it again. If it stops more than three times in five minutes, Postern stops too, says why in its log, and leaves nothing running. After Postern itself was killed, the next `postern start` cleans up what it left and starts as usual.
+
+### The home folder
+
+Everything that must survive is in one folder: `~/.postern`, unless you name another with `--home <folder>` or the environment variable `POSTERN_HOME`. It is the same folder whichever folder you start the command from. If you choose another one, give its full path and keep it short: Postern refuses a relative path, and a path too long for the database's socket, before it creates anything. It also refuses a home inside a folder that another user owns or that others can write, because they could replace the home under a running install.
+
+Do not put the home folder on a synced or shared drive, such as a cloud folder or a network share. The vault key and the database would be copied to another place, and a database in a synced folder can be damaged.
+
+| in the home folder | what it is |
+|---|---|
+| `settings.env` | your settings (below) |
+| `vault/master.key` | the vault key, which opens every stored credential |
+| `pg/data/` | the database |
+| `pg/password` | the database's password, made at random on the first start |
+| `run/` | the database's socket, and the lock that keeps a second Postern off this folder |
+| `runtime/` | on Linux, the library links that the database programs need |
+| `logs/` | Postern's output |
+| `backups/` | the backups that `postern backup` writes |
+
+**Only your user can read it.** Postern makes the folder so that no other user on the machine can read the files or reach the database. It checks this again at each start, and it refuses a home folder that belongs to another user. The database has no network listener, also not on `127.0.0.1`: only a socket in `run/`.
+
+**The Console is a different matter.** It listens on a loopback port, and every user account on this machine can reach a loopback port. The Console and its admin routes have no sign-in of their own: whoever reaches the port can use them. That is the trust boundary of [`../SECURITY.md`](../SECURITY.md): the machine and its users are trusted. So do not run Postern on a machine whose other users you do not trust.
 
 ### Where your credentials live
 
 Connector secrets — OAuth tokens, app passwords, access URLs — are sealed in an encrypted vault and referenced from the database by an opaque `secret_ref`. They are never stored in a data row and never echoed back by any route.
 
-The vault's master key is autogenerated on first boot and persisted inside the `pci_master_key` volume (mounted at `/app/.pci`). **That volume is not optional and not disposable.** `docker compose down -v` removes it, and every stored credential becomes undecryptable — the gateway will then refuse to boot rather than start green and fail at the first sync. Take a backup before you touch volumes: [`runbooks/backup-restore.md`](runbooks/backup-restore.md), and the whole rationale is in [ADR 0033](specs/decisions/0033-vault-key-fail-closed-boot.md).
+The vault key is made on the first start and kept at `vault/master.key` in the home folder. **It is the one thing that cannot be replaced.** Lose it, or delete the home folder, and every stored credential becomes undecryptable: you must connect each source again. Do not move or edit it. The gateway refuses to boot when the key cannot open the credentials, rather than start green and fail at the first sync. To keep a copy, make a backup: `postern backup` holds the key, so keep that file off the machine and private ([`runbooks/backup-restore.md`](runbooks/backup-restore.md)). The whole rationale is in [ADR 0033](specs/decisions/0033-vault-key-fail-closed-boot.md).
+
+### Settings
+
+One file holds every setting: `settings.env` in the home folder, one `KEY=VALUE` per line. Postern writes it with comments on the first start. It holds no secret until you add one, and only your user can read it. A start by hand and a start at login read the same file. Postern does not read settings from your shell's environment, so a variable that you export in your shell changes nothing. After an edit, run `postern restart`.
+
+§7 lists the settings that people reach for. Some names are refused:
+
+- `REST_HOST` and `MCP_HTTP_HOST`. No setting widens where Postern listens.
+- `PCI_MASTER_KEY_PATH`. The key lives in the home folder.
+- `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` and `POSTERN_VERSION`, settings of the old Docker install. Postern makes its own database, and the version is the installed one.
+
+`DATABASE_URL` means your own Postgres (below). A line that Postern refuses, or a name that it does not know (a misspelt one, for example), stops the start with a message that names the line, and nothing changes. `MCP_HTTP_PORT` is 8788 when it is not set, so the agent address works after the one command.
+
+From your shell, Postern keeps only what a program needs to run: `PATH`, `HOME`, the user name, the language and time zone variables, and the temporary folder. Everything else is left out, so a setting goes into `settings.env` or nowhere. `postern run` refuses to run with `NODE_OPTIONS` set. A proxy for the calls to providers is not supported.
+
+### Start at login
+
+`postern autostart on` makes one login entry for this home folder. Postern then starts when you log in, and starts again if it stops with an error. A `postern stop` that you ask for stays stopped. If the start at login is refused (a setting it does not accept, for example), it is not tried again and again: `postern status` shows the reason. `postern autostart off` removes the entry. Run it from an installed copy (`npm install -g postern`): from an `npx` copy it refuses.
+
+- **macOS:** a LaunchAgent in `~/Library/LaunchAgents/`. It also starts Postern at once, if it does not run. After that it starts at login, not at boot. On a Mac that nobody logs in to, turn on automatic login, or Postern waits for the first login.
+- **Linux:** a systemd user service. It starts Postern at the next login or boot, not at once. The system runs a user's services only while that user is logged in, unless it keeps them for that user ("linger"). On a server, linger is what keeps Postern running after you log out, and what starts it at boot. `postern autostart on` turns linger on where the system lets your user do that. Where it needs an administrator, it prints the one line to run, which is `sudo loginctl enable-linger <your user name>`. Without it, Postern stops when you log out. `postern autostart off` turns linger off only if `autostart on` turned it on. On a Linux without systemd, `autostart` refuses.
+
+The entry names the `node` on your `PATH` and the installed `postern` command. An update with `npm install -g postern@latest` keeps it working, and so does a Node update by Homebrew. A switch of Node version under a version manager moves both, and `postern status` then reports the login entry as `broken`. Run `postern autostart on` again: it writes the entry anew, with the paths of today.
+
+### Upgrade to a newer release
+
+Back up first (`postern backup`). Then:
+
+```bash
+npm install -g postern@latest
+postern restart
+```
+
+The new version changes the database by itself when it starts. You run nothing by hand. Your data, your credentials and your agent keys stay, and a login entry keeps working. Until the restart, `postern status` shows the version that runs beside the one that is installed. If more than one Postern process uses one database, upgrade them together. The notes of each release say what changes for a running install.
+
+Postern does not start on a data folder of another Postgres major, and it does not touch that folder. If a later release moves to a new major, its notes say how to move the data.
+
+A Docker install gets no newer release: see [Moving from the Docker install](#moving-from-the-docker-install).
+
+### Remove Postern
+
+```bash
+postern autostart off       # only if you turned it on
+postern stop
+npm uninstall -g postern
+```
+
+That removes the program and the login entry. `npm uninstall` deletes no data: the database, the vault key and your settings stay in the home folder. To delete them too, delete the home folder (`rm -rf ~/.postern`). That cannot be undone. Make a backup first if you may want the data again, and copy it out of the home folder, because a backup inside it is deleted with it.
+
+### Your own Postgres
+
+Put `DATABASE_URL=postgres://<user>:<password>@<host>:<port>/<database>` in `settings.env` and restart. Postern then starts no database and uses yours, as the gateway always has: the database must exist, and Postern applies its schema when it starts. Everything else stays the same: the home folder, the vault key in it, the settings and the commands. `postern status` reports `"database": "own"`.
+
+Make this choice before the first start if you can. Data that is already in Postern's own database stays there, and is not moved. `postern restore` restores only into the database that Postern starts; to back up and restore your own Postgres, use its own `pg_dump` and `pg_restore`, with a copy of `vault/master.key` beside the dump.
+
+### Moving from the Docker install
+
+The container image is no longer published and gets no updates: 0.1.4 is the last one. A Docker install keeps running as it is. To move it to the npm install and keep everything — your data, your credentials, your agent keys and grants, and your agents' wake-up requests — follow [the steps in the backup runbook](runbooks/backup-restore.md#moving-from-the-docker-install). The move needs no new image. In short:
+
+1. Install Postern with npm on the machine, as above, but do not start it yet.
+2. Stop the old gateway, and make a backup with the new command in a one-off container of your old image: it already has the database address and the vault key.
+3. Restore that backup with `postern restore`, copy your settings from `.env` into `settings.env` by hand, and `postern start`.
+4. Check the new install. Only then stop the old containers for good with `docker compose down`.
+
+**`docker compose down -v` deletes the old data and the old vault key.** Run it only after you have checked the new install and hold the backup file off the machine. Until then, the stopped Docker install is your way back.
 
 ## 2. The shape of a connection
 
@@ -77,7 +204,7 @@ If you connected Gmail mail before calendar and contacts came to this path, the 
 
 > **Gmail is IMAP on purpose, and it stays IMAP.** Moving Gmail onto the Gmail API triggers Google's annual CASA security assessment for every deployment of this software, which is not a cost a self-hosted personal gateway can carry. The Google OAuth app below therefore requests **no** Gmail scope, ever — a test enforces it. See [ADR 0002](specs/decisions/0002-connector-auth-casa-free.md).
 
-**Home Assistant (home).** In Home Assistant, open your profile, then its **Security** tab, and create a **long-lived access token** at the bottom of that tab. Paste it along with your instance URL. Use a LAN address (`http://192.0.2.10:8123`) — an mDNS `.local` name does not resolve from inside a container. This is the one connector that also *acts*: its service catalog is served from the cache and dispatched through `invoke_action`, with the admin and system service domains denylisted from both the catalog and dispatch ([ADR 0003](specs/decisions/0003-ha-action-model.md)).
+**Home Assistant (home).** In Home Assistant, open your profile, then its **Security** tab, and create a **long-lived access token** at the bottom of that tab. Paste it along with your instance URL. Use a LAN address (`http://192.0.2.10:8123`) rather than an mDNS `.local` name, which does not resolve on every system. This is the one connector that also *acts*: its service catalog is served from the cache and dispatched through `invoke_action`, with the admin and system service domains denylisted from both the catalog and dispatch ([ADR 0003](specs/decisions/0003-ha-action-model.md)).
 
 ### 3.2 Bring your own OAuth app — Google, Microsoft, WHOOP
 
@@ -183,7 +310,7 @@ Give any cloud-facing key an **expiry**. It lives on someone else's infrastructu
 
 ### See and stop what an agent asked to be told
 
-An agent can ask your gateway to wake it when something it reads has changed. In the Console, **Agents & keys → Wake-ups** lists every such request, and each agent's page lists its own: what it asks about, the origin it is called at, when it last matched and was last delivered, and whether its calls are failing. A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when; it never carries their content. The agent reads the changes with its own key, and only what you allow. Postern tells; it does not act.
+An agent can ask your gateway to wake it when something it reads has changed. In the Console, **Agents & keys → Wake-ups** lists every such request, and each agent's page lists its own: what it asks about, the origin it is called at, when it last matched and was last delivered, and whether its calls are failing. A wake-up says how many changes there are, of which kinds, in which sectors and record types, and when; it never carries their content. The agent reads the changes with `get_changes`, under its own key, and only what you allow. Postern tells; it does not act.
 
 - **Pause** stops the calls and keeps the request. When you resume it, the agent is told about what matched in the meantime, at the pace it chose.
 - **Remove** ends the request now: no wake-up is sent from it, and Postern tries to tell the agent's address that it ended. The agent can ask again: to stop it for good, revoke its key or take the sector away.
@@ -192,22 +319,21 @@ An agent can ask your gateway to wake it when something it reads has changed. In
 
 An agent can also ask to be told when one of your sources stops delivering, needs you, or delivers again (the event `connections.health`, by poll, by an open stream, or saved with a callback address). The list above shows such a request too, as asking about the health of its connections; pause, resume and remove work on it the same way, and a resumed one tells, once for each connection, the health that changed while it was paused. That wake-up names the connection and one word for its state, only for the sectors the agent's key is granted. It never carries the source's name, the account or the error: the agent reads those in describe_context, under the same grant. Its silence means that nothing changed only up to a bound: Postern tells that a source stopped after that source's own cadence and retries, then within about a minute, and a source that sends when it wants is told quiet only after two days. If Postern itself stops, it cannot tell anyone, so an agent should treat a failing poll or a closed stream as a sign of that.
 
-Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, loopback, this gateway's own addresses (in a container, the container's own), and link-local and cloud metadata addresses stay refused, listed or not. Open streams, each with **End**, are listed under **Agents & keys → Wake-ups** (above), not here.
+Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, loopback, this gateway's own addresses, and link-local and cloud metadata addresses stay refused, listed or not. Open streams, each with **End**, are listed under **Agents & keys → Wake-ups** (above), not here.
 
 ## 7. Optional configuration
 
-Everything above works with the single `POSTGRES_PASSWORD` line you already wrote. For anything else, add lines to that same `.env` — `.env.example` documents every variable in place, with the trap attached, so copy the ones you need out of it rather than over the top of your password. The ones people actually reach for:
+Everything above works with no settings at all. For anything else, add lines to `settings.env` in the home folder ([Settings](#settings) says how it is read, and which names it refuses). The template that Postern writes on the first start names every setting. The ones people actually reach for:
 
 | variable | why |
 |---|---|
-| `POSTGRES_PASSWORD` | required; no default |
 | `REST_PORT` / `MCP_HTTP_PORT` | something else holds 8787 / 8788 — and see the redirect-URI trap |
-| `PCI_MASTER_KEY` | you want to hold the vault key yourself instead of letting it autogenerate. Base64 of exactly 32 bytes, and it must be set **before** first boot |
+| `PCI_MASTER_KEY` | you want to hold the vault key yourself instead of letting it autogenerate. Base64 of exactly 32 bytes, and it must be set **before** the first start |
 | `REST_ALLOWED_HOSTS` | you reach the Console through a hostname the gateway would otherwise reject. This widens what is *accepted*; it adds no identity check. A proxy in front must pass on the original `Host` header with its port (nginx: `proxy_set_header Host $http_host;`, not `$host`), or the Console's changes are refused as cross-site |
 | `MCP_PUBLIC_URL` | the headless equivalent of publishing from the Console |
 | `HA_URL` | headless Home Assistant address; the per-connection field in the Console is the better path |
 
-Console-configured provider credentials are stored in the database with their secrets sealed, and they **win** over the environment. The `*_OAUTH_CLIENT_ID` / `PLAID_*` variables exist as a headless fallback for deployments that never open a UI.
+Console-configured provider credentials are stored in the database with their secrets sealed, and they **win** over `settings.env`. The `*_OAUTH_CLIENT_ID` / `PLAID_*` variables exist as a headless fallback for deployments that never open a UI.
 
 ## When something is wrong
 
@@ -216,5 +342,11 @@ Console-configured provider credentials are stored in the database with their se
 - **"Provider not configured" (400) on connect.** No client id is resolvable — neither a Console-saved app nor the environment fallback.
 - **A source shows an error and asks you to reconnect.** The source refused the password or the consent. Postern then stops polling that connection and tries once a day, so that a wrong password is not sent hundreds of times. After you fix it at the source, press **Sync now** on the connection's page, or reconnect. For a bank at Plaid, re-approve it and keep the connection's page open until it says that the re-approval finished.
 - **A source shows `unreachable` while everything looks connected.** A push stream is down and retrying; the cache is aging. That word exists precisely so this stops being invisible.
-- **The gateway refuses to boot after a restore or a volume change.** The vault key cannot open the sealed rows. The message names the key id and the first failing reference. Check `PCI_MASTER_KEY_ID` first — a diverged *label* is the most common cause, and the key itself is usually fine.
+- **The gateway refuses to boot after a restore.** The vault key cannot open the sealed rows. The message names the key id and the first failing reference. Check `PCI_MASTER_KEY_ID` first — a diverged *label* is the most common cause, and the key itself is usually fine.
 - **You want to see everything the gateway holds.** `GET /api/export` returns the whole store, unscoped, from loopback. Erase is a real hard delete and it is not reversible ([ADR 0012](specs/decisions/0012-data-control-plane.md)).
+- **A `postern` command refuses and changes nothing** (exit code 2). Its message says why; [Before you start](#before-you-start) lists the cases where Postern does not work.
+- **`postern status` says that Postern does not run, right after a start.** The newest file in the home folder's `logs/` says why.
+- **The database programs are missing.** Another package manager left out Postern's optional dependencies. Postern says so and gives the line that installs them again.
+- **A setting has no effect.** Postern reads only `settings.env`, never your shell. Put the line there, then `postern restart`.
+- **Postern stops when you log out of a Linux server.** Linger is off: run the administrator line that `postern autostart on` printed.
+- **Postern did not start at login.** `postern status` says why the start at login was refused.

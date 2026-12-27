@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
 #
+# THE CONTAINER IMAGE IS NO LONGER PUBLISHED. Version 0.1.4 is the last image: Postern is installed
+# with npm (docs/SETUP.md, which also says how to move a container install to it). This file is kept
+# for the container installs that still run, and for contributors.
+#
 # Multi-stage build for the Postern gateway's durable container.
 #  - builder: install ALL deps (incl. tsc), compile the gateway TS -> dist/, and build the Console SPA.
 #  - runner:  production deps only (no tsx / no build toolchain), compiled artifacts, non-root.
@@ -45,6 +49,11 @@ RUN cd apps/web && npm run build
 FROM node:22-slim AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+# Which way Postern was installed. The command of the npm package (dist/cli/main.js) reads it: here,
+# in the image, `postern backup --env` may take the database address and the vault key from this
+# container's environment, which is how a container install moves to the npm one. The npm path sets
+# `npm` for its own gateway; the image is never that.
+ENV POSTERN_INSTALL=image
 
 # OCI image metadata. `source` is load-bearing, not decoration: GHCR links a package to its repository
 # through THIS label — without it the published package has no repo, defaults to private, and renders
@@ -58,9 +67,10 @@ LABEL org.opencontainers.image.title="Postern" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.vendor="Postern"
 
-# Production-only deps (omit dev: no tsx, no compilers in the runtime image).
+# Production-only deps (omit dev: no tsx, no compilers in the runtime image). Omit optional too: those
+# are the npm package's own Postgres programs (about 58 MB on Linux); the image uses the compose file's.
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev --omit=optional
 
 # Compiled gateway, the built Console, and the SQL the migrator applies (db/ holds schema.sql +
 # the forward-only db/migrations the entrypoint runs via dist/db/migrate.js).

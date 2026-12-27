@@ -9,7 +9,7 @@
     },
     "serverInfo": {
       "name": "postern",
-      "version": "0.0.1"
+      "version": "<package version>"
     },
     "instructions": "Postern is this person's personal context gateway: one authenticated surface over the sectors of their life (finance, health, mail, contacts, calendar, home). Reads are served from a local cache in milliseconds; `fetch_live` is the only path that touches a source at read time. Start with `describe_context` (what you are granted, and each connection's freshness), then `get_schema` for the object you want — read its `notes` and `fieldDocs` before composing any filter or aggregate; they carry sign conventions and unit traps that the types do not. `query` reads ONE sector: there are no cross-sector joins, so fan out and correlate yourself. Responses are capped — `has_more: true` means you are looking at a page, not an answer. `get_changes` answers \"what changed since I last looked\": keep its `cursor` between calls. `list_actions` / `invoke_action` act on a source; a granted sector covers both reading and acting. Never assume a field's meaning from its name."
   },
@@ -299,7 +299,7 @@
       "_meta": {
         "io.modelcontextprotocol/serverInfo": {
           "name": "postern",
-          "version": "0.0.1"
+          "version": "<package version>"
         }
       }
     },
@@ -533,7 +533,7 @@
       "_meta": {
         "io.modelcontextprotocol/serverInfo": {
           "name": "postern",
-          "version": "0.0.1"
+          "version": "<package version>"
         }
       }
     }

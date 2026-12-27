@@ -1,9 +1,8 @@
 {
   "name": "postern",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.3.0",
   "type": "module",
-  "description": "Postern \u2014 the Personal Context Gateway: connect the sectors of your life once, then read them and act on them from any agent through one neutral surface.",
+  "description": "Postern — the Personal Context Gateway: connect the sectors of your life once, then read them and act on them from any agent through one neutral surface.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/getpostern/postern#readme",
   "repository": {
@@ -13,6 +12,18 @@
   "bugs": {
     "url": "https://github.com/getpostern/postern/issues"
   },
+  "bin": {
+    "postern": "dist/cli/main.js"
+  },
+  "files": [
+    "dist/",
+    "!dist/test-support/",
+    "apps/web/dist/",
+    "db/migrations/",
+    "THIRD-PARTY-NOTICES.md",
+    "NOTICE",
+    "SECURITY.md"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -22,10 +33,13 @@
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
+    "prepack": "node scripts/release-proof/pack.mjs --refuse",
+    "pack:release": "node scripts/release-proof/pack.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:db": "bash scripts/test-db.sh",
     "test:db:file": "bash scripts/test-db.sh",
+    "test:db:bundled": "bash scripts/test-db-bundled.sh",
     "migrate": "tsx src/db/migrate.ts",
     "migrate:status": "tsx src/db/migrate.ts status",
     "db:up": "docker compose up -d",
@@ -33,7 +47,8 @@
     "lint": "eslint .",
     "format": "prettier -w .",
     "rotate": "tsx src/secrets/rotate.ts",
-    "test:db:reap": "bash scripts/test-db.sh --reap"
+    "test:db:reap": "bash scripts/test-db.sh --reap",
+    "release:proof": "node scripts/release-proof/prove.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/node": "2.1.3",
@@ -41,16 +56,19 @@
     "ical.js": "^2.2.1",
     "imapflow": "^1.4.0",
     "pg": "^8.13.0",
+    "pg-copy-streams": "7.0.0",
     "tsdav": "^2.3.1",
     "vcard4": "^4.0.5",
     "ws": "^8.18.0",
     "zod": "^4.6.7"
   },
+  "bundleDependencies": true,
   "devDependencies": {
     "@modelcontextprotocol/client": "2.6.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@types/node": "^22.10.0",
     "@types/pg": "^8.11.10",
+    "@types/pg-copy-streams": "^1.2.5",
     "@types/ws": "^8.5.0",
     "eslint": "^9.39.4",
     "globals": "^17.7.0",
@@ -60,5 +78,11 @@
     "typescript-eslint": "^8.61.0",
     "vite": "^8.4.5",
     "vitest": "^5.1.2"
+  },
+  "optionalDependencies": {
+    "@embedded-postgres/darwin-arm64": "16.16.0-beta.19",
+    "@embedded-postgres/darwin-x64": "16.16.0-beta.19",
+    "@embedded-postgres/linux-arm64": "16.16.0-beta.19",
+    "@embedded-postgres/linux-x64": "16.16.0-beta.19"
   }
 }
