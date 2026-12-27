@@ -1020,10 +1020,13 @@ describe.skipIf(!HAS_DB)("backup and restore across versions of Postern", () => 
   // ledger check refuses; or skip the ledger check.
   it("a backup of an older schema restores into this package, then migrates forward at the next start", async () => {
     const db = await createDb();
+    // What the next start must apply: every migration of this package newer than the backup's, read from
+    // the files, so that a migration added later is expected too (0029 adds the column checked below).
+    const versions = readMigrationFiles(REAL_DIR).map((f) => f.version);
+    const newer = versions.filter((v) => Number(v) > 28);
+    expect(newer[0]).toBe("0029");
     await withClient(db.url, async (c) => {
-      const upTo28 = readMigrationFiles(REAL_DIR)
-        .map((f) => f.version)
-        .filter((v) => Number(v) <= 28);
+      const upTo28 = versions.filter((v) => Number(v) <= 28);
       await applyMigrations({ client: c, dir: REAL_DIR, only: upTo28 });
       await c.query(`insert into users (id, label) values ($1, 'older ü')`, [U2]);
     });
@@ -1051,7 +1054,7 @@ describe.skipIf(!HAS_DB)("backup and restore across versions of Postern", () => 
         dir: REAL_DIR,
         afterApply: async (x) => void (await ensureChangeCapture(x)),
       });
-      expect(next.applied).toEqual(["0029"]);
+      expect(next.applied).toEqual(newer);
       expect((await column(c)).rowCount).toBe(1);
       expect((await c.query(`select label from users where id = $1`, [U2])).rows[0].label).toBe("older ü");
     });
@@ -1069,13 +1072,18 @@ describe.skipIf(!HAS_DB)("backup and restore across versions of Postern", () => 
       out: archiveIn(home),
       fromEnvironment: false,
     });
-    // A later package fills the reserved number 0020, below the backup's highest (0029).
+    // A later package fills the reserved number 0020, below the backup's highest (this package's newest).
     const dir = tempDir("gap");
     for (const f of readdirSync(REAL_DIR)) copyFileSync(path.join(REAL_DIR, f), path.join(dir, f));
     writeFileSync(path.join(dir, "0020_in_a_gap.sql"), "create table if not exists in_a_gap (id int);\n");
     const dst = newHome();
     const out = await restore(runtime().rt, { home: dst, file: r.file }, { migrationsDir: dir });
-    expect(out.backupMigrationHead).toBe("0029");
+    const newest = readMigrationFiles(REAL_DIR)
+      .map((f) => f.version)
+      .sort()
+      .at(-1);
+    expect(Number(newest)).toBeGreaterThan(20);
+    expect(out.backupMigrationHead).toBe(newest);
     const url = restoredUrl(dst);
     const gap = (c: pg.Client) => c.query("select to_regclass('public.in_a_gap') is not null as ok");
     await withClient(url, async (c) => {

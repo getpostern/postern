@@ -21,7 +21,7 @@ import { checkPorts } from "../local/ports.js";
 import { checkSocketPath, clearLeftOver, ensurePassword } from "../local/cluster.js";
 import { readRunState, type Phase } from "../local/runstate.js";
 import { healthz, statusLines, statusReport } from "../local/status.js";
-import { isAlive, signalUntilGone, sleep, waitGone } from "../local/proc.js";
+import { isAlive, realProc, signalUntilGone, sleep, waitGone, type ProcDeps } from "../local/proc.js";
 import {
   autostartOff,
   autostartOn,
@@ -29,6 +29,8 @@ import {
   defaultAutostartDeps,
   entryText,
   isNpxCache,
+  refreshLoginEntry,
+  type AutostartDeps,
   type RunResult,
 } from "../local/autostart.js";
 import { recordRefusal, refusalFile, runSupervisor } from "../local/supervisor.js";
@@ -50,6 +52,10 @@ export interface Context {
    * that names a command carries it: without it, the hint would act on the default home.
    */
   homeHint?: string;
+  /** What the commands learn about other processes (the lock's holder); a test injects its own. */
+  proc?: ProcDeps;
+  /** The login entry's folders and runner; a test injects its own, so it never touches this machine's. */
+  autostart?: AutostartDeps;
 }
 
 /** A command for a hint, on this home. */
@@ -94,8 +100,11 @@ function runCommand(cmd: string, args: string[]): RunResult {
   };
 }
 
-function autostartDeps(ctx: Context) {
-  return { ...defaultAutostartDeps(ctx.cliEntry, runCommand), homeHint: ctx.homeHint ?? "" };
+function autostartDeps(ctx: Context): AutostartDeps {
+  return {
+    ...(ctx.autostart ?? defaultAutostartDeps(ctx.cliEntry, runCommand)),
+    homeHint: ctx.homeHint ?? "",
+  };
 }
 
 /**
@@ -124,7 +133,35 @@ function logTail(file: string, lines = 15): string[] {
 }
 
 async function report(ctx: Context) {
-  return statusReport(ctx.home, ctx.version, () => autostartState(ctx.home, autostartDeps(ctx)));
+  return statusReport(ctx.home, ctx.version, () => autostartState(ctx.home, autostartDeps(ctx)), procOf(ctx));
+}
+
+function procOf(ctx: Context): ProcDeps {
+  return ctx.proc ?? realProc;
+}
+
+/**
+ * What brings Postern back after a crash or a restart of the computer, and what does not
+ * (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 4). The container install was restarted by
+ * its compose file; here only the login entry does that, and only for the run that it started itself: a start
+ * by hand is not its job, also when the entry is on. `start` says so, and names the command.
+ */
+export function comebackLines(autostart: "on" | "off" | "broken", homeHint: string): string[] {
+  const on = `postern autostart on${homeHint}`;
+  if (autostart === "on") {
+    return [
+      "It starts again when you log in. This start was made by hand, so until then nothing restarts it after a crash.",
+    ];
+  }
+  if (autostart === "broken") {
+    return [
+      `Its login entry is broken, so nothing starts it at login or after a crash. Make it again: ${on}`,
+    ];
+  }
+  return [
+    "Nothing starts it again after a crash or a restart of this computer.",
+    `To start it at login and after a crash: ${on}`,
+  ];
 }
 
 export async function start(ctx: Context): Promise<number> {
@@ -134,11 +171,12 @@ export async function start(ctx: Context): Promise<number> {
   preflight(ctx.facts, { bundled });
   if (bundled) checkSocketPath(home);
 
-  let holder = lockHolder(home);
+  const proc = procOf(ctx);
+  let holder = lockHolder(home, proc);
   if (holder?.role === "run" && readRunState(home)?.phase === "stopping") {
     ctx.out("Postern is stopping; waiting for it to end, then starting it.");
     await waitGone(holder.pid, 60_000);
-    holder = lockHolder(home);
+    holder = lockHolder(home, proc);
   }
   if (holder) {
     if (holder.role !== "run") {
@@ -163,7 +201,7 @@ export async function start(ctx: Context): Promise<number> {
     );
   } catch (e) {
     // Two starts at the same instant: the ports are the other start's, which holds the home by now.
-    const other = lockHolder(home);
+    const other = lockHolder(home, proc);
     if (other?.role === "run") {
       ctx.out("Postern already runs (another start began it a moment ago). Nothing was changed.");
       return 0;
@@ -207,11 +245,12 @@ export async function start(ctx: Context): Promise<number> {
           ctx.out(`  Agent:   ${r.agent}  (an agent needs a key: mint one in the Console, Agents & keys)`);
         ctx.out(`  Home:    ${home.root}`);
         ctx.out(`  Stop it with: ${hint(ctx, "stop")}    Status: ${hint(ctx, "status")}`);
+        for (const l of comebackLines(r.autostart, ctx.homeHint ?? "")) ctx.out(l);
         return 0;
       }
     }
     if (exited !== null) {
-      if (exited === 0 && lockHolder(home)?.role === "run") {
+      if (exited === 0 && lockHolder(home, proc)?.role === "run") {
         ctx.out("Postern already runs. Nothing was changed.");
         return 0;
       }
@@ -228,7 +267,8 @@ export async function start(ctx: Context): Promise<number> {
 export async function stop(ctx: Context): Promise<number> {
   const { home } = ctx;
   preflightFor(ctx);
-  const holder = lockHolder(home);
+  const proc = procOf(ctx);
+  const holder = lockHolder(home, proc);
   if (holder && holder.role !== "run") {
     ctx.err(`Another Postern command (${holder.role}) works on ${home.root} now. Try again when it ends.`);
     return 2;
@@ -242,17 +282,18 @@ export async function stop(ctx: Context): Promise<number> {
         { signal: "SIGTERM", waitMs: 45_000 },
         { signal: "SIGKILL", waitMs: 5_000 },
       ],
-      () => holdsHome(holder, home),
+      () => holdsHome(holder, home, proc),
     );
     if (!gone) ctx.err("It did not stop.");
   }
   // A database server whose supervisor is gone (a hard kill) is stopped too: stop leaves nothing running.
   let leftOver = false;
   if (existsSync(path.join(home.dataDir, "postmaster.pid"))) {
-    const got = acquireLock(home, "stop", ctx.version);
+    const got = acquireLock(home, "stop", ctx.version, proc);
     if ("lock" in got) {
       try {
-        leftOver = (await clearLeftOver(home, home.dataDir, ensurePassword(home))) === "left-over-stopped";
+        leftOver =
+          (await clearLeftOver(home, home.dataDir, ensurePassword(home), proc)) === "left-over-stopped";
       } finally {
         got.lock.release();
       }
@@ -295,8 +336,24 @@ export async function status(ctx: Context, json: boolean): Promise<number> {
  */
 export async function run(ctx: Context): Promise<number> {
   const service = process.env.POSTERN_SERVICE === "1";
+  // A login entry that an older Postern made is brought up to date by the run it started (autostart.ts,
+  // refreshLoginEntry), once that run serves: after every refusal, whose "Nothing was changed" then stays true.
+  // It keeps working through an update and ends as `autostart on` writes it now. Never a reason not to serve.
+  const onServing = service
+    ? (): void => {
+        try {
+          const file = refreshLoginEntry(ctx.home, autostartDeps(ctx));
+          if (file)
+            ctx.err(`The login entry was made by an older Postern; it is brought up to date (${file}).`);
+        } catch (e) {
+          ctx.err(
+            `The login entry could not be brought up to date: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
+    : undefined;
   try {
-    return await runSupervisor({ home: ctx.home, version: ctx.version, service });
+    return await runSupervisor({ home: ctx.home, version: ctx.version, service, onServing });
   } catch (e) {
     if (service && e instanceof LocalRefusal) {
       ctx.err(e.message);

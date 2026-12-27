@@ -88,7 +88,7 @@ Do not put the home folder on a synced or shared drive, such as a cloud folder o
 | `pg/password` | the database's password, made at random on the first start |
 | `run/` | the database's socket, and the lock that keeps a second Postern off this folder |
 | `runtime/` | on Linux, the library links that the database programs need |
-| `logs/` | Postern's output |
+| `logs/` | Postern's output, and the database's. A file past 10 MB is cut back to its last 10 MB, kept as one older copy (`.1`), at each start and at a check every ten minutes |
 | `backups/` | the backups that `postern backup` writes |
 
 **Only your user can read it.** Postern makes the folder so that no other user on the machine can read the files or reach the database. It checks this again at each start, and it refuses a home folder that belongs to another user. The database has no network listener, also not on `127.0.0.1`: only a socket in `run/`.
@@ -119,7 +119,7 @@ From your shell, Postern keeps only what a program needs to run: `PATH`, `HOME`,
 
 `postern autostart on` makes one login entry for this home folder. Postern then starts when you log in, and starts again if it stops with an error. A `postern stop` that you ask for stays stopped. If the start at login is refused (a setting it does not accept, for example), it is not tried again and again: `postern status` shows the reason. `postern autostart off` removes the entry. Run it from an installed copy (`npm install -g postern`): from an `npx` copy it refuses.
 
-- **macOS:** a LaunchAgent in `~/Library/LaunchAgents/`. It also starts Postern at once, if it does not run. After that it starts at login, not at boot. On a Mac that nobody logs in to, turn on automatic login, or Postern waits for the first login.
+- **macOS:** a LaunchAgent in `~/Library/LaunchAgents/`. It also starts Postern at once, if it does not run. After that it starts at login, not at boot. On a Mac that nobody logs in to, turn on automatic login, or Postern waits for the first login. On macOS 15 and later, a Postern that starts at login may not reach devices on your home network until you allow it once, and macOS may not ask: a source on your home network, such as Home Assistant, then stays unreachable after `postern autostart on`, though it works after `postern start`. To allow it, open **System Settings → Privacy & Security → Local Network** and turn on every entry named `node` (there can be one for each Node version that asked). After an upgrade of Node, the new version can be off, so check the list again.
 - **Linux:** a systemd user service. It starts Postern at the next login or boot, not at once. The system runs a user's services only while that user is logged in, unless it keeps them for that user ("linger"). On a server, linger is what keeps Postern running after you log out, and what starts it at boot. `postern autostart on` turns linger on where the system lets your user do that. Where it needs an administrator, it prints the one line to run, which is `sudo loginctl enable-linger <your user name>`. Without it, Postern stops when you log out. `postern autostart off` turns linger off only if `autostart on` turned it on. On a Linux without systemd, `autostart` refuses.
 
 The entry names the `node` on your `PATH` and the installed `postern` command. An update with `npm install -g postern@latest` keeps it working, and so does a Node update by Homebrew. A switch of Node version under a version manager moves both, and `postern status` then reports the login entry as `broken`. Run `postern autostart on` again: it writes the entry anew, with the paths of today.
@@ -166,6 +166,13 @@ The container image is no longer published and gets no updates: 0.1.4 is the las
 
 **`docker compose down -v` deletes the old data and the old vault key.** Run it only after you have checked the new install and hold the backup file off the machine. Until then, the stopped Docker install is your way back.
 
+**`contains` folds case by other rules after the move.** In a query, `contains` matches text without regard to case. The database of the Docker install folded case by the rules of its system's C library. The database that the npm install brings uses Unicode's rules (ICU), the same on every Mac and Linux machine. For most text the two agree, but a few letters differ:
+
+- `contains: "istanbul"` finds "İstanbul" (with a dotted capital İ) on the Docker install, and does not find it on the npm install.
+- `contains: "σ"` finds "ΟΔΟΣ", a word that ends in a capital Σ, on the Docker install, and does not find it on the npm install, where that Σ folds to the final form ς.
+
+This comes from the database, not from your data: nothing is lost in the move. If an agent searches names in Turkish or in Greek, it can search for both forms.
+
 ## 2. The shape of a connection
 
 Three nouns, and the Console does all of it for you — but knowing them makes every error message legible.
@@ -204,7 +211,7 @@ If you connected Gmail mail before calendar and contacts came to this path, the 
 
 > **Gmail is IMAP on purpose, and it stays IMAP.** Moving Gmail onto the Gmail API triggers Google's annual CASA security assessment for every deployment of this software, which is not a cost a self-hosted personal gateway can carry. The Google OAuth app below therefore requests **no** Gmail scope, ever — a test enforces it. See [ADR 0002](specs/decisions/0002-connector-auth-casa-free.md).
 
-**Home Assistant (home).** In Home Assistant, open your profile, then its **Security** tab, and create a **long-lived access token** at the bottom of that tab. Paste it along with your instance URL. Use a LAN address (`http://192.0.2.10:8123`) rather than an mDNS `.local` name, which does not resolve on every system. This is the one connector that also *acts*: its service catalog is served from the cache and dispatched through `invoke_action`, with the admin and system service domains denylisted from both the catalog and dispatch ([ADR 0003](specs/decisions/0003-ha-action-model.md)).
+**Home Assistant (home).** In Home Assistant, open your profile, then its **Security** tab, and create a **long-lived access token** at the bottom of that tab. Paste it along with your instance URL. Use a LAN address (`http://192.0.2.10:8123`) rather than an mDNS `.local` name, which does not resolve on every system. On a Mac where Postern starts at login, Home Assistant can stay unreachable until you allow Postern on your local network: see [Start at login](#start-at-login). This is the one connector that also *acts*: its service catalog is served from the cache and dispatched through `invoke_action`, with the admin and system service domains denylisted from both the catalog and dispatch ([ADR 0003](specs/decisions/0003-ha-action-model.md)).
 
 ### 3.2 Bring your own OAuth app — Google, Microsoft, WHOOP
 
@@ -314,12 +321,12 @@ An agent can ask your gateway to wake it when something it reads has changed. In
 
 - **Pause** stops the calls and keeps the request. When you resume it, the agent is told about what matched in the meantime, at the pace it chose.
 - **Remove** ends the request now: no wake-up is sent from it, and Postern tries to tell the agent's address that it ended. The agent can ask again: to stop it for good, revoke its key or take the sector away.
-- **A call that fails** is tried again later: after 5 seconds, 30 seconds, 2 minutes and 5 minutes. Then Postern gives up on that wake-up, and the next one covers the same changes. A request whose calls have all failed for 24 hours is suspended until the agent renews it.
+- **A call that fails** is tried again later: after 5 seconds, 30 seconds, 2 minutes and 5 minutes. Then Postern gives up on that wake-up, and the next one covers the same changes. A request whose calls have all failed for 24 hours is suspended until the agent renews it. A call that your address rules do not allow is shown as **Not allowed**, with what to do, and so is an agent's first request that they refused before anything was saved. Once you list the origin, a saved request is told at once.
 - **An open stream** lasts an hour at most; then the agent opens a new one. The list shows only the streams that this gateway process holds. A stream that another Postern process holds (one that an agent started over stdio, or a second server) is not listed: revoking the agent's key ends it within five seconds, and a stdio stream, which has no key, ends when the agent closes it, when its process stops, or after the hour. **End** closes a listed stream and tells the agent why.
 
 An agent can also ask to be told when one of your sources stops delivering, needs you, or delivers again (the event `connections.health`, by poll, by an open stream, or saved with a callback address). The list above shows such a request too, as asking about the health of its connections; pause, resume and remove work on it the same way, and a resumed one tells, once for each connection, the health that changed while it was paused. That wake-up names the connection and one word for its state, only for the sectors the agent's key is granted. It never carries the source's name, the account or the error: the agent reads those in describe_context, under the same grant. Its silence means that nothing changed only up to a bound: Postern tells that a source stopped after that source's own cadence and retries, then within about a minute, and a source that sends when it wants is told quiet only after two days. If Postern itself stops, it cannot tell anyone, so an agent should treat a failing poll or a closed stream as a sign of that.
 
-Postern calls only public `https` addresses. If an agent on your own network has its own `https` name, list its exact origin in **Settings → Private callback origins**. Plain `http`, loopback, this gateway's own addresses, and link-local and cloud metadata addresses stay refused, listed or not. Open streams, each with **End**, are listed under **Agents & keys → Wake-ups** (above), not here.
+Postern calls only public `https` addresses. If an agent on your own network, or on this same computer, has its own `https` name, list its exact origin in **Settings → Private callback origins**. For an origin on this computer, the Console asks you to confirm first: your gate may then call any program that answers there. Plain `http`, loopback, link-local and cloud metadata addresses stay refused, listed or not, and so does any port where Postern itself listens (the npm install listens only on loopback, which is never called). Open streams, each with **End**, are listed under **Agents & keys → Wake-ups** (above), not here.
 
 ## 7. Optional configuration
 

@@ -13,8 +13,16 @@
 // Every effect goes through `deps`, so a test proves the entry with a fake home and a recording runner and
 // never touches this machine's login items.
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { PosternHome } from "./seams.js";
@@ -22,6 +30,18 @@ import { LocalRefusal, hasControlCharacter, homeInternals } from "./home.js";
 
 export const LAUNCHD_LABEL = "com.getpostern.postern";
 export const SYSTEMD_UNIT = "postern.service";
+
+/**
+ * A STOP BY THE SERVICE MANAGER IS AS ORDERLY AS `postern stop` (docs/specs/the-npm-install-behaves-as-the-
+ * container-did.md, item 7). systemd's default KillMode signals every process of the unit at once: the database
+ * then refuses new connections, and each of its backends ends its session, while the gateway still drains. So
+ * the unit has `KillMode=mixed`: SIGTERM to the supervisor only, which drains the gateway and then stops the
+ * database; SIGKILL only to what is left after it. Both managers wait this long before a SIGKILL: more than the
+ * supervisor's own worst case, the gateway's bound and then the server's fast and immediate shutdown
+ * (src/index.ts SHUTDOWN_TIMEOUT_MS, cluster.ts SERVER_STOP_WAITS_MS; a test holds them together). launchd's
+ * own default is about 20 s.
+ */
+export const SERVICE_STOP_TIMEOUT_S = 60;
 
 /**
  * One login entry per home. The default home keeps the plain names; any other home's entry carries a short
@@ -161,6 +181,8 @@ ${args.map((a) => `    <string>${xml(a)}</string>`).join("\n")}
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ExitTimeOut</key>
+  <integer>${SERVICE_STOP_TIMEOUT_S}</integer>
   <key>StandardOutPath</key>
   <string>${xml(log)}</string>
   <key>StandardErrorPath</key>
@@ -199,6 +221,8 @@ WorkingDirectory=${sdPath(home.root)}
 Environment=${sdAssignment(`PATH=${servicePath(args[0])}`)} "POSTERN_SERVICE=1"
 Restart=on-failure
 RestartSec=5
+KillMode=mixed
+TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}
 StandardOutput=append:${sdPath(log)}
 StandardError=append:${sdPath(log)}
 
@@ -243,6 +267,67 @@ export function autostartState(home: PosternHome, deps: AutostartDeps): "on" | "
   const homeAt = words.indexOf("--home");
   if (homeAt >= 0 && words[homeAt + 1] !== home.root) return "off"; // an entry for another home
   return words.length >= 2 && existsSync(words[0]) && existsSync(words[1]) ? "on" : "broken";
+}
+
+/**
+ * Bring this home's login entry up to date, when an older Postern made it (item 7): a unit of 0.3.0 has no
+ * KillMode and no TimeoutStopSec, a plist of 0.3.0 no ExitTimeOut. Only the missing lines are added, where `on`
+ * writes them now; every other line stays as it is (its command, its paths, a line the person added). Run by a
+ * `run` that the service manager started, once it serves (after every refusal: commands.ts run), so the entry
+ * keeps working through the update. systemd is told to read the unit again (`daemon-reload`), which applies the
+ * new lines to the running service. A plist file is only rewritten, never loaded: launchd reads it at the next
+ * login, and to load it now it would have to stop the job.
+ * Returns the file when it was changed, else null. Never throws for a missing or foreign entry.
+ */
+export function refreshLoginEntry(home: PosternHome, deps: AutostartDeps): string | null {
+  if (deps.platform !== "darwin" && deps.platform !== "linux") return null;
+  const file = entryFile(home, deps);
+  if (!existsSync(file)) return null;
+  const text = readFileSync(file, "utf8");
+  const words = entryWords(text, deps.platform);
+  const homeAt = words.indexOf("--home");
+  if (homeAt < 0 || words[homeAt + 1] !== home.root) return null; // not this home's entry
+  const next = deps.platform === "darwin" ? refreshedPlist(text) : refreshedUnit(text);
+  if (next === text) return null;
+  // A new name of its own, created exclusively (never through a link put there), then renamed into place.
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, next, { flag: "wx", mode: 0o644 });
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true }); // nothing of the update is left behind
+    throw e;
+  }
+  if (deps.platform === "linux") deps.run("systemctl", ["--user", "daemon-reload"]);
+  return file;
+}
+
+/** Insert `lines` after the first line that matches one of `anchors` (in order of preference). */
+function insertAfter(text: string, anchors: RegExp[], lines: string[]): string {
+  for (const anchor of anchors) {
+    const m = anchor.exec(text);
+    if (m) {
+      const at = m.index + m[0].length;
+      return `${text.slice(0, at)}\n${lines.join("\n")}${text.slice(at)}`;
+    }
+  }
+  return `${text.replace(/\n*$/, "\n")}${lines.join("\n")}\n`;
+}
+
+function refreshedUnit(text: string): string {
+  const add: string[] = [];
+  if (!/^KillMode=/m.test(text)) add.push("KillMode=mixed");
+  if (!/^TimeoutStopSec=/m.test(text)) add.push(`TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}`);
+  if (add.length === 0) return text;
+  return insertAfter(text, [/^RestartSec=.*$/m, /^Restart=.*$/m, /^\[Service\]$/m], add);
+}
+
+function refreshedPlist(text: string): string {
+  if (text.includes("<key>ExitTimeOut</key>")) return text;
+  const add = `  <key>ExitTimeOut</key>\n  <integer>${SERVICE_STOP_TIMEOUT_S}</integer>\n`;
+  const before = text.indexOf("  <key>StandardOutPath</key>");
+  const at = before >= 0 ? before : text.lastIndexOf("</dict>");
+  return at < 0 ? text : `${text.slice(0, at)}${add}${text.slice(at)}`;
 }
 
 /** The text of this home's login entry for `platform`, as `on` would write it; nothing is installed. */

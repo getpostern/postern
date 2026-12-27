@@ -129,7 +129,7 @@ describe("what a process of this install inherits is an allow-list (security rev
       USER: "someone",
       LANG: "en_US.UTF-8",
       LC_ALL: "C.UTF-8",
-      TZ: "Europe/Paris",
+      TZ: "UTC",
       TMPDIR: "/tmp/x",
     });
     const env = gatewayEnv(shell, { values: {}, databaseUrl: null }, decided);
@@ -165,4 +165,19 @@ describe("the settings file a first start writes", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+// Item 1 of docs/specs/the-npm-install-behaves-as-the-container-did.md: every process of the install runs on UTC,
+// as the container did, whatever zone the shell or the machine has. The supervisor deletes every key that
+// inheritedEnv does not return, and deleting TZ puts Node back on the machine's zone, so TZ must always be there.
+// MUTATION: inherit the shell's TZ again (or drop the `out.TZ` line) → red.
+describe("a process of this install runs on UTC, whatever the shell's zone", () => {
+  for (const zone of ["Asia/Kolkata", "America/Los_Angeles", undefined]) {
+    it(`gives TZ=UTC to the processes it starts and to the gateway (shell zone: ${zone ?? "none"})`, () => {
+      const shell: NodeJS.ProcessEnv = { PATH: "/usr/bin", HOME: "/home/someone" };
+      if (zone) shell.TZ = zone;
+      expect(inheritedEnv(shell).TZ).toBe("UTC");
+      expect(gatewayEnv(shell, parseSettings("REST_PORT=40100\n", "f"), decided).TZ).toBe("UTC");
+    });
+  }
 });

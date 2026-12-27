@@ -714,7 +714,7 @@ describe("Remote access — the row's subject is the address, not the mechanism 
     expect(magic).toBeGreaterThanOrEqual(0);
     expect(funnel).toBeGreaterThan(magic);
     // The command is the person's to run.
-    expect(screen.getByText(/Run it once on the box/)).toBeTruthy();
+    expect(screen.getByText(/Run it once on this computer/)).toBeTruthy();
     // ("Postern runs no Tailscale command" is the row's caption, and true.)
     expect(document.body.textContent ?? "").not.toMatch(/Postern (?:publishes|turns on|opens|runs (?!no ))[^.]*Funnel/);
   });

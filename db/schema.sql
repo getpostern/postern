@@ -798,6 +798,19 @@ create table if not exists wake_requests (
   created_at        timestamptz not null default now(),
   refreshed_at      timestamptz
 );
+-- Why the address rules refused the last delivery, for the person only (migration 0030_wake_refused_by_rule.sql).
+alter table wake_requests add column if not exists refused_by_rule text
+  check (refused_by_rule is null or refused_by_rule in ('not_listed', 'never'));
+-- Whether a call really went out and failed in the present failing streak (the same migration).
+alter table wake_requests add column if not exists receiver_failed boolean not null default false;
+-- The last few refused attempts of each key, before any request was saved (the same migration).
+create table if not exists wake_refused_attempts (
+  agent_grant_id uuid not null references agent_grants(id) on delete cascade,
+  origin         text not null,
+  refused        text not null check (refused in ('not_listed', 'never')),
+  at             timestamptz not null,
+  primary key (agent_grant_id, origin)
+);
 create index if not exists wake_requests_user on wake_requests (user_id);
 create index if not exists wake_requests_grant on wake_requests (agent_grant_id);
 create index if not exists wake_requests_live on wake_requests (user_id)

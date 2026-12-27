@@ -1,7 +1,7 @@
 // Unit tests for the iCloud CalDAV calendar connector — pure expansion + fake-transport sync. No DB,
 // no network (the DavTransport is faked). Nothing here reads the machine's clock or time zone for an
-// expected value: windows and sync clocks are fixed instants, and an all-day date is compared with the
-// same process-local midnight the connector itself produces.
+// expected value: windows and sync clocks are fixed instants, and an all-day date is UTC midnight of its date,
+// in any zone (src/connectors/icloud-calendar.zone.test.ts runs that east and west of UTC).
 
 import { describe, it, expect, vi, afterEach } from "vitest";
 import type { RawRecord, SyncContext } from "./types.js";
@@ -260,8 +260,8 @@ const TODAY = Date.parse("2026-12-19T12:00:00Z");
 const WIN_START = new Date(TODAY - 90 * DAY);
 const WIN_END = new Date(TODAY + 400 * DAY);
 
-/** Process-local midnight, the instant the connector gives an all-day date (machine-zone-proof). */
-const localMidnight = (y: number, m: number, d: number) => new Date(y, m - 1, d).toISOString();
+/** UTC midnight of a date: the instant an all-day date is stored at, by every provider. */
+const utcMidnight = (y: number, m: number, d: number) => new Date(Date.UTC(y, m - 1, d)).toISOString();
 
 /** The New York wall clock of an instant ("Wed 09:00") — via ICU, independent of the machine zone. */
 const nyWall = (iso: string | null) =>
@@ -297,7 +297,7 @@ describe("expandCalendarObject — a series that started before the window", () 
     );
     expect(records.map((r) => r.externalId)).toEqual(["BDAY-A::20270305"]);
     expect(rowOf(records[0]).all_day).toBe(true);
-    expect(rowOf(records[0]).starts_at).toBe(localMidnight(2027, 3, 5));
+    expect(rowOf(records[0]).starts_at).toBe(utcMidnight(2027, 3, 5));
   });
 
   it("all-day yearly from 25 December 2015 → 25 December 2026 and 25 December 2027", () => {
@@ -307,7 +307,7 @@ describe("expandCalendarObject — a series that started before the window", () 
       WIN_END,
     );
     expect(records.map((r) => r.externalId)).toEqual(["BDAY-B::20261225", "BDAY-B::20271225"]);
-    expect(startsOf(records)).toEqual([localMidnight(2026, 12, 25), localMidnight(2027, 12, 25)]);
+    expect(startsOf(records)).toEqual([utcMidnight(2026, 12, 25), utcMidnight(2027, 12, 25)]);
     expect(records.every((r) => rowOf(r).all_day)).toBe(true);
   });
 
@@ -1129,8 +1129,10 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     expect(legacy[BDAY.href]).not.toContain("BDAY-1::20270305");
     expect(legacy[REVIEW.href].every((s) => !s.endsWith("T170000Z"))).toBe(true);
     expect(legacy[COURSE.href]).toContain("COURSE-1::20261104T170000Z");
+    // The zone mark keeps this case to the repair alone: a real cursor of that build has no mark either, and
+    // then each event it tracks is also read once for the UTC rewrite (icloud-calendar.rewrite.test.ts).
     const oldCursor = JSON.stringify({
-      collections: { [URL]: { syncToken: "tok-old", ctag: "ctag-old", hrefSoids: legacy } },
+      collections: { [URL]: { syncToken: "tok-old", ctag: "ctag-old", hrefSoids: legacy, zone: "utc" } },
     });
 
     const { factory, transport } = makeFakeCalFactory(

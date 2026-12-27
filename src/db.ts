@@ -53,8 +53,35 @@ export const POOL_TUNING: pg.PoolConfig = {
   keepAliveInitialDelayMillis: 30_000,
 };
 
+/**
+ * EVERY SESSION OF THE GATEWAY RUNS ON UTC (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 9).
+ * The bundled database and the image's run on UTC; a person's own Postgres may not. In a session on another
+ * zone the same SQL gives other values: the record of changes stores `to_jsonb(timestamptz)`, which is text in
+ * the session's offset ("…T05:30:00+05:30"), and `+ interval '1 day'` across a change of daylight saving is 23
+ * or 25 hours (the wake-up day budget, a grant's expiry, the first-load window).
+ *
+ * A `SET`, not the `options` startup parameter: a pooler such as PgBouncer refuses `options` (a person's own
+ * setup would stop connecting) and keeps a `SET` of TimeZone with the client. It runs in pg-pool's `verify`
+ * step, which a new client passes BEFORE the pool hands it to its first query: nothing runs before it, nothing
+ * runs beside it (a query queued beside another is deprecated in pg 8), and a session that cannot be put on
+ * UTC is not used: its query fails. src/db.zone.db.test.ts goes red when this breaks.
+ */
+export const SESSION_ON_UTC = "set time zone 'UTC'";
+
+/** pg-pool's `verify` (pg-pool 3, index.js `_acquireClient`): put a new session on UTC before its first use. */
+export function verifyOnUtc(client: pg.PoolClient, done: (err?: Error) => void): void {
+  client.query(SESSION_ON_UTC).then(
+    () => done(),
+    (err: unknown) => done(err instanceof Error ? err : new Error(String(err))),
+  );
+}
+
 // The one process-wide pool.
-export const pool = new pg.Pool({ connectionString: config.databaseUrl, ...POOL_TUNING });
+export const pool = new pg.Pool({
+  connectionString: config.databaseUrl,
+  ...POOL_TUNING,
+  verify: verifyOnUtc,
+} as pg.PoolConfig);
 
 // An idle client can emit 'error' asynchronously (DB restart, network blip, server-side disconnect).
 // Without a listener Node treats a pool 'error' as an UNHANDLED error event and CRASHES the process.

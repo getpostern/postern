@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
 import { randomBytes, randomUUID } from "node:crypto";
+import { createServer as createNetServer } from "node:net";
 import { Client as ModernClient, StreamableHTTPClientTransport as ModernHttpTransport } from "@modelcontextprotocol/client";
 import { EventsClientExtension, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { pool } from "../db.js";
@@ -20,6 +21,7 @@ import type { Connector, RawRecord } from "../connectors/types.js";
 import { seal } from "../secrets/index.js";
 import { __setWakeNetworkForTests } from "./network.js";
 import { __setOwnInterfacesForTests } from "./address.js";
+import { __setListenersForTests } from "../gateway/listeners.js";
 import { __setWakeClockForTests } from "./deliver.js";
 import { __setAttemptMsForTests, CALLS_PER_PROCESS, callsInFlight, takeSlot } from "./sender.js";
 import { __betweenCountAndQueueForTests, PASSED_WRITE_ENTRIES, PASSED_WRITE_MS, tick } from "./matcher.js";
@@ -125,6 +127,7 @@ afterEach(async () => {
   __beforePostForTests(null);
   __forgetBridgeMountForTests();
   __setOwnInterfacesForTests(null);
+  __setListenersForTests(null);
   await receiver.close();
   await pool.query(`update wake_settings set private_origins = '{}'`);
 });
@@ -202,6 +205,25 @@ describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, a
     net.answer("loop.hooks.test", ["127.0.0.1"]);
     const counter = await startCounter();
     net.ownLoopback(counter.port);
+    // This machine's own address (an invented one): refused when not listed, and at an edge's own port when
+    // listed (docs/specs/an-agent-on-the-same-machine-is-told.design.md, test 10). And a port nothing answers on.
+    __setOwnInterfacesForTests(() => [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+      { address: "192.168.7.20", cidr: "192.168.7.20/24" },
+    ]);
+    net.answer("own.hooks.test", ["192.168.7.20"]);
+    net.answer("edge.hooks.test", ["192.168.7.20"]);
+    __setListenersForTests([{ address: "0.0.0.0", port: counter.port }]);
+    await pool.query(`update wake_settings set private_origins = $1`, [[`https://edge.hooks.test:${counter.port}`]]);
+    const closed = await new Promise<number>((resolve) => {
+      const s = createNetServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = (s.address() as { port: number }).port;
+        s.close(() => resolve(p));
+      });
+    });
+    net.answer("closed.hooks.test", [PUBLIC_C]);
+    net.route(PUBLIC_C, closed);
     try {
       const cases: [string, Receiver["behave"] | null][] = [
         [hookUrl(), (_s, res) => res.writeHead(200).end("{}")], // no echo
@@ -211,6 +233,9 @@ describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, a
         [`https://private.hooks.test:${counter.port}/in`, null], // refused by rule
         [`https://nowhere.hooks.test:${counter.port}/in`, null], // does not resolve
         [`https://loop.hooks.test:${counter.port}/in`, null], // loopback
+        [hookUrl("own.hooks.test"), null], // this machine, not listed (not at the edge's port)
+        [`https://edge.hooks.test:${counter.port}/in`, null], // this machine, listed, at an edge's own port
+        [hookUrl("closed.hooks.test"), null], // nothing answers there
       ];
       const times: number[] = [];
       for (const [url, behave] of cases) {
@@ -221,9 +246,22 @@ describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, a
         expect(r.error, url).toEqual(NOT_VERIFIED); // no category, no status, no address
       }
       for (const ms of times) expect(ms).toBeGreaterThanOrEqual(990);
+      // Only the person's audit line of a failed verification says why the rules refused it; the caller's
+      // answer is the same one answer. MUTATION: drop `refused` from that audit line → RED.
+      const why = (origin: string) =>
+        edgeAudits
+          .filter((e) => e.tool === "events_subscribe" && (e.args as { origin?: string } | undefined)?.origin === origin)
+          .map((e) => (e.args as { refused?: string }).refused ?? null);
+      expect(why("https://own.hooks.test")).toEqual(["not_listed"]);
+      expect(why(`https://edge.hooks.test:${counter.port}`)).toEqual(["never"]);
+      expect(why(`https://private.hooks.test:${counter.port}`)).toEqual(["not_listed"]);
+      expect(why(`https://loop.hooks.test:${counter.port}`)).toEqual(["never"]);
+      expect(why("https://closed.hooks.test")).toEqual([null]);
+      expect(why(`https://nowhere.hooks.test:${counter.port}`)).toEqual([null]);
       expect(Math.max(...times) - Math.min(...times)).toBeLessThan(300);
       expect(counter.connections).toBe(0);
-      expect(net.dials.every((d) => d.address !== "127.0.0.1" && d.address !== "10.9.8.7")).toBe(true);
+      expect(net.dials.every((d) => d.address !== "127.0.0.1" && d.address !== "10.9.8.7" && d.address !== "192.168.7.20")).toBe(true);
+      expect(net.dials.some((d) => d.address === PUBLIC_C)).toBe(true); // the closed port was dialled, and refused
       expect(receiver.seen.every((x) => JSON.parse(x.body).type === "verification")).toBe(true);
       expect((await pool.query(`select count(*)::int as n from wake_requests where user_id = $1`, [u])).rows[0].n).toBe(0);
       expect((await pool.query(`select count(*)::int as n from secrets where user_id = $1`, [u])).rows[0].n).toBe(0);

@@ -1,13 +1,15 @@
 // Wake-up routes (design note §17; plan, "The person can see and stop it") — the Console's view of what
 // agents asked to be told, its hand on each saved request, and the setting for private callback origins.
 //
-//   GET    /api/wake-ups[?agent=]       -> { requests: WakeUpRequest[], streams: StreamView[] }
+//   GET    /api/wake-ups[?agent=]       -> { requests: WakeUpRequest[], streams: StreamView[], refusedAttempts: RefusedAttempt[] }
 //   DELETE /api/wake-ups/streams/:id    -> { ended: true }  (a stream THIS process holds)
 //   POST   /api/wake-ups/:id/pause      -> WakeUpRequest
 //   POST   /api/wake-ups/:id/resume     -> WakeUpRequest
 //   DELETE /api/wake-ups/:id            -> { removed: true }
-//   GET    /api/private-origins         -> { origins }
-//   POST   /api/private-origins         -> { origins }   (body { origins: string[] }, replaces the list)
+//   GET    /api/private-origins         -> { origins, thisComputer: [{ origin, address }] }
+//   POST   /api/private-origins         -> { origins }   (body { origins: string[], confirmed?: string[] },
+//                                                        replaces the list; 409 { error, confirm } for a new
+//                                                        entry that is this computer and is not confirmed)
 //
 // ALL ARE localOnly admin routes, behind the cross-site guard like every route without a bearer (ADR 0044),
 // and the one body is read only when it is declared JSON (withBody in src/rest/index.ts). They act for this
@@ -17,10 +19,10 @@
 
 import { resolveLocal } from "../auth/resolve.js";
 import { auditAdmin } from "../core/lifecycle.js";
-import { listWakeUps, pauseWakeUp, removeWakeUp, resumeWakeUp } from "../wake/console.js";
+import { listRefusedAttempts, listWakeUps, pauseWakeUp, removeWakeUp, resumeWakeUp } from "../wake/console.js";
 import { endStream, listStreams } from "../mcp/events.js";
 import { NotFoundError } from "../core/errors.js";
-import { OriginRefusal, readPrivateOrigins, replacePrivateOrigins } from "../wake/origins.js";
+import { OriginRefusal, OriginsNeedConfirmation, readPrivateOrigins, replacePrivateOrigins, thisComputerNow } from "../wake/origins.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
 
 /**
@@ -31,7 +33,11 @@ import { sendJson, ValidationError, type RouteContext } from "./router.js";
 export async function listWakeUpsRoute(ctx: RouteContext): Promise<void> {
   const auth = await resolveLocal();
   const agent = ctx.query.get("agent") || undefined;
-  sendJson(ctx.res, 200, { requests: await listWakeUps(auth.userId, agent), streams: listStreams(auth.userId, agent) });
+  sendJson(ctx.res, 200, {
+    requests: await listWakeUps(auth.userId, agent),
+    streams: listStreams(auth.userId, agent),
+    refusedAttempts: await listRefusedAttempts(auth.userId, agent),
+  });
 }
 
 /** The one answer for a stream id this process does not hold for this user: unknown, ended, or another's. */
@@ -72,22 +78,36 @@ export async function removeWakeUpRoute(ctx: RouteContext): Promise<void> {
   sendJson(ctx.res, 200, { removed: true });
 }
 
-/** GET /api/private-origins — the person's list of private callback origins (empty by default). */
+/**
+ * GET /api/private-origins — the person's list of private callback origins (empty by default), and which of
+ * them are this computer now (`thisComputer`, looked up as the list is read; a lookup that fails marks nothing).
+ */
 export async function getPrivateOriginsRoute(ctx: RouteContext): Promise<void> {
-  sendJson(ctx.res, 200, { origins: await readPrivateOrigins() });
+  const origins = await readPrivateOrigins();
+  sendJson(ctx.res, 200, { origins, thisComputer: await thisComputerNow(origins) });
 }
 
-/** POST /api/private-origins — replace the list; a refused entry is a 400 with the sentence that says why. */
+/**
+ * POST /api/private-origins — replace the list; a refused entry is a 400 with the sentence that says why. A
+ * new entry that is this computer is stored only when `confirmed` names it: otherwise nothing is stored, and
+ * the answer is a 409 that names each such entry and its address, so the Console can say what listing it
+ * means before the person decides (docs/specs/an-agent-on-the-same-machine-is-told.design.md §5).
+ */
 export async function setPrivateOriginsRoute(ctx: RouteContext, body: unknown): Promise<void> {
   const auth = await resolveLocal();
   if (body === null || typeof body !== "object" || Array.isArray(body)) throw new ValidationError('body must be {"origins": [...]}');
-  const extra = Object.keys(body).filter((k) => k !== "origins");
-  if (extra.length > 0) throw new ValidationError(`unknown body field(s): ${extra.join(", ")} (only 'origins')`);
+  const extra = Object.keys(body).filter((k) => k !== "origins" && k !== "confirmed");
+  if (extra.length > 0) throw new ValidationError(`unknown body field(s): ${extra.join(", ")} (only 'origins' and 'confirmed')`);
+  const { origins, confirmed } = body as { origins?: unknown; confirmed?: unknown };
   let saved;
   try {
-    saved = await replacePrivateOrigins((body as { origins?: unknown }).origins);
+    saved = await replacePrivateOrigins(origins, confirmed);
   } catch (e) {
     if (e instanceof OriginRefusal) throw new ValidationError(e.message);
+    if (e instanceof OriginsNeedConfirmation) {
+      sendJson(ctx.res, 409, { error: e.message, confirm: e.entries });
+      return;
+    }
     throw e;
   }
   if (saved.added.length > 0 || saved.removed.length > 0) {

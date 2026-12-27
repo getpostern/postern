@@ -1,3 +1,6 @@
+// KEEP THIS THE FIRST IMPORT: it puts the process on UTC before any other module runs (src/utc.ts). A test
+// (src/utc.test.ts) fails when another import, or an `export … from`, comes before it, also one added by a later merge.
+import "./utc.js";
 import { pathToFileURL } from "node:url";
 import { startStdioEdge } from "./mcp/stdio.js";
 import { startHttpEdge } from "./mcp/http.js";
@@ -38,6 +41,9 @@ export interface ShutdownDeps {
   beginShutdown?: () => void;
 }
 
+/** The hard bound on the shutdown: past it the process exits 1 (a login entry's stop timeout counts on it). */
+export const SHUTDOWN_TIMEOUT_MS = 10_000;
+
 /**
  * Build the idempotent shutdown(). Order (locked by the spec): flip /healthz to 503 first (drain) →
  * stopScheduler() → stopPush() → close httpEdge → close rest → close the MCP server → drain audit
@@ -47,7 +53,7 @@ export interface ShutdownDeps {
 export function buildShutdown(subsystems: Subsystems, deps: ShutdownDeps = {}): () => Promise<void> {
   const exit = deps.exit ?? ((code: number) => process.exit(code));
   const log = deps.log ?? ((msg: string) => process.stderr.write(msg + "\n"));
-  const timeoutMs = deps.timeoutMs ?? 10_000;
+  const timeoutMs = deps.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
   const begin = deps.beginShutdown ?? beginShutdown;
   let started = false;
 
