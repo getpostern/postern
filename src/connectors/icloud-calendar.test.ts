@@ -1129,8 +1129,10 @@ describe("IcloudCalendarConnector.sync — repeating events over time (fake tran
     expect(legacy[BDAY.href]).not.toContain("BDAY-1::20270305");
     expect(legacy[REVIEW.href].every((s) => !s.endsWith("T170000Z"))).toBe(true);
     expect(legacy[COURSE.href]).toContain("COURSE-1::20261104T170000Z");
+    // The zone mark keeps this case to the repair alone: a real cursor of that build has no mark either, and
+    // then each event it tracks is also read once for the UTC rewrite (icloud-calendar.rewrite.test.ts).
     const oldCursor = JSON.stringify({
-      collections: { [URL]: { syncToken: "tok-old", ctag: "ctag-old", hrefSoids: legacy } },
+      collections: { [URL]: { syncToken: "tok-old", ctag: "ctag-old", hrefSoids: legacy, zone: "utc" } },
     });
 
     const { factory, transport } = makeFakeCalFactory(

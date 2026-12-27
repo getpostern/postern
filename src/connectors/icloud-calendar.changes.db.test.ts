@@ -725,4 +725,63 @@ describe.skipIf(!HAS_DB)("iCloud calendar: the record holds real news and only t
     const log = await sync(c, { [URL]: { present: [edited], nextToken: "t2", ctag: "c2" } }, at);
     expect(log.map(line)).toEqual([`appeared REVIEW::${ical(slot)}`]);
   });
+  // THE UTC REWRITE (docs/specs/the-npm-install-behaves-as-the-container-did.md, acceptance 2). An npm install
+  // of 0.3.0 east of UTC stored an all-day event on the evening before, and its cursor has no zone mark. The
+  // first sync after the upgrade reads each tracked event once: the wrong row gets ONE `changed` entry (true,
+  // and no claim can silence it), a right row gets none, and the next sync records nothing.
+  // MUTATIONS: never owe the rewrite → no entry for the wrong row (red); owe it on every run → the second
+  // sync asks for the bodies again (red).
+  it("a row that an earlier build stored in the machine's zone is put right once, with one true entry", async () => {
+    const c = await connection();
+    const allDay = obj("holiday", [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Example//Invented//EN",
+      "BEGIN:VEVENT",
+      "UID:ZONE-HOLIDAY",
+      "SUMMARY:Invented holiday",
+      "DTSTART;VALUE=DATE:20270310",
+      `LAST-MODIFIED:${BEFORE}`,
+      "DTSTAMP:20260101T000000Z",
+      "END:VEVENT",
+      "END:VCALENDAR",
+      "",
+    ].join("\r\n"));
+    const meeting = obj("meeting", seriesIcs("ZONE-MEET", ["DTSTART:20270201T150000Z", "DTEND:20270201T160000Z", `LAST-MODIFIED:${BEFORE}`]));
+    await sync(c, { [URL]: { changed: [allDay, meeting], nextToken: "t1", ctag: "c1" } });
+    await watchFrom(c);
+
+    // What 0.3.0 left on a machine at UTC+05:30: the all-day row at local midnight, and a cursor with no mark.
+    await pool.query(
+      `update calendar_events
+          set starts_at = '2027-03-09T18:30:00Z', raw = jsonb_set(raw, '{starts_at}', '"2027-03-09T18:30:00.000Z"')
+        where connection_id = $1 and source_object_id = 'ZONE-HOLIDAY'`,
+      [c.id],
+    );
+    const cur = await cursorOf(c);
+    for (const col of Object.values(cur.collections)) delete col.zone;
+    await setCursor(c, cur);
+    restart(c); // the upgrade: a new process, with no memory of the runs before it
+    const before = (await entries(c.id)).length;
+    c.transport.takeCalls();
+
+    const log = await sync(c, { [URL]: { present: [allDay, meeting], nextToken: "t1", ctag: "c1" } }, TODAY + HOUR);
+    // The damage planted above was itself recorded once (the test's own update): only what the sync adds counts.
+    expect((await entries(c.id)).length - before).toBe(log.length);
+    expect(log.map(line)).toEqual(["changed ZONE-HOLIDAY"]);
+    const fields = log[0].fields as Record<string, [unknown, unknown]>;
+    expect(Object.keys(fields)).toContain("starts_at");
+    expect(String(fields.starts_at[1])).toMatch(/^2027-03-10T00:00:00/);
+    const row = await pool.query(
+      `select starts_at from calendar_events where connection_id = $1 and source_object_id = 'ZONE-HOLIDAY'`,
+      [c.id],
+    );
+    expect((row.rows[0].starts_at as Date).toISOString()).toBe("2027-03-10T00:00:00.000Z");
+    expect((await cursorOf(c)).collections[URL].zone).toBe("utc");
+    c.transport.takeCalls();
+
+    // Once: the next sync asks for no body and records nothing.
+    expect(await sync(c, { [URL]: { present: [allDay, meeting], nextToken: "t1", ctag: "c1" } }, TODAY + 2 * HOUR)).toEqual([]);
+    expect(c.transport.takeCalls().some((call) => call.op === "multiget")).toBe(false);
+  });
 });
