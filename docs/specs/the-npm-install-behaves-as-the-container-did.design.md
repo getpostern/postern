@@ -153,4 +153,16 @@ So a first sync of 50,000 mail messages pays about 1.7 s more, against minutes o
 
 **Size.** About ten to twelve hours of work, with half of it in three parts: the forced read in the calendar connector (acceptance 2), the instance lock watch (6) and the wake detector with the scheduler (8). Then the gates: typecheck, lint, prettier, `npm test`, `npm run test:db`, `npm run test:db:bundled`, and the scrub, link and private-details checks.
 
-**Left out.** None of the twelve. Two parts are left for a later release: (a) the history rows that left tracking (section 1), because the source cannot be asked for them by address and SQL cannot know their date; (b) a CI proof of a real systemd stop, because it needs a user manager with linger on the runner and cannot be tried on this machine. The unit test holds the unit's text until then.
+**Left out.** None of the twelve. Two parts are left for a later release, and the lead accepted both: (a) the history rows that left tracking (section 1), because the source cannot be asked for them by address and SQL cannot know their date; (b) a CI proof of a real systemd stop, because it needs a user manager with linger on the runner and cannot be tried on this machine. The unit test holds the unit's text until then.
+
+## 14. Changed during the build
+
+The sections above are the note as the lead read it. Where this section and an earlier one differ, this section is what the code does.
+
+- **Item 9 runs in pg-pool's `verify` step, not in a `connect` handler.** A `SET` queued beside the first query made pg 8 print a deprecation warning at every boot. `verify` runs before the pool hands a new client to anyone, and a session that cannot be put on UTC is not used. The Home Assistant writer opens a session of its own with the pool's options; the audit missed it, and its settings now set the zone too.
+- **Item 1 also covers `src/mcp/events.ts`**, a third sort with no locale. One module, `src/core/text-order.ts`, names `en-US`, and a test fails on any sort in `src/` that has no locale.
+- **Item 2: a lock of 0.3.0 written with no command line** (a Linux without `ps`) on a live pid is "cannot tell", not stale. The commands take the process reader from their context, so a test injects a system that cannot read a pid.
+- **Item 7 rewrites only the lines that are missing**, where `autostart on` writes them now, and keeps every other line of the entry. A test installs a 0.3.0 entry in a fake home and runs `postern run` as the login entry starts it.
+- **Acceptance 2: an earlier build's cursor gets its zone mark in the two repair tests**, so that they still test the repair alone. A real cursor of that build has no mark, and then the rewrite also writes its right rows again with the same values. The database case restarts the connector before the upgrade's first sync: in one process, a just-written event is held back for a day.
+- **Item 8:** the hold after a wake counts on the monotonic clock from the moment the wake is seen; only the seeing uses the wall clock. A first tick that sees the wake does not poll; the re-installed timers poll after the jitter. The health check and the scheduler take their watch and their check as options, for the tests.
+- **Item 10:** no test or bound of the Home Assistant writer or of the sync batcher assumes a faster commit. The timed write tests run on the test database (Linux), and `test:db:bundled` starts its server with its own flags.
