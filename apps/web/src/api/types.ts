@@ -1046,6 +1046,18 @@ export interface WakeUpStream {
 export interface WakeUps {
   requests: WakeUpRequest[];
   streams: WakeUpStream[];
+  /** Agents that asked to be told at an address the gate's rules refused, before any request was saved. */
+  refusedAttempts?: WakeUpRefusedAttempt[];
+}
+
+/** An agent asked to be told at `origin`, and the gate's own address rules refused it: nothing was saved. */
+export interface WakeUpRefusedAttempt {
+  agentId: string;
+  origin: string;
+  refused: WakeNotAllowed;
+  at: string;
+  /** The origin is on the list since: the agent can ask again. */
+  listedNow: boolean;
 }
 
 /** `DELETE /api/wake-ups/:id`. The request has ended; the gateway tries to tell its agent, as for every end. */

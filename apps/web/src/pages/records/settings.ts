@@ -528,10 +528,10 @@ export const SETUP_WHY_443 =
  * and the gateway refuses the never-classes at every call whatever the list holds (`src/wake/address.ts`).
  */
 export const PRIVATE_ORIGINS_TEXT =
-  "Let your gate wake an agent at home: list its https origin. Never allowed: plain http, loopback, link-local, cloud metadata or Postern’s own ports.";
+  "Let your gate wake an agent at home: list its https origin. Never allowed: plain http, loopback, link-local or cloud metadata.";
 /** Folded behind "an origin on this computer" (docs/specs/an-agent-on-the-same-machine-is-told.design.md §5). */
 export const PRIVATE_ORIGINS_OWN_WHY =
-  "An origin on this computer needs your confirmation. Then any agent with a key can have it called, at any path. Never list one that leads back to Postern.";
+  "An origin on this computer needs your confirmation. Then any agent with a key can have it called, at any path. Never list one that leads back to Postern. Your gate itself listens only on loopback, which is never called. In a container, its own ports are refused too.";
 /** The fold's name, for a screen reader. */
 export const PRIVATE_ORIGINS_OWN_ABOUT = "an origin on this computer";
 
@@ -544,6 +544,8 @@ export const thisComputerWords = (origin: string, address: string): string =>
 /** Under a listed origin that is this computer now: the same meaning, as short. */
 export const thisComputerListed = (address: string): string => `This computer (${address}): any agent with a key can have it called, at any path.`;
 export const THIS_COMPUTER_CONFIRM = "List it";
+/** A Remove that the gateway answered with a question: the list changed in another window, so this one was stale. */
+export const PRIVATE_ORIGINS_CHANGED = "The list changed in another window. It is shown again: try once more.";
 export const THIS_COMPUTER_CANCEL = "Cancel";
 
 /** The section rule's state, beside its label. Off is the default: the gate calls public addresses only. */
@@ -552,7 +554,7 @@ export const PRIVATE_ORIGINS_ON = "on for the origins below";
 export const PRIVATE_ORIGINS_UNREAD = "The list of origins could not be read. Reload to try again.";
 export const PRIVATE_ORIGINS_ADD = "Add an origin";
 export const PRIVATE_ORIGIN_PLACEHOLDER = "https://hooks.example.com:8443";
-export const privateOriginAdded = (origin: string): string => `Added. Your gate may now call ${origin} on your own network.`;
+export const privateOriginAdded = (origin: string): string => `Added. Your gate may now call ${origin}.`;
 export const privateOriginRemoved = (origin: string): string => `Removed. Calls to ${origin} stop from the next one.`;
 /** A refused Remove: the gateway's own words follow it. The origin is still listed, so it may still be called. */
 export const privateOriginNotRemoved = (origin: string): string => `Not removed. ${origin} is still listed, and your gate may still call it.`;

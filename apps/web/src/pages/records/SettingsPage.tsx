@@ -82,6 +82,7 @@ import {
   privateOriginAdded,
   privateOriginNotRemoved,
   privateOriginRemoved,
+  PRIVATE_ORIGINS_CHANGED,
   THIS_COMPUTER_CANCEL,
   THIS_COMPUTER_CONFIRM,
   thisComputerListed,
@@ -823,7 +824,7 @@ function PrivateOriginsSection(): JSX.Element {
   // trusted by its text, so one listed while it was another machine is said here when it becomes this one.
   const ownNow = new Map((q.data?.thisComputer ?? []).map((e) => [e.origin, e.address]));
 
-  async function save(next: string[], done: (saved: string[]) => void, fail: (message: string) => void, confirmed?: string[]) {
+  async function save(next: string[], done: (saved: string[]) => void, fail: (message: string) => void, confirmed?: string[], asks = true) {
     setBusy(true);
     setFormError(null);
     setRemoveError(null);
@@ -836,8 +837,13 @@ function PrivateOriginsSection(): JSX.Element {
       done(saved.origins);
     } catch (e) {
       const entries = thisComputerOf(e);
-      if (entries !== null && confirmed === undefined) setAsking({ next, entries });
-      else fail((e as Error).message);
+      if (entries !== null && confirmed === undefined && asks) setAsking({ next, entries });
+      else if (entries !== null && !asks) {
+        // A Remove sends the list this window holds; a question back means another window changed it. Say so,
+        // and show the list as it is now, rather than ask about an origin the person did not touch.
+        fail(PRIVATE_ORIGINS_CHANGED);
+        void qc.invalidateQueries({ queryKey: qk.privateOrigins() });
+      } else fail((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -869,6 +875,8 @@ function PrivateOriginsSection(): JSX.Element {
       origins.filter((o) => o !== origin),
       () => toast.show({ message: privateOriginRemoved(origin), tone: "ok" }),
       (message) => setRemoveError({ origin, message }),
+      undefined,
+      false,
     );
   }
 

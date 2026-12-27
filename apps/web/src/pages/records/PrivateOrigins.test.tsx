@@ -23,6 +23,7 @@ import {
   privateOriginAdded,
   privateOriginNotRemoved,
   privateOriginRemoved,
+  PRIVATE_ORIGINS_CHANGED,
   THIS_COMPUTER_CANCEL,
   THIS_COMPUTER_CONFIRM,
   thisComputerListed,
@@ -87,7 +88,9 @@ describe("Settings — private callback origins", () => {
     // Fix round F8: open, the toggle names the section it opened; closed, it named nothing (above).
     // MUTATION: drop `aria-controls` or the section's `id` → RED.
     expect(document.getElementById(toggle().getAttribute("aria-controls") ?? "")?.contains(input())).toBe(true);
-    expect(PRIVATE_ORIGINS_TEXT).toMatch(/Never allowed: plain http, loopback, link-local, cloud metadata or Postern’s own ports\./);
+    expect(PRIVATE_ORIGINS_TEXT).toMatch(/Never allowed: plain http, loopback, link-local or cloud metadata\./);
+    // What "its own ports" means, in a person's words: the gate listens only on loopback, which is never called.
+    expect(PRIVATE_ORIGINS_OWN_WHY).toMatch(/listens only on loopback, which is never called/);
     expect(PRIVATE_ORIGINS_TEXT).not.toMatch(/\b(simply|just|seamless)\b/i);
     expect(PRIVATE_ORIGINS_TEXT).not.toMatch(/own addresses/); // this computer is allowed now, after a confirmation
     // What an origin on this computer means is folded under the text.
@@ -260,6 +263,27 @@ describe("Settings — private callback origins", () => {
     // The Add section stays closed, and no success toast was shown.
     expect(screen.queryByLabelText("Origin")).toBeNull();
     expect(screen.queryByText(privateOriginRemoved("https://a.hooks.example.com"))).toBeNull();
+  });
+
+  // Two windows: this one's list is stale, so its Remove sends an origin the gateway now asks about. The Remove
+  // must say so where the person looks, with the Add section closed, and show the list again; it must never ask
+  // about an origin the person did not touch. MUTATION: route a Remove's 409 into the question → RED.
+  it("a Remove answered with a question says the list changed, with Add closed, and reads the list again", async () => {
+    const read = vi
+      .spyOn(api, "privateOrigins")
+      .mockResolvedValueOnce({ origins: ["https://a.hooks.example.com", "https://b.hooks.example.com"] })
+      .mockResolvedValue({ origins: ["https://b.hooks.example.com"] });
+    vi.spyOn(api, "setPrivateOrigins").mockRejectedValue(
+      new RestError(409, "needs a confirmation", { error: "needs a confirmation", confirm: [{ origin: "https://a.hooks.example.com", address: "192.168.77.5" }] }),
+    );
+    renderSettings();
+    const row = (await screen.findByText("https://b.hooks.example.com")).closest("div")!.parentElement as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Remove" }));
+    const said = await screen.findByText((_, el) => el?.textContent === `${privateOriginNotRemoved("https://b.hooks.example.com")} ${PRIVATE_ORIGINS_CHANGED}`);
+    expect(said).toBeTruthy();
+    expect(screen.queryByLabelText("Origin")).toBeNull(); // Add stays closed
+    expect(screen.queryByRole("button", { name: THIS_COMPUTER_CONFIRM })).toBeNull(); // and nothing asks
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
   });
 
   // Mutation: draw the "off" gloss when the read failed (that would claim the list is empty), or draw the

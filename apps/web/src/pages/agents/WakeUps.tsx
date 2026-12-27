@@ -54,6 +54,7 @@ import {
   removedToast,
   resumedToast,
   sectorsOf,
+  refusedAttemptWords,
   stateDetail,
   stateOf,
   streamDeliveryWords,
@@ -322,6 +323,21 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
           loading={!loaded}
         />
       )}
+
+      {(q.data?.refusedAttempts ?? []).length > 0 ? (
+        // Asked, refused by the gate's own rules, nothing saved: said here, where the person looks for it.
+        <div className={styles.state} role="status">
+          <span className={styles.dot} data-state="not_allowed" aria-hidden="true" />
+          <span className={styles.stack}>
+            <span className={styles.stateWord}>Not allowed</span>
+            {(q.data?.refusedAttempts ?? []).map((a) => (
+              <span key={`${a.agentId} ${a.origin}`} className={styles.sub}>
+                {refusedAttemptWords(a)}
+              </span>
+            ))}
+          </span>
+        </div>
+      ) : null}
 
       {rows.some((x) => x.kind === "request") ? <p className={styles.hint}>{PAUSE_RESUME}</p> : null}
       {agentId === undefined && rows.length > 0 ? (
