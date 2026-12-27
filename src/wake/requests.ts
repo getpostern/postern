@@ -222,9 +222,29 @@ async function verifyEndpoint(grantId: string, u: CallbackUrl, subscriptionId: s
     release();
     throw e;
   }
+  // A refusal by rule is kept for the person (the last few per key), off the answer's path: the answer is the
+  // same one answer at the same moment whatever happens to this write.
+  if (refused) void recordRefusedAttempt(grantId, u.origin, refused).catch(() => {});
   if (!echoed) await untilMonotonic(answerAt);
   release();
   if (!echoed) throw notVerified(refused);
+}
+
+/** The most refused attempts kept per key: one per origin, the newest. */
+export const REFUSED_ATTEMPTS_PER_KEY = 3;
+
+/** Keep `origin`'s refusal by rule for the key, and at most REFUSED_ATTEMPTS_PER_KEY of them, the newest. */
+async function recordRefusedAttempt(grantId: string, origin: string, refused: RuleRefusal): Promise<void> {
+  await pool.query(
+    `with up as (
+       insert into wake_refused_attempts (agent_grant_id, origin, refused, at) values ($1, $2, $3, now())
+       on conflict (agent_grant_id, origin) do update set refused = excluded.refused, at = excluded.at
+     )
+     delete from wake_refused_attempts
+      where agent_grant_id = $1 and origin <> $2
+        and origin not in (select origin from wake_refused_attempts where agent_grant_id = $1 and origin <> $2 order by at desc limit $4)`,
+    [grantId, origin, refused, REFUSED_ATTEMPTS_PER_KEY - 1],
+  );
 }
 
 /** Did the answer echo the challenge (a 2xx, JSON `{"challenge": …}`, compared in constant time)? */
@@ -425,6 +445,7 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
       `update wake_requests
           set secret_ref = $2, prev_secret_ref = $3, prev_secret_until = $4, expires_at = $5,
               suspended = false, failing_since = case when suspended then null else failing_since end,
+              receiver_failed = case when suspended then false else receiver_failed end,
               -- Resumed: what it examined and was not told is told again, from its position, with no new change.
               waiting_since = case when suspended then coalesce(waiting_since, $6) else waiting_since end,
               failed_rounds = case when suspended then 0 else failed_rounds end,

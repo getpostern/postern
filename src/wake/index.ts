@@ -15,6 +15,7 @@ import { pool } from "../db.js";
 import { tick, TICK_MS } from "./matcher.js";
 import { sendDue, startDue } from "./queue.js";
 import { onNudge } from "./nudge.js";
+import { rejudgeRefusedByRule } from "./rejudge.js";
 
 export { tick, sendDue };
 
@@ -83,6 +84,9 @@ export function startWakeUps(opts: { tickMs?: number; sendMs?: number } = {}): (
   onNudge(() => {
     if (!sending) sendOnce();
   });
+  // A process starts with the rules of this build and the interfaces of now: a request refused only by the
+  // rules of before is judged again, and told at once if it may be called now (src/wake/rejudge.ts).
+  track(rejudgeRefusedByRule().catch(() => fault("judgement of refused requests")));
   timers.tick = setTimeout(tickOnce, tickMs);
   timers.tick.unref?.();
   timers.send = setTimeout(sendOnce, sendMs);

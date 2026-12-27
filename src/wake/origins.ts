@@ -17,6 +17,7 @@
 import { pool } from "../db.js";
 import { canonicalAddress, isMetadataAddress, isOwnEdge, isThisMachine, mayConnect, parseIpv4, parseIpv6 } from "./address.js";
 import { lookupListed } from "./sender.js";
+import { rejudgeRefusedByRule } from "./rejudge.js";
 import { MAX_URL_CHARS, parseCallbackUrl } from "./url.js";
 
 /** The most origins the list may hold. */
@@ -45,7 +46,7 @@ export class OriginsNeedConfirmation extends Error {
     const first = entries[0];
     super(
       `${first.origin} is this computer (${first.address}). Name it in "confirmed" to list it. ` +
-        "Any program that answers there can then be called.",
+        "Any agent with a key can then have it called, at any path.",
     );
   }
 }
@@ -245,5 +246,9 @@ export async function replacePrivateOrigins(input: unknown, confirmed?: unknown)
      on conflict (id) do update set private_origins = excluded.private_origins`,
     [next],
   );
-  return { origins: next, added: next.filter((o) => !current.includes(o)), removed: current.filter((o) => !next.includes(o)) };
+  const added = next.filter((o) => !current.includes(o));
+  // A request that was refused only because its origin was not listed is told at once, not after its back-off,
+  // and its word goes (src/wake/rejudge.ts). Only the origins just added are judged.
+  await rejudgeRefusedByRule({ origins: added });
+  return { origins: next, added, removed: current.filter((o) => !next.includes(o)) };
 }

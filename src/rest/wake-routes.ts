@@ -1,7 +1,7 @@
 // Wake-up routes (design note §17; plan, "The person can see and stop it") — the Console's view of what
 // agents asked to be told, its hand on each saved request, and the setting for private callback origins.
 //
-//   GET    /api/wake-ups[?agent=]       -> { requests: WakeUpRequest[], streams: StreamView[] }
+//   GET    /api/wake-ups[?agent=]       -> { requests: WakeUpRequest[], streams: StreamView[], refusedAttempts: RefusedAttempt[] }
 //   DELETE /api/wake-ups/streams/:id    -> { ended: true }  (a stream THIS process holds)
 //   POST   /api/wake-ups/:id/pause      -> WakeUpRequest
 //   POST   /api/wake-ups/:id/resume     -> WakeUpRequest
@@ -19,7 +19,7 @@
 
 import { resolveLocal } from "../auth/resolve.js";
 import { auditAdmin } from "../core/lifecycle.js";
-import { listWakeUps, pauseWakeUp, removeWakeUp, resumeWakeUp } from "../wake/console.js";
+import { listRefusedAttempts, listWakeUps, pauseWakeUp, removeWakeUp, resumeWakeUp } from "../wake/console.js";
 import { endStream, listStreams } from "../mcp/events.js";
 import { NotFoundError } from "../core/errors.js";
 import { OriginRefusal, OriginsNeedConfirmation, readPrivateOrigins, replacePrivateOrigins, thisComputerNow } from "../wake/origins.js";
@@ -33,7 +33,11 @@ import { sendJson, ValidationError, type RouteContext } from "./router.js";
 export async function listWakeUpsRoute(ctx: RouteContext): Promise<void> {
   const auth = await resolveLocal();
   const agent = ctx.query.get("agent") || undefined;
-  sendJson(ctx.res, 200, { requests: await listWakeUps(auth.userId, agent), streams: listStreams(auth.userId, agent) });
+  sendJson(ctx.res, 200, {
+    requests: await listWakeUps(auth.userId, agent),
+    streams: listStreams(auth.userId, agent),
+    refusedAttempts: await listRefusedAttempts(auth.userId, agent),
+  });
 }
 
 /** The one answer for a stream id this process does not hold for this user: unknown, ended, or another's. */

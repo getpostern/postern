@@ -105,6 +105,37 @@ function viewOf(r: Row): WakeUpRequest {
   };
 }
 
+/**
+ * An agent asked to be told at an address the rules refused, and no request was saved: the person's only sign of
+ * it (src/wake/requests.ts keeps the last few per key). `listedNow`: the origin is on the list since, so the agent
+ * can ask again. Shown until the agent saves a request at that origin, or for a week.
+ */
+export interface RefusedAttempt {
+  agentId: string;
+  origin: string;
+  refused: RuleRefusal;
+  at: string;
+  listedNow: boolean;
+}
+
+/** How long a refused attempt is shown. */
+export const REFUSED_ATTEMPT_DAYS = 7;
+
+/** The refused attempts of `userId`'s keys, or of one agent's, newest first. */
+export async function listRefusedAttempts(userId: string, agentId?: string): Promise<RefusedAttempt[]> {
+  const r = await pool.query<{ agent_id: string; origin: string; refused: RuleRefusal; at: Date; listed_now: boolean }>(
+    `select g.agent_id, a.origin, a.refused, a.at,
+            a.origin = any(coalesce((select private_origins from wake_settings where id), '{}'::text[])) as listed_now
+       from wake_refused_attempts a join agent_grants g on g.id = a.agent_grant_id
+      where g.user_id = $1 and ($2::text is null or g.agent_id = $2) and a.at > now() - make_interval(days => $3)
+        and not exists (select 1 from wake_requests w
+                         where w.agent_grant_id = a.agent_grant_id and w.origin = a.origin and w.ended_at is null and w.created_at >= a.at)
+      order by a.at desc, g.agent_id, a.origin`,
+    [userId, agentId ?? null, REFUSED_ATTEMPT_DAYS],
+  );
+  return r.rows.map((x) => ({ agentId: x.agent_id, origin: x.origin, refused: x.refused, at: x.at.toISOString(), listedNow: x.listed_now }));
+}
+
 /** The one answer for an id that is not a live request of this user: unknown, ended, or another user's. */
 function notFound(): NotFoundError {
   return new NotFoundError("no such saved request: it may have ended or been removed");

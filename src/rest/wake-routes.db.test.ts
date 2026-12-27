@@ -22,6 +22,7 @@ import { __betweenCountAndQueueForTests, tick } from "../wake/matcher.js";
 import { __beforePostForTests, __setRetryDelaysForTests, MAX_ATTEMPTS, sendDue } from "../wake/queue.js";
 import { REMOVED_MESSAGE, type WakeUpRequest } from "../wake/console.js";
 import { sweep } from "../wake/requests.js";
+import { rejudgeRefusedByRule } from "../wake/rejudge.js";
 import { lookupListed } from "../wake/sender.js";
 import { onNudge } from "../wake/nudge.js";
 import { __setStreamTimingForTests, openStreamCount, streamsSettled } from "../mcp/events.js";
@@ -39,6 +40,8 @@ const CERTS = testCerts(NAMES, [PUBLIC_A, PUBLIC_B, PUBLIC_C]);
 const SECRET = fakeSecret("console");
 const TOKEN_PATH = "/in/invented-token-path";
 const hookUrl = (name = "hooks.test") => `https://${name}${TOKEN_PATH}`;
+/** The one answer to a verification that failed, whatever happened. */
+const NOT_VERIFIED = { code: -32027, message: "The callback could not be verified" };
 
 let edge: ReturnType<typeof startHttpEdge>;
 let base = "";
@@ -448,23 +451,62 @@ describe.skipIf(!HAS_DB)("a delivery the address rules refuse: the person sees n
     for (const r of await audited(ga.agentId)) expect(r).toEqual({ refused: "not_listed", result: "connection_refused" });
     for (const r of await audited(gc.agentId)) expect(r).toEqual({ refused: "never", result: "connection_refused" });
     for (const r of await audited(gb.agentId)) expect(r).toEqual({ refused: null, result: "connection_refused" });
+    // A 410 or a 413 is an answer of the receiver, not a refusal: the word goes with it (S4 of the review).
+    // MUTATION: keep the word on a declined delivery → RED.
+    net.answer("c.hooks.test", [PUBLIC_C]);
+    receiver.behave = (seen, res) => (seen.headers.host?.startsWith("c.hooks.test") ? void res.writeHead(410).end() : ACCEPT(seen, res));
+    await clock.until(async () => (await rowOf(ids.never)).refused_by_rule === null, 120, 60_000);
+    expect((await rowOf(ids.never)).refused_by_rule).toBeNull();
+    receiver.behave = ACCEPT;
     // And the words are gone once a delivery goes through again.
     net.answer("a.hooks.test", [PUBLIC_A]);
     await clock.until(async () => (await rowOf(ids.notListed)).last_delivery_at !== null, 120, 60_000);
     expect((await rowOf(ids.notListed)).refused_by_rule).toBeNull();
   }, 120_000);
 
-  // The moved install (plan, acceptance 1). A request saved while its address was not this machine's own (the
-  // container), with its origin listed, then failing BY THE RULES several times on this machine, a round given
-  // up, and not suspended; the upgrade alone makes it deliver at its next round, with no renewal by the agent
-  // and no act by the person. The refusals are made here by an edge of this process at the callback's port, the
-  // rule this build keeps; the state they leave is the state the old rule left. MUTATION: refuse an own
-  // address that is listed, as the old rule did → RED (it never delivers).
-  it("saved in the container, refused on this machine, delivers at the next round after the upgrade, with no act by anyone", async () => {
-    __setRetryDelaysForTests([10, 10, 10, 10]);
+  // A new agent on this computer asks to be told before its origin is listed: it hears only "could not be
+  // verified", and no request is saved. The person sees who asked, where and when, and what helps, until the
+  // agent asks again and is saved; at most 3 per key. MUTATIONS: do not keep the attempt → RED; keep it after the
+  // agent is saved → RED; keep more than 3 per key → RED.
+  it("a refused first attempt is shown to the person, bounded, and goes once the agent is saved", async () => {
+    __setAttemptMsForTests(200);
+    __setOwnInterfacesForTests(() => [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+      { address: "192.168.7.20", cidr: "192.168.7.20/24" },
+    ]);
+    net.route("192.168.7.20", receiver.port);
+    const g = await localGrant(["mail"]);
+    const attempts = async () => ((await call("GET", `/api/wake-ups?agent=${encodeURIComponent(g.agentId)}`)).json.refusedAttempts as { agentId: string; origin: string; refused: string; listedNow: boolean }[]);
+    for (const n of ["c", "a", "b", "slow"]) net.answer(`${n}.hooks.test`, ["192.168.7.20"]);
+    net.answer("rebind.hooks.test", ["127.0.0.1"]);
+    expect((await subscribe(g.key, { url: hookUrl("c.hooks.test") })).error).toEqual(NOT_VERIFIED);
+    expect((await subscribe(g.key, { url: hookUrl("rebind.hooks.test") })).error).toEqual(NOT_VERIFIED);
+    await sleep(100); // kept off the answer's path
+    expect(await attempts()).toEqual([
+      expect.objectContaining({ agentId: g.agentId, origin: "https://rebind.hooks.test", refused: "never", listedNow: false }),
+      expect.objectContaining({ agentId: g.agentId, origin: "https://c.hooks.test", refused: "not_listed", listedNow: false }),
+    ]);
+    // At most 3 per key, the newest.
+    for (const n of ["a", "b", "slow"]) {
+      expect((await subscribe(g.key, { url: hookUrl(`${n}.hooks.test`) })).error).toEqual(NOT_VERIFIED);
+      await sleep(20);
+    }
+    await sleep(100);
+    expect((await attempts()).map((x) => x.origin)).toEqual(["https://slow.hooks.test", "https://b.hooks.test", "https://a.hooks.test"]);
+    // The person lists one: the row says the agent can ask again. The agent asks, is saved, and the row goes.
+    expect((await call("POST", "/api/private-origins", { origins: ["https://a.hooks.test"], confirmed: ["https://a.hooks.test"] })).status).toBe(200);
+    expect((await attempts()).find((x) => x.origin === "https://a.hooks.test")?.listedNow).toBe(true);
+    __setAttemptMsForTests(null);
+    expect((await subscribe(g.key, { url: hookUrl("a.hooks.test") })).error).toBeUndefined();
+    expect((await attempts()).map((x) => x.origin)).toEqual(["https://slow.hooks.test", "https://b.hooks.test"]);
+    // Nothing of it in what the agent can read: the answer above was the one answer, and no row holds a path.
+    expect(JSON.stringify(await attempts())).not.toContain("invented-token-path");
+  }, 120_000);
+
+  /** A request saved in the container shape (the host's address not its own), its origin listed, then moved. */
+  async function movedRequest(): Promise<{ id: string; conn: string }> {
     const g = await localGrant(["mail"]);
     const conn = await localMail();
-    // The container: the host's network address is not one of its own.
     __setOwnInterfacesForTests(() => [
       { address: "127.0.0.1", cidr: "127.0.0.1/8" },
       { address: "172.17.0.2", cidr: "172.17.0.2/16" },
@@ -473,29 +515,99 @@ describe.skipIf(!HAS_DB)("a delivery the address rules refuse: the person sees n
     net.route("192.168.7.20", receiver.port);
     await pool.query(`update wake_settings set private_origins = $1`, [["https://c.hooks.test"]]);
     const id = await saved(g.key, { url: hookUrl("c.hooks.test") });
-    const refreshed = (await rowOf(id)).refreshed_at;
-    // The move: the same address is now this machine's own, and the calls to it are refused by the rules.
+    // The move: the same address is this machine's own now.
     __setOwnInterfacesForTests(() => [
       { address: "127.0.0.1", cidr: "127.0.0.1/8" },
       { address: "192.168.7.20", cidr: "192.168.7.20/24" },
     ]);
-    __setListenersForTests([{ address: "0.0.0.0", port: 443 }]);
+    return { id, conn };
+  }
+  /** The state that hours of refusals by the old rule left: rounds given up, a long wait, no word, no real call. */
+  async function oldRuleFailures(id: string, opts: { hours: number; rounds: number; waitMin: number; suspended: boolean; receiverFailed?: boolean }, now: number) {
+    await pool.query(
+      `update wake_requests set failing_since = $2, last_error = 'connection_refused', failed_rounds = $3, waiting_since = $2,
+              next_round_at = $4, suspended = $5, refused_by_rule = null, receiver_failed = $6 where id = $1`,
+      [id, new Date(now - opts.hours * 3_600_000), opts.rounds, new Date(now + opts.waitMin * 60_000), opts.suspended, opts.receiverFailed ?? false],
+    );
+  }
+
+  // The moved install (plan, acceptance 1): saved in the container with its origin listed, then about three hours
+  // of refusals by the old rule on this machine (six rounds given up, the next one 50 minutes away). The upgrade is
+  // the process start, which judges such a request again (src/wake/rejudge.ts): it delivers within two ticks,
+  // with no renewal and no act by the person. MUTATION: the judgement at start does nothing → RED (50 minutes).
+  it("the moved install, after hours of refusals by the old rule: the first start delivers at once, with no act by anyone", async () => {
+    const { id, conn } = await movedRequest();
+    const clock = new Clock();
+    await oldRuleFailures(id, { hours: 3, rounds: 6, waitMin: 50, suspended: false }, clock.t);
+    const refreshed = (await rowOf(id)).refreshed_at;
     const seen = events(receiver).length;
     await mail(LOCAL_USER_ID, conn, 1);
-    const clock = new Clock();
-    await clock.until(async () => (await rowOf(id)).failed_rounds >= 1, 80);
-    let row = await rowOf(id);
-    expect(row).toMatchObject({ failed_rounds: 1, suspended: false, last_error: "connection_refused", refused_by_rule: "never" });
-    expect(events(receiver).length).toBe(seen);
-    // The upgrade: the rule of this build. Nothing else changes: no renewal, the list as it was.
-    __setListenersForTests(null);
-    await clock.until(async () => events(receiver).length > seen, 40, 60_000);
+    await rejudgeRefusedByRule({ now: clock.at() }); // what startWakeUps does when the process starts
+    await clock.until(async () => events(receiver).length > seen, 4, 15_000);
     expect(events(receiver).length).toBe(seen + 1);
-    row = await rowOf(id);
-    expect(row).toMatchObject({ suspended: false, failing_since: null, last_error: null, refused_by_rule: null, failed_rounds: 0 });
-    expect(row.refreshed_at).toEqual(refreshed);
-    expect(await call("GET", "/api/private-origins").then((x) => x.json.origins)).toEqual(["https://c.hooks.test"]);
+    expect(await rowOf(id)).toMatchObject({ suspended: false, failing_since: null, last_error: null, refused_by_rule: null, failed_rounds: 0 });
+    expect((await rowOf(id)).refreshed_at).toEqual(refreshed);
+    const [r] = (await list()).filter((x) => x.id === id);
+    expect(r.failing).toBeNull();
   }, 120_000);
+
+  // A day of refusals by the old rule suspended it. No call was made to that address in all that time, and it had
+  // answered the challenge when it was saved: the start lifts the suspension, no renewal needed. MUTATION: clear
+  // the failing state but keep the suspension → RED.
+  it("suspended by refusals by rule only: the first start lifts it and delivers, with no renewal", async () => {
+    const { id, conn } = await movedRequest();
+    const clock = new Clock();
+    await oldRuleFailures(id, { hours: 25, rounds: 25, waitMin: 60, suspended: true }, clock.t);
+    const seen = events(receiver).length;
+    await mail(LOCAL_USER_ID, conn, 1);
+    await rejudgeRefusedByRule({ now: clock.at() });
+    await clock.until(async () => events(receiver).length > seen, 4, 15_000);
+    expect(events(receiver).length).toBe(seen + 1);
+    expect(await rowOf(id)).toMatchObject({ suspended: false, failing_since: null });
+  }, 120_000);
+
+  // A receiver that really failed is not lifted: only its own renewal confirms it again. MUTATION: judge a request
+  // whose receiver failed like one refused only by rule → RED.
+  it("suspended after a receiver really failed: the start leaves it as it is", async () => {
+    const { id, conn } = await movedRequest();
+    const clock = new Clock();
+    await oldRuleFailures(id, { hours: 25, rounds: 25, waitMin: 60, suspended: true, receiverFailed: true }, clock.t);
+    const seen = events(receiver).length;
+    await mail(LOCAL_USER_ID, conn, 1);
+    expect(await rejudgeRefusedByRule({ now: clock.at() })).toEqual([]);
+    for (let i = 0; i < 4; i++) await clock.step(15_000);
+    expect(events(receiver).length).toBe(seen);
+    expect(await rowOf(id)).toMatchObject({ suspended: true, receiver_failed: true });
+  }, 120_000);
+
+  // The person follows the row's advice and lists the origin: the word goes at once and the request is told at
+  // once, not after its back-off. Only the origin just added is judged: another request refused by rule at another
+  // origin, whose name now answers a public address, is left alone (an agent learns nothing of other changes).
+  // MUTATIONS: no judgement after a save → RED; judge every origin after a save → RED.
+  it("listing the origin after refusals clears the word and tells the request at once; only the added origin is judged", async () => {
+    __setRetryDelaysForTests([10, 10, 10, 10]);
+    const { id, conn } = await movedRequest();
+    await pool.query(`update wake_settings set private_origins = '{}'`); // taken off the list
+    const other = await saved((await localGrant(["mail"])).key, { url: hookUrl("b.hooks.test") });
+    net.answer("b.hooks.test", ["10.0.0.9"]); // its name moves to a private address that is not listed
+    await mail(LOCAL_USER_ID, conn, 1);
+    const clock = new Clock();
+    await clock.until(async () => (await rowOf(id)).failed_rounds >= 2 && (await rowOf(other)).failed_rounds >= 2, 80, 15_000);
+    expect(await rowOf(id)).toMatchObject({ refused_by_rule: "not_listed", receiver_failed: false });
+    expect((await rowOf(id)).next_round_at.getTime()).toBeGreaterThan(clock.t + 60_000); // a back-off of minutes
+    net.answer("b.hooks.test", [PUBLIC_B]); // the other one could be called now
+    const otherBefore = await rowOf(other);
+    const seen = events(receiver).length;
+    const r = await call("POST", "/api/private-origins", { origins: ["https://c.hooks.test"], confirmed: ["https://c.hooks.test"] });
+    expect(r.status).toBe(200);
+    // At once: the person's word is gone in the answer's wake, before any tick.
+    const [v] = (await list()).filter((x) => x.id === id);
+    expect(v.failing).toBeNull();
+    await clock.until(async () => events(receiver).length > seen, 4, 5_000);
+    expect(events(receiver).some((s) => s.headers["x-mcp-subscription-id"] === id)).toBe(true);
+    // The other origin was not judged: its back-off and word stand.
+    expect(await rowOf(other)).toMatchObject({ refused_by_rule: otherBefore.refused_by_rule, next_round_at: otherBefore.next_round_at, failed_rounds: otherBefore.failed_rounds });
+  }, 180_000);
 });
 
 // ── 2. Pause and resume ────────────────────────────────────────────────────────────────────────────
