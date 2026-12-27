@@ -437,6 +437,17 @@ describe.skipIf(!HAS_DB)("a delivery the address rules refuse: the person sees n
     expect(shape(rv)).toEqual(shape(rc));
     expect(rc).toMatchObject({ active: true, lastError: "connection_refused", failedSince: expect.any(String) });
     expect(JSON.stringify([rn, rv])).not.toMatch(/not_listed|never|refused_by_rule/);
+    // The person's audit line of each refused delivery names why; the closed port's names nothing.
+    // MUTATION: drop `refused` from the delivery's audit line → RED.
+    await sleep(200); // the audit writer flushes every 50 ms
+    const audited = async (agentId: string) =>
+      (
+        await pool.query(`select args->>'refused' as refused, args->>'result' as result from audit_log where tool = 'events_deliver' and agent_id = $1`, [agentId])
+      ).rows;
+    expect((await audited(ga.agentId)).length).toBeGreaterThan(0);
+    for (const r of await audited(ga.agentId)) expect(r).toEqual({ refused: "not_listed", result: "connection_refused" });
+    for (const r of await audited(gc.agentId)) expect(r).toEqual({ refused: "never", result: "connection_refused" });
+    for (const r of await audited(gb.agentId)) expect(r).toEqual({ refused: null, result: "connection_refused" });
     // And the words are gone once a delivery goes through again.
     net.answer("a.hooks.test", [PUBLIC_A]);
     await clock.until(async () => (await rowOf(ids.notListed)).last_delivery_at !== null, 120, 60_000);

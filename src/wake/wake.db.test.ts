@@ -233,7 +233,7 @@ describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, a
         [`https://private.hooks.test:${counter.port}/in`, null], // refused by rule
         [`https://nowhere.hooks.test:${counter.port}/in`, null], // does not resolve
         [`https://loop.hooks.test:${counter.port}/in`, null], // loopback
-        [`https://own.hooks.test:${counter.port}/in`, null], // this machine, not listed
+        [hookUrl("own.hooks.test"), null], // this machine, not listed (not at the edge's port)
         [`https://edge.hooks.test:${counter.port}/in`, null], // this machine, listed, at an edge's own port
         [hookUrl("closed.hooks.test"), null], // nothing answers there
       ];
@@ -246,6 +246,18 @@ describe.skipIf(!HAS_DB)("nothing is delivered before the challenge is echoed, a
         expect(r.error, url).toEqual(NOT_VERIFIED); // no category, no status, no address
       }
       for (const ms of times) expect(ms).toBeGreaterThanOrEqual(990);
+      // Only the person's audit line of a failed verification says why the rules refused it; the caller's
+      // answer is the same one answer. MUTATION: drop `refused` from that audit line → RED.
+      const why = (origin: string) =>
+        edgeAudits
+          .filter((e) => e.tool === "events_subscribe" && (e.args as { origin?: string } | undefined)?.origin === origin)
+          .map((e) => (e.args as { refused?: string }).refused ?? null);
+      expect(why("https://own.hooks.test")).toEqual(["not_listed"]);
+      expect(why(`https://edge.hooks.test:${counter.port}`)).toEqual(["never"]);
+      expect(why(`https://private.hooks.test:${counter.port}`)).toEqual(["not_listed"]);
+      expect(why(`https://loop.hooks.test:${counter.port}`)).toEqual(["never"]);
+      expect(why("https://closed.hooks.test")).toEqual([null]);
+      expect(why(`https://nowhere.hooks.test:${counter.port}`)).toEqual([null]);
       expect(Math.max(...times) - Math.min(...times)).toBeLessThan(300);
       expect(counter.connections).toBe(0);
       expect(net.dials.every((d) => d.address !== "127.0.0.1" && d.address !== "10.9.8.7" && d.address !== "192.168.7.20")).toBe(true);
