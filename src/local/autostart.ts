@@ -291,8 +291,13 @@ export function refreshLoginEntry(home: PosternHome, deps: AutostartDeps): strin
   if (next === text) return null;
   // A new name of its own, created exclusively (never through a link put there), then renamed into place.
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, next, { flag: "wx", mode: 0o644 });
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, next, { flag: "wx", mode: 0o644 });
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true }); // nothing of the update is left behind
+    throw e;
+  }
   if (deps.platform === "linux") deps.run("systemctl", ["--user", "daemon-reload"]);
   return file;
 }

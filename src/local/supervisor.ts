@@ -84,7 +84,9 @@ const defaultLog = (line: string): void => {
  * runSupervisor takes it again, or stops loudly.
  */
 async function takeInstanceLock(url: string, onLost: () => void = () => {}): Promise<pg.Client | null> {
-  const c = new pg.Client({ connectionString: url, connectionTimeoutMillis: 10_000 });
+  // A bound on every statement of this session: a half-open session to a person's own Postgres elsewhere would
+  // otherwise stall the watch's `select 1` (and with it the watch) until TCP gives up.
+  const c = new pg.Client({ connectionString: url, connectionTimeoutMillis: 10_000, query_timeout: 5_000 });
   c.on("error", onLost);
   c.on("end", onLost);
   await c.connect();
@@ -383,7 +385,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
         }
         const old = instance;
         instance = null;
-        await old?.end().catch(() => {});
+        void old?.end().catch(() => {}); // not awaited: a half-open session may never answer its end
         let next: pg.Client | null;
         try {
           next = await takeInstance();

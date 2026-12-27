@@ -7,7 +7,16 @@
 // entry before the supervisor's refusals. src/local/entry-update.programs.test.ts holds the update at serving.
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { resolveHome } from "./home.js";
@@ -172,6 +181,24 @@ describe("a login entry made by 0.3.0 keeps working through the update and ends 
       expect(calls).toEqual([]);
     });
   }
+
+  // Review N3: the update's new text goes to a name of its own, created exclusively, and nothing is left. A link
+  // put at the name the update once used (the pid alone) is not written through. MUTATION: write to
+  // `${file}.${process.pid}.tmp` with the flag "w" again → red.
+  it("linux: the update never writes through a link put beside the entry, and leaves no file of its own", () => {
+    const file = install030("linux");
+    const victim = path.join(base, "victim");
+    writeFileSync(victim, "untouched\n");
+    symlinkSync(victim, `${file}.${process.pid}.tmp`);
+    expect(refreshLoginEntry(home, deps("linux"))).toBe(file);
+    expect(readFileSync(victim, "utf8")).toBe("untouched\n");
+    expect(readFileSync(file, "utf8")).toBe(entryText(home, deps("linux")));
+    expect(
+      readdirSync(path.dirname(file)).filter(
+        (n) => n.endsWith(".tmp") && !n.startsWith(`${path.basename(file)}.${process.pid}.tmp`),
+      ),
+    ).toEqual([]);
+  });
 
   it("linux: a line that the person added to the unit stays", () => {
     const own = entryOf030("linux").replace(/^RestartSec=5$/m, 'RestartSec=5\nEnvironment="EXAMPLE=1"');
