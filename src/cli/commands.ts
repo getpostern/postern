@@ -337,20 +337,23 @@ export async function status(ctx: Context, json: boolean): Promise<number> {
 export async function run(ctx: Context): Promise<number> {
   const service = process.env.POSTERN_SERVICE === "1";
   // A login entry that an older Postern made is brought up to date by the run it started (autostart.ts,
-  // refreshLoginEntry): it keeps working through an update and ends as `autostart on` writes it now. Never a
-  // reason not to start.
-  if (service) {
-    try {
-      const file = refreshLoginEntry(ctx.home, autostartDeps(ctx));
-      if (file) ctx.err(`The login entry was made by an older Postern; it is brought up to date (${file}).`);
-    } catch (e) {
-      ctx.err(
-        `The login entry could not be brought up to date: ${e instanceof Error ? e.message : String(e)}`,
-      );
-    }
-  }
+  // refreshLoginEntry), once that run serves: after every refusal, whose "Nothing was changed" then stays true.
+  // It keeps working through an update and ends as `autostart on` writes it now. Never a reason not to serve.
+  const onServing = service
+    ? (): void => {
+        try {
+          const file = refreshLoginEntry(ctx.home, autostartDeps(ctx));
+          if (file)
+            ctx.err(`The login entry was made by an older Postern; it is brought up to date (${file}).`);
+        } catch (e) {
+          ctx.err(
+            `The login entry could not be brought up to date: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+      }
+    : undefined;
   try {
-    return await runSupervisor({ home: ctx.home, version: ctx.version, service });
+    return await runSupervisor({ home: ctx.home, version: ctx.version, service, onServing });
   } catch (e) {
     if (service && e instanceof LocalRefusal) {
       ctx.err(e.message);

@@ -65,6 +65,11 @@ export interface SupervisorOptions {
   log?: (line: string) => void;
   /** Run by a service manager (the login entry sets POSTERN_SERVICE=1): a stop asked for exits 0. */
   service?: boolean;
+  /**
+   * Called once, when the install serves: after every refusal, so that a refusal's "Nothing was changed" stays
+   * true. The login entry's update runs here (commands.ts run). A fault in it never stops the install.
+   */
+  onServing?: () => void;
 }
 
 const defaultLog = (line: string): void => {
@@ -466,6 +471,11 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
     setPhase("serving");
     clearRefusal(home);
     log(`serving from ${home.root}`);
+    try {
+      opts.onServing?.();
+    } catch {
+      // the caller says what failed; the install serves all the same
+    }
     if (stopRequested) process.kill(process.pid, "SIGTERM");
     return await done;
   } catch (err) {

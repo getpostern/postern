@@ -3,8 +3,8 @@
 // fake login folders and a recording runner: this test never touches the machine's login items.
 //
 // MUTATIONS (each turns a case red): drop `KillMode=mixed` from the unit; drop ExitTimeOut from the plist; set
-// SERVICE_STOP_TIMEOUT_S below the supervisor's worst case; remove the refreshLoginEntry call from
-// commands.ts run(); remove its daemon-reload.
+// SERVICE_STOP_TIMEOUT_S below the supervisor's worst case; remove refreshLoginEntry's daemon-reload; update the
+// entry before the supervisor's refusals. src/local/entry-update.programs.test.ts holds the update at serving.
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -16,6 +16,7 @@ import {
   autostartState,
   entryNames,
   entryText,
+  refreshLoginEntry,
   type AutostartDeps,
 } from "./autostart.js";
 import { SERVER_STOP_WAITS_MS } from "./cluster.js";
@@ -110,7 +111,7 @@ describe("the service manager signals the supervisor only, and waits for its who
 
 describe("a login entry made by 0.3.0 keeps working through the update and ends as the new entry", () => {
   /** A run as the service manager starts it, refused at once before it changes anything (NODE_OPTIONS). */
-  async function serviceRun(platform: NodeJS.Platform): Promise<{ code: number; said: string[] }> {
+  async function refusedServiceRun(platform: NodeJS.Platform): Promise<{ code: number; said: string[] }> {
     const said: string[] = [];
     const ctx: cmd.Context = {
       home,
@@ -138,48 +139,55 @@ describe("a login entry made by 0.3.0 keeps working through the update and ends 
     }
   }
 
-  for (const platform of ["linux", "darwin"] as const) {
-    it(`${platform}: the run that the entry starts brings the entry up to date, once`, async () => {
-      const file = entryFile(platform);
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, entryOf030(platform), { mode: 0o644 });
-      expect(autostartState(home, deps(platform))).toBe("on");
+  function install030(platform: NodeJS.Platform, text = entryOf030(platform)): string {
+    const file = entryFile(platform);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, text, { mode: 0o644 });
+    return file;
+  }
 
-      const first = await serviceRun(platform);
-      expect(first.code).toBe(0); // a refusal under a service manager ends with 0, so it does not loop
+  for (const platform of ["linux", "darwin"] as const) {
+    it(`${platform}: the update brings the entry to the new text, once, and it stays on`, () => {
+      const file = install030(platform);
+      expect(autostartState(home, deps(platform))).toBe("on");
+      expect(refreshLoginEntry(home, deps(platform))).toBe(file);
       expect(readFileSync(file, "utf8")).toBe(entryText(home, deps(platform)));
       expect(autostartState(home, deps(platform))).toBe("on");
       // systemd reads the unit again, which applies it to the running service; launchd is not touched (to
       // load a plist now it would stop the job): it reads the file at the next login.
       expect(calls).toEqual(platform === "linux" ? ["systemctl --user daemon-reload"] : []);
-      expect(first.said.join("\n")).toContain("brought up to date");
-
-      const second = await serviceRun(platform);
-      expect(second.code).toBe(0);
+      expect(refreshLoginEntry(home, deps(platform))).toBeNull();
       expect(calls.length).toBe(platform === "linux" ? 1 : 0);
-      expect(second.said.join("\n")).not.toContain("brought up to date");
+    });
+
+    // Review point 5: the update runs when the run serves (src/local/entry-update.programs.test.ts), after every
+    // refusal, so a refusal's "Nothing was changed" is true. MUTATION: update before runSupervisor → red.
+    it(`${platform}: a service run that is refused changes nothing, the entry included`, async () => {
+      const file = install030(platform);
+      const before = readFileSync(file, "utf8");
+      const r = await refusedServiceRun(platform);
+      expect(r.code).toBe(0); // a refusal under a service manager ends with 0, so it does not loop
+      expect(r.said.join("\n")).toContain("Nothing was changed");
+      expect(readFileSync(file, "utf8")).toBe(before);
+      expect(calls).toEqual([]);
     });
   }
 
-  it("linux: a line that the person added to the unit stays", async () => {
-    const file = entryFile("linux");
-    mkdirSync(path.dirname(file), { recursive: true });
+  it("linux: a line that the person added to the unit stays", () => {
     const own = entryOf030("linux").replace(/^RestartSec=5$/m, 'RestartSec=5\nEnvironment="EXAMPLE=1"');
-    writeFileSync(file, own, { mode: 0o644 });
-    await serviceRun("linux");
+    const file = install030("linux", own);
+    refreshLoginEntry(home, deps("linux"));
     const after = readFileSync(file, "utf8");
     expect(after).toContain('Environment="EXAMPLE=1"');
     expect(after).toMatch(/^KillMode=mixed$/m);
     expect(after).toMatch(new RegExp(`^TimeoutStopSec=${SERVICE_STOP_TIMEOUT_S}$`, "m"));
   });
 
-  it("an entry of another home is not touched", async () => {
-    const file = entryFile("linux");
-    mkdirSync(path.dirname(file), { recursive: true });
+  it("an entry of another home is not touched", () => {
     const other = entryOf030("linux").replace(`--home" "${home.root}"`, `--home" "${home.root}-other"`);
     expect(other).not.toBe(entryOf030("linux")); // guard: the home was replaced
-    writeFileSync(file, other, { mode: 0o644 });
-    await serviceRun("linux");
+    const file = install030("linux", other);
+    expect(refreshLoginEntry(home, deps("linux"))).toBeNull();
     expect(readFileSync(file, "utf8")).toBe(other);
     expect(calls).toEqual([]);
   });
