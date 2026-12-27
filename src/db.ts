@@ -69,7 +69,7 @@ export const POOL_TUNING: pg.PoolConfig = {
 export const SESSION_ON_UTC = "set time zone 'UTC'";
 
 /** pg-pool's `verify` (pg-pool 3, index.js `_acquireClient`): put a new session on UTC before its first use. */
-function verifyOnUtc(client: pg.PoolClient, done: (err?: Error) => void): void {
+export function verifyOnUtc(client: pg.PoolClient, done: (err?: Error) => void): void {
   client.query(SESSION_ON_UTC).then(
     () => done(),
     (err: unknown) => done(err instanceof Error ? err : new Error(String(err))),
