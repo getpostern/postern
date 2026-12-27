@@ -132,3 +132,15 @@ Open choices, with what I recommend:
 4. **The owner's word:** a new column (recommended), not a seventh word in `last_error` mapped back for the agent: one missed mapping would tell the agent.
 5. **The confirmation at save:** in the route (recommended), not only in the page.
 6. **The edge-port rule:** the edges of this process only (recommended). A table of every process's edges in the database would be control-plane state for a contributor's case that TLS and the mark already cover. The person's own database is left out: it speaks another protocol and asks for a password.
+
+## 9. As built
+
+Where this section and an earlier one disagree, this section is what the code does.
+
+- **The Console's words are shorter** than §5, to keep each sentence at 14 words or fewer (`a-console-that-says-less`). Before a new origin on this computer is stored: "{origin} is this computer ({address}). Your gate can then call any program that answers there. List it only for your agent's own receiver.", with **List it** and **Cancel**. The section: "Never allowed: plain http, loopback, link-local, cloud metadata or Postern's own ports.", and its fold "An origin on this computer needs your confirmation. Then any program answering there can be called." A wake-up's row: the state **Not allowed**, then "its address is private and not on your list · list its origin in Settings to allow it", or "Postern never calls its address · the agent must give another address".
+- **The save route** answers `409 {"error", "confirm": [{"origin", "address"}]}` and stores nothing, until `confirmed` names each such origin. The Console writes its own words from `origin` and `address`. An own address at an edge's port is a `400` with the existing pattern: "{origin} is Postern's own port on this computer. Postern never calls one, listed or not."
+- **The owner's word** is `wake_requests.refused_by_rule` (migration `0030`), served as `failing.notAllowed` by `GET /api/wake-ups` only. The audit lines `events_deliver` and a failed `events_subscribe` carry it as `refused`.
+- **The gate's answer** is `403 {"error": "refused: Postern does not take calls from its own callbacks."}` on both edges, the same body on the agent edge as on the REST edge.
+- **An own address with no mask known** is this machine all the same (`isThisMachine`), so the rule does not rest on the on-link prefix of its interface.
+- **Test 11** makes its refusals by rule with an edge of this process at the callback's port, the rule this build keeps. The request's state is what the old rule left: failing, a round given up, not suspended.
+- **Formatting:** the new files are Prettier-clean. The existing files were not Prettier-clean on `main`, and are left as they were, so the diff shows only the change.
