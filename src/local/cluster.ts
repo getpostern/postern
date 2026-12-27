@@ -361,6 +361,9 @@ export function postmasterShmId(dataDir: string): number | null {
   }
 }
 
+/** How long a stop waits for a fast shutdown, then for an immediate one, before it kills the server. */
+export const SERVER_STOP_WAITS_MS = { fast: 20_000, immediate: 5_000 } as const;
+
 /** The database server of one data folder, as a child of this process. */
 export class BundledServer {
   private child: ChildProcess | null = null;
@@ -460,9 +463,9 @@ export class BundledServer {
     const gone = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     const within = (ms: number) => Promise.race([gone.then(() => true), sleep(ms).then(() => false)]);
     child.kill("SIGINT");
-    if (!(await within(20_000))) {
+    if (!(await within(SERVER_STOP_WAITS_MS.fast))) {
       child.kill("SIGQUIT");
-      if (!(await within(5_000))) {
+      if (!(await within(SERVER_STOP_WAITS_MS.immediate))) {
         child.kill("SIGKILL");
         await gone;
       }

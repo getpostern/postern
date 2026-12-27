@@ -29,6 +29,8 @@ import {
   defaultAutostartDeps,
   entryText,
   isNpxCache,
+  refreshLoginEntry,
+  type AutostartDeps,
   type RunResult,
 } from "../local/autostart.js";
 import { recordRefusal, refusalFile, runSupervisor } from "../local/supervisor.js";
@@ -52,6 +54,8 @@ export interface Context {
   homeHint?: string;
   /** What the commands learn about other processes (the lock's holder); a test injects its own. */
   proc?: ProcDeps;
+  /** The login entry's folders and runner; a test injects its own, so it never touches this machine's. */
+  autostart?: AutostartDeps;
 }
 
 /** A command for a hint, on this home. */
@@ -96,8 +100,11 @@ function runCommand(cmd: string, args: string[]): RunResult {
   };
 }
 
-function autostartDeps(ctx: Context) {
-  return { ...defaultAutostartDeps(ctx.cliEntry, runCommand), homeHint: ctx.homeHint ?? "" };
+function autostartDeps(ctx: Context): AutostartDeps {
+  return {
+    ...(ctx.autostart ?? defaultAutostartDeps(ctx.cliEntry, runCommand)),
+    homeHint: ctx.homeHint ?? "",
+  };
 }
 
 /**
@@ -304,6 +311,19 @@ export async function status(ctx: Context, json: boolean): Promise<number> {
  */
 export async function run(ctx: Context): Promise<number> {
   const service = process.env.POSTERN_SERVICE === "1";
+  // A login entry that an older Postern made is brought up to date by the run it started (autostart.ts,
+  // refreshLoginEntry): it keeps working through an update and ends as `autostart on` writes it now. Never a
+  // reason not to start.
+  if (service) {
+    try {
+      const file = refreshLoginEntry(ctx.home, autostartDeps(ctx));
+      if (file) ctx.err(`The login entry was made by an older Postern; it is brought up to date (${file}).`);
+    } catch (e) {
+      ctx.err(
+        `The login entry could not be brought up to date: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
   try {
     return await runSupervisor({ home: ctx.home, version: ctx.version, service });
   } catch (e) {
