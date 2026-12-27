@@ -42,6 +42,7 @@ import { IngestBatcher, DEFAULT_INGEST_BATCH_ROWS } from "../sync/runner.js";
 import { pool } from "../db.js";
 import { finishFullRead, firstLoadDone, startFullRead, type FullRead } from "../changes/first-load.js";
 import { resolveSelector, type Selector, type ResolvedTarget } from "../core/selector.js";
+import { compareText } from "../core/text-order.js";
 
 /** Normalized home entity row (matches home_entities). */
 export interface HomeEntityRow {
@@ -305,7 +306,7 @@ export function buildCatalog(
     }
   }
   // Stable order so the catalog is deterministic.
-  specs.sort((a, b) => a.id.localeCompare(b.id));
+  specs.sort((a, b) => compareText(a.id, b.id));
   return specs;
 }
 

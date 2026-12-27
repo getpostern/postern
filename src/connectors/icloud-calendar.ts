@@ -321,11 +321,17 @@ function textOf(v: unknown): string | null {
   return typeof v === "string" ? v : null;
 }
 
+// A TIME WITHOUT A ZONE (an all-day date, a floating time) IS READ AS UTC, as the container read it: an all-day
+// event is stored at UTC midnight of its date, as Google's and Microsoft's are. ical.js `toJSDate()` reads such
+// a time in the PROCESS's zone (`new Date(y, m, d)`), which on a machine east of UTC stored an all-day event on
+// the evening before. `toUnixTime()` is what `toJSDate()` itself uses for every time that has a zone, and it
+// reads a time without one as UTC. (The process is on UTC as well, src/utc.ts; this holds without it.)
+
 function timeToIso(t: ICAL.Time | null | undefined): string | null {
   if (t == null) return null;
   try {
-    const d = t.toJSDate();
-    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    const ms = timeToMs(t);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   } catch {
     return null;
   }
@@ -334,7 +340,7 @@ function timeToIso(t: ICAL.Time | null | undefined): string | null {
 /** Epoch ms of an ICAL.Time (NaN when it has none). May throw: callers decide what a throw costs. */
 function timeToMs(t: ICAL.Time | null | undefined): number {
   if (t == null) return NaN;
-  return t.toJSDate().getTime();
+  return t.toUnixTime() * 1000;
 }
 
 /** The DTSTART TZID as embedded (IANA); "floating"/"UTC" and unset resolve sensibly, never a table. */
@@ -976,7 +982,7 @@ export function expandCalendarObject(
   let vevents: ICAL.Component[];
   try {
     const comp = new ICAL.Component(ICAL.parse(body));
-    // Register the resource's embedded VTIMEZONEs so toJSDate() resolves TZIDs correctly.
+    // Register the resource's embedded VTIMEZONEs so a time's TZID resolves to its offsets.
     for (const vt of comp.getAllSubcomponents("vtimezone")) {
       try {
         const tz = new ICAL.Timezone(vt);

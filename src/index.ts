@@ -1,3 +1,6 @@
+// KEEP THIS THE FIRST IMPORT: it puts the process on UTC before any other module runs (src/utc.ts). A test
+// (src/utc.test.ts) fails when another import comes before it, also one added by a later merge.
+import "./utc.js";
 import { pathToFileURL } from "node:url";
 import { startStdioEdge } from "./mcp/stdio.js";
 import { startHttpEdge } from "./mcp/http.js";

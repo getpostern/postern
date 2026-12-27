@@ -101,6 +101,7 @@ import {
   type HealthArgs,
 } from "../wake/health-event.js";
 import { originOf } from "../wake/url.js";
+import { compareText } from "../core/text-order.js";
 
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 const SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId";
@@ -416,7 +417,7 @@ export function listStreams(userId: string, agentId?: string): StreamView[] {
       wakeUps: v.wakeUps,
     });
   }
-  return out.sort((x, y) => (x.agentId === y.agentId ? x.openedAt.localeCompare(y.openedAt) : x.agentId < y.agentId ? -1 : 1));
+  return out.sort((x, y) => (x.agentId === y.agentId ? compareText(x.openedAt, y.openedAt) : x.agentId < y.agentId ? -1 : 1));
 }
 
 /**

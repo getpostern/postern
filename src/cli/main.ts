@@ -10,6 +10,9 @@
 // THIS FILE IMPORTS NOTHING OF THE GATEWAY at the top level. The gateway reads its configuration when its
 // modules load (src/config.ts), so `run` sets the environment first and only then imports it.
 
+// KEEP THIS THE FIRST IMPORT: it puts the process on UTC before any other module runs (src/utc.ts). A test
+// (src/utc.test.ts) fails when another import comes before it.
+import "../utc.js";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { LocalRefusal, resolveHome, settleHome } from "../local/home.js";
