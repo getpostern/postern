@@ -10,6 +10,15 @@
 //     and a match by part of the line would take the supervisor of another home for this one's.
 // The lock file is found inside the home, so it is this home's whatever the spelling of the home's path.
 //
+// ONE READING OF A COMMAND LINE (proc.ts commandLine): the same bytes whatever the language of the command
+// that reads it, so a supervisor started at login and a `status` typed in a terminal agree. A lock of this
+// form says so (`form`). A lock that Postern 0.3.0 wrote has no form: its line is `ps` as the holder's own
+// environment printed it, the bytes as they are from a terminal, escaped from the login system; either
+// matches; one that 0.3.0 wrote with no line at all (no `ps`) holds when its live process is a Postern `run` of
+// this home (isRunOf). A process of another user is never a holder (proc.ts ownedByThisUser). When a live pid's
+// command line cannot be read, the answer is "cannot tell" (ProcessUnreadable, a refusal), never "stale": the
+// command says so and changes nothing.
+//
 // NO CHECK-THEN-DELETE ON A LIVE LOCK. A lock is created only where there is none (a link, which never
 // replaces a file). A stale lock is removed only by the one command that holds the takeover file (created
 // exclusively beside it), and only if it is still the very file that was judged stale; while the takeover
@@ -36,7 +45,12 @@ export interface LockInfo {
   cmdline: string;
   /** The machine's boot id when the lock was taken; null where the system has none to read. */
   bootId: string | null;
+  /** CMDLINE_FORM when `cmdline` is proc.ts's one reading; absent in a lock of Postern 0.3.0. */
+  form?: number;
 }
+
+/** The form of `cmdline` that this build writes (proc.ts commandLine). */
+export const CMDLINE_FORM = 2;
 
 const TAKEOVER_STALE_MS = 10_000;
 
@@ -56,8 +70,29 @@ export function holdsHome(info: LockInfo, _home: PosternHome, proc: ProcDeps = r
   const boot = proc.bootId();
   if (info.bootId && boot && info.bootId !== boot) return false;
   if (!proc.isAlive(info.pid)) return false;
-  if (typeof info.cmdline !== "string" || info.cmdline === "") return false;
-  return proc.commandLine(info.pid) === info.cmdline;
+  if (typeof info.cmdline !== "string") return false;
+  const legacy = info.form !== CMDLINE_FORM;
+  if (info.cmdline === "") {
+    // Postern 0.3.0 on a system without `ps` recorded no line. This build reads the live one (from /proc there):
+    // the lock is held when that process is a Postern `run` of this home.
+    if (!legacy) return false;
+    const now = proc.commandLine(info.pid); // throws when a live process of this user cannot be read
+    return now !== null && isRunOf(now, info.home);
+  }
+  const now = proc.commandLine(info.pid); // throws when a live process cannot be read
+  if (now === null) return false; // it ended meanwhile
+  if (now === info.cmdline) return true;
+  return legacy && proc.legacyCommandLine?.(info.pid) === info.cmdline;
+}
+
+/**
+ * Is `line` (one reading, proc.ts) a Postern `run` of the home at `root`? `start` and a login entry start
+ * `<node> <entry> run --home <root>`. A `run` with no `--home` (typed by hand, its home from POSTERN_HOME or the
+ * default) cannot say which home it serves, so it counts: a live lock is never taken as stale on a guess.
+ */
+export function isRunOf(line: string, root: string): boolean {
+  if (line.endsWith(` run --home ${root}`) || line.endsWith(` run --home=${root}`)) return true;
+  return /(^|\s)run$/.test(line) && !line.includes("--home") && /postern|cli\/main\.[jt]s/.test(line);
 }
 
 /** The valid holder of the home's lock, or null when the home is free (a stale lock counts as free). */
@@ -149,6 +184,7 @@ export function acquireLock(
     version,
     cmdline: proc.commandLine(process.pid) ?? "",
     bootId: proc.bootId(),
+    form: CMDLINE_FORM,
   };
   const text = JSON.stringify(info);
   for (let attempt = 0; attempt < 50; attempt++) {

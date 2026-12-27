@@ -24,6 +24,15 @@
 // short-cadence connection is overdue at once, and that is Postern's own downtime, not a source's fault. Words that
 // a write began (needs_person, paused, removed) and a return to `delivering` are recorded at once.
 //
+// AFTER A WAKE, A HOLD PER CONNECTION (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 8; review
+// B1). A machine that slept is a process that did not run, and its network may take a moment to come back. A
+// connection gets no word that time alone can begin until it has been heard since the wake: a success, or a failed
+// attempt made at least WAKE_SETTLE_MS after the latest wake before it (src/sync/resume.ts; the scheduler makes that
+// attempt). It is held at most WAKE_HOLD_MAX_MS after the FIRST wake it was not heard since (WakeMemory), so a
+// machine that keeps waking cannot hide an outage. How a wake is seen, on macOS and on Linux, is src/sync/resume.ts;
+// each round looks before it decides. A source that went down during the sleep is recorded at the first round after
+// its fair attempt failed, about WAKE_SETTLE_MS plus the jitter plus one round after the wake.
+//
 // Started at boot in every process (src/index.ts), stopped at shutdown before the pool closes.
 //
 // BOUNDED ON THE SERVER. The transaction sets `idle_in_transaction_session_timeout` and `statement_timeout` for
@@ -37,6 +46,7 @@ import { pool } from "../db.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { clockMayBegin, type HealthWord } from "../core/health-word.js";
 import { connectionWordOf } from "../core/connection-word.js";
+import { WAKE_HOLD_MAX_MS, WAKE_SETTLE_MS, resumeWatch, type ResumeWatch } from "../sync/resume.js";
 
 /** How often a process checks. */
 export const HEALTH_CHECK_MS = 30_000;
@@ -86,6 +96,69 @@ export interface CheckResult {
   pruned: number;
 }
 
+/**
+ * What the check knows of wakes, kept by the loop across rounds: when each wake was (the process's wall clock), and,
+ * per connection, the first wake it has not been heard since (the database's clock). See AFTER A WAKE above.
+ */
+export class WakeMemory {
+  /** Wall-clock ms of the wakes that can still hold something, oldest first. */
+  readonly wakes: number[] = [];
+  /** Connection id → the first wake (database clock) it has not been heard since. Kept until it is heard. */
+  readonly anchors = new Map<string, number>();
+  /** Wall-clock ms of the newest wake forgotten: a failure soon after it is still not a hearing. */
+  private forgotten: number | null = null;
+
+  noteWake(wallMs: number): void {
+    this.wakes.push(wallMs);
+  }
+
+  /**
+   * Is this connection's word for the worse held because of a wake? Called for every connection at every round:
+   * it also keeps the connection's anchor. `dbNowMs` is the check's clock; the wakes are moved onto it by the
+   * difference between the two clocks now.
+   */
+  holds(id: string, r: Pick<HealthRow, "last_synced_at" | "last_error_at">, dbNowMs: number, wallNowMs: number): boolean {
+    const shift = dbNowMs - wallNowMs;
+    // A wake older than the longest hold plus the settling time can decide nothing more.
+    while (this.wakes.length > 0 && this.wakes[0] + shift < dbNowMs - WAKE_HOLD_MAX_MS - WAKE_SETTLE_MS) {
+      this.forgotten = this.wakes.shift() as number;
+    }
+    const wakes = this.wakes.map((w) => w + shift);
+    const forgotten = this.forgotten === null ? undefined : this.forgotten + shift;
+    const at = (d: Date | string | null): number => (d == null ? -Infinity : new Date(d).getTime());
+    const ok = at(r.last_synced_at);
+    const fail = at(r.last_error_at);
+    // A failure is a hearing only when its attempt came WAKE_SETTLE_MS after the latest wake before it.
+    const before = wakes.filter((w) => w <= fail).at(-1) ?? (forgotten !== undefined && forgotten <= fail ? forgotten : undefined);
+    const heard = Math.max(ok, before === undefined || fail >= before + WAKE_SETTLE_MS ? fail : -Infinity);
+    let anchor = this.anchors.get(id);
+    if (anchor !== undefined && heard >= anchor) {
+      this.anchors.delete(id);
+      anchor = undefined;
+    }
+    if (anchor === undefined) {
+      anchor = wakes.find((w) => w > heard);
+      if (anchor !== undefined) this.anchors.set(id, anchor);
+    }
+    return anchor !== undefined && dbNowMs < anchor + WAKE_HOLD_MAX_MS;
+  }
+
+  /** Forget the anchors of connections that are gone. */
+  keepOnly(ids: Set<string>): void {
+    for (const id of this.anchors.keys()) if (!ids.has(id)) this.anchors.delete(id);
+  }
+}
+
+/**
+ * The word to record for a connection, or null: nothing changed, or a word that time alone begins while it is held
+ * (the start hold, or a wake). The one rule; checkHealth applies it, and a test that runs the loop applies it too.
+ */
+export function wordToRecord(recorded: HealthWord | null, word: HealthWord, held: boolean): HealthWord | null {
+  if (word === recorded) return null;
+  if (held && clockMayBegin(word)) return null;
+  return word;
+}
+
 /** How long a check's transaction may last on the server, in all and idle, before the server ends it. */
 export const CHECK_TRANSACTION_BOUND_MS = 10_000;
 let transactionBoundMs = CHECK_TRANSACTION_BOUND_MS;
@@ -117,7 +190,14 @@ interface Read extends HealthRow {
  * One check, if this process gets the lock. `hold`: the process is in its start hold. `prune`: delete the rows
  * of removed connections past their bound in this check.
  */
-export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; prune?: boolean }): Promise<CheckResult> {
+export async function checkHealth(opts: {
+  derive: DeriveWord;
+  hold?: boolean;
+  prune?: boolean;
+  /** The loop's memory of wakes, and the process's wall clock now (AFTER A WAKE). */
+  wake?: WakeMemory;
+  wallNow?: number;
+}): Promise<CheckResult> {
   const c = await pool.connect();
   // The server may end this session (the bound below): its error is answered at the next statement, never thrown
   // out of the process by an event that nobody listens to.
@@ -148,6 +228,8 @@ export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; pr
       )
     ).rows;
     const now = rows[0]?.db_now ?? (await c.query<{ now: Date }>(`select now()`)).rows[0].now;
+    const wallNow = opts.wallNow ?? Date.now();
+    opts.wake?.keepOnly(new Set(rows.filter((r) => r.id !== null).map((r) => r.id)));
     const ids: string[] = [];
     const users: string[] = [];
     const sectors: string[] = [];
@@ -175,8 +257,10 @@ export async function checkHealth(opts: { derive: DeriveWord; hold?: boolean; pr
         sector = r.sector;
       }
       const id = (r.id ?? r.h_id) as string;
-      if (word === r.h_word) continue;
-      if (opts.hold && clockMayBegin(word)) continue; // the start hold: Postern's own downtime is not a source's fault
+      // The start hold (Postern's own downtime is not a source's fault), and the hold of a connection not yet heard
+      // since a wake. The wake's memory is kept for every connection, whatever its word.
+      const wakeHeld = r.id !== null && opts.wake !== undefined && opts.wake.holds(id, r, now.getTime(), wallNow);
+      if (wordToRecord(r.h_word, word, opts.hold === true || wakeHeld) === null) continue;
       ids.push(id);
       users.push(user);
       sectors.push(sector);
@@ -239,14 +323,22 @@ export function roundOf(nowMs: number, startedMs: number, lastPruneMs: number, h
 
 /**
  * Start the loop: a check every HEALTH_CHECK_MS, the first one at once, held back for START_HOLD_MS after this
- * start as above, and the prune at most every PRUNE_EVERY_MS. Best-effort like the scheduler: a fault is logged in
- * a category and the loop goes on. The returned stop waits for the check in hand to finish.
+ * start, each connection held after a wake as above, and the prune at most every PRUNE_EVERY_MS. Best-effort like
+ * the scheduler: a fault is logged in a category and the loop goes on. The returned stop waits for the check in hand
+ * to finish.
  */
-export function startHealthCheck(opts: { derive?: DeriveWord; everyMs?: number; holdMs?: number } = {}): () => Promise<void> {
+export function startHealthCheck(
+  opts: { derive?: DeriveWord; everyMs?: number; holdMs?: number; resume?: ResumeWatch; check?: typeof checkHealth } = {},
+): () => Promise<void> {
   const derive = opts.derive ?? deriveHealthWord;
   const everyMs = opts.everyMs ?? HEALTH_CHECK_MS;
   const holdMs = opts.holdMs ?? START_HOLD_MS;
-  const started = performance.now();
+  const resume = opts.resume ?? resumeWatch();
+  const check = opts.check ?? checkHealth;
+  /** The start hold counts from the start; a wake holds per connection (WakeMemory). */
+  const holdFrom = performance.now();
+  const wake = new WakeMemory();
+  const offResume = resume.onResume(() => wake.noteWake(Date.now()));
   let lastPrune = -Infinity;
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
@@ -254,9 +346,10 @@ export function startHealthCheck(opts: { derive?: DeriveWord; everyMs?: number; 
   const once = () => {
     timer = undefined;
     if (stopped) return;
+    resume.check(); // before the round decides: the first round after a wake knows of it
     const t = performance.now();
-    const { hold, prune } = roundOf(t, started, lastPrune, holdMs);
-    running = checkHealth({ derive, hold, prune })
+    const { hold, prune } = roundOf(t, holdFrom, lastPrune, holdMs);
+    running = check({ derive, hold, prune, wake, wallNow: Date.now() })
       .then((r) => {
         if (r.ran && prune) lastPrune = t;
       })
@@ -271,6 +364,7 @@ export function startHealthCheck(opts: { derive?: DeriveWord; everyMs?: number; 
   timer.unref?.();
   return async () => {
     stopped = true;
+    offResume();
     if (timer) clearTimeout(timer);
     await running;
   };

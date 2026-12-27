@@ -161,6 +161,10 @@ export function writeSettingsTemplate(home: PosternHome): void {
  * hand must not have them either. Proxy variables are not kept: neither the image nor this path routes
  * provider calls through a proxy today (Node's own fetch ignores them unless told otherwise), and a knob
  * that reaches nothing is worse than none.
+ *
+ * THE ZONE IS NOT INHERITED: every process of this install runs on UTC, as the container did (src/utc.ts). The
+ * shell's TZ is replaced, never kept; and TZ is always present, because the supervisor deletes every key this
+ * function does not return, and deleting TZ puts Node back on the machine's zone at once.
  */
 export const INHERITED_KEYS = [
   "PATH",
@@ -169,18 +173,18 @@ export const INHERITED_KEYS = [
   "LOGNAME",
   "LANG",
   "LANGUAGE",
-  "TZ",
   "TMPDIR",
   "TMP",
   "TEMP",
 ];
 
-/** The inherited environment, reduced to INHERITED_KEYS and the locale's LC_* variables. */
+/** The inherited environment, reduced to INHERITED_KEYS and the locale's LC_* variables, with TZ=UTC. */
 export function inheritedEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) {
     if (v !== undefined && (INHERITED_KEYS.includes(k) || /^LC_[A-Z]+$/.test(k))) out[k] = v;
   }
+  out.TZ = "UTC";
   return out;
 }
 

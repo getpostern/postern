@@ -216,6 +216,10 @@ describe.skipIf(SKIP)(`the life of one install (skipped when ${why})`, () => {
     const settingsBefore = readFileSync(path.join(root, "settings.env"), "utf8");
     const first = postern(["start"], cwdA);
     expect(first.out).toContain("Postern is running.");
+    // What brings it back, and the command for it (the-npm-install-behaves-as-the-container-did.md, item 4).
+    // MUTATION: drop the comebackLines output from start → red.
+    expect(first.out).toContain("Nothing starts it again after a crash or a restart of this computer.");
+    expect(first.out).toContain("To start it at login and after a crash: postern autostart on");
     expect(first.code).toBe(0);
     // Not the default home: every hint names it, or it would act on the default one.
     expect(first.out).toContain(`postern stop --home ${root}`);

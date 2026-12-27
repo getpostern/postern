@@ -10,6 +10,7 @@ import type { SyncPolicy } from "../connectors/types.js";
 import { pruneChangeLog } from "../changes/prune.js";
 import { markChangeClock } from "../changes/clock.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
+import { WAKE_SETTLE_MS, resumeWatch, type ResumeWatch } from "./resume.js";
 
 /** Re-scan cadence: connections onboarded AFTER boot get scheduled without a restart. */
 const RESCAN_INTERVAL_MS = 60_000;
@@ -90,6 +91,14 @@ interface Handles {
   interval?: NodeJS.Timeout;
   intervalMs: number;
   lastKickedAt: Date | null;
+  /** Install the aligned first tick (and then the interval) from a freshness marker, as a scan does. */
+  install?: (lastSyncedAt: Date | null) => void;
+  /** Wall-clock ms of the last run that this scheduler kicked and that succeeded. */
+  okAt?: number;
+  /** The fair attempt after a wake (see AFTER A WAKE in startScheduler). */
+  settle?: NodeJS.Timeout;
+  /** Arm the fair attempt after the wake at `wokeAt` (wall-clock ms). */
+  afterWake?: (wokeAt: number) => void;
 }
 
 /**
@@ -127,6 +136,7 @@ export function isStale(lastSyncedAt: Date | null, toleranceSec: number | undefi
 function clearHandles(h: Handles): void {
   if (h.timeout) clearTimeout(h.timeout);
   if (h.interval) clearInterval(h.interval);
+  if (h.settle) clearTimeout(h.settle);
 }
 
 /**
@@ -146,7 +156,8 @@ function clearHandles(h: Handles): void {
  * untouched by a re-scan. Returns a
  * stop() that clears every timer (both the pending initial timeout and the recurring interval).
  */
-export async function startScheduler(): Promise<() => void> {
+export async function startScheduler(opts: { resume?: ResumeWatch } = {}): Promise<() => void> {
+  const resume = opts.resume ?? resumeWatch();
   /** Scheduled connections: connectionId → its timer handles (the membership the re-scan maintains). */
   const scheduled = new Map<string, Handles>();
 
@@ -204,29 +215,58 @@ export async function startScheduler(): Promise<() => void> {
       const handles: Handles = { intervalMs, lastKickedAt: lastSyncedAt };
 
       // Today's body: skip while fresh, else advance the local marker and fire-and-forget the sync.
+      // A tick that is the first thing to run after a wake sees it here: the timers are then installed again
+      // (below, on resume), and this tick does not poll in the first instant, before the network is back.
+      /** Run the sync, and remember when one of ours succeeded (the fair attempt after a wake asks). */
+      const kick = (): void => {
+        void syncConnection(connectionId).then((r) => {
+          if (r?.ok) handles.okAt = Date.now();
+        });
+      };
       const runIfStale = (): void => {
+        if (resume.check()) return;
         if (!isStale(handles.lastKickedAt, toleranceSec)) return; // still fresh — skip this run
         // syncConnection never throws; fire-and-forget. Advance our local freshness marker so the
         // next tick's staleness check reflects the run we just kicked off.
         handles.lastKickedAt = new Date();
-        void syncConnection(connectionId);
+        kick();
       };
 
       // Align the first tick to last_synced + interval (never-synced → now), then jitter the
       // catch-up. Overdue/never-synced → firstDelay ≈ jitter (prompt); fresh → the remaining time.
       // The same MAX_TIMER_DELAY_MS clamp applies here (a ceiling-clamped intervalMs + jitter would
       // otherwise nudge the delay back over the overflow line).
-      const jitter = Math.random() * JITTER_MS;
-      const firstDelay = Math.min(
-        Math.max(0, (lastSyncedAt ? lastSyncedAt.getTime() + intervalMs : Date.now()) - Date.now()) +
-          jitter,
-        MAX_TIMER_DELAY_MS,
-      );
-      handles.timeout = setTimeout(() => {
-        handles.timeout = undefined; // the initial timeout has fired; only the interval is live now
-        runIfStale();
-        handles.interval = setInterval(runIfStale, intervalMs);
-      }, firstDelay);
+      handles.install = (from: Date | null): void => {
+        const jitter = Math.random() * JITTER_MS;
+        const firstDelay = Math.min(
+          Math.max(0, (from ? from.getTime() + intervalMs : Date.now()) - Date.now()) + jitter,
+          MAX_TIMER_DELAY_MS,
+        );
+        handles.timeout = setTimeout(() => {
+          handles.timeout = undefined; // the initial timeout has fired; only the interval is live now
+          if (resume.check()) return; // a wake: the timers were installed again
+          runIfStale();
+          handles.interval = setInterval(runIfStale, intervalMs);
+        }, firstDelay);
+      };
+      handles.install(lastSyncedAt);
+      // THE FAIR ATTEMPT (AFTER A WAKE below): WAKE_SETTLE_MS after the wake, plus the start's jitter, a connection
+      // that was due since the wake and was not heard is polled once more, whatever its cadence. One that was not due
+      // (fresh before the sleep) is not polled for it: it has nothing to be held for.
+      handles.afterWake = (wokeAt: number): void => {
+        handles.settle = setTimeout(
+          () => {
+            handles.settle = undefined;
+            if (resume.check()) return; // another wake: everything was installed again
+            if ((handles.okAt ?? -Infinity) >= wokeAt) return; // heard since the wake
+            const kicked = (handles.lastKickedAt?.getTime() ?? -Infinity) >= wokeAt;
+            if (!kicked && !isStale(handles.lastKickedAt, toleranceSec)) return;
+            handles.lastKickedAt = new Date();
+            kick();
+          },
+          WAKE_SETTLE_MS + Math.random() * JITTER_MS,
+        );
+      };
 
       scheduled.set(connectionId, handles);
     }
@@ -241,6 +281,24 @@ export async function startScheduler(): Promise<() => void> {
 
   await scan(); // initial pass — a DB failure here propagates (index.ts logs and continues)
 
+  // AFTER A WAKE (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 8; review B1; src/sync/resume.ts).
+  // A timer does not run while the machine sleeps; on Linux it then fires late by the length of the sleep, so a
+  // 6-hour connection could wait hours after the wake for its poll. So a wake installs every connection's timers
+  // again as a start does: aligned to its last run, with the start's jitter, so every overdue poll runs within
+  // JITTER_MS of the wake (with a jitter of 0, at once, maybe before the network is back). The health check holds a
+  // connection until it is heard; so each connection also gets its fair attempt, WAKE_SETTLE_MS after the wake.
+  const offResume = resume.onResume(() => {
+    const wokeAt = Date.now();
+    for (const handles of scheduled.values()) {
+      clearHandles(handles);
+      handles.timeout = undefined;
+      handles.interval = undefined;
+      handles.settle = undefined;
+      handles.install?.(handles.lastKickedAt);
+      handles.afterWake?.(wokeAt);
+    }
+  });
+
   // The record's clock (src/changes/clock.ts) rides the re-scan tick: one small row a minute, none while the
   // cluster is idle, and no wake-up of its own. A start from a time begins at the newest clock row at or
   // before it, so this cadence bounds how far before `since` the bounded scan starts (a minute holds about
@@ -248,6 +306,7 @@ export async function startScheduler(): Promise<() => void> {
   // coarser.
   void markChangeClock().catch(() => {});
   const rescan = setInterval(() => {
+    resume.check();
     void scan().catch(() => {
       // best-effort: a flaky DB read must not kill the re-scan loop — the next tick retries
     });
@@ -263,6 +322,7 @@ export async function startScheduler(): Promise<() => void> {
   }, CHANGE_BOUNDS.pruneEveryMs);
 
   return () => {
+    offResume();
     clearInterval(rescan);
     clearInterval(prune);
     for (const handles of scheduled.values()) clearHandles(handles);

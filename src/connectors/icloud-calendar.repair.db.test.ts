@@ -95,9 +95,11 @@ function oldBuildRecords(): { records: RawRecord[]; soidsByHref: Record<string, 
       });
     }
   }
-  // The old cursor shape: no re-read time.
+  // The old cursor shape: no re-read time. The zone mark keeps this case to the repair alone: a real cursor of
+  // that build has no mark either, and then each tracked event is also read once for the UTC rewrite, which
+  // writes the right rows again with the same values (icloud-calendar.changes.db.test.ts, THE UTC REWRITE).
   records[records.length - 1].cursor = JSON.stringify({
-    collections: { [URL]: { syncToken: "tok-old", ctag: "ctag-old", hrefSoids: soidsByHref } },
+    collections: { [URL]: { syncToken: "tok-old", ctag: "ctag-old", hrefSoids: soidsByHref, zone: "utc" } },
   });
   return { records, soidsByHref };
 }

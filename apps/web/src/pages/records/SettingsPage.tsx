@@ -316,7 +316,7 @@ function statusOf(configured: boolean | undefined): { word: string; ok: boolean 
  *
  * Three outcomes, not two (§Decision 7): still asking, the gateway did not answer, and the gateway
  * answered. Only the third one may state anything about the box — `NO_MCP_ENDPOINT` ends in "Set
- * MCP_HTTP_PORT on the box and restart it", and issuing that because a fetch failed would tell an
+ * MCP_HTTP_PORT on this computer and restart Postern", and issuing that because a fetch failed would tell an
  * operator to go change a machine that is working.
  */
 function LocalEndpointCard(): JSX.Element {

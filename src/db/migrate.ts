@@ -188,6 +188,9 @@ export async function runMigrations(opts?: {
   const client = new pg.Client({ connectionString: config.databaseUrl });
   await client.connect();
   try {
+    // On UTC, as every session of the gateway (src/db.ts, SESSION_ON_UTC): a person's own Postgres may run on
+    // another zone, and a migration or the restore check must give the same values as on the bundled one.
+    await client.query("set time zone 'UTC'");
     return await applyMigrations({
       client,
       dir: migrationsDir(),
@@ -208,6 +211,7 @@ export async function migrationStatus(): Promise<{ version: string; name: string
   const client = new pg.Client({ connectionString: config.databaseUrl });
   await client.connect();
   try {
+    await client.query("set time zone 'UTC'"); // as runMigrations
     await ensureMigrationsTable(client);
     const { rows } = await client.query<{ version: string }>("select version from schema_migrations");
     const appliedSet = new Set(rows.map((r) => r.version));

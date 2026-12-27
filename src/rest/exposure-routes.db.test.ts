@@ -412,6 +412,26 @@ describe.skipIf(!HAS_DB)("/api/exposure", () => {
     });
   });
 
+  it("on the npm install the refusal names settings.env and postern restart, never the box's .env (item 11)", async () => {
+    // docs/specs/the-npm-install-behaves-as-the-container-did.md, acceptance 12. MUTATION: send the image's
+    // words to every install → red.
+    const saved = process.env.POSTERN_INSTALL;
+    process.env.POSTERN_INSTALL = "npm";
+    process.env.MCP_PUBLIC_URL = "https://env.example";
+    try {
+      const r = await del();
+      expect(r.status).toBe(409);
+      const err = JSON.parse(r.body).error as string;
+      expect(err).toContain("settings.env");
+      expect(err).toContain("postern restart");
+      expect(err.replace(/settings\.env/g, "")).not.toContain(".env");
+      expect(err).not.toMatch(/container|docker|box/i);
+    } finally {
+      if (saved === undefined) delete process.env.POSTERN_INSTALL;
+      else process.env.POSTERN_INSTALL = saved;
+    }
+  });
+
   it("a stored address is not silently removed when removing it would just hand the gate back to the .env", async () => {
     // The row is what `configured.source` reports as "db", so the Console's Stop is enabled here —
     // but deleting it would let MCP_PUBLIC_URL win again and the gate would stay published. The

@@ -95,6 +95,29 @@ afterAll(async () => {
   await pool.query(`delete from connection_health where user_id = any($1)`, [[...MINE]]);
 });
 
+// Review B1: checkHealth itself applies the hold of a connection not heard since a wake (the loop's test,
+// src/wake/wake-fair.test.ts, runs the same rule over rows in memory). MUTATION: leave `wakeHeld` out of the
+// wordToRecord call in checkHealth → red.
+describe.skipIf(!HAS_DB)("after a wake, the check holds a connection that was not heard since", () => {
+  it("holds its word for the worse, and records it once WAKE_HOLD_MAX_MS have passed", async () => {
+    const { WAKE_HOLD_MAX_MS } = await import("../sync/resume.js");
+    const fine = await connector(U1, "mail");
+    await run();
+    expect((await stored(fine)).word).toBe("delivering");
+    script.set(fine, "stopped");
+
+    const recent = new check.WakeMemory();
+    recent.noteWake(Date.now() - 60_000);
+    await check.checkHealth({ derive, wake: recent, wallNow: Date.now() });
+    expect((await stored(fine)).word).toBe("delivering");
+
+    const long = new check.WakeMemory();
+    long.noteWake(Date.now() - WAKE_HOLD_MAX_MS - 60_000);
+    await check.checkHealth({ derive, wake: long, wallNow: Date.now() });
+    expect((await stored(fine)).word).toBe("stopped");
+  });
+});
+
 describe.skipIf(!HAS_DB)("the check writes each connection's present word", () => {
   // Mutation: a connection first seen calm gets a place → a new healthy connection is told.
   it("first seen: delivering and removed get no place; any other word gets one; an idle check writes nothing", async () => {

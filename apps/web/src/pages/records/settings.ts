@@ -51,7 +51,7 @@ export const NOT_SERVED = {
    *  remains genuinely unknowable is whether `tailscale serve` is armed: Postern issues no
    *  `tailscale` command and holds no tailnet identity (ADR 0035 §D9), so it cannot see that flag.
    *  Do not re-widen this caption onto a row whose state the gateway now reports. */
-  remoteAccess: "Set on the box — not visible here.",
+  remoteAccess: "Set on this computer — not visible here.",
   /**
    * FUNNEL REACHABILITY — the other half of the same unknowable, on the row below (#118).
    *
@@ -66,7 +66,7 @@ export const NOT_SERVED = {
    * exists to prevent.
    */
   funnelReach:
-    "Tailscale Funnel, set up on the box, opens it to the internet. Postern runs no Tailscale command, so it can’t see whether Funnel is open.",
+    "Tailscale Funnel, set up on this computer, opens it to the internet. Postern runs no Tailscale command, so it can’t see whether Funnel is open.",
   // There is no `appearanceNight` key. Night is not an unserved VALUE, which is what this object is
   // for — it is an undesigned MODE (§17.0), so Settings draws no appearance control at all rather
   // than degrading one. Adding a caption here again would be the first step back to a disabled
@@ -125,7 +125,7 @@ export const SET_ADDRESS_ACTION = "Set the address…";
 export const EXPOSURE_PROBLEM: Record<BridgeProblem, string> = {
   db_unreadable: "Can’t change this until the database answers again.",
   db_invalid: "This build can’t use the saved address; stop publishing to clear it.",
-  env_invalid: "The box’s MCP_PUBLIC_URL is refused here; unset it to use this setting.",
+  env_invalid: "The MCP_PUBLIC_URL set on this computer is refused here; unset it to use this setting.",
 };
 
 /** The state half of a problem sentence when this process mounted NOTHING. Only that is said: Postern
@@ -177,10 +177,10 @@ export const EXPOSURE_SERVING_HERE = "This gateway is answering on this address.
  * with this reason, never enabled-then-failing, and the reason NAMES the variable: a control that
  * is unavailable without saying why is indistinguishable from a broken one.
  */
-export const EXPOSURE_ENV_SOURCED = "The box’s MCP_PUBLIC_URL sets this address; unset it and restart to change it here.";
+export const EXPOSURE_ENV_SOURCED = "MCP_PUBLIC_URL on this computer sets this address; unset it and restart Postern to change it here.";
 
 /** The disabled Stop control's own short reason. The full one is the sentence beside it. */
-export const EXPOSURE_ENV_SOURCED_SHORT = "Set by MCP_PUBLIC_URL on the box.";
+export const EXPOSURE_ENV_SOURCED_SHORT = "Set by MCP_PUBLIC_URL on this computer.";
 
 /** The status-dot tone for the public-address row. `attention` is reserved for the one state that
  *  is neither on nor off: the gate is answering the internet and the operator has asked it to stop. */
@@ -478,7 +478,7 @@ export interface SetupStep {
  */
 export const TAILSCALE_SETUP_STEPS: readonly SetupStep[] = [
   { text: "A Tailscale account — the free personal plan covers a household.", code: null, inTailscaleConsole: false },
-  { text: "This machine signed into it, on the box:", code: "tailscale up", inTailscaleConsole: false },
+  { text: "This computer signed into it:", code: "tailscale up", inTailscaleConsole: false },
   { text: "MagicDNS, on.", code: null, inTailscaleConsole: true },
   { text: "HTTPS certificates, on.", code: null, inTailscaleConsole: true },
   { text: "The funnel attribute in your tailnet policy, scoped to this machine’s tag.", code: null, inTailscaleConsole: false },
@@ -491,7 +491,7 @@ export const SETUP_SILENT_PAIR = "Marked steps fail silently: the port never ans
 
 export const SETUP_HOSTNAME_LABEL = "Where the hostname comes from";
 export const SETUP_HOSTNAME_CODE = "tailscale status";
-export const SETUP_HOSTNAME = `Run it on the box, or look in Tailscale’s admin console. Your address looks like ${PUBLIC_URL_PLACEHOLDER}, nothing after.`;
+export const SETUP_HOSTNAME = `Run it on this computer, or look in Tailscale’s admin console. Your address looks like ${PUBLIC_URL_PLACEHOLDER}, nothing after.`;
 
 export const SETUP_COMMAND_LABEL = "Then publish the port";
 
@@ -509,7 +509,7 @@ export function funnelCommand(port: string | null): string {
 
 /** `--bg` is not decoration — the runbook's own warning, at the place the command is copied. What a
  *  Ctrl-C does to a foreground Funnel is the field guide's. */
-export const SETUP_COMMAND_NOTE = "Run it once on the box. Keep --bg, or the command holds your terminal.";
+export const SETUP_COMMAND_NOTE = "Run it once on this computer. Keep --bg, or the command holds your terminal.";
 
 /**
  * Why 443 and not one of the other two Funnel ports — the lesson that cost this project a debugging

@@ -153,6 +153,25 @@ export function seriesIcs(
   return ics(lines);
 }
 
+/** Epoch ms of a time, a time without a zone read as UTC (as the container did). */
+const ms = (t: ICAL.Time): number => t.toUnixTime() * 1000;
+
+/** A floating time whose wall clock is the UTC wall clock of `d`: what ICAL.Time.fromJSDate gave on UTC. */
+function floatingUtc(d: Date): ICAL.Time {
+  return new ICAL.Time(
+    {
+      year: d.getUTCFullYear(),
+      month: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+      hour: d.getUTCHours(),
+      minute: d.getUTCMinutes(),
+      second: d.getUTCSeconds(),
+      isDate: false,
+    },
+    ICAL.Timezone.localTimezone,
+  );
+}
+
 /**
  * What a build BEFORE the repeating-event fix stored for one resource at time `now`: it handed the
  * window start to `ICAL.Event.iterator()`, which REPLACES the series' first date, so an old series got
@@ -183,25 +202,24 @@ export function legacyRows(
       ev.relateException(new ICAL.Event(ov));
     const uid = ev.uid;
     if (!ev.isRecurring()) continue;
-    const seed =
-      ev.startDate.toJSDate().getTime() < winStart
-        ? ICAL.Time.fromJSDate(new Date(winStart), false)
-        : undefined;
+    // As the older build ran in its container: a time without a zone read as UTC (src/utc.ts), whatever the
+    // zone of the machine that runs the test.
+    const seed = ms(ev.startDate) < winStart ? floatingUtc(new Date(winStart)) : undefined;
     const it = ev.iterator(seed);
     let next: ICAL.Time | null;
     let n = 0;
     while ((next = it.next()) && n < max) {
       n++;
       const d = ev.getOccurrenceDetails(next);
-      const ms = d.startDate.toJSDate().getTime();
-      if (ms > winEnd) break;
-      if (ms < winStart) continue;
+      const at = ms(d.startDate);
+      if (at > winEnd) break;
+      if (at < winStart) continue;
       out.push({
         soid: `${uid}::${d.recurrenceId.toICALString()}`,
         uid,
         summary: d.item.summary ?? null,
-        startsAt: d.startDate.toJSDate().toISOString(),
-        endsAt: d.endDate ? d.endDate.toJSDate().toISOString() : null,
+        startsAt: new Date(ms(d.startDate)).toISOString(),
+        endsAt: d.endDate ? new Date(ms(d.endDate)).toISOString() : null,
       });
     }
   }

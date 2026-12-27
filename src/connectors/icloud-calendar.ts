@@ -122,6 +122,17 @@
 //      never a real occurrence is claimed as a removal, when every copy that lost the id lost it so.
 // A takeover read (ONE ID, MANY COPIES) claims nothing: it updates a row that exists. The REGISTRY's
 // calendar object has no 7-day history rule (src/core/schema.ts): these claims decide alone.
+//
+// THE UTC REWRITE (docs/specs/the-npm-install-behaves-as-the-container-did.md, acceptance 2). A build before
+// this one read a time without a zone (an all-day date, a floating time) in the PROCESS's zone, and the npm
+// install ran in the machine's zone: east of UTC it stored an all-day event on the evening before. A row is
+// written again only when its event changes, so such a row stays wrong. Every collection state this build
+// writes says ZONE_MARK; one without it has each event it tracks owed ONE read from the source that writes
+// every row it holds, as a changed body does (`rewrite`). A row that was right is written with the same
+// values, and the record of changes records nothing; a wrong row is updated to its right value, one `changed`
+// entry, which no claim can silence and which is true. The read claims as a re-read does, so a new row is not
+// made news by it. A key leaves the list when it is read; the mark is saved with the cursor, so it happens
+// once. Rows that already left tracking (history behind the window) cannot be asked for and stay as they are.
 
 // SECURITY (S1): ctx.secret is the ASP and ctx.username the Apple ID — both credentials, never
 // logged. Every failure throws a clean `apple: …` message (dav-core masks upstream detail). The one
@@ -152,6 +163,9 @@ import {
 import { RetryableError } from "../sync/errors.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** A collection state whose rows read a time without a zone as UTC (CalCollectionState.zone, THE UTC REWRITE). */
+const ZONE_MARK = "utc";
 
 // The window (ADR 0030): occurrences from PAST_DAYS back to the forward horizon get rows.
 const EXPAND_PAST_DAYS = 90;
@@ -280,6 +294,16 @@ interface CalCollectionState {
    */
   repair?: string[];
   /**
+   * ZONE_MARK when this build wrote the state: its rows read a time without a zone as UTC (timeToMs). A state
+   * without it may hold rows that an earlier build stored in the machine's zone, east or west of UTC.
+   */
+  zone?: string;
+  /**
+   * Keys owed ONE read that writes every row they hold (THE UTC REWRITE in the header): set for every tracked
+   * key of a state without ZONE_MARK. A key leaves the list when it is read.
+   */
+  rewrite?: string[];
+  /**
    * Keys of the events Postern first met in a FIRST READ of this collection (the connection's first
    * load, or the first read of a calendar new to the account), and that no change report has listed
    * since: only these can be loaded history (CLAIMS). Stored as a bitmap over the sorted keys of
@@ -321,11 +345,17 @@ function textOf(v: unknown): string | null {
   return typeof v === "string" ? v : null;
 }
 
+// A TIME WITHOUT A ZONE (an all-day date, a floating time) IS READ AS UTC, as the container read it: an all-day
+// event is stored at UTC midnight of its date, as Google's and Microsoft's are. ical.js `toJSDate()` reads such
+// a time in the PROCESS's zone (`new Date(y, m, d)`), which on a machine east of UTC stored an all-day event on
+// the evening before. `toUnixTime()` is what `toJSDate()` itself uses for every time that has a zone, and it
+// reads a time without one as UTC. (The process is on UTC as well, src/utc.ts; this holds without it.)
+
 function timeToIso(t: ICAL.Time | null | undefined): string | null {
   if (t == null) return null;
   try {
-    const d = t.toJSDate();
-    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    const ms = timeToMs(t);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
   } catch {
     return null;
   }
@@ -334,7 +364,7 @@ function timeToIso(t: ICAL.Time | null | undefined): string | null {
 /** Epoch ms of an ICAL.Time (NaN when it has none). May throw: callers decide what a throw costs. */
 function timeToMs(t: ICAL.Time | null | undefined): number {
   if (t == null) return NaN;
-  return t.toJSDate().getTime();
+  return t.toUnixTime() * 1000;
 }
 
 /** The DTSTART TZID as embedded (IANA); "floating"/"UTC" and unset resolve sensibly, never a table. */
@@ -976,7 +1006,7 @@ export function expandCalendarObject(
   let vevents: ICAL.Component[];
   try {
     const comp = new ICAL.Component(ICAL.parse(body));
-    // Register the resource's embedded VTIMEZONEs so toJSDate() resolves TZIDs correctly.
+    // Register the resource's embedded VTIMEZONEs so a time's TZID resolves to its offsets.
     for (const vt of comp.getAllSubcomponents("vtimezone")) {
       try {
         const tz = new ICAL.Timezone(vt);
@@ -1104,6 +1134,7 @@ function parseCollection(url: string, o: Record<string, unknown>): CalCollection
   };
   const owed = Array.isArray(o.owed) ? o.owed.filter((x): x is string => typeof x === "string") : [];
   const repair = Array.isArray(o.repair) ? o.repair.filter((x): x is string => typeof x === "string") : [];
+  const rewrite = Array.isArray(o.rewrite) ? o.rewrite.filter((x): x is string => typeof x === "string") : [];
   const unread: Record<string, Unread> = {};
   for (const [href, v] of Object.entries(isPlainObject(o.unread) ? o.unread : {})) {
     const u = parseUnread(v);
@@ -1123,6 +1154,8 @@ function parseCollection(url: string, o: Record<string, unknown>): CalCollection
     owed: [...new Set(owed.map(keyOf))],
     unread,
     repair: [...new Set(repair.map(keyOf))],
+    ...(typeof o.zone === "string" ? { zone: o.zone } : {}),
+    rewrite: [...new Set(rewrite.map(keyOf))],
     // A cursor from an earlier build does not say how its events came: each counts as met in a first read.
     loaded: !Object.hasOwn(o, "loaded")
       ? Object.keys(hrefSoids)
@@ -1237,6 +1270,8 @@ type Remembered =
       unread: Unread | null;
       /** Still owed the repair (CLAIMS): nothing of this build has read it yet. */
       repair: boolean;
+      /** Still owed the UTC rewrite (CalCollectionState.rewrite). */
+      rewrite: boolean;
       /** Met in a first read, and listed by no change report since (CalCollectionState.loaded). */
       loaded: boolean;
     }
@@ -1289,6 +1324,8 @@ interface CollectionRun {
   reportCopies: Set<string> | null;
   /** Keys owed the repair (CalCollectionState.repair). */
   repair: Set<string>;
+  /** Keys owed the UTC rewrite (CalCollectionState.rewrite). */
+  rewrite: Set<string>;
   /** The stored cursor has no state for the collection: this is its first read (CLAIMS). */
   firstRead: boolean;
   /** Keys met in a first read and listed by no report since (CalCollectionState.loaded). */
@@ -1454,6 +1491,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       const sendAs: Record<string, string> = { ...(stored.sendAs ?? {}) };
       const owed = new Set(stored.owed ?? []);
       const repair = new Set(stored.repair ?? []);
+      const rewrite = new Set(stored.rewrite ?? []);
       const loaded = new Set(stored.loaded ?? []);
       const unread: Record<string, Unread> = {};
       for (const [key, u] of Object.entries(stored.unread ?? {})) unread[key] = clampUnread(u, now);
@@ -1481,6 +1519,9 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           if (stored.rereadAt == null && soids.length > 0) repair.add(key);
         }
       }
+      // THE UTC REWRITE: a state that an earlier build wrote may hold rows of a time without a zone stored in
+      // the machine's zone. Every event it tracks is owed one read that writes all of its rows (see the header).
+      if (storedAs != null && stored.zone !== ZONE_MARK) for (const key of Object.keys(hrefSoids)) rewrite.add(key);
       // What this process decided after the cursor it was given was written (see the memory note).
       for (const [copy, r] of remembered.hrefs) {
         const [url, key] = splitMemKey(copy);
@@ -1497,6 +1538,8 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           else delete unread[key];
           if (r.repair) repair.add(key);
           else repair.delete(key);
+          if (r.rewrite) rewrite.add(key);
+          else rewrite.delete(key);
           if (r.loaded) loaded.add(key);
           else loaded.delete(key);
         } else if (r.kind === "removed") {
@@ -1507,15 +1550,20 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
           delete unread[key];
           owed.delete(key);
           repair.delete(key);
+          rewrite.delete(key);
           loaded.delete(key);
         } else if (key in hrefSoids) {
           retryAt[key] = Math.max(retryAt[key] ?? 0, r.notBefore);
         }
       }
-      // An event owed a read is due now (unless it is waiting out a retry).
+      // An event owed a read is due now (unless it is waiting out a retry); so is one owed the UTC rewrite.
       for (const key of owed) {
         if (key in hrefSoids) rereadAt[key] = Math.min(rereadAt[key] ?? now, now);
         else owed.delete(key);
+      }
+      for (const key of rewrite) {
+        if (key in hrefSoids) rereadAt[key] = Math.min(rereadAt[key] ?? now, now);
+        else rewrite.delete(key);
       }
       const failingAtStart = new Set(Object.keys(unread));
       return {
@@ -1528,6 +1576,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         read: new Set<string>(),
         reportCopies: null,
         repair,
+        rewrite,
         firstRead,
         loaded,
         startCtag: null,
@@ -1580,6 +1629,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       owed,
       unread: run.state.unread[key] ?? null,
       repair: run.repair.has(key),
+      rewrite: run.rewrite.has(key),
       loaded: run.loaded.has(key),
     });
 
@@ -1610,9 +1660,9 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         return;
       }
       // A changed body, or one owed a full read, rewrites every row; an unchanged body re-read writes
-      // only the rows it did not hold.
+      // only the rows it did not hold. One owed the UTC rewrite writes every row too, and claims as a re-read.
       const owedRead = owed.has(key);
-      const writeAll = changed || owedRead;
+      const writeAll = changed || owedRead || run.rewrite.has(key);
       const heldSet = new Set(held);
       // CLAIMS: on what evidence a new row's appearance here is not news. Only an event met in a first
       // read can be history; one a report brought is news, but for the next plain dates of its series.
@@ -1650,6 +1700,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         m.set(copy, { rec, mustWrite: writeAll || !heldSet.has(id), basis });
       }
       run.repair.delete(key);
+      run.rewrite.delete(key);
       state.hrefSoids[key] = x.track;
       delete state.retryAt[key];
       delete state.unread[key];
@@ -1688,6 +1739,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       delete run.state.unread[key];
       run.owed.delete(key);
       run.repair.delete(key);
+      run.rewrite.delete(key);
       run.loaded.delete(key);
       removals.add(copy);
       run.reportCopies?.add(copy);
@@ -1964,6 +2016,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
               owed: runByUrl.get(url)?.owed.has(key) ?? false,
               unread: null,
               repair: runByUrl.get(url)?.repair.has(key) ?? false,
+              rewrite: runByUrl.get(url)?.rewrite.has(key) ?? false,
               loaded: runByUrl.get(url)?.loaded.has(key) ?? false,
             },
       );
@@ -1992,6 +2045,7 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
       for (const k of Object.keys(s.unread)) if (!(k in s.hrefSoids)) delete s.unread[k];
       for (const k of run.owed) if (!(k in s.hrefSoids)) run.owed.delete(k);
       for (const k of run.repair) if (!(k in s.hrefSoids)) run.repair.delete(k);
+      for (const k of run.rewrite) if (!(k in s.hrefSoids)) run.rewrite.delete(k);
       unreadCount += Object.keys(s.unread).length;
       const entry: StoredCollection = {
         syncToken: s.syncToken,
@@ -2002,10 +2056,13 @@ export class IcloudCalendarConnector implements Connector<CalendarEventRow> {
         readAt: now,
         // Always written, an empty set too: its absence means a cursor from an earlier build.
         loaded: encodeKeySet(Object.keys(s.hrefSoids), run.loaded),
+        // Always written: its absence means rows that may be in an earlier build's zone (THE UTC REWRITE).
+        zone: ZONE_MARK,
       };
       if (Object.keys(s.sendAs).length > 0) entry.sendAs = s.sendAs;
       if (run.owed.size > 0) entry.owed = [...run.owed];
       if (run.repair.size > 0) entry.repair = [...run.repair];
+      if (run.rewrite.size > 0) entry.rewrite = [...run.rewrite];
       if (Object.keys(s.unread).length > 0) entry.unread = s.unread;
       nextCursor.collections[run.col.url] = entry;
     }

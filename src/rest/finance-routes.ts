@@ -30,6 +30,7 @@ import {
 import { QueryValidationError } from "../core/query.js";
 import { financeHealth } from "../core/freshness.js";
 import { FRESHNESS_COLS, rowFreshness, type FreshnessRow } from "../core/context.js";
+import { compareText } from "../core/text-order.js";
 
 /** A single provider's contribution to a bank (one per distinct connector under the institution). */
 export interface FinanceBankProvider {
@@ -404,7 +405,7 @@ export function summarizeBanks(
 
   // Stable display order: institution name, then mask.
   out.sort(
-    (a, b) => a.institution.localeCompare(b.institution) || (a.mask ?? "").localeCompare(b.mask ?? ""),
+    (a, b) => compareText(a.institution, b.institution) || compareText(a.mask ?? "", b.mask ?? ""),
   );
   return out;
 }

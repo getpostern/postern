@@ -88,7 +88,7 @@ Do not put the home folder on a synced or shared drive, such as a cloud folder o
 | `pg/password` | the database's password, made at random on the first start |
 | `run/` | the database's socket, and the lock that keeps a second Postern off this folder |
 | `runtime/` | on Linux, the library links that the database programs need |
-| `logs/` | Postern's output |
+| `logs/` | Postern's output, and the database's. A file past 10 MB is cut back to its last 10 MB, kept as one older copy (`.1`), at each start and at a check every ten minutes |
 | `backups/` | the backups that `postern backup` writes |
 
 **Only your user can read it.** Postern makes the folder so that no other user on the machine can read the files or reach the database. It checks this again at each start, and it refuses a home folder that belongs to another user. The database has no network listener, also not on `127.0.0.1`: only a socket in `run/`.
@@ -165,6 +165,13 @@ The container image is no longer published and gets no updates: 0.1.4 is the las
 4. Check the new install. Only then stop the old containers for good with `docker compose down`.
 
 **`docker compose down -v` deletes the old data and the old vault key.** Run it only after you have checked the new install and hold the backup file off the machine. Until then, the stopped Docker install is your way back.
+
+**`contains` folds case by other rules after the move.** In a query, `contains` matches text without regard to case. The database of the Docker install folded case by the rules of its system's C library. The database that the npm install brings uses Unicode's rules (ICU), the same on every Mac and Linux machine. For most text the two agree, but a few letters differ:
+
+- `contains: "istanbul"` finds "İstanbul" (with a dotted capital İ) on the Docker install, and does not find it on the npm install.
+- `contains: "σ"` finds "ΟΔΟΣ", a word that ends in a capital Σ, on the Docker install, and does not find it on the npm install, where that Σ folds to the final form ς.
+
+This comes from the database, not from your data: nothing is lost in the move. If an agent searches names in Turkish or in Greek, it can search for both forms.
 
 ## 2. The shape of a connection
 

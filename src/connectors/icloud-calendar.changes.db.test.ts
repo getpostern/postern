@@ -12,7 +12,7 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { RawRecord } from "./types.js";
-import { IcloudCalendarConnector } from "./icloud-calendar.js";
+import { IcloudCalendarConnector, expandCalendarObject } from "./icloud-calendar.js";
 import { CAL_COLLECTION, FakeCalTransport, legacyRows, seriesIcs, type CalRound } from "./icloud-calendar.fixtures.js";
 import { davHrefKey, type DavCollection, type DavObject } from "./dav-core.js";
 
@@ -724,5 +724,109 @@ describe.skipIf(!HAS_DB)("iCloud calendar: the record holds real news and only t
     const at = (await due(c, [edited])) + DAY;
     const log = await sync(c, { [URL]: { present: [edited], nextToken: "t2", ctag: "c2" } }, at);
     expect(log.map(line)).toEqual([`appeared REVIEW::${ical(slot)}`]);
+  });
+  // THE UTC REWRITE (docs/specs/the-npm-install-behaves-as-the-container-did.md, acceptance 2). An npm install
+  // of 0.3.0 east of UTC stored an all-day event on the evening before, and its cursor has no zone mark. The
+  // first sync after the upgrade reads each tracked event once: the wrong row gets ONE `changed` entry (true,
+  // and no claim can silence it), a right row gets none, and the next sync records nothing.
+  // MUTATIONS: never owe the rewrite → no entry for the wrong row (red); owe it on every run → the second
+  // sync asks for the bodies again (red).
+  it("a row that an earlier build stored in the machine's zone is put right once, with one true entry", async () => {
+    const c = await connection();
+    const allDay = obj("holiday", [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Example//Invented//EN",
+      "BEGIN:VEVENT",
+      "UID:ZONE-HOLIDAY",
+      "SUMMARY:Invented holiday",
+      "DTSTART;VALUE=DATE:20270310",
+      `LAST-MODIFIED:${BEFORE}`,
+      "DTSTAMP:20260101T000000Z",
+      "END:VEVENT",
+      "END:VCALENDAR",
+      "",
+    ].join("\r\n"));
+    const meeting = obj("meeting", seriesIcs("ZONE-MEET", ["DTSTART:20270201T150000Z", "DTEND:20270201T160000Z", `LAST-MODIFIED:${BEFORE}`]));
+    await sync(c, { [URL]: { changed: [allDay, meeting], nextToken: "t1", ctag: "c1" } });
+    await watchFrom(c);
+
+    // What 0.3.0 left on a machine at UTC+05:30: the all-day row at local midnight, and a cursor with no mark.
+    await pool.query(
+      `update calendar_events
+          set starts_at = '2027-03-09T18:30:00Z', raw = jsonb_set(raw, '{starts_at}', '"2027-03-09T18:30:00.000Z"')
+        where connection_id = $1 and source_object_id = 'ZONE-HOLIDAY'`,
+      [c.id],
+    );
+    const cur = await cursorOf(c);
+    for (const col of Object.values(cur.collections)) delete col.zone;
+    await setCursor(c, cur);
+    restart(c); // the upgrade: a new process, with no memory of the runs before it
+    const before = (await entries(c.id)).length;
+    c.transport.takeCalls();
+
+    const log = await sync(c, { [URL]: { present: [allDay, meeting], nextToken: "t1", ctag: "c1" } }, TODAY + HOUR);
+    // The damage planted above was itself recorded once (the test's own update): only what the sync adds counts.
+    expect((await entries(c.id)).length - before).toBe(log.length);
+    expect(log.map(line)).toEqual(["changed ZONE-HOLIDAY"]);
+    const fields = log[0].fields as Record<string, [unknown, unknown]>;
+    expect(Object.keys(fields)).toContain("starts_at");
+    expect(String(fields.starts_at[1])).toMatch(/^2027-03-10T00:00:00/);
+    const row = await pool.query(
+      `select starts_at from calendar_events where connection_id = $1 and source_object_id = 'ZONE-HOLIDAY'`,
+      [c.id],
+    );
+    expect((row.rows[0].starts_at as Date).toISOString()).toBe("2027-03-10T00:00:00.000Z");
+    expect((await cursorOf(c)).collections[URL].zone).toBe("utc");
+    c.transport.takeCalls();
+
+    // Once: the next sync asks for no body and records nothing.
+    expect(await sync(c, { [URL]: { present: [allDay, meeting], nextToken: "t1", ctag: "c1" } }, TODAY + 2 * HOUR)).toEqual([]);
+    expect(c.transport.takeCalls().some((call) => call.op === "multiget")).toBe(false);
+  });
+  // Review S3: what every upgraded install with a pending repair does in its first sync: the older repair (ADR 0041)
+  // and the UTC rewrite in ONE sync. The repair stays quiet; the one row that the older build stored in the
+  // machine's zone (an all-day event, as Postern 0.3.0 wrote it at UTC+05:30) gets one `changed` entry; nothing else
+  // is recorded. MUTATIONS: never owe the rewrite → no entry (red); a rewrite that claims nothing for the repair's
+  // rows does not change this, the repair's own claims decide them (the repair tests above).
+  it("the older repair and the UTC rewrite in one sync: the repair is quiet, the zone's row is one changed entry", async () => {
+    const c = await connection();
+    await olderBuild(c, [BDAY, REVIEW, COURSE]); // a cursor from before the repair: no due dates, no zone mark
+    const holiday = obj("holiday2", [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//Example//Invented//EN",
+      "BEGIN:VEVENT",
+      "UID:ZONE-H2",
+      "SUMMARY:Invented holiday",
+      "DTSTART;VALUE=DATE:20270310",
+      `LAST-MODIFIED:${BEFORE}`,
+      "DTSTAMP:20260101T000000Z",
+      "END:VEVENT",
+      "END:VCALENDAR",
+      "",
+    ].join("\r\n"));
+    // Its row as the older build stored it east of UTC: this build's values, five and a half hours early.
+    const [right] = expandCalendarObject(holiday.body, new Date(TODAY - 90 * DAY), new Date(TODAY + 414 * DAY)).records;
+    const early = (iso: unknown) => (typeof iso === "string" ? new Date(Date.parse(iso) - 5.5 * HOUR).toISOString() : iso);
+    const raw = right.raw as Record<string, unknown>;
+    const { ingestRecords } = await import("../sync/index.js");
+    const res = await ingestRecords(c.id, [
+      { ...right, raw: { ...raw, starts_at: early(raw.starts_at), ends_at: early(raw.ends_at) } },
+    ]);
+    expect(res.ok, res.error).toBe(true);
+    const cur = await cursorOf(c);
+    const col = cur.collections[URL] as { hrefSoids: Record<string, string[]> };
+    col.hrefSoids[holiday.href] = ["ZONE-H2"]; // as the older build wrote its hrefs: in the server's own form
+    expect(cur.collections[URL].zone).toBeUndefined(); // guard: the older build's cursor has no zone mark
+    await setCursor(c, cur);
+    restart(c); // the upgrade: a new process
+    const before = (await entries(c.id)).length;
+
+    const log = await sync(c, { [URL]: { present: [BDAY, REVIEW, COURSE, holiday], nextToken: "tok-old", ctag: "ctag-old" } });
+    expect((await entries(c.id)).length - before).toBe(log.length);
+    expect(log.map(line)).toEqual(["changed ZONE-H2"]);
+    expect(Object.keys(log[0].fields ?? {})).toContain("starts_at");
+    expect((await live(c, "BDAY::"))).toContain("BDAY::20270305"); // guard: the repair ran in the same sync
   });
 });

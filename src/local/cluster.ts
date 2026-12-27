@@ -5,7 +5,7 @@
 // (design note, probe 1). On Linux its dynamic shared memory is a file in the data folder, so that systemd's
 // RemoveIPC has nothing of it to remove at logout.
 
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -23,7 +23,7 @@ import pg from "pg";
 import type { PosternHome } from "./seams.js";
 import { LocalRefusal, homeInternals } from "./home.js";
 import type { DbPrograms } from "./programs.js";
-import { realProc, signalUntilGone, sleep, type ProcDeps } from "./proc.js";
+import { parentPid, realProc, signalUntilGone, sleep, type ProcDeps } from "./proc.js";
 
 /** The number in the socket's name. There is no TCP port: listen_addresses is empty. */
 export const SOCKET_PORT = 54321;
@@ -142,20 +142,6 @@ export function checkDataDirMajor(dataDir: string): void {
             `belongs to one Postgres major, so Postern does not touch it. Use the Postern version that made it, ` +
             `or move with a backup. Nothing was changed.`,
     );
-  }
-}
-
-/** The parent process id of `pid`, by `ps`; null when there is none. */
-function parentPid(pid: number): number | null {
-  try {
-    const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const n = Number(out.trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
   }
 }
 
@@ -375,6 +361,9 @@ export function postmasterShmId(dataDir: string): number | null {
   }
 }
 
+/** How long a stop waits for a fast shutdown, then for an immediate one, before it kills the server. */
+export const SERVER_STOP_WAITS_MS = { fast: 20_000, immediate: 5_000 } as const;
+
 /** The database server of one data folder, as a child of this process. */
 export class BundledServer {
   private child: ChildProcess | null = null;
@@ -411,6 +400,13 @@ export class BundledServer {
       "log_timezone=UTC",
     ];
     if (process.platform === "linux") a.push("-c", "dynamic_shared_memory_type=mmap");
+    // A COMMIT THAT WAS ACKNOWLEDGED SURVIVES A POWER CUT (docs/specs/the-npm-install-behaves-as-the-container-
+    // did.md, item 10). On macOS the default (`open_datasync`) and `fsync` do not empty the drive's cache; only
+    // F_FULLFSYNC does, and Postgres uses it for the write-ahead log and for the data files at a checkpoint when
+    // this is set. Measured on the bundled server: a commit takes about 4.4 ms instead of 0.05 ms (which never
+    // waited for the disk), and 50,000 rows in batches of 200, as the sync runner writes them, take about 2.3 s
+    // instead of 0.6 s. On Linux `fdatasync` already empties the cache, so nothing changes there.
+    if (process.platform === "darwin") a.push("-c", "wal_sync_method=fsync_writethrough");
     return a;
   }
 
@@ -474,9 +470,9 @@ export class BundledServer {
     const gone = new Promise<void>((resolve) => child.once("exit", () => resolve()));
     const within = (ms: number) => Promise.race([gone.then(() => true), sleep(ms).then(() => false)]);
     child.kill("SIGINT");
-    if (!(await within(20_000))) {
+    if (!(await within(SERVER_STOP_WAITS_MS.fast))) {
       child.kill("SIGQUIT");
-      if (!(await within(5_000))) {
+      if (!(await within(SERVER_STOP_WAITS_MS.immediate))) {
         child.kill("SIGKILL");
         await gone;
       }
