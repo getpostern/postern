@@ -22,7 +22,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { PosternHome } from "./seams.js";
@@ -288,8 +288,9 @@ export function refreshLoginEntry(home: PosternHome, deps: AutostartDeps): strin
   if (homeAt < 0 || words[homeAt + 1] !== home.root) return null; // not this home's entry
   const next = deps.platform === "darwin" ? refreshedPlist(text) : refreshedUnit(text);
   if (next === text) return null;
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, next, { flag: "w", mode: 0o644 });
+  // A new name of its own, created exclusively (never through a link put there), then renamed into place.
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, next, { flag: "wx", mode: 0o644 });
   renameSync(tmp, file);
   if (deps.platform === "linux") deps.run("systemctl", ["--user", "daemon-reload"]);
   return file;
