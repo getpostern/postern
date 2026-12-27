@@ -23,6 +23,7 @@ import { __beforePostForTests, __setRetryDelaysForTests, MAX_ATTEMPTS, sendDue }
 import { REMOVED_MESSAGE, type WakeUpRequest } from "../wake/console.js";
 import { sweep } from "../wake/requests.js";
 import { rejudgeRefusedByRule } from "../wake/rejudge.js";
+import { startWakeUps } from "../wake/index.js";
 import { lookupListed } from "../wake/sender.js";
 import { onNudge } from "../wake/nudge.js";
 import { __setStreamTimingForTests, openStreamCount, streamsSettled } from "../mcp/events.js";
@@ -427,6 +428,11 @@ describe.skipIf(!HAS_DB)("a delivery the address rules refuse: the person sees n
     expect(view(ids.notListed)).toMatchObject({ category: "connection_refused", notAllowed: "not_listed" });
     expect(view(ids.never)).toMatchObject({ category: "connection_refused", notAllowed: "never" });
     expect(view(ids.closed)).toMatchObject({ category: "connection_refused", notAllowed: null });
+    // Only a call that went out and failed marks the streak as the receiver's: the refusals by rule do not.
+    // MUTATION: never set receiver_failed → RED.
+    expect((await rowOf(ids.closed)).receiver_failed).toBe(true);
+    expect((await rowOf(ids.notListed)).receiver_failed).toBe(false);
+    expect((await rowOf(ids.never)).receiver_failed).toBe(false);
     // The queue treats them alike: the same attempt count and the same next attempt, in the same round.
     const delivery = async (id: string) => (await pool.query(`select attempts, next_attempt_at, last_error from wake_deliveries where request_id = $1`, [id])).rows[0];
     const [dn, dc, dv] = [await delivery(ids.notListed), await delivery(ids.closed), await delivery(ids.never)];
@@ -542,7 +548,11 @@ describe.skipIf(!HAS_DB)("a delivery the address rules refuse: the person sees n
     const refreshed = (await rowOf(id)).refreshed_at;
     const seen = events(receiver).length;
     await mail(LOCAL_USER_ID, conn, 1);
-    await rejudgeRefusedByRule({ now: clock.at() }); // what startWakeUps does when the process starts
+    // The upgrade: a process starts. Its loops are slow here, so the clock below drives the tick and the sender.
+    // MUTATION: the start does not judge refused requests → RED.
+    const stop = startWakeUps({ tickMs: 600_000, sendMs: 600_000 });
+    for (let i = 0; i < 100 && (await rowOf(id)).failing_since !== null; i++) await sleep(20);
+    await stop();
     await clock.until(async () => events(receiver).length > seen, 4, 15_000);
     expect(events(receiver).length).toBe(seen + 1);
     expect(await rowOf(id)).toMatchObject({ suspended: false, failing_since: null, last_error: null, refused_by_rule: null, failed_rounds: 0 });
