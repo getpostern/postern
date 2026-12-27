@@ -3,7 +3,7 @@
 // page, trap 3). Each helper here answers one question and changes nothing.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { LocalRefusal } from "./home.js";
 
 /** Is a process with this id alive? A process of another user counts as alive (EPERM). */
@@ -49,10 +49,17 @@ const PS_PATH = "/usr/bin:/bin";
 const PS_ENV: NodeJS.ProcessEnv =
   process.platform === "darwin" ? { PATH: PS_PATH, LC_CTYPE: "UTF-8" } : { PATH: PS_PATH, LC_ALL: "C.UTF-8" };
 
-function psArgs(pid: number, env: NodeJS.ProcessEnv): string | null {
+/** Where the reader looks: `ps` and the proc file system. A test points them at nothing. */
+export interface ReadFrom {
+  ps: string;
+  proc: string;
+}
+const READ_FROM: ReadFrom = { ps: PS, proc: "/proc" };
+
+function psArgs(pid: number, env: NodeJS.ProcessEnv, ps = PS): string | null {
   try {
     // -ww: never cut the line to a terminal width (the home path is at its end).
-    return execFileSync(PS, ["-ww", "-o", "args=", "-p", String(pid)], {
+    return execFileSync(ps, ["-ww", "-o", "args=", "-p", String(pid)], {
       encoding: "utf8",
       env,
       stdio: ["ignore", "pipe", "ignore"],
@@ -62,9 +69,9 @@ function psArgs(pid: number, env: NodeJS.ProcessEnv): string | null {
   }
 }
 
-function procCmdline(pid: number): string | null {
+function procCmdline(pid: number, proc = "/proc"): string | null {
   try {
-    const parts = readFileSync(`/proc/${pid}/cmdline`).toString("utf8").split("\0");
+    const parts = readFileSync(`${proc}/${pid}/cmdline`).toString("utf8").split("\0");
     if (parts.at(-1) === "") parts.pop();
     return parts.join(" "); // "" for a process with no command line (a zombie): it is nobody's lock
   } catch {
@@ -73,19 +80,63 @@ function procCmdline(pid: number): string | null {
 }
 
 /**
- * The command line of a live process (see above); null when there is no such process. Throws
- * ProcessUnreadable when the process is alive and its command line cannot be read. macOS and Linux.
+ * IS A LIVE PROCESS THIS USER'S? Every Postern process of a home runs as the home's own user (the home is
+ * refused to anyone else, home.ts), so a process of another user is never one: not the lock's holder, not this
+ * home's database server. This also keeps another user's process out of the reading below: with `hidepid` its
+ * command line cannot be read, which would be "cannot tell" for as long as it lives; without `hidepid` another
+ * user could copy a holder's command line onto a process with a reused pid.
+ *
+ * The portable answer is the kernel's own permission check: a signal 0 to a process of another user fails with
+ * EPERM, on macOS and on Linux, with no `ps` and no /proc. Only root may signal anyone; for root the process's
+ * owner is read (/proc/<pid> on Linux, `ps -o uid=` elsewhere). True: this user's; false: another user's, or
+ * gone; null: root, and the owner cannot be read.
  */
-export function commandLine(pid: number): string | null {
+export function ownedByThisUser(pid: number, from: ReadFrom = READ_FROM): boolean | null {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false; // EPERM: another user's; ESRCH: gone
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (uid !== 0) return true;
+  if (process.platform === "linux") {
+    try {
+      return statSync(`${from.proc}/${pid}`).uid === uid;
+    } catch {
+      // fall back to ps
+    }
+  }
+  try {
+    const out = execFileSync(from.ps, ["-o", "uid=", "-p", String(pid)], {
+      encoding: "utf8",
+      env: PS_ENV,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out === "" ? null : Number(out) === uid;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The command line of a live process of this user (see above); null when there is no such process, or when it is
+ * another user's. Throws ProcessUnreadable when the process is this user's (or may be) and its command line
+ * cannot be read. macOS and Linux. `from` is for a test.
+ */
+export function commandLine(pid: number, from: ReadFrom = READ_FROM): string | null {
   if (!isAlive(pid)) return null;
-  const fromProc = process.platform === "linux" ? procCmdline(pid) : null;
+  const mine = ownedByThisUser(pid, from);
+  if (mine === false) return null; // another user's, or gone: never this install's
+  if (mine === null) throw new ProcessUnreadable(pid, "its owner cannot be read");
+  const fromProc = process.platform === "linux" ? procCmdline(pid, from.proc) : null;
   if (fromProc !== null) return fromProc;
-  const fromPs = psArgs(pid, PS_ENV);
+  const fromPs = psArgs(pid, PS_ENV, from.ps);
   if (fromPs !== null && fromPs !== "") return fromPs;
   if (!isAlive(pid)) return null; // it ended meanwhile
   throw new ProcessUnreadable(
     pid,
-    process.platform === "linux" ? "neither /proc nor ps answers" : `${PS} gives no answer`,
+    process.platform === "linux" ? "neither /proc nor ps answers" : `${from.ps} gives no answer`,
   );
 }
 

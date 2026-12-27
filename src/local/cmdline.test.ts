@@ -19,8 +19,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { LocalRefusal, ensureHome, homeInternals, resolveHome } from "./home.js";
-import { CMDLINE_FORM, acquireLock, holdsHome, lockHolder, type LockInfo } from "./lock.js";
-import { ProcessUnreadable, type ProcDeps } from "./proc.js";
+import { CMDLINE_FORM, acquireLock, holdsHome, isRunOf, lockHolder, type LockInfo } from "./lock.js";
+import { ProcessUnreadable, commandLine, type ProcDeps } from "./proc.js";
 import { platformFacts } from "./preflight.js";
 import type { PosternHome } from "./seams.js";
 import * as cmd from "../cli/commands.js";
@@ -251,18 +251,114 @@ describe("where the system cannot tell, the command says so and changes nothing"
     }, 60_000);
   }
 
-  it("a lock of Postern 0.3.0 written without its command line, on a live pid, is not taken as stale", () => {
+  it("a lock of this build's form with no command line is nobody's", () => {
     const sees: ProcDeps = { isAlive: (p) => p === 4243, commandLine: () => "node x", bootId: () => null };
     const info: LockInfo = {
       pid: 4243,
       role: "run",
       home: home.root,
       startedAt: 1,
-      version: "0.3.0",
+      version: "0.0.1",
       cmdline: "",
       bootId: null,
+      form: CMDLINE_FORM,
     };
-    expect(() => holdsHome(info, home, sees)).toThrow(ProcessUnreadable);
-    expect(holdsHome({ ...info, form: CMDLINE_FORM }, home, sees)).toBe(false);
+    expect(holdsHome(info, home, sees)).toBe(false);
   });
+});
+
+// Review point 1: Postern 0.3.0 on a Linux without `ps` wrote its lock with an EMPTY command line. While that
+// supervisor runs, the upgraded commands must find it held (so `stop` stops it), and a lock whose pid now runs
+// something else must not block them. MUTATIONS: throw "cannot tell" for it again → red ("is held"); hold it for
+// any live pid → red ("not held").
+describe("a lock that 0.3.0 wrote with no command line", () => {
+  const legacyHome = () => resolveHome({ home: path.join(base, "legacy-empty-home") });
+  const lockOf = (pid: number): LockInfo => ({
+    pid,
+    role: "run",
+    home: legacyHome().root,
+    startedAt: 1,
+    version: "0.3.0",
+    cmdline: "",
+    bootId: null,
+  });
+
+  it("is held while its live process is a `run` of this home", async () => {
+    const h = legacyHome();
+    const { pid } = await longLived(
+      `console.log("up"); setInterval(() => {}, 1000);`,
+      ["run", "--home", h.root],
+      LOGIN_ENV,
+    );
+    expect(holdsHome(lockOf(pid), h)).toBe(true);
+  }, 120_000);
+
+  it("what counts as a run of this home", () => {
+    expect(isRunOf("node /opt/p/dist/cli/main.js run --home /h/a", "/h/a")).toBe(true);
+    expect(isRunOf("node /opt/p/dist/cli/main.js run --home=/h/a", "/h/a")).toBe(true);
+    expect(isRunOf("node /usr/local/bin/postern run", "/h/a")).toBe(true); // which home it serves: cannot tell
+    expect(isRunOf("node /opt/p/dist/cli/main.js run --home /h/b", "/h/a")).toBe(false);
+    expect(isRunOf("node /opt/p/dist/cli/main.js run --home /h/a/b", "/h/a")).toBe(false);
+    expect(isRunOf("sleep 30", "/h/a")).toBe(false);
+  });
+
+  it("is not held when its pid runs something else, or a run of another home", async () => {
+    const h = legacyHome();
+    const other = await longLived(
+      `console.log("up"); setInterval(() => {}, 1000);`,
+      ["run", "--home", "/elsewhere/h"],
+      LOGIN_ENV,
+    );
+    const plain = await longLived(`console.log("up"); setInterval(() => {}, 1000);`, [], LOGIN_ENV);
+    expect(holdsHome(lockOf(other.pid), h)).toBe(false);
+    expect(holdsHome(lockOf(plain.pid), h)).toBe(false);
+  }, 120_000);
+});
+
+// Review point 2: a process of another user is never the holder, also with its command line copied into the
+// lock. Pid 1 belongs to root, the test to a normal user. MUTATION: drop the owner check in commandLine → red.
+describe.skipIf(typeof process.getuid !== "function" || process.getuid() === 0)(
+  "a process of another user",
+  () => {
+    it("is never the holder of a lock, whatever line the lock holds", () => {
+      const line =
+        process.platform === "linux"
+          ? readFileSync("/proc/1/cmdline").toString("utf8").split("\0").filter(Boolean).join(" ")
+          : execFileSync("/bin/ps", ["-ww", "-o", "args=", "-p", "1"], {
+              encoding: "utf8",
+              env: { PATH: "/usr/bin:/bin", LC_CTYPE: "UTF-8" },
+            }).trim();
+      expect(line).not.toBe(""); // guard: the copied line is real
+      const home = resolveHome({ home: path.join(base, "owner-home") });
+      const copied: LockInfo = {
+        pid: 1,
+        role: "run",
+        home: home.root,
+        startedAt: 1,
+        version: "0.0.1",
+        cmdline: line,
+        bootId: null,
+        form: CMDLINE_FORM,
+      };
+      expect(commandLine(1)).toBeNull();
+      expect(holdsHome(copied, home)).toBe(false);
+    });
+  },
+);
+
+// Review point 4: the REAL reader, where it cannot read a live process of this user (no /proc, no ps), says "cannot
+// tell"; for a process that is gone it says there is none. MUTATION: return null instead of throwing → red.
+describe("the real reader where the system cannot read a command line", () => {
+  const nowhere = () => ({ ps: path.join(base, "no-ps-here"), proc: path.join(base, "no-proc-here") });
+
+  it("throws ProcessUnreadable for a live process of this user, and answers null once it is gone", async () => {
+    const { pid } = await longLived(`console.log("up"); setInterval(() => {}, 1000);`, [], LOGIN_ENV);
+    expect(() => commandLine(pid, nowhere())).toThrow(ProcessUnreadable);
+    const child = children.find((c) => c.pid === pid)!;
+    await new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+      child.kill("SIGKILL");
+    });
+    expect(commandLine(pid, nowhere())).toBeNull();
+  }, 120_000);
 });
