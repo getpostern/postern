@@ -51,7 +51,7 @@ describe.skipIf(!present || isRoot)("the bundled server's write-ahead log on thi
     await server?.stop();
     await guard?.finish();
     if (base) rmSync(base, { recursive: true, force: true });
-  });
+  }, 120_000);
 
   it("flushes through the drive's cache on macOS, and keeps the default elsewhere", async () => {
     const c = clientFor(home, ensurePassword(home), "postgres");

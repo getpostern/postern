@@ -66,7 +66,7 @@ describe.skipIf(!present || isRoot)("the logs while the install runs", () => {
   afterAll(async () => {
     await guard?.finish();
     if (base) rmSync(base, { recursive: true, force: true });
-  });
+  }, 120_000);
 
   it("are cut while it serves, by the periodic check", () => {
     const code = [

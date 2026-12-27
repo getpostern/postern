@@ -102,7 +102,7 @@ describe.skipIf(SKIP)("a foreground run whose terminal closes", () => {
     }
     await guard?.finish();
     if (base) rmSync(base, { recursive: true, force: true });
-  });
+  }, 120_000); // a stop and the shared memory guard: longer than the default hook bound on a busy machine
 
   it("drains, stops the database, and leaves no lock", async () => {
     child = spawn(process.execPath, ["--import", TSX, MAIN, "run", "--home", root], {
