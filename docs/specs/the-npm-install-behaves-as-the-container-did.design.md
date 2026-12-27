@@ -166,3 +166,8 @@ The sections above are the note as the lead read it. Where this section and an e
 - **Acceptance 2: an earlier build's cursor gets its zone mark in the two repair tests**, so that they still test the repair alone. A real cursor of that build has no mark, and then the rewrite also writes its right rows again with the same values. The database case restarts the connector before the upgrade's first sync: in one process, a just-written event is held back for a day.
 - **Item 8:** the hold after a wake counts on the monotonic clock from the moment the wake is seen; only the seeing uses the wall clock. A first tick that sees the wake does not poll; the re-installed timers poll after the jitter. The health check and the scheduler take their watch and their check as options, for the tests.
 - **Item 10:** no test or bound of the Home Assistant writer or of the sync batcher assumes a faster commit. The timed write tests run on the test database (Linux), and `test:db:bundled` starts its server with its own flags.
+
+## 15. Section 8 was not shipped
+
+The wake-from-sleep detector and the hold of section 8 were built twice and taken out again (two reverts on this branch). The plan's last section says why. Nothing of section 8 is in the code: `src/sync/scheduler.ts` and `src/wake/health-check.ts` are as they were before it.
+

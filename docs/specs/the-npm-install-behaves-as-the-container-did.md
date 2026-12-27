@@ -76,3 +76,12 @@ Everyone on the npm install, each for the items that match their machine. Item 1
 ## How the work is done
 
 One builder. A short design note first (`the-npm-install-behaves-as-the-container-did.design.md`): for each of the twelve items, confirmed or not from the code, the chosen fix in two or three sentences, and the test. Stop there and report; the build starts after the note is read. Then one correctness review, and a security look at the lock, the signals and the logs.
+
+## Changed during the build
+
+**Acceptance 9 (a wake from sleep is not news) is not met, and its build was taken out.** Two builds of it were blocked in review for the same class of fault: a word recorded and then taken back for a wake alone. The first held every word for two minutes after a wake; a poll that failed while the network came back was recorded `stopped` at about 2.5 minutes and `delivering` at 10. The second held each connection until it was heard, with a bound of 10 minutes counted from the first wake not heard since; a short wake followed by a long sleep used the bound up while the machine slept, so the next wake had no hold at all (`stopped` at 30 seconds, `delivering` at 1 to 3 minutes, in 8 of 8 runs).
+
+A second blocker of one class is a verdict on the requirement, not on the code. As written, the acceptance asks for two things that collide on a machine that sleeps: "not news" needs a hold until a connection had a fair hearing, and "a real outage within the same bound as today" needs a bound in time. A wake can bring no fair hearing at all (no poll due, a push connection that nothing can hear, a second process with no memory of the wake), and time asleep counts against any bound that a wall clock measures. The next plan for this must first decide what the health word of a connection means while the machine cannot hear it, and where that is kept: the review found that a hold in the memory of one process disagrees with a second process, and with `describe_context`, which derives the word live.
+
+Evidence item 8 stands: on a Mac that sleeps, the npm install records `stopped` for poll connections at a wake and takes it back after the next poll. The release notes say so. Everything else in this plan was built and reviewed.
+
