@@ -104,9 +104,11 @@ beforeAll(() => {
   packed = check(tgz, REPO_ROOT);
 }, 300_000);
 
+// The work folder holds the unpacked tree and the variants with their bundles: tens of thousands of
+// files, which a loaded runner took more than the default ten seconds to remove.
 afterAll(() => {
   if (work) rmSync(work, { recursive: true, force: true });
-});
+}, 120_000);
 
 describe("the packed tarball", () => {
   it("is named for the package's version", () => {
@@ -146,7 +148,7 @@ describe("the tarball check can fail", () => {
     tree = path.join(work, "tree");
     mkdirSync(tree, { recursive: true });
     execFileSync("tar", ["-xzf", tgz, "-C", tree]);
-  });
+  }, 120_000); // the whole package, its bundle included
 
   // A copy of the unpacked tree with one change, checked as a folder (packing each variant again took
   // seconds apiece). Only the cases about the bundle copy node_modules/; for the others the checker then
