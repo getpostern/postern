@@ -16,18 +16,6 @@
 // the scheduler's tick), so that the first of them to run after a wake already sees it. A resume is told to the
 // listeners at once, inside the look that saw it, and then once only.
 
-/**
- * AFTER A WAKE, A FAIR CHANCE (review B1). The network of a machine that just woke may take seconds to come back,
- * so a failed attempt in the first WAKE_SETTLE_MS after a wake is not a hearing: it says nothing of the source.
- * A connection gets no word for the worse until it was heard (a success at any time, or a failure of an attempt
- * made at least WAKE_SETTLE_MS after the wake before it), and the scheduler makes that attempt for every connection
- * it polled and did not hear since the wake. A network still down WAKE_SETTLE_MS after a wake counts as down.
- * The hold is bounded: WAKE_HOLD_MAX_MS after the FIRST wake a connection was not heard since, whatever wakes came
- * after, so a machine that wakes every few minutes cannot hide an outage.
- */
-export const WAKE_SETTLE_MS = 2 * 60_000;
-export const WAKE_HOLD_MAX_MS = 10 * 60_000;
-
 /** How far past its due time a tick must be on the wall clock to be a resume: one health check interval. */
 export const RESUME_GAP_MS = 30_000;
 /** How often the sampler ticks. */
