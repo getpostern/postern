@@ -400,6 +400,13 @@ export class BundledServer {
       "log_timezone=UTC",
     ];
     if (process.platform === "linux") a.push("-c", "dynamic_shared_memory_type=mmap");
+    // A COMMIT THAT WAS ACKNOWLEDGED SURVIVES A POWER CUT (docs/specs/the-npm-install-behaves-as-the-container-
+    // did.md, item 10). On macOS the default (`open_datasync`) and `fsync` do not empty the drive's cache; only
+    // F_FULLFSYNC does, and Postgres uses it for the write-ahead log and for the data files at a checkpoint when
+    // this is set. Measured on the bundled server: a commit takes about 4.4 ms instead of 0.05 ms (which never
+    // waited for the disk), and 50,000 rows in batches of 200, as the sync runner writes them, take about 2.3 s
+    // instead of 0.6 s. On Linux `fdatasync` already empties the cache, so nothing changes there.
+    if (process.platform === "darwin") a.push("-c", "wal_sync_method=fsync_writethrough");
     return a;
   }
 
