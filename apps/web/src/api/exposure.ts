@@ -44,7 +44,7 @@ export const NO_MCP_ENDPOINT = "This gate serves no MCP endpoint.";
  * recipes) — never on Home, which is a verdict and configures nothing. True of the server: the MCP
  * edge listens only when `MCP_HTTP_PORT` is set (src/index.ts, src/rest/exposure-routes.ts).
  */
-export const NO_MCP_ENDPOINT_FIX = "Set MCP_HTTP_PORT on the box and restart it.";
+export const NO_MCP_ENDPOINT_FIX = "Set MCP_HTTP_PORT on this computer and restart Postern.";
 
 /**
  * The MCP endpoint a public address implies: its origin plus the one path the edge serves.
