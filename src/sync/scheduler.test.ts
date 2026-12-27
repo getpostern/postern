@@ -111,16 +111,12 @@ beforeAll(async () => {
                   },
                 },
   }));
-  // A wake from sleep is under test in scheduler.resume.test.ts. Here the fake clock only moves with the timers,
-  // and vi.clearAllTimers() between cases stops a shared sampler, whose next look would then see a "wake".
-  vi.doMock("./resume.js", () => ({ resumeWatch: () => ({ check: () => false, onResume: () => () => {} }) }));
   ({ startScheduler, effectiveIntervalSec, effectiveToleranceSec, intervalFloorSec, HELD_RETRY_MS } = await import(
     "./scheduler.js"
   ));
 });
 
 afterAll(() => {
-  vi.doUnmock("./resume.js");
   vi.doUnmock("../db.js");
   vi.doUnmock("./runner.js");
   vi.doUnmock("./registry.js");

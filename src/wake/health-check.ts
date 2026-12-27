@@ -24,12 +24,6 @@
 // short-cadence connection is overdue at once, and that is Postern's own downtime, not a source's fault. Words that
 // a write began (needs_person, paused, removed) and a return to `delivering` are recorded at once.
 //
-// THE SAME HOLD AFTER A WAKE (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 8). A machine that
-// slept is a process that did not run: when it runs again, the hold counts again from that moment, for the same
-// START_HOLD_MS, and the scheduler polls every overdue connection again as at a start (src/sync/scheduler.ts). How
-// a wake is seen, on macOS and on Linux, is src/sync/resume.ts: each round looks before it decides, so the first
-// round after a wake is held. A source that is really down is recorded once the hold is over, as after a start.
-//
 // Started at boot in every process (src/index.ts), stopped at shutdown before the pool closes.
 //
 // BOUNDED ON THE SERVER. The transaction sets `idle_in_transaction_session_timeout` and `statement_timeout` for
@@ -43,7 +37,6 @@ import { pool } from "../db.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
 import { clockMayBegin, type HealthWord } from "../core/health-word.js";
 import { connectionWordOf } from "../core/connection-word.js";
-import { resumeWatch, type ResumeWatch } from "../sync/resume.js";
 
 /** How often a process checks. */
 export const HEALTH_CHECK_MS = 30_000;
@@ -246,22 +239,14 @@ export function roundOf(nowMs: number, startedMs: number, lastPruneMs: number, h
 
 /**
  * Start the loop: a check every HEALTH_CHECK_MS, the first one at once, held back for START_HOLD_MS after this
- * start and after each wake as above, and the prune at most every PRUNE_EVERY_MS. Best-effort like the scheduler:
- * a fault is logged in a category and the loop goes on. The returned stop waits for the check in hand to finish.
+ * start as above, and the prune at most every PRUNE_EVERY_MS. Best-effort like the scheduler: a fault is logged in
+ * a category and the loop goes on. The returned stop waits for the check in hand to finish.
  */
-export function startHealthCheck(
-  opts: { derive?: DeriveWord; everyMs?: number; holdMs?: number; resume?: ResumeWatch; check?: typeof checkHealth } = {},
-): () => Promise<void> {
+export function startHealthCheck(opts: { derive?: DeriveWord; everyMs?: number; holdMs?: number } = {}): () => Promise<void> {
   const derive = opts.derive ?? deriveHealthWord;
   const everyMs = opts.everyMs ?? HEALTH_CHECK_MS;
   const holdMs = opts.holdMs ?? START_HOLD_MS;
-  const resume = opts.resume ?? resumeWatch();
-  const check = opts.check ?? checkHealth;
-  /** The hold counts from the start, and again from each wake. */
-  let holdFrom = performance.now();
-  const offResume = resume.onResume(() => {
-    holdFrom = performance.now();
-  });
+  const started = performance.now();
   let lastPrune = -Infinity;
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
@@ -269,10 +254,9 @@ export function startHealthCheck(
   const once = () => {
     timer = undefined;
     if (stopped) return;
-    resume.check(); // before the round decides: the first round after a wake is held
     const t = performance.now();
-    const { hold, prune } = roundOf(t, holdFrom, lastPrune, holdMs);
-    running = check({ derive, hold, prune })
+    const { hold, prune } = roundOf(t, started, lastPrune, holdMs);
+    running = checkHealth({ derive, hold, prune })
       .then((r) => {
         if (r.ran && prune) lastPrune = t;
       })
@@ -287,7 +271,6 @@ export function startHealthCheck(
   timer.unref?.();
   return async () => {
     stopped = true;
-    offResume();
     if (timer) clearTimeout(timer);
     await running;
   };
