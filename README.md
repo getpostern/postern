@@ -79,7 +79,7 @@ It can ask for wake-ups about two things:
 - Nothing here is real time. Postern sees a change when it syncs the source. It sends at most one wake-up per interval, and the agent chooses the interval.
 - Postern tries to tell, and does not promise that the agent heard. If the agent misses a wake-up, it still finds the change at its next `get_changes`.
 - To be told, an agent client must support the MCP Events extension on MCP revision `2026-07-28`. Any agent client can ask with `get_changes`.
-- Postern calls only public `https` addresses. It calls an address on your own network only when you list its origin in the Console. You see every saved request in the Console, and you can pause or remove it. When you revoke a key, its requests and streams end.
+- Postern calls only public `https` addresses. It calls an address on your own network, or on this computer, only when you list its origin in the Console. You see every saved request in the Console, and you can pause or remove it. When you revoke a key, its requests and streams end.
 
 [`docs/SETUP.md`](docs/SETUP.md#see-and-stop-what-an-agent-asked-to-be-told) shows your side of this. [`SECURITY.md`](SECURITY.md#postern-now-calls-addresses-that-an-agent-names) states every rule for the calls that Postern makes.
 

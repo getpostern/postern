@@ -299,7 +299,7 @@
     </div>
     <div class="call floor">
       <p class="lab">The limits</p>
-      <p>Nothing here is real time. Postern sees a change when it syncs, and it sends at most one wake-up per interval that the agent chose. Postern tries to tell, and does not promise that the agent heard. A client that does not speak MCP Events can still ask with <code>get_changes</code>. Postern calls only public <code>https</code> addresses. It calls an address on the person&rsquo;s own network only when the person lists its origin. <a href="../SECURITY.md">SECURITY.md</a> states every rule for those calls.</p>
+      <p>Nothing here is real time. Postern sees a change when it syncs, and it sends at most one wake-up per interval that the agent chose. Postern tries to tell, and does not promise that the agent heard. A client that does not speak MCP Events can still ask with <code>get_changes</code>. Postern calls only public <code>https</code> addresses. It calls an address on the person&rsquo;s own network, or on the same computer, only when the person lists its origin. <a href="../SECURITY.md">SECURITY.md</a> states every rule for those calls.</p>
     </div>
   </section>
 
