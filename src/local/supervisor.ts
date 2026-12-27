@@ -70,6 +70,8 @@ export interface SupervisorOptions {
    * true. The login entry's update runs here (commands.ts run). A fault in it never stops the install.
    */
   onServing?: () => void;
+  /** How often the logs' bound is checked while the install runs (LOG_CHECK_MS). A test seam. */
+  logCheckMs?: number;
 }
 
 const defaultLog = (line: string): void => {
@@ -197,7 +199,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
   // The home's two logs stay within their bound (logs.ts): now, before this run's first line, and while it runs.
   const logs = [homeInternals(home).supervisorLog, homeInternals(home).serverLog];
   boundLogs(logs);
-  const logWatch = setInterval(() => boundLogs(logs), LOG_CHECK_MS);
+  const logWatch = setInterval(() => boundLogs(logs), opts.logCheckMs ?? LOG_CHECK_MS);
   logWatch.unref();
   const state: RunState = {
     pid: process.pid,
