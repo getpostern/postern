@@ -10,6 +10,13 @@ name: release
 # fails on something that is not the code (a registry outage, a permissions change). Nothing here
 # runs on a pull request: a pull request must never be able to publish anything.
 #
+# A REHEARSAL is a manual run with `rehearsal` set to true, on any ref of this repository:
+# `gh workflow run release.yml --ref <branch> -f rehearsal=true`. Every job runs as in a release,
+# except that the version job does not compare the version with a tag (there is none) and only reports
+# whether the commit is on the default branch, and publish-npm does not run at all: its `if:` is false,
+# so it never enters the environment `release`, never asks for a token and publishes nothing.
+# A manual run without the input is a real release run, refused unless its ref is a `v*` tag.
+#
 # THE ORDER. version -> pack -> the checks and proofs, side by side -> publish-npm. publish-npm lists
 # every other job in `needs` and runs only when every one of them succeeded: a proof that failed, was
 # cancelled or was skipped skips the publish. Do not give it an `if:` that looks past a need
@@ -28,14 +35,19 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      rehearsal:
+        description: "Rehearsal: run every proof, publish nothing (any ref)"
+        type: boolean
+        default: false
 
 # Least privilege: the jobs read the repository and nothing else. The jobs that write ask for what
 # they need at their own level.
 permissions:
   contents: read
 
-# Never two releases of the same tag at once, and never cancel one half-way: an interrupted push can
-# leave a manifest list referring to a blob that is still uploading.
+# Never two runs on the same ref at once, and never cancel one half-way: a publish cut off between the
+# upload and its check leaves a release that has to be finished by hand.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -45,11 +57,20 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+    # "true" in a rehearsal, "false" in a manual run without it, and empty on a pushed tag (a push has no
+    # inputs). Only "true" is a rehearsal.
+    env:
+      REHEARSAL: ${{ inputs.rehearsal }}
     steps:
       # FAIL BEFORE ANYTHING IS BUILT if this run has no version to publish. `workflow_dispatch` can be
-      # launched from any ref, and from a branch there is no version to publish.
+      # launched from any ref, and from a branch there is no version to publish. A rehearsal publishes
+      # nothing, so it may run on any ref.
       - name: Refuse a run with no version tag to publish
         run: |
+          if [ "$REHEARSAL" = "true" ]; then
+            echo "::notice::REHEARSAL on ${GITHUB_REF}: every proof runs; publish-npm does not run, nothing is published"
+            exit 0
+          fi
           case "${GITHUB_REF}" in
             refs/tags/v*) echo "publishing ${GITHUB_REF#refs/tags/}" ;;
             *)
@@ -83,9 +104,13 @@ jobs:
             echo "::error::package.json's version is not a plain version: only digits, dots and a [0-9A-Za-z-] prerelease label"
             exit 1
           fi
-          if [ "$pkg" != "$tag" ]; then
-            echo "::error::the tag says ${tag}, package.json says ${pkg}. Set the version, commit, and tag that commit."
-            exit 1
+          if [ "$REHEARSAL" = "true" ]; then
+            echo "::notice::rehearsal: no tag to compare; package.json says ${pkg}"
+          else
+            if [ "$pkg" != "$tag" ]; then
+              echo "::error::the tag says ${tag}, package.json says ${pkg}. Set the version, commit, and tag that commit."
+              exit 1
+            fi
           fi
           if [ "$lock" != "$pkg" ] || [ "$lockroot" != "$pkg" ]; then
             echo "::error::package-lock.json says ${lock}/${lockroot}, package.json says ${pkg}. Run npm version again."
@@ -100,6 +125,10 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/${DEFAULT_BRANCH}"; then
+            if [ "$REHEARSAL" = "true" ]; then
+              echo "::notice::rehearsal: ${GITHUB_SHA} is not on ${DEFAULT_BRANCH}; a release of it would stop here"
+              exit 0
+            fi
             echo "::error::${GITHUB_SHA} is not on ${DEFAULT_BRANCH}. Tag a commit of ${DEFAULT_BRANCH}."
             exit 1
           fi
@@ -486,6 +515,13 @@ jobs:
         run: npm run test:db:bundled
 
   publish-npm:
+    # NEVER IN A REHEARSAL. A pushed tag, or a manual run whose `rehearsal` is false. A rehearsal makes
+    # this false, so the job is skipped before it enters the environment or asks for a token. It holds
+    # no status function, so GitHub adds its implicit `success()`: a need that failed, was cancelled or
+    # was skipped still skips this job (docs.github.com, "Workflow syntax", jobs.<job_id>.needs; and
+    # "Expressions", status check functions). src/packaging.release.test.ts evaluates it for every way
+    # this workflow can start.
+    if: github.event_name == 'push' || inputs.rehearsal == false
     needs:
       - version
       - pack
@@ -507,10 +543,15 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Every proof succeeded
+      - name: Every proof succeeded, and this is not a rehearsal
         env:
           NEEDS: ${{ toJSON(needs) }}
+          REHEARSAL: ${{ inputs.rehearsal }}
         run: |
+          if [ "$REHEARSAL" = "true" ]; then
+            echo "::error::a rehearsal publishes nothing"
+            exit 1
+          fi
           node -e '
             const needs = JSON.parse(process.env.NEEDS);
             const bad = Object.entries(needs).filter(([, n]) => n.result !== "success");

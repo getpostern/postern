@@ -10,7 +10,7 @@
 
 import { describe, it, expect, afterEach, vi, type MockInstance } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -647,6 +647,181 @@ const allSteps = (wf: Job): [string, Step][] =>
   );
 const PUBLISH = ["publish-npm"];
 
+type V = string | number | boolean | null | { [key: string]: V };
+const truthy = (v: V) => !(v === false || v === 0 || v === "" || v === null || Number.isNaN(v));
+
+/**
+ * GitHub's expression language, the part a condition of the release may use: contexts, literals, `!`,
+ * `==`, `!=`, `&&`, `||` and parentheses, with the rules of docs.github.com "Expressions": operands of
+ * two types are compared as numbers (null 0, false 0, true 1, '' 0, any other non-number string NaN),
+ * strings ignoring case; `&&` and `||` give one of their operands; false, 0, '', null and NaN are falsy.
+ * A missing property is an empty string ("Contexts"). It REFUSES a function call, so no condition read
+ * by it can hold a status function (always(), success(), failure(), cancelled()) and look past a need.
+ */
+function evalExpr(src: string, ctx: Record<string, V>): V {
+  const wrapped = /^\s*\$\{\{([\s\S]*)\}\}\s*$/.exec(src);
+  const body = wrapped ? wrapped[1] : src;
+  // `if: ${{ a }} && b` is a non-empty string, which GitHub reads as true: never let one through.
+  if (/\$\{\{|\}\}/.test(body)) throw new Error(`text outside the expression: ${src}`);
+  const toks = (body.match(/'(?:[^']|'')*'|==|!=|&&|\|\||[!()]|[A-Za-z_][\w.-]*|-?\d+(?:\.\d+)?|\S/g) ??
+    []) as string[];
+  let k = 0;
+  const num = (v: V): number =>
+    v === null || v === false || v === ""
+      ? 0
+      : v === true
+        ? 1
+        : typeof v === "number"
+          ? v
+          : typeof v === "string" && /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(v)
+            ? Number(v)
+            : NaN;
+  const eq = (a: V, b: V): boolean =>
+    typeof a === "string" && typeof b === "string"
+      ? a.toLowerCase() === b.toLowerCase()
+      : typeof a === typeof b && (a === null) === (b === null)
+        ? a === b
+        : num(a) === num(b);
+  const primary = (): V => {
+    const t = toks[k++];
+    if (t === undefined) throw new Error(`expression ends early: ${src}`);
+    if (t === "(") {
+      const v = or();
+      if (toks[k++] !== ")") throw new Error(`no ) in ${src}`);
+      return v;
+    }
+    if (t.startsWith("'")) return t.slice(1, -1).replace(/''/g, "'");
+    if (/^-?\d/.test(t)) return Number(t);
+    if (t === "true" || t === "false") return t === "true";
+    if (t === "null") return null;
+    if (!/^[A-Za-z_]/.test(t)) throw new Error(`unexpected ${t} in ${src}`);
+    if (toks[k] === "(") throw new Error(`a function call (${t}) in ${src}`);
+    let v: V = ctx;
+    for (const part of t.split(".")) {
+      v = v !== null && typeof v === "object" && part in v ? v[part] : "";
+    }
+    return v;
+  };
+  const unary = (): V => (toks[k] === "!" ? (k++, !truthy(unary())) : primary());
+  const cmp = (): V => {
+    const a = unary();
+    if (toks[k] !== "==" && toks[k] !== "!=") return a;
+    const op = toks[k++];
+    const same = eq(a, unary());
+    return op === "==" ? same : !same;
+  };
+  const and = (): V => {
+    let a = cmp();
+    while (toks[k] === "&&") {
+      k++;
+      const b = cmp();
+      a = truthy(a) ? b : a;
+    }
+    return a;
+  };
+  const or = (): V => {
+    let a = and();
+    while (toks[k] === "||") {
+      k++;
+      const b = and();
+      a = truthy(a) ? a : b;
+    }
+    return a;
+  };
+  const v = or();
+  if (k !== toks.length) throw new Error(`not read: ${toks.slice(k).join(" ")} in ${src}`);
+  return v;
+}
+
+/** How a value reaches an `env:` entry: an expression's value as text, null as nothing. */
+const render = (value: unknown, ctx: Record<string, V>): string => {
+  const s = String(value ?? "");
+  if (!/^\s*\$\{\{[\s\S]*\}\}\s*$/.test(s)) return s;
+  const v = evalExpr(s, ctx);
+  return v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+};
+
+/**
+ * Every way the release workflow can start. A push has no inputs (GitHub fills them only for a manual
+ * run), so a default can never turn a pushed tag into a rehearsal; a manual run without `-f` gets the
+ * defaults this file declares.
+ */
+type Start = {
+  name: string;
+  event: "push" | "workflow_dispatch";
+  ref: string;
+  set?: Record<string, boolean>;
+};
+const STARTS: Start[] = [
+  { name: "a pushed tag", event: "push", ref: "refs/tags/v0.3.0" },
+  { name: "a manual run on a tag, without the input", event: "workflow_dispatch", ref: "refs/tags/v0.3.0" },
+  {
+    name: "a manual run on a tag, rehearsal=false",
+    event: "workflow_dispatch",
+    ref: "refs/tags/v0.3.0",
+    set: { rehearsal: false },
+  },
+  {
+    name: "a rehearsal on a branch",
+    event: "workflow_dispatch",
+    ref: "refs/heads/main",
+    set: { rehearsal: true },
+  },
+  {
+    name: "a rehearsal on a tag",
+    event: "workflow_dispatch",
+    ref: "refs/tags/v0.3.0",
+    set: { rehearsal: true },
+  },
+];
+function startCtx(s: Start): Record<string, V> {
+  const declared = ((release.on as Job).workflow_dispatch?.inputs ?? {}) as Record<string, Job>;
+  const inputs: Record<string, V> = {};
+  if (s.event === "workflow_dispatch") {
+    for (const [name, d] of Object.entries(declared)) {
+      if (d.type !== "boolean") throw new Error(`input ${name} is not a boolean`);
+      if (d.default !== "true" && d.default !== "false")
+        throw new Error(`input ${name}: default ${d.default}`);
+      inputs[name] = d.default === "true";
+    }
+    for (const [name, v] of Object.entries(s.set ?? {})) {
+      if (!(name in declared)) throw new Error(`GitHub refuses an undeclared input ${name}`);
+      inputs[name] = v;
+    }
+  }
+  const asText = Object.fromEntries(Object.entries(inputs).map(([n, v]) => [n, String(v)]));
+  return {
+    github: { event_name: s.event, ref: s.ref, event: s.event === "push" ? {} : { inputs: asText } },
+    inputs,
+  };
+}
+const isRehearsal = (s: Start) => s.set?.rehearsal === true;
+
+/** A step's script, run the way a runner runs one (`bash -e`), with the env GitHub would give it. */
+function runStep(job: string, s: Step, start: Start, extra: Record<string, string>, cwd: string) {
+  const ctx = startCtx(start);
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries({ ...(jobs[job].env ?? {}), ...(s.env ?? {}) }))
+    if (!(k in extra)) env[k] = render(v, ctx);
+  const file = path.join(cwd, ".step.sh");
+  const out = path.join(cwd, ".github_output");
+  writeFileSync(file, String(s.run));
+  writeFileSync(out, "");
+  const r = spawnSync("bash", ["--noprofile", "--norc", "-e", file], {
+    cwd,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      GITHUB_EVENT_NAME: start.event,
+      GITHUB_REF: start.ref,
+      GITHUB_OUTPUT: out,
+      ...env,
+      ...extra,
+    },
+  });
+  return { code: r.status, log: `${r.stdout}${r.stderr}`, output: readFileSync(out, "utf8") };
+}
+
 describe("the workflow reader", () => {
   it("reads the forms the workflows use, and refuses what it does not know", () => {
     const doc = parseYaml(
@@ -663,12 +838,41 @@ describe("the workflow reader", () => {
     expect(() => parseYaml("a: 1\na: 2\n")).toThrow();
     expect(Object.keys(jobs).length).toBeGreaterThan(10); // guard: the release workflow was read
   });
+
+  it("evaluates an expression the way GitHub does, and refuses a function call and text outside it", () => {
+    const ctx: Record<string, V> = { github: { event_name: "push" }, inputs: { on: true, off: false } };
+    const cases: [string, V][] = [
+      ["'' == false", true], // two types: both numbers, 0 == 0
+      ["inputs.missing == false", true], // a missing property is ''
+      ["inputs.missing", ""],
+      ["!inputs.missing", true],
+      ["'PUSH' == github.event_name", true], // strings ignore case
+      ["'1' == 1", true],
+      ["'yes' == true", false], // NaN equals nothing
+      ["inputs.on == 'true'", false], // true is 1, 'true' is NaN
+      ["inputs.off || 'x'", "x"],
+      ["inputs.on && 'y'", "y"],
+      ["!inputs.on == false", true], // ! binds tighter than ==
+      ["${{ github.event_name != 'push' }}", false],
+      ["(inputs.off || inputs.on) && !(inputs.off)", true],
+    ];
+    for (const [e, want] of cases) expect(evalExpr(e, ctx), e).toBe(want);
+    for (const bad of ["always()", "success() && true", "!cancelled()", "${{ true }} && false", "a ==", "(a"])
+      expect(() => evalExpr(bad, ctx), bad).toThrow();
+  });
 });
 
 describe("the release workflow publishes the npm package, and only after every proof", () => {
   it("replaces release-image.yml, runs on a version tag or by hand, never on a pull request, and reads only", () => {
     expect(existsSync(new URL("../.github/workflows/release-image.yml", import.meta.url))).toBe(false);
-    expect(release.on).toEqual({ push: { tags: ["v*"] }, workflow_dispatch: null });
+    const { push, workflow_dispatch: dispatch, ...other } = release.on as Job;
+    expect(other).toEqual({});
+    expect(push).toEqual({ tags: ["v*"] });
+    // One input, a boolean that is false unless it is set: a manual run without it is a real release run.
+    expect(Object.keys(dispatch.inputs)).toEqual(["rehearsal"]);
+    const { description, ...input } = dispatch.inputs.rehearsal as Job;
+    expect(description).toMatch(/rehearsal/i);
+    expect(input).toEqual({ type: "boolean", default: "false" });
     expect(release.permissions).toEqual({ contents: "read" });
   });
 
@@ -693,7 +897,9 @@ describe("the release workflow publishes the npm package, and only after every p
       const job = jobs[p];
       expect([...(job.needs as string[])].sort(), p).toEqual(others);
       expect(job.environment, p).toBe("release");
-      expect("if" in job, `${p} has an if:`).toBe(false);
+      // Its `if:` (the rehearsal) holds no status function, so GitHub's implicit `success()` stands and a
+      // need that did not succeed still skips it: the reader refuses a call such as always() or success().
+      expect(() => evalExpr(String(job.if), startCtx(STARTS[0])), `${p}: ${job.if}`).not.toThrow();
       // …and the first thing each one does is to refuse when a need did not succeed.
       const check = scriptOf(job.steps[0]);
       expect(job.steps[0].env.NEEDS).toBe("${{ toJSON(needs) }}");
@@ -936,6 +1142,177 @@ describe("the release workflow publishes the npm package, and only after every p
     // The lifecycle tests start the real database programs: no job may install without them.
     for (const [, s] of allSteps(workflows.get("ci.yml")!))
       expect(scriptOf(s)).not.toContain("--omit=optional");
+  });
+});
+
+// A rehearsal (docs/runbooks/releasing.md) runs every job of a release on any ref, by hand, and can
+// never publish. What decides it is evaluated here for every way the workflow can start, and the
+// version job's scripts are run, not read.
+describe("a rehearsal runs every proof of a release, and can never publish", () => {
+  const PUBLISHES = /\bnpm\s+(publish|dist-tag|unpublish|deprecate|owner|access|token|trust)\b|--provenance/;
+
+  it("the publish job runs on a pushed tag and on a manual run without the input, never in a rehearsal", () => {
+    for (const p of PUBLISH) {
+      expect("if" in jobs[p], `${p} has no if:`).toBe(true);
+      for (const s of STARTS) {
+        expect(truthy(evalExpr(String(jobs[p].if), startCtx(s))), `${p}: ${s.name}`).toBe(!isRehearsal(s));
+      }
+    }
+    // A push has no inputs: the input reads as empty there, and the push alone decides.
+    expect(render(jobs.version.env.REHEARSAL, startCtx(STARTS[0]))).toBe("");
+    expect(STARTS.filter(isRehearsal).length).toBeGreaterThan(0); // guard
+  });
+
+  it("only the publish job can publish: no other job has an environment, a token, or a publishing command", () => {
+    for (const [name, job] of Object.entries(jobs)) {
+      const perms = (job.permissions ?? {}) as Record<string, string>;
+      const can =
+        "environment" in job ||
+        "id-token" in perms ||
+        stepsOf(name).some(
+          (s) =>
+            PUBLISHES.test(scriptOf(s)) ||
+            /publish/i.test(String(s.uses ?? "")) ||
+            "registry-url" in (s.with ?? {}),
+        );
+      expect(can, name).toBe(PUBLISH.includes(name));
+    }
+    expect(PUBLISH).toEqual(["publish-npm"]);
+    expect(jobs["publish-npm"].environment).toBe("release");
+    expect(stepsOf("publish-npm").some((s) => /\bnpm publish\b/.test(scriptOf(s)))).toBe(true); // guard
+  });
+
+  it("no other job has a condition: a rehearsal runs every proof, and a release cannot skip one", () => {
+    for (const [name, job] of Object.entries(jobs)) {
+      if (!PUBLISH.includes(name)) expect("if" in job, `${name} has an if:`).toBe(false);
+    }
+  });
+
+  it("every input the workflow reads is declared, and every guard reads the same one", () => {
+    const declared = Object.keys((release.on as Job).workflow_dispatch.inputs);
+    const read = [
+      ...readFileSync(new URL("release.yml", workflowDir), "utf8").matchAll(/\binputs\.([\w-]+)/g),
+    ];
+    expect(read.length).toBeGreaterThan(2); // guard
+    for (const [, name] of read) expect(declared, `inputs.${name}`).toContain(name);
+    expect(jobs.version.env.REHEARSAL).toBe("${{ inputs.rehearsal }}");
+    expect(jobs["publish-npm"].steps[0].env.REHEARSAL).toBe("${{ inputs.rehearsal }}");
+  });
+
+  it("the version job refuses a manual run off a tag unless it is a rehearsal; only a rehearsal skips the tag", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "postern-version-job-"));
+    const run = (name: string, s: Start, extra: Record<string, string> = {}) =>
+      runStep("version", step("version", name), s, extra, dir);
+    const writeVersion = (v: string, lock = v) => {
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version: v }));
+      writeFileSync(
+        path.join(dir, "package-lock.json"),
+        JSON.stringify({ version: lock, packages: { "": { version: lock } } }),
+      );
+    };
+    const offTag: Start[] = [
+      {
+        name: "a manual run on a branch, without the input",
+        event: "workflow_dispatch",
+        ref: "refs/heads/main",
+      },
+      {
+        name: "a manual run on a branch, rehearsal=false",
+        event: "workflow_dispatch",
+        ref: "refs/heads/feature",
+        set: { rehearsal: false },
+      },
+      { name: "a push to a branch", event: "push", ref: "refs/heads/main" },
+      { name: "a manual run on another tag", event: "workflow_dispatch", ref: "refs/tags/x0.3.0" },
+    ];
+    try {
+      // The first step: on a v* tag, or in a rehearsal; nowhere else.
+      const first = "Refuse a run with no version tag to publish";
+      for (const s of [...STARTS, ...offTag]) {
+        const ok = isRehearsal(s) || s.ref.startsWith("refs/tags/v");
+        expect(run(first, s).code, s.name).toBe(ok ? 0 : 1);
+      }
+
+      const versionStep = "The package version must equal the tag, and be a plain version";
+      writeVersion("0.3.0");
+      for (const s of STARTS) {
+        const r = run(versionStep, s);
+        expect([r.code, r.output.trim()], s.name).toEqual([0, "version=0.3.0"]);
+        // A tag that names another version: refused, except in a rehearsal, which compares no tag.
+        expect(run(versionStep, { ...s, ref: "refs/tags/v0.3.1" }).code, s.name).toBe(isRehearsal(s) ? 0 : 1);
+      }
+      // A rehearsal still refuses a version that is not plain, and a lockfile that disagrees.
+      for (const s of STARTS) {
+        writeVersion("1.0.0-a$(id)");
+        expect(run(versionStep, { ...s, ref: "refs/tags/v1.0.0-a$(id)" }).code, s.name).toBe(1);
+        writeVersion("0.3.0", "0.2.9");
+        expect(run(versionStep, s).code, s.name).toBe(1);
+      }
+
+      // The commit is on the default branch: refused off it, except in a rehearsal, which only says so.
+      const gitEnv = {
+        HOME: dir,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: path.join(dir, "no-gitconfig"),
+        GIT_AUTHOR_NAME: "proof",
+        GIT_AUTHOR_EMAIL: "proof@example.invalid",
+        GIT_COMMITTER_NAME: "proof",
+        GIT_COMMITTER_EMAIL: "proof@example.invalid",
+      };
+      const git = (...a: string[]) =>
+        execFileSync("git", a, {
+          cwd: dir,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH, ...gitEnv },
+        }).trim();
+      git("init", "-q", "-b", "main");
+      git("commit", "-q", "--allow-empty", "-m", "on main");
+      const onMain = git("rev-parse", "HEAD");
+      git("update-ref", "refs/remotes/origin/main", onMain);
+      git("switch", "-q", "-c", "side");
+      git("commit", "-q", "--allow-empty", "-m", "off main");
+      const offMain = git("rev-parse", "HEAD");
+      const ancestor = "The tag's commit is on the default branch";
+      for (const s of STARTS) {
+        const at = (sha: string) => run(ancestor, s, { ...gitEnv, GITHUB_SHA: sha, DEFAULT_BRANCH: "main" });
+        expect(at(onMain).code, s.name).toBe(0);
+        const off = at(offMain);
+        expect(off.code, `${s.name}: ${off.log}`).toBe(isRehearsal(s) ? 0 : 1);
+        expect(off.log).toContain(isRehearsal(s) ? "::notice::rehearsal" : "::error::");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the publish job's first step refuses a rehearsal, and any need that did not succeed", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "postern-publish-job-"));
+    const first = jobs["publish-npm"].steps[0] as Step;
+    const needs = (result: (j: string) => string) =>
+      JSON.stringify(
+        Object.fromEntries((jobs["publish-npm"].needs as string[]).map((j) => [j, { result: result(j) }])),
+      );
+    try {
+      for (const s of STARTS) {
+        const ok = run(
+          s,
+          needs(() => "success"),
+        );
+        expect(ok.code, `${s.name}: ${ok.log}`).toBe(isRehearsal(s) ? 1 : 0);
+        expect(
+          run(
+            s,
+            needs((j) => (j === "db-bundled" ? "skipped" : "success")),
+          ).code,
+          s.name,
+        ).toBe(1);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    function run(s: Start, NEEDS: string) {
+      return runStep("publish-npm", first, s, { NEEDS }, dir);
+    }
   });
 });
 
