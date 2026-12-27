@@ -88,7 +88,7 @@ Do not put the home folder on a synced or shared drive, such as a cloud folder o
 | `pg/password` | the database's password, made at random on the first start |
 | `run/` | the database's socket, and the lock that keeps a second Postern off this folder |
 | `runtime/` | on Linux, the library links that the database programs need |
-| `logs/` | Postern's output |
+| `logs/` | Postern's output, and the database's: each file is kept under 10 MB, with one older copy (`.1`) |
 | `backups/` | the backups that `postern backup` writes |
 
 **Only your user can read it.** Postern makes the folder so that no other user on the machine can read the files or reach the database. It checks this again at each start, and it refuses a home folder that belongs to another user. The database has no network listener, also not on `127.0.0.1`: only a socket in `run/`.

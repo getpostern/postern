@@ -14,7 +14,7 @@
 import pg from "pg";
 import type { MainOptions } from "../index.js";
 import type { PosternHome } from "./seams.js";
-import { LocalRefusal, ensureHome } from "./home.js";
+import { LocalRefusal, ensureHome, homeInternals } from "./home.js";
 import { acquireLock } from "./lock.js";
 import { platformFacts, preflight, type PlatformFacts } from "./preflight.js";
 import { locatePrograms, type ProgramsImporter } from "./programs.js";
@@ -41,6 +41,7 @@ import {
 import { checkPorts } from "./ports.js";
 import { checkVaultKeyAvailable, holdsLiveCredentials } from "./vault-check.js";
 import { clearRunState, writeRunState, type Phase, type RunState } from "./runstate.js";
+import { LOG_CHECK_MS, boundLogs } from "./logs.js";
 import { realProc, sharedMemoryAttached, sleep, type ProcDeps } from "./proc.js";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -188,6 +189,11 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
     return 0;
   }
   const lock = got.lock;
+  // The home's two logs stay within their bound (logs.ts): now, before this run's first line, and while it runs.
+  const logs = [homeInternals(home).supervisorLog, homeInternals(home).serverLog];
+  boundLogs(logs);
+  const logWatch = setInterval(() => boundLogs(logs), LOG_CHECK_MS);
+  logWatch.unref();
   const state: RunState = {
     pid: process.pid,
     version,
@@ -240,6 +246,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
   let lockWatch: NodeJS.Timeout | null = null;
   const cleanUp = async (): Promise<void> => {
     if (lockWatch) clearInterval(lockWatch);
+    clearInterval(logWatch);
     await instance?.end().catch(() => {});
     instance = null;
     if (server) {
