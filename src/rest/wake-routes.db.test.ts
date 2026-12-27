@@ -868,6 +868,35 @@ describe.skipIf(!HAS_DB)("the private callback origins: off by default, exact or
     expect(net.lookupCalls.get("a.hooks.test")).toBe(lookups);
   });
 
+  // A listed name is trusted by its text: one listed while its address was another machine's is called with
+  // no new confirmation when its address becomes this computer's. The list says so, as it is read.
+  // MUTATIONS: never mark an entry → RED; mark one whose name is not this computer → RED; let a lookup that
+  // hangs hold the list → RED (the answer comes within the save's own bound).
+  it("the list marks an entry that is this computer now, as it is read; a lookup that hangs marks nothing and holds nothing", async () => {
+    __setOwnInterfacesForTests(() => [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8" },
+      { address: "192.168.7.20", cidr: "192.168.7.20/24" },
+    ]);
+    // Listed while each name was another machine (the moved install), written as the backup carries it.
+    await pool.query(`update wake_settings set private_origins = $1`, [["https://a.hooks.test", "https://b.hooks.test", "https://192.168.7.20:8443", "https://hang.hooks.test"]]);
+    net.answer("a.hooks.test", ["192.168.7.20"]); // now this computer
+    net.answer("b.hooks.test", ["10.0.0.9"]); // another machine
+    net.hangingLookups.add("hang.hooks.test");
+    const t0 = performance.now();
+    const r = await call("GET", "/api/private-origins");
+    expect(performance.now() - t0).toBeLessThan(3_000);
+    expect([r.status, r.json]).toEqual([
+      200,
+      {
+        origins: ["https://a.hooks.test", "https://b.hooks.test", "https://192.168.7.20:8443", "https://hang.hooks.test"],
+        thisComputer: [
+          { origin: "https://a.hooks.test", address: "192.168.7.20" },
+          { origin: "https://192.168.7.20:8443", address: "192.168.7.20" },
+        ],
+      },
+    ]);
+  });
+
   it("a save waits 2 s in all for name lookups, on the sender's own bound, and says what to do", async () => {
     const names = ["h1", "h2", "h3", "h4", "h5", "h6"].map((h) => `${h}.hooks.test`);
     for (const n of names) net.hangingLookups.add(n);

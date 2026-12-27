@@ -84,6 +84,7 @@ import {
   privateOriginRemoved,
   THIS_COMPUTER_CANCEL,
   THIS_COMPUTER_CONFIRM,
+  thisComputerListed,
   thisComputerWords,
   REACH_NOTE,
   REACH_NOTE_NOTHING_WHY,
@@ -818,6 +819,9 @@ function PrivateOriginsSection(): JSX.Element {
   // A new origin that is this computer, asked about before it is stored: the list to save, and what to confirm.
   const [asking, setAsking] = useState<{ next: string[]; entries: ThisComputerOrigin[] } | null>(null);
   const origins = q.data?.origins ?? [];
+  // A listed origin that is this computer now, looked up by the gateway as the list was read. A name is
+  // trusted by its text, so one listed while it was another machine is said here when it becomes this one.
+  const ownNow = new Map((q.data?.thisComputer ?? []).map((e) => [e.origin, e.address]));
 
   async function save(next: string[], done: (saved: string[]) => void, fail: (message: string) => void, confirmed?: string[]) {
     setBusy(true);
@@ -827,6 +831,8 @@ function PrivateOriginsSection(): JSX.Element {
     try {
       const saved = confirmed ? await api.setPrivateOrigins(next, confirmed) : await api.setPrivateOrigins(next);
       qc.setQueryData(qk.privateOrigins(), saved);
+      // The gateway marks the entries that are this computer only as the list is read: read it again.
+      void qc.invalidateQueries({ queryKey: qk.privateOrigins() });
       done(saved.origins);
     } catch (e) {
       const entries = thisComputerOf(e);
@@ -883,6 +889,7 @@ function PrivateOriginsSection(): JSX.Element {
             <div key={o} className={i === origins.length - 1 ? `${styles.row} ${styles.rowLast}` : styles.row}>
               <div className={`${styles.rowMain} ${styles.rowMainGrow}`}>
                 <code className={styles.doorPath}>{o}</code>
+                {ownNow.has(o) ? <span className={styles.publishSentence}>{thisComputerListed(ownNow.get(o) ?? "")}</span> : null}
               </div>
               <span className={styles.rowActions}>
                 <button type="button" className={styles.linkAction} disabled={busy} onClick={() => onRemove(o)}>

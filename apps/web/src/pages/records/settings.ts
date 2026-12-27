@@ -541,6 +541,8 @@ export const PRIVATE_ORIGINS_OWN_ABOUT = "an origin on this computer";
  */
 export const thisComputerWords = (origin: string, address: string): string =>
   `${origin} is this computer (${address}). Any agent with a key can then have it called, at any path. Never list an origin that leads back to Postern itself.`;
+/** Under a listed origin that is this computer now: the same meaning, as short. */
+export const thisComputerListed = (address: string): string => `This computer (${address}): any agent with a key can have it called, at any path.`;
 export const THIS_COMPUTER_CONFIRM = "List it";
 export const THIS_COMPUTER_CANCEL = "Cancel";
 

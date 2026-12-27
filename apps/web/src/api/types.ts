@@ -971,6 +971,12 @@ export interface HealthzResult {
 /** A delivery failure, as the extension names it. Never a status code, a message or an address. */
 export type WakeFailureCategory = "connection_refused" | "timeout" | "tls_error" | "http_4xx" | "http_5xx" | "challenge_failed";
 
+/** The private callback origins, and which of them are this computer now (absent from an older gateway). */
+export interface PrivateOrigins {
+  origins: string[];
+  thisComputer?: ThisComputerOrigin[];
+}
+
 /** A new origin that is this computer: the gateway stores it only once the person confirms it. */
 export interface ThisComputerOrigin {
   origin: string;

@@ -25,6 +25,7 @@ import {
   privateOriginRemoved,
   THIS_COMPUTER_CANCEL,
   THIS_COMPUTER_CONFIRM,
+  thisComputerListed,
   thisComputerWords,
 } from "./settings";
 
@@ -118,9 +119,27 @@ describe("Settings — private callback origins", () => {
     }
   });
 
+  // A name is trusted by its text: an entry listed while it was another machine is called once it is this
+  // computer. The gateway marks it as the list is read. MUTATION: drop the mark, or show it on every row → RED;
+  // drop "any agent with a key", "at any path" or "back to Postern" from the words → RED.
+  it("a listed origin that is this computer now is marked so, with what that means; the others are not", async () => {
+    vi.spyOn(api, "privateOrigins").mockResolvedValue({
+      origins: ["https://agent.hooks.example.com", "https://nas.hooks.example.com:8443"],
+      thisComputer: [{ origin: "https://agent.hooks.example.com", address: "192.168.77.5" }],
+    });
+    renderSettings();
+    const mark = await screen.findByText(thisComputerListed("192.168.77.5"));
+    expect(mark.closest("div")?.textContent).toContain("https://agent.hooks.example.com");
+    expect(screen.getAllByText(/^This computer/)).toHaveLength(1);
+    expect(thisComputerListed("192.168.77.5")).toMatch(/any agent with a key.*at any path/i);
+  });
+
   // Mutation: send only the new entry (replacing the list), or forget to show the saved list.
   it("Add sends the whole list with the new entry, and shows what the gateway stored", async () => {
-    vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com"] });
+    // The first read, then every read after the save: what the gateway stored.
+    vi.spyOn(api, "privateOrigins")
+      .mockResolvedValueOnce({ origins: ["https://a.hooks.example.com"] })
+      .mockResolvedValue({ origins: ["https://a.hooks.example.com", "https://nas.hooks.example.com:8443"] });
     const set = vi.spyOn(api, "setPrivateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com", "https://nas.hooks.example.com:8443"] });
     renderSettings();
     expect(await screen.findByText("https://a.hooks.example.com")).toBeTruthy();
@@ -137,8 +156,10 @@ describe("Settings — private callback origins", () => {
   // until `confirmed` names it). MUTATION: send the confirmation with the first save, or store on the 409 →
   // RED; drop the words → RED; Cancel that still saves → RED.
   it("an origin on this computer: the words come first, nothing is stored until List it, and Cancel stores nothing", async () => {
-    vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: [] });
     const entry = "https://agent.hooks.example.com:8443";
+    vi.spyOn(api, "privateOrigins")
+      .mockResolvedValueOnce({ origins: [] })
+      .mockResolvedValue({ origins: [entry], thisComputer: [{ origin: entry, address: "192.168.77.5" }] });
     const set = vi.spyOn(api, "setPrivateOrigins").mockImplementation(async (origins, confirmed) => {
       if (!confirmed?.includes(entry)) {
         throw new RestError(409, "needs a confirmation", { error: "needs a confirmation", confirm: [{ origin: entry, address: "192.168.77.5" }] });
@@ -169,6 +190,9 @@ describe("Settings — private callback origins", () => {
     await waitFor(() => expect(set).toHaveBeenLastCalledWith([entry], [entry]));
     expect(await screen.findByText(privateOriginAdded(entry))).toBeTruthy();
     expect(screen.getByText(PRIVATE_ORIGINS_ON)).toBeTruthy();
+    // The list is read again after the save, and the gateway's mark for this computer shows on the new row.
+    // MUTATION: do not read the list again after a save → RED.
+    expect(await screen.findByText(thisComputerListed("192.168.77.5"))).toBeTruthy();
     // The words are short: no sentence longer than 14 words (a-console-that-says-less).
     for (const sentence of words.split(/(?<=\.) /)) expect(sentence.split(/\s+/).length, sentence).toBeLessThanOrEqual(14);
     for (const sentence of PRIVATE_ORIGINS_OWN_WHY.split(/(?<=\.) /)) expect(sentence.split(/\s+/).length, sentence).toBeLessThanOrEqual(14);
@@ -205,7 +229,9 @@ describe("Settings — private callback origins", () => {
 
   // Mutation: remove the wrong entry, or remove all of them.
   it("Remove sends the list without that origin, and says calls to it stop", async () => {
-    vi.spyOn(api, "privateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com", "https://b.hooks.example.com"] });
+    vi.spyOn(api, "privateOrigins")
+      .mockResolvedValueOnce({ origins: ["https://a.hooks.example.com", "https://b.hooks.example.com"] })
+      .mockResolvedValue({ origins: ["https://a.hooks.example.com"] });
     const set = vi.spyOn(api, "setPrivateOrigins").mockResolvedValue({ origins: ["https://a.hooks.example.com"] });
     renderSettings();
     const row = (await screen.findByText("https://b.hooks.example.com")).closest("div")!.parentElement as HTMLElement;

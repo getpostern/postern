@@ -155,6 +155,41 @@ export interface CheckedOrigin {
   thisComputer: string | null;
 }
 
+/**
+ * The listed entries that are this computer NOW, each with the address that makes it so, in list order. A
+ * listed name is trusted by its text: an entry listed while its address was another machine's (a move from
+ * the container install) is called with no new confirmation once its address is this computer's, so the
+ * person is shown it here. Looked up when the list is read, one at a time, on the sender's own bounded
+ * system lookup, within SAVE_LOOKUP_MS in all; a lookup that cannot start, fails or is late marks nothing,
+ * and the list is answered all the same.
+ */
+export async function thisComputerNow(origins: readonly string[]): Promise<ThisComputer[]> {
+  const deadline = performance.now() + SAVE_LOOKUP_MS;
+  const out: ThisComputer[] = [];
+  for (const origin of origins) {
+    const u = parseCallbackUrl(`${origin}/`);
+    if (typeof u === "string") continue;
+    if (u.literal) {
+      if (isThisMachine(u.hostname)) out.push({ origin, address: u.hostname });
+      continue;
+    }
+    const left = deadline - performance.now();
+    if (left <= 0) break;
+    const pending = lookupListed(u.hostname);
+    if (pending === null) continue;
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<string[]>((resolve) => {
+      timer = setTimeout(() => resolve([]), left);
+      timer.unref?.();
+    });
+    const got = await Promise.race([pending.catch(() => [] as string[]), late]);
+    clearTimeout(timer);
+    const own = got.find((a) => isThisMachine(a));
+    if (own !== undefined) out.push({ origin, address: own });
+  }
+  return out;
+}
+
 /** The list as stored, in order. */
 export async function readPrivateOrigins(): Promise<string[]> {
   const r = await pool.query<{ private_origins: string[] }>(`select private_origins from wake_settings where id`);

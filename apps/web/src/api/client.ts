@@ -64,6 +64,7 @@ import type {
   WakeUpRemoved,
   WakeUpRequest,
   WakeUps,
+  PrivateOrigins,
 } from "./types";
 
 /**
@@ -453,13 +454,13 @@ export interface RestClient {
   /** End one open stream this gateway process holds; the agent is told, and can open another. */
   endWakeUpStream(id: string): Promise<{ ended: true }>;
   /** The private callback origins (empty by default). */
-  privateOrigins(): Promise<{ origins: string[] }>;
+  privateOrigins(): Promise<PrivateOrigins>;
   /**
    * Replace the list. A refused entry rejects with the gateway's own sentence, which the page shows verbatim.
    * A new entry that is this computer rejects with status 409 and `confirm` in the body, until `confirmed`
    * names it.
    */
-  setPrivateOrigins(origins: string[], confirmed?: string[]): Promise<{ origins: string[] }>;
+  setPrivateOrigins(origins: string[], confirmed?: string[]): Promise<PrivateOrigins>;
 
   // data-control (Phase-2 flows; design-aware in U0)
   erase(body: EraseBody): Promise<EraseResult>;
@@ -723,10 +724,10 @@ export const api: RestClient = {
     return request<{ ended: true }>("DELETE", `/api/wake-ups/streams/${seg(id)}`);
   },
   privateOrigins() {
-    return request<{ origins: string[] }>("GET", "/api/private-origins");
+    return request<PrivateOrigins>("GET", "/api/private-origins");
   },
   setPrivateOrigins(origins, confirmed) {
-    return request<{ origins: string[] }>("POST", "/api/private-origins", confirmed && confirmed.length > 0 ? { origins, confirmed } : { origins });
+    return request<PrivateOrigins>("POST", "/api/private-origins", confirmed && confirmed.length > 0 ? { origins, confirmed } : { origins });
   },
 
   // ── data-control (Phase-2) ──

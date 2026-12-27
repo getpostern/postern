@@ -6,7 +6,7 @@
 //   POST   /api/wake-ups/:id/pause      -> WakeUpRequest
 //   POST   /api/wake-ups/:id/resume     -> WakeUpRequest
 //   DELETE /api/wake-ups/:id            -> { removed: true }
-//   GET    /api/private-origins         -> { origins }
+//   GET    /api/private-origins         -> { origins, thisComputer: [{ origin, address }] }
 //   POST   /api/private-origins         -> { origins }   (body { origins: string[], confirmed?: string[] },
 //                                                        replaces the list; 409 { error, confirm } for a new
 //                                                        entry that is this computer and is not confirmed)
@@ -22,7 +22,7 @@ import { auditAdmin } from "../core/lifecycle.js";
 import { listWakeUps, pauseWakeUp, removeWakeUp, resumeWakeUp } from "../wake/console.js";
 import { endStream, listStreams } from "../mcp/events.js";
 import { NotFoundError } from "../core/errors.js";
-import { OriginRefusal, OriginsNeedConfirmation, readPrivateOrigins, replacePrivateOrigins } from "../wake/origins.js";
+import { OriginRefusal, OriginsNeedConfirmation, readPrivateOrigins, replacePrivateOrigins, thisComputerNow } from "../wake/origins.js";
 import { sendJson, ValidationError, type RouteContext } from "./router.js";
 
 /**
@@ -74,9 +74,13 @@ export async function removeWakeUpRoute(ctx: RouteContext): Promise<void> {
   sendJson(ctx.res, 200, { removed: true });
 }
 
-/** GET /api/private-origins — the person's list of private callback origins (empty by default). */
+/**
+ * GET /api/private-origins — the person's list of private callback origins (empty by default), and which of
+ * them are this computer now (`thisComputer`, looked up as the list is read; a lookup that fails marks nothing).
+ */
 export async function getPrivateOriginsRoute(ctx: RouteContext): Promise<void> {
-  sendJson(ctx.res, 200, { origins: await readPrivateOrigins() });
+  const origins = await readPrivateOrigins();
+  sendJson(ctx.res, 200, { origins, thisComputer: await thisComputerNow(origins) });
 }
 
 /**
