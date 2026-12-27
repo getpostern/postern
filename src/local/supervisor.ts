@@ -111,6 +111,20 @@ async function waitForDatabase(url: string, log: (line: string) => void): Promis
   }
 }
 
+let streamsQuiet = false;
+/**
+ * After a hangup the terminal is gone, and a write to it fails (EIO, EPIPE). An `error` of stdout or stderr that
+ * nobody listens to ends the process, half way through its drain, with the database still running. A lost log
+ * line is the lesser harm, so a write that fails is dropped. Once per process.
+ */
+function quietWhenTheTerminalGoes(): void {
+  if (streamsQuiet) return;
+  streamsQuiet = true;
+  const drop = (): void => {};
+  process.stdout.on("error", drop);
+  process.stderr.on("error", drop);
+}
+
 /** Where a start that a service manager made, and that was refused, leaves its reason for `status`. */
 export function refusalFile(home: PosternHome): string {
   return path.join(home.socketDir, "refused.txt");
@@ -199,6 +213,15 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<number> {
   };
   process.on("SIGTERM", early);
   process.on("SIGINT", early);
+  // A HANGUP IS A STOP (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 3). A foreground run
+  // whose terminal closes gets SIGHUP, and Node's default for it ends the process at once, with no exit
+  // handler: the gateway did not drain, and the database, in its own process group, kept running. So it is
+  // kept as a SIGTERM is before the boot ends, and is a SIGTERM to this process after it: the one shutdown path.
+  process.on("SIGHUP", () => {
+    if (!gatewayReady) stopRequested = true;
+    else process.kill(process.pid, "SIGTERM");
+  });
+  quietWhenTheTerminalGoes();
   // The last resort for an exit that skips the shutdown (an uncaught error): the server is told to stop, the
   // lock goes. A kill -9 of this process skips even this; the next start handles what is left (cluster.ts).
   const atExit = (): void => {
