@@ -10,7 +10,7 @@ import type { SyncPolicy } from "../connectors/types.js";
 import { pruneChangeLog } from "../changes/prune.js";
 import { markChangeClock } from "../changes/clock.js";
 import { CHANGE_BOUNDS } from "../changes/bounds.js";
-import { resumeWatch, type ResumeWatch } from "./resume.js";
+import { WAKE_SETTLE_MS, resumeWatch, type ResumeWatch } from "./resume.js";
 
 /** Re-scan cadence: connections onboarded AFTER boot get scheduled without a restart. */
 const RESCAN_INTERVAL_MS = 60_000;
@@ -93,6 +93,12 @@ interface Handles {
   lastKickedAt: Date | null;
   /** Install the aligned first tick (and then the interval) from a freshness marker, as a scan does. */
   install?: (lastSyncedAt: Date | null) => void;
+  /** Wall-clock ms of the last run that this scheduler kicked and that succeeded. */
+  okAt?: number;
+  /** The fair attempt after a wake (see AFTER A WAKE in startScheduler). */
+  settle?: NodeJS.Timeout;
+  /** Arm the fair attempt after the wake at `wokeAt` (wall-clock ms). */
+  afterWake?: (wokeAt: number) => void;
 }
 
 /**
@@ -130,6 +136,7 @@ export function isStale(lastSyncedAt: Date | null, toleranceSec: number | undefi
 function clearHandles(h: Handles): void {
   if (h.timeout) clearTimeout(h.timeout);
   if (h.interval) clearInterval(h.interval);
+  if (h.settle) clearTimeout(h.settle);
 }
 
 /**
@@ -210,13 +217,19 @@ export async function startScheduler(opts: { resume?: ResumeWatch } = {}): Promi
       // Today's body: skip while fresh, else advance the local marker and fire-and-forget the sync.
       // A tick that is the first thing to run after a wake sees it here: the timers are then installed again
       // (below, on resume), and this tick does not poll in the first instant, before the network is back.
+      /** Run the sync, and remember when one of ours succeeded (the fair attempt after a wake asks). */
+      const kick = (): void => {
+        void syncConnection(connectionId).then((r) => {
+          if (r?.ok) handles.okAt = Date.now();
+        });
+      };
       const runIfStale = (): void => {
         if (resume.check()) return;
         if (!isStale(handles.lastKickedAt, toleranceSec)) return; // still fresh — skip this run
         // syncConnection never throws; fire-and-forget. Advance our local freshness marker so the
         // next tick's staleness check reflects the run we just kicked off.
         handles.lastKickedAt = new Date();
-        void syncConnection(connectionId);
+        kick();
       };
 
       // Align the first tick to last_synced + interval (never-synced → now), then jitter the
@@ -237,6 +250,23 @@ export async function startScheduler(opts: { resume?: ResumeWatch } = {}): Promi
         }, firstDelay);
       };
       handles.install(lastSyncedAt);
+      // THE FAIR ATTEMPT (AFTER A WAKE below): WAKE_SETTLE_MS after the wake, plus the start's jitter, a connection
+      // that was due since the wake and was not heard is polled once more, whatever its cadence. One that was not due
+      // (fresh before the sleep) is not polled for it: it has nothing to be held for.
+      handles.afterWake = (wokeAt: number): void => {
+        handles.settle = setTimeout(
+          () => {
+            handles.settle = undefined;
+            if (resume.check()) return; // another wake: everything was installed again
+            if ((handles.okAt ?? -Infinity) >= wokeAt) return; // heard since the wake
+            const kicked = (handles.lastKickedAt?.getTime() ?? -Infinity) >= wokeAt;
+            if (!kicked && !isStale(handles.lastKickedAt, toleranceSec)) return;
+            handles.lastKickedAt = new Date();
+            kick();
+          },
+          WAKE_SETTLE_MS + Math.random() * JITTER_MS,
+        );
+      };
 
       scheduled.set(connectionId, handles);
     }
@@ -251,17 +281,21 @@ export async function startScheduler(opts: { resume?: ResumeWatch } = {}): Promi
 
   await scan(); // initial pass — a DB failure here propagates (index.ts logs and continues)
 
-  // AFTER A WAKE (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 8; src/sync/resume.ts). A timer
-  // does not run while the machine sleeps; on Linux it then fires late by the length of the sleep, so a 6-hour
-  // connection could wait hours after the wake for its poll, while the health check holds back for minutes only.
-  // So a wake installs every connection's timers again as a start does: aligned to its last run, with the
-  // start's jitter, so every overdue poll runs within JITTER_MS of the wake and not in its first instant.
+  // AFTER A WAKE (docs/specs/the-npm-install-behaves-as-the-container-did.md, item 8; review B1; src/sync/resume.ts).
+  // A timer does not run while the machine sleeps; on Linux it then fires late by the length of the sleep, so a
+  // 6-hour connection could wait hours after the wake for its poll. So a wake installs every connection's timers
+  // again as a start does: aligned to its last run, with the start's jitter, so every overdue poll runs within
+  // JITTER_MS of the wake (with a jitter of 0, at once, maybe before the network is back). The health check holds a
+  // connection until it is heard; so each connection also gets its fair attempt, WAKE_SETTLE_MS after the wake.
   const offResume = resume.onResume(() => {
+    const wokeAt = Date.now();
     for (const handles of scheduled.values()) {
       clearHandles(handles);
       handles.timeout = undefined;
       handles.interval = undefined;
+      handles.settle = undefined;
       handles.install?.(handles.lastKickedAt);
+      handles.afterWake?.(wokeAt);
     }
   });
 

@@ -6,6 +6,7 @@
 //   * Linux: a timer does not count the sleep, so a 6-hour connection's timer would fire hours after the wake.
 //   * macOS: a timer that was due fires at the moment of the wake, before the network is back.
 //
+// (The fair attempt after a wake, and the hold it serves, are tested together in src/wake/wake-fair.test.ts.)
 // MUTATIONS: drop the scheduler's onResume re-install → the Linux case goes red; drop the look at the start of a
 // tick (`if (resume.check()) return;`, both places) → the macOS case goes red (it polls in the first instant).
 
