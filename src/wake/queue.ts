@@ -308,6 +308,9 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
   const failed = categoryOf(outcome);
   const status = "status" in outcome ? outcome.status : null;
   const declined = d.kind === "event" && (status === 410 || status === 413);
+  // Why the address rules refused it, for the person only: its own column (read only by the Console's list)
+  // and the audit. The agent's word stays the category, `connection_refused`, as for a closed port.
+  const refused = "error" in outcome ? (outcome.refused ?? null) : null;
   const record = (result: Category | "delivered" | "declined") =>
     audit({
       userId: t.user_id,
@@ -316,7 +319,7 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       sector: null,
       decision: "allow",
       outcome: result === "delivered" || result === "declined" ? "ok" : "error",
-      args: { kind: d.kind, origin: originOf(url), attempt: d.attempts, result },
+      args: { kind: d.kind, origin: originOf(url), attempt: d.attempts, result, ...(refused ? { refused } : {}) },
     });
   if (!failed || declined) {
     const q = await pool.connect();
@@ -332,8 +335,9 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
         if (to !== null) await storeAcceptedPosition(q, { id: t.id, life: d.life, name: t.name, userId: t.user_id, to });
         await q.query(
           failed
-            ? `update wake_requests set failed_rounds = 0, next_round_at = null where id = $1 and life = $2::uuid`
-            : `update wake_requests set last_delivery_at = $3, failing_since = null, last_error = null, failed_rounds = 0, next_round_at = null
+            ? `update wake_requests set failed_rounds = 0, next_round_at = null, refused_by_rule = null where id = $1 and life = $2::uuid`
+            : `update wake_requests set last_delivery_at = $3, failing_since = null, last_error = null, failed_rounds = 0, next_round_at = null,
+                                      refused_by_rule = null, receiver_failed = false
                 where id = $1 and life = $2::uuid`,
           failed ? [t.id, d.life] : [t.id, d.life, now],
         );
@@ -355,7 +359,12 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       [d.id, new Date(now.getTime() + retryDelays[Math.min(d.attempts, retryDelays.length) - 1]), failed],
     );
     if (d.kind === "event") {
-      await pool.query(`update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3 where id = $1 and life = $4::uuid`, [t.id, now, failed, d.life]);
+      await pool.query(
+        `update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3, refused_by_rule = $5,
+                                  receiver_failed = receiver_failed or $6
+          where id = $1 and life = $4::uuid`,
+        [t.id, now, failed, d.life, refused, refused === null],
+      );
     }
     record(failed);
     return;
@@ -373,11 +382,12 @@ async function attempt(d: Claimed, t: Target | undefined, now: Date): Promise<vo
       const since = t.failing_since ?? now;
       await q.query(
         `update wake_requests set failing_since = coalesce(failing_since, $2), last_error = $3, suspended = $4,
+                                  refused_by_rule = $8, receiver_failed = receiver_failed or $9,
                                   waiting_since = coalesce(waiting_since, $2),
                                   failed_rounds = failed_rounds + 1,
                                   next_round_at = $2::timestamptz + make_interval(secs => least($6::float8, $7::float8 * power(2, failed_rounds)) / 1000)
           where id = $1 and life = $5::uuid`,
-        [t.id, now, failed, now.getTime() - since.getTime() >= SUSPEND_AFTER_MS, d.life, ROUND_BACKOFF_MS.most, ROUND_BACKOFF_MS.first],
+        [t.id, now, failed, now.getTime() - since.getTime() >= SUSPEND_AFTER_MS, d.life, ROUND_BACKOFF_MS.most, ROUND_BACKOFF_MS.first, refused, refused === null],
       );
     }
     await q.query("commit");

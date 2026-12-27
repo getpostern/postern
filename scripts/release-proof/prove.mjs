@@ -846,8 +846,13 @@ const LAST_IMAGE =
   "ghcr.io/getpostern/postern@sha256:ffe541ed28fd43c5b69bb829915d8826258c33d6dcdd6c09b3b77b61c3303811";
 const LAST_COMPOSE_REF = "v0.1.4";
 const LAST_COMPOSE_SHA256 = "5e40486b9324950c6055c580756cad718339888a9775bcf2cefb64f8849c4248";
-/** The migrations a 0.1.4 install is behind this package by (its schema ends at 0018). */
-const LAST_IMAGE_BEHIND = 10;
+/**
+ * The schema of a 0.1.4 install: its migrations end at 0018, and there are 17 of them (0015 is reserved and
+ * never used). A fact of the published image that no later release changes; how far it is behind this
+ * package is read from the package's own files, so a new migration needs no edit here.
+ */
+const LAST_IMAGE_MIGRATIONS = 17;
+const LAST_IMAGE_HEAD = 18;
 
 /** Rows from the bundled database of a running home, read with the installed package's own `pg`. */
 async function queryHome(inst, home, sql) {
@@ -1091,8 +1096,15 @@ async function containerMove(ctx, a) {
       // main) may be as new as this package.
       if (image === LAST_IMAGE) {
         check(
-          newer.length === LAST_IMAGE_BEHIND,
-          `0.1.4 is ${newer.length} migrations behind, not ${LAST_IMAGE_BEHIND}`,
+          manifest.versions.length === LAST_IMAGE_MIGRATIONS && manifest.versions.at(-1) === LAST_IMAGE_HEAD,
+          `the 0.1.4 backup holds ${manifest.versions.length} migrations ending at ${manifest.versions.at(-1)}, ` +
+            `not ${LAST_IMAGE_MIGRATIONS} ending at ${LAST_IMAGE_HEAD}`,
+        );
+        check(
+          newer.length === shipped.length - LAST_IMAGE_MIGRATIONS &&
+            newer.length > 0 &&
+            newer[0] > LAST_IMAGE_HEAD,
+          `0.1.4 is ${newer.length} migrations behind, not the ${shipped.length - LAST_IMAGE_MIGRATIONS} this package adds after ${LAST_IMAGE_HEAD}`,
         );
       }
       return { backup: manifest.versions.length, package: shipped.length, newer };

@@ -2,7 +2,7 @@
 
 # ADR 0046 — A wake-up is a hint, and the record is the truth
 
-**Status:** Accepted · **Date:** 2026-12-21 · **Builds on:** ADR 0042 (a bounded record of what changed) and ADR 0045 (two protocol eras). **Refines:** ADR 0045 decision 7, for streams and callbacks that an agent asked for.
+**Status:** Accepted · **Date:** 2026-12-21 · **Amended:** 2026-12-27 (decision 6) · **Builds on:** ADR 0042 (a bounded record of what changed) and ADR 0045 (two protocol eras). **Refines:** ADR 0045 decision 7, for streams and callbacks that an agent asked for.
 
 ## Context
 
@@ -43,3 +43,11 @@ Plan: `docs/specs/tell-the-agent.md`.
 - A key that is deleted outright before Postern has told the receiver gets no end message; its client learns when its renewal is refused.
 - What Postern gave up on is told again without a new change, at the pace of the interval, until a day of failures suspends the request. A receiver that stays down therefore gets a bounded number of calls per day.
 - The person sees every saved request in the Console and can pause or remove it. Removing ends that request, on the same road as every other end. It does not forbid the agent to save the request again; only revoking the key does that.
+
+## Addendum, 27 December 2026: an address of this machine
+
+Decision 6 said that public means "not this machine", and the code refused every address of the machine's own interfaces, listed or not. That rule was made for the container install, where "this machine" is the container and the admin API listens on all of its addresses. On the npm install (ADR 0048) Postern is a process of the machine itself, and the agents of the people it is for often run beside it, with an `https` name on the machine's own network address. A listed origin there was refused at every call, and the agent was told `connection_refused`.
+
+Decision 6 now holds this sentence in place of the old meaning of public: an address of this machine that is not loopback counts as private, so it is called only for an origin that the person listed, and never at a port where one of Postern's own edges listens on that address or on all addresses. Loopback, link-local, metadata and the reserved ranges stay never called, listed or not. Every call carries a mark, and Postern's own edges refuse a request with it before anything else.
+
+What keeps a callback from the admin API, which has no sign-in, now rests on: the loopback bind of the npm install, the refusal of the edges' own ports, the mark, the Host allow-list, and TLS (Postern's edges speak plain HTTP). The cost: a listed origin on this machine reaches whatever program answers there, so the Console says so before it stores one. A proxy that removes the mark is outside what Postern can see. Plan: `docs/specs/an-agent-on-the-same-machine-is-told.md`; design note: `docs/specs/an-agent-on-the-same-machine-is-told.design.md`.

@@ -27,6 +27,8 @@ import { ToastProvider } from "../../kit";
 import { WakeUpsSection } from "./WakeUps";
 import {
   FAILURE_WORDS,
+  NOT_ALLOWED_WORDS,
+  refusedAttemptWords,
   resumedToast,
   HOW_WAKE_UPS_WORK,
   NO_WAKE_UPS,
@@ -188,11 +190,13 @@ describe("the words of a request (wakeUpModel)", () => {
   });
 
   // Mutation: put suspended or failing before paused (the person's own act must say so first).
-  it("paused first, then suspended, then failing", () => {
+  it("paused first, then not allowed, then suspended, then failing", () => {
     const failing = { category: "timeout" as const, since: at(2 * HOUR) };
     expect(stateOf(req({ pausedAt: at(MIN), suspended: true, failing }))).toBe("paused");
     expect(stateOf(req({ suspended: true, failing }))).toBe("suspended");
     expect(stateOf(req({ failing }))).toBe("failing");
+    expect(stateOf(req({ failing: { ...failing, notAllowed: "not_listed" } }))).toBe("not_allowed");
+    expect(stateOf(req({ suspended: true, failing: { ...failing, notAllowed: "never" } }))).toBe("not_allowed");
     expect(stateOf(req())).toBe("delivering");
     expect(stateDetail(req({ failing }), new Date(NOW))).toBe(`${FAILURE_WORDS.timeout}, since 2h ago · tried again later`);
     expect(stateDetail(req({ suspended: true, failing: { category: null, since: at(DAY + HOUR) } }), new Date(NOW))).toBe(
@@ -386,6 +390,68 @@ describe("WakeUpsSection — what the person sees", () => {
     expect(await screen.findByText("Failing")).toBeTruthy();
     expect(screen.getByText(`${FAILURE_WORDS.http_5xx}, since 2h ago · tried again later`)).toBeTruthy();
     expect(container.querySelector('[data-state="failing"]')).not.toBeNull();
+  });
+
+  // The gate's own address rules refused the calls: the person is told so, and what to do, never "the address
+  // refused the connection". MUTATION: rank not allowed below failing, or show the category's words for it →
+  // RED; drop the action → RED.
+  it("not allowed by the rules: its own word and dot, why, and what the person can do", async () => {
+    served([
+      req({ agentId: "agent-one", failing: { category: "connection_refused", since: at(2 * HOUR), notAllowed: "not_listed" } }),
+      req({ agentId: "agent-two", failing: { category: "connection_refused", since: at(3 * HOUR), notAllowed: "never" } }),
+    ]);
+    const { container } = ui(<WakeUpsSection />);
+    expect(await screen.findAllByText("Not allowed")).toHaveLength(2);
+    expect(screen.getByText(`${NOT_ALLOWED_WORDS.not_listed.why}, since 2h ago · ${NOT_ALLOWED_WORDS.not_listed.act}`)).toBeTruthy();
+    expect(screen.getByText(`${NOT_ALLOWED_WORDS.never.why}, since 3h ago · ${NOT_ALLOWED_WORDS.never.act}`)).toBeTruthy();
+    expect(screen.queryByText(new RegExp(FAILURE_WORDS.connection_refused))).toBeNull();
+    expect(container.querySelectorAll('[data-state="not_allowed"]')).toHaveLength(2);
+    // Suspended by a day of refusals by rule: still Not allowed, with the cause and the act that helps, never
+    // "until the agent renews it" (a renewal cannot pass a refusal by rule; listing the origin lifts it at once).
+    // MUTATION: rank a suspension above not allowed → RED.
+    for (const w of ["not_listed", "never"] as const) {
+      const r = req({ suspended: true, failing: { category: "connection_refused", since: at(DAY + HOUR), notAllowed: w } });
+      expect(stateOf(r)).toBe("not_allowed");
+      expect(stateDetail(r, new Date(NOW))).toBe(`${NOT_ALLOWED_WORDS[w].why}, since 1d1h ago · ${NOT_ALLOWED_WORDS[w].act}`);
+      // Paused by the person, the act is still said.
+      expect(stateDetail({ ...r, pausedAt: at(MIN) }, new Date(NOW))).toBe(`by you, 1m ago · also not allowed: ${NOT_ALLOWED_WORDS[w].act}`);
+    }
+    // A gateway that sends no word: failing, as before.
+    expect(stateOf(req({ failing: { category: "connection_refused", since: at(HOUR) } }))).toBe("failing");
+    // Each half of the line is short, as the line's other parts are.
+    for (const w of Object.values(NOT_ALLOWED_WORDS)) for (const part of [w.why, w.act]) expect(part.split(/\s+/).length, part).toBeLessThanOrEqual(9);
+  });
+
+  // An agent asked to be told at an address the rules refused, and nothing was saved: the person sees who, where,
+  // when, why and what helps. MUTATION: do not draw the attempts → RED; one set of words for every case → RED.
+  it("a refused first attempt: who asked, where and when, why, and what helps; nothing when there is none", async () => {
+    M.listWakeUps.mockResolvedValue({
+      requests: [],
+      streams: [],
+      refusedAttempts: [
+        { agentId: "agent-one", origin: "https://agent.hooks.example.com", refused: "not_listed", at: at(5 * MIN), listedNow: false },
+        { agentId: "agent-two", origin: "https://other.hooks.example.com", refused: "never", at: at(HOUR), listedNow: false },
+        { agentId: "agent-three", origin: "https://listed.hooks.example.com", refused: "not_listed", at: at(2 * HOUR), listedNow: true },
+      ],
+    } satisfies WakeUps);
+    const { container } = ui(<WakeUpsSection />);
+    const one = await screen.findByText(/agent-one asked to be told at https:\/\/agent\.hooks\.example\.com/);
+    expect(one.textContent).toBe(refusedAttemptWords({ agentId: "agent-one", origin: "https://agent.hooks.example.com", refused: "not_listed", at: at(5 * MIN), listedNow: false }));
+    expect(one.textContent).toMatch(/not on your list\. To allow it, list it in Settings\.$/);
+    expect(screen.getByText(/agent-two asked/).textContent).toMatch(/never calls that address\. The agent must give another one\.$/);
+    expect(screen.getByText(/agent-three asked/).textContent).toMatch(/on your list now: the agent can ask again\.$/);
+    expect(container.querySelector('[data-state="not_allowed"]')).not.toBeNull();
+    for (const a of ["not_listed", "never"] as const) {
+      const words = refusedAttemptWords({ agentId: "a", origin: "https://x.example", refused: a, at: at(MIN), listedNow: false });
+      for (const sentence of words.split(/(?<=\.) /)) expect(sentence.split(/\s+/).length, sentence).toBeLessThanOrEqual(14);
+    }
+  });
+
+  it("no refused attempt: no such line", async () => {
+    served([req()]);
+    ui(<WakeUpsSection />);
+    await screen.findByText("Pause");
+    expect(screen.queryByText(/asked to be told at/)).toBeNull();
   });
 
   // Mutation: offer Resume for a suspended request (a resume cannot confirm its address again).

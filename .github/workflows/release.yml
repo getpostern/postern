@@ -449,7 +449,7 @@ jobs:
   # pinned by digest in prove.mjs), with the compose file that shipped at v0.1.4, moves to the npm
   # install. The backup runs through npx in a one-off container of that old image, exactly as
   # docs/SETUP.md tells a person to do it, except that npx is pointed at the proof's own registry so that
-  # it installs the packed file under test. The restored install must apply the ten newer migrations at
+  # it installs the packed file under test. The restored install must apply every newer migration at
   # its start, open the sealed credential, accept the old agent key and read the old row back.
   move-from-container:
     needs: pack

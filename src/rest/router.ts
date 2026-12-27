@@ -71,6 +71,14 @@ export type CrossSiteAllowance = "bearer" | "webhook-secret" | "oauth-callback" 
 
 export interface RouteOptions {
   crossSiteAllowed?: CrossSiteAllowance;
+  /**
+   * The route reads a request body. Absent: it reads none, and a request that carries one is refused
+   * before the route acts (`refuseBody`), and reading one anyway is an internal error. Fail-closed on
+   * purpose: a route that acts on its path alone must not be driven by a request that came with a body it
+   * never looked at, such as a callback of Postern's own sender through a proxy that strips its mark
+   * (docs/specs/an-agent-on-the-same-machine-is-told.design.md §9).
+   */
+  readsBody?: true;
 }
 
 /** One row of the route table, as registered — what the route-table test walks. */
@@ -78,6 +86,8 @@ export interface RouteEntry {
   readonly method: string;
   readonly pattern: string;
   readonly crossSiteAllowed: CrossSiteAllowance | null;
+  /** Whether the route reads a request body (RouteOptions.readsBody). */
+  readonly readsBody: boolean;
 }
 
 interface Route extends RouteEntry {
@@ -101,6 +111,7 @@ export class Router {
       segments: splitPath(pattern),
       handler,
       crossSiteAllowed,
+      readsBody: opts.readsBody === true,
     });
     return this;
   }
@@ -120,7 +131,7 @@ export class Router {
 
   /** The registered routes, in order. Read-only copies: the table cannot be edited through this. */
   get table(): readonly RouteEntry[] {
-    return this.routes.map(({ method, pattern, crossSiteAllowed }) => ({ method, pattern, crossSiteAllowed }));
+    return this.routes.map(({ method, pattern, crossSiteAllowed, readsBody }) => ({ method, pattern, crossSiteAllowed, readsBody }));
   }
 
   /**
@@ -132,7 +143,7 @@ export class Router {
    * a request before the guard had decided.
    */
   match(method: string, pathname: string):
-    | { kind: "match"; handler: Handler; params: Record<string, string>; crossSiteAllowed: CrossSiteAllowance | null }
+    | { kind: "match"; handler: Handler; params: Record<string, string>; crossSiteAllowed: CrossSiteAllowance | null; readsBody: boolean }
     | { kind: "method_not_allowed"; allow: string[] }
     | { kind: "bad_path" }
     | { kind: "not_found" } {
@@ -147,7 +158,7 @@ export class Router {
       pathMatched = true;
       allow.add(route.method);
       if (route.method === method.toUpperCase()) {
-        return { kind: "match", handler: route.handler, params, crossSiteAllowed: route.crossSiteAllowed };
+        return { kind: "match", handler: route.handler, params, crossSiteAllowed: route.crossSiteAllowed, readsBody: route.readsBody };
       }
     }
     if (pathMatched) return { kind: "method_not_allowed", allow: [...allow] };
@@ -221,11 +232,62 @@ function declaresJson(header: string | undefined): boolean {
  * cross-site guard: a page cannot send `application/json` to another origin without a preflight, and
  * no preflight is ever approved here, so even a browser that states nothing cannot get a JSON body in.
  */
+/** A request with a body, on a route that reads none (400, BODY_NOT_TAKEN). */
+export class BodyNotTakenError extends Error {
+  override name = "BodyNotTakenError";
+}
+
+/** The 400 text for a body on a route that reads none. The same on every such route. */
+export const BODY_NOT_TAKEN = "this route takes no request body: send none";
+
+/** Requests whose route reads no body: `readJson` refuses them, so a route cannot read one it did not declare. */
+const takesNoBody = new WeakSet<IncomingMessage>();
+
+/**
+ * Before a route that reads no body: accept no body, or exactly the two bytes `{}` (what a script's
+ * `fetch(…, { body: "{}" })` sends, and what the repository's own release proof and docs send to such
+ * routes); refuse anything else with BodyNotTakenError, before the route acts. Postern's own sender never
+ * sends either form (src/wake/sender.ts refuses them), so a callback that reached this edge through a
+ * proxy that stripped its mark is refused here all the same. At most 3 bytes are read; the rest drains.
+ */
+export function refuseBody(req: IncomingMessage): Promise<void> {
+  takesNoBody.add(req);
+  if (!hasBody(req)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const settle = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      req.off("data", onData);
+      if (err) {
+        req.resume(); // drain, so the refusal can still be sent
+        reject(err);
+      } else resolve();
+    };
+    const onData = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 2) return settle(new BodyNotTakenError(BODY_NOT_TAKEN));
+      chunks.push(chunk);
+    };
+    req.on("data", onData);
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("latin1");
+      settle(raw === "" || raw === "{}" ? undefined : new BodyNotTakenError(BODY_NOT_TAKEN));
+    });
+    req.on("error", (e) => settle(e));
+  });
+}
+
 export function readJson(
   req: IncomingMessage,
   maxBytes: number = MAX_BODY_BYTES,
   opts: ReadJsonOptions = {},
 ): Promise<unknown> {
+  if (takesNoBody.has(req)) {
+    return Promise.reject(new Error("internal: this route reads a body it did not declare (RouteOptions.readsBody)"));
+  }
   if (!opts.anyDeclaredType && hasBody(req) && !declaresJson(req.headers["content-type"])) {
     return Promise.reject(new UnsupportedMediaTypeError(JSON_BODY_REQUIRED));
   }
@@ -418,6 +480,7 @@ export function sendJson(res: ServerResponse, status: number, body: unknown): vo
 export function errorToStatus(err: unknown): { status: number; body: { error: string } } {
   if (err instanceof PayloadTooLargeError) return { status: 400, body: { error: "payload too large" } };
   if (err instanceof UnsupportedMediaTypeError) return { status: 415, body: { error: JSON_BODY_REQUIRED } };
+  if (err instanceof BodyNotTakenError) return { status: 400, body: { error: BODY_NOT_TAKEN } };
   if (err instanceof ValidationError) return { status: 400, body: { error: err.message } };
   if (err instanceof QueryValidationError) return { status: 400, body: { error: err.message } };
   if (err instanceof ConfigError) return { status: 400, body: { error: err.message } };

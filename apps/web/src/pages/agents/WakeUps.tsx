@@ -14,7 +14,8 @@
 //   - Open streams are the ones THIS gateway process holds (design note §19): a stream lives in the memory of
 //     the one process that serves it. The whole gate's list says so under it (`STREAMS_SCOPE`), and the empty
 //     line is scoped the same way, so that the list never reads as every stream there is.
-//   - A healthy request shows its last delivery time and no word; only Failing, Suspended and Paused are said.
+//   - A healthy request shows its last delivery time and no word; only Failing, Not allowed, Suspended and
+//     Paused are said. Not allowed is the gate's own address rules, which the agent is never told.
 //
 // The list comes first (a-console-that-says-less, Acceptance 8). The mechanism is ONE fold, "How wake-ups
 // work", the same on both views; one agent's page draws its list and that fold, not the help again. What Remove
@@ -53,6 +54,7 @@ import {
   removedToast,
   resumedToast,
   sectorsOf,
+  refusedAttemptWords,
   stateDetail,
   stateOf,
   streamDeliveryWords,
@@ -321,6 +323,21 @@ export function WakeUpsSection({ agentId }: { agentId?: string }): JSX.Element {
           loading={!loaded}
         />
       )}
+
+      {(q.data?.refusedAttempts ?? []).length > 0 ? (
+        // Asked, refused by the gate's own rules, nothing saved: said here, where the person looks for it.
+        <div className={styles.state} role="status">
+          <span className={styles.dot} data-state="not_allowed" aria-hidden="true" />
+          <span className={styles.stack}>
+            <span className={styles.stateWord}>Not allowed</span>
+            {(q.data?.refusedAttempts ?? []).map((a) => (
+              <span key={`${a.agentId} ${a.origin}`} className={styles.sub}>
+                {refusedAttemptWords(a)}
+              </span>
+            ))}
+          </span>
+        </div>
+      ) : null}
 
       {rows.some((x) => x.kind === "request") ? <p className={styles.hint}>{PAUSE_RESUME}</p> : null}
       {agentId === undefined && rows.length > 0 ? (

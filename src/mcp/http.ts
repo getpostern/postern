@@ -13,6 +13,8 @@ import {
 } from "@modelcontextprotocol/server";
 import { AccessDenied, type AuthContext } from "../auth/index.js";
 import { noteReachedAt } from "../gateway/reached-at.js";
+import { CALLBACK_REFUSAL, carriesCallbackMark } from "../gateway/callback-mark.js";
+import { recordListener } from "../gateway/listeners.js";
 import { buildServer, type CtxResolver, type EdgeAudit } from "./server.js";
 import { endStreams, type StreamFlow } from "./events.js";
 import type { Socket } from "node:net";
@@ -667,6 +669,13 @@ export function startHttpEdge(opts: {
 
   const httpServer: Server = createServer((req, res) => {
     unused.delete(req.socket);
+    // The FIRST act: a request that carries the mark of Postern's own callbacks is refused before anything
+    // reads it, the name it was reached by included (src/gateway/callback-mark.ts). A proxy on this machine
+    // that forwards a listed callback origin to this port gets one fixed answer and nothing else.
+    if (carriesCallbackMark(req.headers)) {
+      json(res, 403, { error: CALLBACK_REFUSAL });
+      return;
+    }
     void (async () => {
       try {
         // Note the address this request named us by, for the Console's "has anything actually
@@ -783,6 +792,7 @@ export function startHttpEdge(opts: {
     unused.add(socket);
     socket.once("close", () => unused.delete(socket));
   });
+  recordListener(httpServer); // an edge of this process: the sender never calls its address and port
   httpServer.listen(opts.port, opts.host ?? "127.0.0.1");
 
   return {

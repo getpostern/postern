@@ -1,9 +1,9 @@
 // The person's list of private callback origins (design note §8): exact `https://host:port` origins that
-// may resolve to a private address (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7). Off (empty) by
-// default; set only from the Console (its own step); read again at every call, so removing an origin stops
-// calls to it at the next attempt. It never allows loopback, link-local, metadata, unspecified, multicast or
-// this machine's own addresses, and it loosens nothing else: no `http`, no redirects, the same signature,
-// verification, deadline, size and caps.
+// may resolve to a private address (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7), the home network or
+// this machine. Off (empty) by default; set only from the Console; read again at every call, so removing an
+// origin stops calls to it at the next attempt. It never allows loopback, link-local, metadata, unspecified,
+// multicast, or a port of Postern's own edges (src/wake/address.ts), and it loosens nothing else: no `http`,
+// no redirects, the same signature, verification, deadline, size and caps.
 
 import { pool } from "../db.js";
 

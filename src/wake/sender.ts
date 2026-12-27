@@ -2,8 +2,9 @@
 // server-side request forgery, because calling out is that by design:
 //
 //   - At every attempt the name is resolved ONCE (a DNS query; the system resolver only for an origin the
-//     person listed), every address it gave is judged (src/wake/address.ts), and the attempt is refused if
-//     ANY of them may not be called. Then Postern connects only to those very addresses, by number: there
+//     person listed), every address it gave is judged at the callback's port (src/wake/address.ts: this
+//     machine is called only for a listed origin, never at a port of Postern's own edges), and the attempt
+//     is refused if ANY of them may not be called. Then Postern connects only to those very addresses, by number: there
 //     is no second lookup between the check and the connect, so a name that changes cannot race the check.
 //   - TLS is verified against the callback's name (the name goes in SNI and in `Host`); no switch turns
 //     verification off. A redirect is never followed: a 3xx is a failure.
@@ -15,14 +16,20 @@
 //     2 per origin and 8 in all; those last two only make a delivery wait its turn, claimed fairly between
 //     keys (src/wake/queue.ts). So what one key does never refuses another, and a key's slow wake-ups never
 //     cost it a verification.
+//   - Every request carries the callback mark (src/gateway/callback-mark.ts): its user agent, set here after
+//     the caller's headers so that none can replace it, and the webhook headers its callers add. Postern's
+//     own edges refuse a marked request first, so a proxy on this machine to one of them gets nothing done.
 //
 // What it says about an attempt is one of six categories (the extension's own list), never a status
 // code, a message, an address or a time: those would let a caller map a network it cannot see. Every
-// refusal before a connection is `connection_refused`, the answer of a closed port.
+// refusal before a connection is `connection_refused`, the answer of a closed port. A refusal BY THE RULES
+// also carries why (`refused`), for the person only: src/wake/queue.ts stores it in a column that only the
+// Console reads, and the audit names it; nothing an agent is told ever carries it.
 
 import { request as httpRequest } from "node:http";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
-import { mayConnect } from "./address.js";
+import { CALLBACK_USER_AGENT } from "../gateway/callback-mark.js";
+import { refusalOf, type RuleRefusal } from "./address.js";
 import { wakeNetwork } from "./network.js";
 import type { CallbackUrl } from "./url.js";
 
@@ -37,8 +44,11 @@ export const LOOKUPS_AT_ONCE = 4;
 export const CATEGORIES = ["connection_refused", "timeout", "tls_error", "http_4xx", "http_5xx", "challenge_failed"] as const;
 export type Category = (typeof CATEGORIES)[number];
 
-/** An attempt's outcome: the answer (status and at most READ_BYTES of the body), or a category. */
-export type Outcome = { status: number; body: string } | { error: Category };
+/**
+ * An attempt's outcome: the answer (status and at most READ_BYTES of the body), or a category. A refusal by
+ * the address rules is `connection_refused` with `refused` saying why, for the person only.
+ */
+export type Outcome = { status: number; body: string } | { error: Category; refused?: RuleRefusal };
 
 const TLS_FAILURE = /CERT|UNABLE_TO_VERIFY|INVALID_CA|SELF_SIGNED|DEPTH_ZERO|HOSTNAME|ALTNAME|^ERR_SSL_|^ERR_TLS_|^EPROTO$/;
 
@@ -110,9 +120,16 @@ export function lookupListed(name: string): Promise<string[]> | null {
   return boundedLookup(() => wakeNetwork().lookup(name));
 }
 
-/** Whether every address may be called (and there is one). The decision of the whole attempt. */
-function allowed(addresses: string[], listed: boolean): boolean {
-  return addresses.length > 0 && addresses.every((a) => mayConnect(a, listed));
+/**
+ * The decision of the whole attempt: null when every address may be called at `port` (and there is one);
+ * "none" when the name gave no address (not a refusal by rule: nobody answered); else why the rules refuse
+ * it (`never` when any address is never called, so the person is told what listing cannot change).
+ */
+function refusal(addresses: string[], listed: boolean, port: number): RuleRefusal | "none" | null {
+  if (addresses.length === 0) return "none";
+  const why = addresses.map((a) => refusalOf(a, listed, port));
+  if (why.includes("never")) return "never";
+  return why.includes("not_listed") ? "not_listed" : null;
 }
 
 /**
@@ -120,6 +137,11 @@ function allowed(addresses: string[], listed: boolean): boolean {
  * (read by the caller at this attempt). The caller holds a slot (takeSlot) for the target's origin.
  */
 export async function post(target: { url: CallbackUrl; listed: boolean }, headers: Record<string, string>, body: string): Promise<Outcome> {
+  // Never an empty body and never exactly `{}`: Postern's own REST edge takes those two, and only those, on a
+  // route that reads no body (refuseBody in src/rest/router.ts), so a call of this sender can never pass
+  // there, even through a proxy that strips the callback mark. Every body Postern sends is an object with
+  // members (a verification, a wake-up, `terminated`); anything else is a defect of the caller.
+  if (body === "" || body === "{}") throw new Error("internal: a callback body is never empty");
   const { url, listed } = target;
   const net = wakeNetwork();
   const ac = new AbortController();
@@ -134,7 +156,9 @@ export async function post(target: { url: CallbackUrl; listed: boolean }, header
     if (!url.literal && lookup === null) return { error: "timeout" }; // the system resolver's threads are all busy
     const addresses = url.literal ? [url.hostname] : await withDeadline(lookup as Promise<string[]>, ac.signal);
     if (ac.signal.aborted) return { error: "timeout" };
-    if (!allowed(addresses, listed)) return { error: "connection_refused" };
+    const refused = refusal(addresses, listed, url.port);
+    if (refused === "none") return { error: "connection_refused" };
+    if (refused !== null) return { error: "connection_refused", refused };
     // 2. Connect to those very addresses, in turn.
     let raw: Awaited<ReturnType<typeof net.dial>> | undefined;
     for (const a of addresses) {
@@ -177,7 +201,14 @@ export async function post(target: { url: CallbackUrl; listed: boolean }, header
         method: "POST",
         path: url.path,
         createConnection: () => tlsSocket,
-        headers: { host: url.host, "content-type": "application/json", "content-length": String(Buffer.byteLength(body)), ...headers },
+        headers: {
+          host: url.host,
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(body)),
+          // A caller's user agent, in any spelling, never replaces the mark.
+          ...Object.fromEntries(Object.entries(headers).filter(([k]) => k.toLowerCase() !== "user-agent")),
+          "user-agent": CALLBACK_USER_AGENT,
+        },
       });
       ac.signal.addEventListener("abort", () => {
         req.destroy();

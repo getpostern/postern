@@ -18,6 +18,7 @@ import { signedPost } from "./deliver.js";
 import { deliveryId, newWebhookId, secretKey } from "./sign.js";
 import { parseCallbackUrl, type CallbackUrl } from "./url.js";
 import type { WakeArgs } from "./event.js";
+import type { RuleRefusal } from "./address.js";
 
 /**
  * The vault contexts of a saved request: the signing secret and the callback URL (its path may carry the
@@ -49,6 +50,11 @@ export const WAKE_CODES = { invalidParams: -32602, notFound: -32023, forbidden: 
 
 /** A refusal the adapter answers as it is: an Events code, plain words, and data from a closed list. */
 export class WakeRefusal extends Error {
+  /**
+   * Why the address rules refused the callback, for the person's audit line only. It is never on the wire:
+   * the caller gets `code`, the message and `data`, which never carry it (src/mcp/events.ts).
+   */
+  refused?: RuleRefusal;
   constructor(
     readonly code: number,
     message: string,
@@ -179,9 +185,11 @@ const untilMonotonic = async (t: number): Promise<void> => {
   if (left > 0) await new Promise((r) => setTimeout(r, left));
 };
 
-/** The one answer for an address that has not proven it wants the calls. */
-function notVerified(): WakeRefusal {
-  return new WakeRefusal(WAKE_CODES.callbackEndpointError, "The callback could not be verified");
+/** The one answer for an address that has not proven it wants the calls; `refused` is for the audit only. */
+function notVerified(refused?: RuleRefusal): WakeRefusal {
+  const e = new WakeRefusal(WAKE_CODES.callbackEndpointError, "The callback could not be verified");
+  if (refused) e.refused = refused;
+  return e;
 }
 
 /**
@@ -203,18 +211,40 @@ async function verifyEndpoint(grantId: string, u: CallbackUrl, subscriptionId: s
     throw verificationLimit(1);
   }
   let echoed = false;
+  let refused: RuleRefusal | undefined;
   try {
     await spendAttempt(grantId); // over budget: refused at once, no call made (it tells nothing of a target)
     const challenge = randomBytes(32).toString("base64url");
     const outcome = await signedPost(u.href, subscriptionId, [key], newWebhookId("verification"), JSON.stringify({ type: "verification", challenge }));
     echoed = categoryOf(outcome) === null && "body" in outcome && echoes(outcome.body, challenge);
+    if ("error" in outcome) refused = outcome.refused;
   } catch (e) {
     release();
     throw e;
   }
+  // A refusal by rule is kept for the person (the last few per key), off the answer's path: the answer is the
+  // same one answer at the same moment whatever happens to this write.
+  if (refused) void recordRefusedAttempt(grantId, u.origin, refused).catch(() => {});
   if (!echoed) await untilMonotonic(answerAt);
   release();
-  if (!echoed) throw notVerified();
+  if (!echoed) throw notVerified(refused);
+}
+
+/** The most refused attempts kept per key: one per origin, the newest. */
+export const REFUSED_ATTEMPTS_PER_KEY = 3;
+
+/** Keep `origin`'s refusal by rule for the key, and at most REFUSED_ATTEMPTS_PER_KEY of them, the newest. */
+async function recordRefusedAttempt(grantId: string, origin: string, refused: RuleRefusal): Promise<void> {
+  await pool.query(
+    `with up as (
+       insert into wake_refused_attempts (agent_grant_id, origin, refused, at) values ($1, $2, $3, now())
+       on conflict (agent_grant_id, origin) do update set refused = excluded.refused, at = excluded.at
+     )
+     delete from wake_refused_attempts
+      where agent_grant_id = $1 and origin <> $2
+        and origin not in (select origin from wake_refused_attempts where agent_grant_id = $1 and origin <> $2 order by at desc limit $4)`,
+    [grantId, origin, refused, REFUSED_ATTEMPTS_PER_KEY - 1],
+  );
 }
 
 /** Did the answer echo the challenge (a 2xx, JSON `{"challenge": …}`, compared in constant time)? */
@@ -415,6 +445,7 @@ async function refresh(id: string, grantId: string, secret: string, ctx: AuthCon
       `update wake_requests
           set secret_ref = $2, prev_secret_ref = $3, prev_secret_until = $4, expires_at = $5,
               suspended = false, failing_since = case when suspended then null else failing_since end,
+              receiver_failed = case when suspended then false else receiver_failed end,
               -- Resumed: what it examined and was not told is told again, from its position, with no new change.
               waiting_since = case when suspended then coalesce(waiting_since, $6) else waiting_since end,
               failed_rounds = case when suspended then 0 else failed_rounds end,
