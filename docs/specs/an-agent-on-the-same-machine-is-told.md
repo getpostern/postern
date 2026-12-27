@@ -4,7 +4,7 @@
 
 ## The problem
 
-An agent asks Postern to tell it by a call to an address (the webhook way of MCP Events). The agent runs on the same machine as Postern and has an `https` address there, for example through a tunnel or a local TLS proxy that ends on the machine's own network address. The person listed that origin under **Settings → Private callback origins**. Postern accepts the request and then never delivers: every attempt ends as `connection_refused`, with no connection made.
+An agent asks Postern to tell it by a call to an address (the webhook way of MCP Events). The agent runs on the same machine as Postern and has an `https` address there, for example through a tunnel or a local TLS proxy that ends on the machine's own network address. The person listed that origin under **Settings → Private callback origins**. A request that was saved before the move from the container install stays saved and is never delivered again: every attempt ends as `connection_refused`, with no connection made. A new request is refused when the agent asks, with the same word.
 
 The agent is not told, the person sees a healthy install, and nothing says why. With the npm install this is the common case, not an edge: the people this project is for run their agent beside Postern.
 
@@ -17,7 +17,7 @@ Seen on a real install on 27 December 2026, minutes after it moved from the cont
 3. Read in the code: `mayConnect` in `src/wake/address.ts` refuses every address of this machine's own interfaces, whatever the list says, and `src/wake/sender.ts` records a refusal before a connection as `connection_refused`.
 4. `SECURITY.md` states the rule and its reason: Postern's own admin API trusts loopback, and in the old container install it listens on all addresses inside the container, so the rule keeps a callback from reaching it; "No setting lifts it, not even a listed origin."
 5. Why the move changed the result: inside a container, "this machine" is the container. The host's network address was not the container's own, so a listed origin on it was called. As a native process, the host's address is Postern's own.
-6. On the npm install the admin edge and the agent edge listen on the loopback address only (`src/bootstrap.ts`, `src/mcp/http.ts`; a test pins it, and `settings.env` refuses a bind address). Nothing of Postern listens on a non-loopback address of the machine.
+6. On the npm install the admin edge and the agent edge listen on the loopback address only (`src/bootstrap.ts`, `src/mcp/http.ts`; `settings.env` refuses a bind address; no test pinned the bind itself when this plan was written, and the build adds one). Nothing of Postern listens on a non-loopback address of the machine.
 
 Confirm 3 to 6 in the code before you change anything.
 
@@ -28,7 +28,7 @@ Everyone who runs their agent on the same machine as an npm install and has it t
 ## Acceptance
 
 1. **An agent on the same machine can be told by a call to an address,** when the person listed its origin, and its address is one of this machine's own that is not loopback. The saved requests of an install that moved from the container install deliver again with no act by the agent.
-2. **Postern's own edges are never reached by a callback,** by any address, name, port, redirect or listed origin: not the Console and admin port, not the agent port, not the bundled database. This holds on the npm install, in an image that a person built (where the edges listen on all addresses inside the container), and with a person's own bind settings where those exist. A test must fail for each way in if the rule is loosened.
+2. **Postern's own edges are never reached directly by a callback,** by any address, name, port, redirect or listed origin: not the Console and admin port, not the agent port, not the bundled database. A callback that arrives through another program on the machine (a proxy the person runs, at an origin the person listed) is refused at the edge before the edge acts: by its mark where the proxy passes the mark on, and by its body where the proxy strips the mark, because a route that reads no body refuses a request that carries one. This holds on the npm install, in an image that a person built (where the edges listen on all addresses inside the container), and with a person's own bind settings where those exist. A test must fail for each way in if the rule is loosened.
 3. **Loopback stays refused, listed or not.** So do link-local, metadata, unspecified, multicast and the reserved ranges, and every form that carries one of them.
 4. **Without a listed origin nothing changes.** An address of this machine is private: it is called only for an origin on the person's list.
 5. **The person is told what they allow.** When they list an origin that resolves to this machine, the Console says so in plain words before it is saved, and says what it means: any program that answers at that origin on this machine can be called.
@@ -63,3 +63,9 @@ Everyone who runs their agent on the same machine as an npm install and has it t
 ## How the work is done
 
 One builder writes a short design note first, `an-agent-on-the-same-machine-is-told.design.md`: the rule it proposes in one paragraph, the table of edges and install kinds with what protects each, the hard case of a local proxy, the words of the ADR addendum and of the Console, and the tests. The build starts after the note is read. Then one correctness review and one security review.
+
+## Changed during the build
+
+1. **Acceptance 2 was written as an absolute and is not one.** The first wording said that an edge is "never reached". A person can list an origin whose proxy leads back to Postern, and no address rule can know where a proxy sends a request. The acceptance now says what the build proves: no direct call, and a refusal at the edge for a call that comes through a proxy. The security review ran the real sender through a proxy that replaced or dropped every mark, on all 34 routes that act: nothing in the store changed.
+2. **Acceptance 6 grew twice in review.** A request that the rules refused is judged again when its cause goes away (the person lists the origin, or a process starts): its wait is reset, and a suspension that came only from such refusals is lifted. Without this an install that moved from the container would have waited up to an hour for its first wake-up after the update, and a suspended request until the agent renewed it. And a first request that is refused before anything is saved is shown to the person, with the origin and what to do.
+3. **A listed name is trusted by its text.** If its address later becomes one of this machine's, it is called with no new question; the certificate check limits who answers, and the Console marks such an entry as this computer. This was kept on purpose: an entry listed while its address belonged to another machine must keep working after a move.
