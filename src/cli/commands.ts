@@ -21,7 +21,7 @@ import { checkPorts } from "../local/ports.js";
 import { checkSocketPath, clearLeftOver, ensurePassword } from "../local/cluster.js";
 import { readRunState, type Phase } from "../local/runstate.js";
 import { healthz, statusLines, statusReport } from "../local/status.js";
-import { isAlive, signalUntilGone, sleep, waitGone } from "../local/proc.js";
+import { isAlive, realProc, signalUntilGone, sleep, waitGone, type ProcDeps } from "../local/proc.js";
 import {
   autostartOff,
   autostartOn,
@@ -50,6 +50,8 @@ export interface Context {
    * that names a command carries it: without it, the hint would act on the default home.
    */
   homeHint?: string;
+  /** What the commands learn about other processes (the lock's holder); a test injects its own. */
+  proc?: ProcDeps;
 }
 
 /** A command for a hint, on this home. */
@@ -124,7 +126,11 @@ function logTail(file: string, lines = 15): string[] {
 }
 
 async function report(ctx: Context) {
-  return statusReport(ctx.home, ctx.version, () => autostartState(ctx.home, autostartDeps(ctx)));
+  return statusReport(ctx.home, ctx.version, () => autostartState(ctx.home, autostartDeps(ctx)), procOf(ctx));
+}
+
+function procOf(ctx: Context): ProcDeps {
+  return ctx.proc ?? realProc;
 }
 
 export async function start(ctx: Context): Promise<number> {
@@ -134,11 +140,12 @@ export async function start(ctx: Context): Promise<number> {
   preflight(ctx.facts, { bundled });
   if (bundled) checkSocketPath(home);
 
-  let holder = lockHolder(home);
+  const proc = procOf(ctx);
+  let holder = lockHolder(home, proc);
   if (holder?.role === "run" && readRunState(home)?.phase === "stopping") {
     ctx.out("Postern is stopping; waiting for it to end, then starting it.");
     await waitGone(holder.pid, 60_000);
-    holder = lockHolder(home);
+    holder = lockHolder(home, proc);
   }
   if (holder) {
     if (holder.role !== "run") {
@@ -163,7 +170,7 @@ export async function start(ctx: Context): Promise<number> {
     );
   } catch (e) {
     // Two starts at the same instant: the ports are the other start's, which holds the home by now.
-    const other = lockHolder(home);
+    const other = lockHolder(home, proc);
     if (other?.role === "run") {
       ctx.out("Postern already runs (another start began it a moment ago). Nothing was changed.");
       return 0;
@@ -211,7 +218,7 @@ export async function start(ctx: Context): Promise<number> {
       }
     }
     if (exited !== null) {
-      if (exited === 0 && lockHolder(home)?.role === "run") {
+      if (exited === 0 && lockHolder(home, proc)?.role === "run") {
         ctx.out("Postern already runs. Nothing was changed.");
         return 0;
       }
@@ -228,7 +235,8 @@ export async function start(ctx: Context): Promise<number> {
 export async function stop(ctx: Context): Promise<number> {
   const { home } = ctx;
   preflightFor(ctx);
-  const holder = lockHolder(home);
+  const proc = procOf(ctx);
+  const holder = lockHolder(home, proc);
   if (holder && holder.role !== "run") {
     ctx.err(`Another Postern command (${holder.role}) works on ${home.root} now. Try again when it ends.`);
     return 2;
@@ -242,17 +250,18 @@ export async function stop(ctx: Context): Promise<number> {
         { signal: "SIGTERM", waitMs: 45_000 },
         { signal: "SIGKILL", waitMs: 5_000 },
       ],
-      () => holdsHome(holder, home),
+      () => holdsHome(holder, home, proc),
     );
     if (!gone) ctx.err("It did not stop.");
   }
   // A database server whose supervisor is gone (a hard kill) is stopped too: stop leaves nothing running.
   let leftOver = false;
   if (existsSync(path.join(home.dataDir, "postmaster.pid"))) {
-    const got = acquireLock(home, "stop", ctx.version);
+    const got = acquireLock(home, "stop", ctx.version, proc);
     if ("lock" in got) {
       try {
-        leftOver = (await clearLeftOver(home, home.dataDir, ensurePassword(home))) === "left-over-stopped";
+        leftOver =
+          (await clearLeftOver(home, home.dataDir, ensurePassword(home), proc)) === "left-over-stopped";
       } finally {
         got.lock.release();
       }

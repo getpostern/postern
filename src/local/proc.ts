@@ -4,6 +4,7 @@
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { LocalRefusal } from "./home.js";
 
 /** Is a process with this id alive? A process of another user counts as alive (EPERM). */
 export function isAlive(pid: number): boolean {
@@ -16,16 +17,108 @@ export function isAlive(pid: number): boolean {
   }
 }
 
-/** The command line of a live process, as `ps` prints it; null when there is none. macOS and Linux. */
-export function commandLine(pid: number): string | null {
-  if (!isAlive(pid)) return null;
+/**
+ * A live process whose command line cannot be read. Postern then cannot tell whether it is a Postern command
+ * of this home, and it says so and changes nothing: a lock is never judged stale on a guess (acceptance 3 of
+ * docs/specs/the-npm-install-behaves-as-the-container-did.md). A refusal, so a command exits 2.
+ */
+export class ProcessUnreadable extends LocalRefusal {
+  constructor(
+    readonly pid: number,
+    why: string,
+  ) {
+    super(
+      `Postern cannot tell what process ${pid} is: its command line cannot be read here (${why}). It may be ` +
+        `a running Postern, so nothing was changed.`,
+    );
+    this.name = "ProcessUnreadable";
+  }
+}
+
+/**
+ * ONE READING OF A COMMAND LINE, WHATEVER THE CALLER'S LANGUAGE. The lock compares the command line that its
+ * holder read when it took the lock with the one a later command reads, so both must be read the same way.
+ * `ps` prints a byte outside ASCII as an escape (`M-C`) when no language is set, and the login system sets
+ * none: a supervisor started at login once recorded another text than a terminal reads. So: on Linux the
+ * kernel's own bytes (/proc/<pid>/cmdline, its arguments joined by spaces, as `ps` joins them), no `ps`
+ * needed; elsewhere (macOS) `/bin/ps` with a fixed environment whose character set is UTF-8, which prints the
+ * bytes as they are.
+ */
+const PS = process.platform === "darwin" ? "/bin/ps" : "ps";
+const PS_PATH = "/usr/bin:/bin";
+const PS_ENV: NodeJS.ProcessEnv =
+  process.platform === "darwin" ? { PATH: PS_PATH, LC_CTYPE: "UTF-8" } : { PATH: PS_PATH, LC_ALL: "C.UTF-8" };
+
+function psArgs(pid: number, env: NodeJS.ProcessEnv): string | null {
   try {
     // -ww: never cut the line to a terminal width (the home path is at its end).
-    const out = execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
+    return execFileSync(PS, ["-ww", "-o", "args=", "-p", String(pid)], {
       encoding: "utf8",
+      env,
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    return out === "" ? null : out;
+  } catch {
+    return null; // no such process, or no `ps`
+  }
+}
+
+function procCmdline(pid: number): string | null {
+  try {
+    const parts = readFileSync(`/proc/${pid}/cmdline`).toString("utf8").split("\0");
+    if (parts.at(-1) === "") parts.pop();
+    return parts.join(" "); // "" for a process with no command line (a zombie): it is nobody's lock
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The command line of a live process (see above); null when there is no such process. Throws
+ * ProcessUnreadable when the process is alive and its command line cannot be read. macOS and Linux.
+ */
+export function commandLine(pid: number): string | null {
+  if (!isAlive(pid)) return null;
+  const fromProc = process.platform === "linux" ? procCmdline(pid) : null;
+  if (fromProc !== null) return fromProc;
+  const fromPs = psArgs(pid, PS_ENV);
+  if (fromPs !== null && fromPs !== "") return fromPs;
+  if (!isAlive(pid)) return null; // it ended meanwhile
+  throw new ProcessUnreadable(
+    pid,
+    process.platform === "linux" ? "neither /proc nor ps answers" : `${PS} gives no answer`,
+  );
+}
+
+/**
+ * The command line as `ps` printed it with no language: what a lock of Postern 0.3.0 may hold, written by a
+ * supervisor that the login system started. Null when it cannot be read. Only for a lock of that form.
+ */
+export function legacyCommandLine(pid: number): string | null {
+  if (!isAlive(pid)) return null;
+  const line = psArgs(pid, { PATH: PS_PATH });
+  return line === null || line === "" ? null : line;
+}
+
+/** The parent of a live process; null when there is none. The kernel's own answer on Linux, `ps` elsewhere. */
+export function parentPid(pid: number): number | null {
+  if (process.platform === "linux") {
+    try {
+      // The fields after the command name, which is in parentheses and may hold any byte: state, then ppid.
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const n = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      return Number.isInteger(n) && n > 0 ? n : null;
+    } catch {
+      // fall back to ps
+    }
+  }
+  try {
+    const out = execFileSync(PS, ["-o", "ppid=", "-p", String(pid)], {
+      encoding: "utf8",
+      env: PS_ENV,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const n = Number(out.trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
   } catch {
     return null;
   }
@@ -119,8 +212,11 @@ export function sleep(ms: number): Promise<void> {
 /** The seams the lock and the left-over check use, so a test can say what another process is. */
 export interface ProcDeps {
   isAlive(pid: number): boolean;
+  /** See commandLine: null when there is no such process; throws ProcessUnreadable when it cannot be read. */
   commandLine(pid: number): string | null;
+  /** See legacyCommandLine; absent where the caller has none (a test's machine). */
+  legacyCommandLine?(pid: number): string | null;
   bootId(): string | null;
 }
 
-export const realProc: ProcDeps = { isAlive, commandLine, bootId };
+export const realProc: ProcDeps = { isAlive, commandLine, legacyCommandLine, bootId };

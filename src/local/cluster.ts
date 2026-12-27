@@ -5,7 +5,7 @@
 // (design note, probe 1). On Linux its dynamic shared memory is a file in the data folder, so that systemd's
 // RemoveIPC has nothing of it to remove at logout.
 
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -23,7 +23,7 @@ import pg from "pg";
 import type { PosternHome } from "./seams.js";
 import { LocalRefusal, homeInternals } from "./home.js";
 import type { DbPrograms } from "./programs.js";
-import { realProc, signalUntilGone, sleep, type ProcDeps } from "./proc.js";
+import { parentPid, realProc, signalUntilGone, sleep, type ProcDeps } from "./proc.js";
 
 /** The number in the socket's name. There is no TCP port: listen_addresses is empty. */
 export const SOCKET_PORT = 54321;
@@ -142,20 +142,6 @@ export function checkDataDirMajor(dataDir: string): void {
             `belongs to one Postgres major, so Postern does not touch it. Use the Postern version that made it, ` +
             `or move with a backup. Nothing was changed.`,
     );
-  }
-}
-
-/** The parent process id of `pid`, by `ps`; null when there is none. */
-function parentPid(pid: number): number | null {
-  try {
-    const out = execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const n = Number(out.trim());
-    return Number.isInteger(n) && n > 0 ? n : null;
-  } catch {
-    return null;
   }
 }
 
