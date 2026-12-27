@@ -642,20 +642,60 @@ jobs:
           npm publish "$tgz" --provenance --access public --tag "$DIST_TAG"
 
       # The registry serves exactly the proven bytes (they carry the bundled dependency tree).
+      #
+      # npm scans a new version before it serves it: "typically around five minutes", "up to 15 minutes
+      # or more at peak times" (GitHub changelog, 28 July 2026, "npm publish-time malware scanning").
+      # The first release waited five minutes and was not served yet. So this asks every 15 seconds for
+      # up to 30 minutes of waiting, twice that peak, and tells the answers apart:
+      #   - the proven hash: done;
+      #   - another hash: fail at once, because another file is out under this version;
+      #   - nothing, an error or a network fault: not served yet, ask again.
+      # Each new answer is printed whole, the error text included, and the last one again at the end.
+      # A version that is still not served then is not a failed publish: docs/runbooks/releasing.md says
+      # what to do. Each read has a time limit of its own, and timeout-minutes ends the step if npm hangs.
       - name: The registry serves the proven tarball
+        timeout-minutes: 45
         env:
           FILE: ${{ needs.pack.outputs.file }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           want="sha512-$(openssl dgst -sha512 -binary "$RUNNER_TEMP/package/${FILE}" | base64 -w0)"
-          have=""
-          for _ in $(seq 1 30); do
-            have="$(npm view "postern@${VERSION}" dist.integrity --userconfig "$RUNNER_TEMP/anonymous.npmrc" 2>/dev/null || true)"
-            if [ -n "$have" ]; then break; fi
-            sleep 10
+          out="$RUNNER_TEMP/registry-answer.out"
+          err="$RUNNER_TEMP/registry-answer.err"
+          limit=1800
+          every=15
+          waited=0
+          try=0
+          seen=""
+          while :; do
+            try=$((try + 1))
+            code=0
+            npm view "postern@${VERSION}" dist.integrity --userconfig "$RUNNER_TEMP/anonymous.npmrc" \
+              --fetch-timeout 30000 --fetch-retries 0 > "$out" 2> "$err" || code=$?
+            have="$(cat "$out")"
+            if [ "$code" = 0 ] && [ "$have" = "$want" ]; then
+              echo "published: postern@${VERSION} ${have} (try ${try}, after ${waited} s)"
+              exit 0
+            fi
+            if [ "$code" = 0 ] && [ -n "$have" ]; then
+              echo "::error::the registry serves postern@${VERSION} with ANOTHER hash: ${have}." \
+                "The proven tarball is ${want}. Another file is out under this version."
+              exit 1
+            fi
+            answer="npm exit ${code}; stdout: ${have:-nothing}; stderr: $(sed '/A complete log of this run/d' "$err")"
+            if [ "$answer" = "$seen" ]; then
+              echo "try ${try}, after ${waited} s: not served yet, the same answer"
+            else
+              echo "try ${try}, after ${waited} s: not served yet. The registry answered:"
+              echo "$answer"
+              seen="$answer"
+            fi
+            if [ "$waited" -ge "$limit" ]; then break; fi
+            sleep "$every"
+            waited=$((waited + every))
           done
-          if [ "$have" != "$want" ]; then
-            echo "::error::the registry serves postern@${VERSION} as ${have:-nothing}; the proven tarball is ${want}"
-            exit 1
-          fi
-          echo "published: postern@${VERSION} ${have}"
+          echo "::error::the registry did not serve postern@${VERSION} in ${waited} s of waiting." \
+            "The publish step ran: the version may be out and still being scanned. Do not tag again;" \
+            "see docs/runbooks/releasing.md, The publish passed and the last check failed. The last answer:"
+          echo "$answer"
+          exit 1

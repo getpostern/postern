@@ -9,8 +9,17 @@
 // there.
 
 import { describe, it, expect, afterEach, vi, type MockInstance } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -810,6 +819,7 @@ function runStep(job: string, s: Step, start: Start, extra: Record<string, strin
   const r = spawnSync("bash", ["--noprofile", "--norc", "-e", file], {
     cwd,
     encoding: "utf8",
+    timeout: 20_000, // a step that never ends is killed, and its null exit code fails the test
     env: {
       PATH: process.env.PATH,
       GITHUB_EVENT_NAME: start.event,
@@ -1314,6 +1324,132 @@ describe("a rehearsal runs every proof of a release, and can never publish", () 
       return runStep("publish-npm", first, s, { NEEDS }, dir);
     }
   });
+});
+
+// The publish job's last step, run rather than read, against a fake `npm` that gives the answers below one
+// after the other (the last one again and again) and a fake `sleep` that only writes down how long it was
+// asked to wait. The first real release published, and then this step failed: the registry did not serve
+// the new version yet after the five minutes the step waited, and the step had hidden every error text.
+describe("the publish job's last check waits for a slow registry, and fails at once on another hash", () => {
+  type Answer = { code: number; out?: string; err?: string };
+  const BYTES = "the proven bytes of an invented tarball";
+  const WANT = "sha512-" + createHash("sha512").update(BYTES).digest("base64");
+  const OTHER = "sha512-" + createHash("sha512").update("other bytes").digest("base64");
+  const NOT_YET: Answer = {
+    code: 1,
+    err: [
+      "npm error code E404",
+      "npm error 404 No match found for version 0.3.0",
+      "npm error A complete log of this run can be found in: /invented/_logs/debug-0.log",
+    ].join("\n"),
+  };
+  const REFUSED: Answer = {
+    code: 1,
+    err: "npm error code ECONNREFUSED\nnpm error FetchError: request to https://registry.example.invalid/postern failed",
+  };
+  const SERVED: Answer = { code: 0, out: WANT };
+  const check = () => step("publish-npm", "The registry serves the proven tarball");
+
+  function runCheck(answers: Answer[]) {
+    const dir = mkdtempSync(path.join(tmpdir(), "postern-registry-check-"));
+    try {
+      const fake = path.join(dir, "fake");
+      const bin = path.join(dir, "bin");
+      mkdirSync(path.join(dir, "package"));
+      mkdirSync(bin);
+      writeFileSync(path.join(dir, "package", "postern-0.3.0.tgz"), BYTES);
+      answers.forEach((a, n) => {
+        const at = path.join(fake, `answer.${n === answers.length - 1 ? "last" : n + 1}`);
+        mkdirSync(at, { recursive: true });
+        writeFileSync(path.join(at, "code"), String(a.code));
+        writeFileSync(path.join(at, "out"), a.out ? `${a.out}\n` : "");
+        writeFileSync(path.join(at, "err"), a.err ? `${a.err}\n` : "");
+      });
+      writeFileSync(path.join(fake, "count"), "0");
+      const npm = [
+        "#!/bin/sh",
+        'n=$(($(cat "$FAKE/count") + 1))',
+        'echo "$n" > "$FAKE/count"',
+        'echo "$*" >> "$FAKE/npm.args"',
+        'a="$FAKE/answer.$n"',
+        '[ -d "$a" ] || a="$FAKE/answer.last"',
+        'cat "$a/out"',
+        'cat "$a/err" >&2',
+        'exit "$(cat "$a/code")"',
+      ];
+      writeFileSync(path.join(bin, "npm"), npm.join("\n") + "\n", { mode: 0o755 });
+      writeFileSync(path.join(bin, "sleep"), '#!/bin/sh\necho "$*" >> "$FAKE/sleep.args"\n', { mode: 0o755 });
+      const r = runStep(
+        "publish-npm",
+        check(),
+        STARTS[0],
+        {
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          FAKE: fake,
+          RUNNER_TEMP: dir,
+          FILE: "postern-0.3.0.tgz",
+          VERSION: "0.3.0",
+        },
+        dir,
+      );
+      const lines = (f: string) =>
+        existsSync(path.join(fake, f)) ? readFileSync(path.join(fake, f), "utf8").trim().split("\n") : [];
+      return { ...r, dir, asks: lines("npm.args"), sleeps: lines("sleep.args").map(Number) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+
+  it("a registry that serves the version only after 15 minutes, npm's stated peak, passes; every error text is shown", () => {
+    // An empty answer, the version refused again and again, one network fault, and at last the hash.
+    const r = runCheck([{ code: 0 }, ...Array<Answer>(58).fill(NOT_YET), REFUSED, NOT_YET, SERVED]);
+    expect(r.code, r.log).toBe(0);
+    expect(r.asks.length).toBe(62);
+    expect(sum(r.sleeps)).toBeGreaterThanOrEqual(15 * 60);
+    expect(r.log).toContain(`published: postern@0.3.0 ${WANT}`);
+    // Each answer is printed whole when it is new, error text included; the npm log path is left out.
+    expect(r.log).toContain("stdout: nothing");
+    expect(r.log).toContain("npm error 404 No match found for version 0.3.0");
+    expect(r.log).toContain("npm error code ECONNREFUSED");
+    expect(r.log).toContain("not served yet, the same answer");
+    expect(r.log).not.toContain("A complete log of this run");
+    // Each read is anyone's anonymous read of the registry, with a time limit of its own.
+    for (const a of r.asks) {
+      expect(a).toMatch(/^view postern@0\.3\.0 dist\.integrity /);
+      expect(a).toContain(`--userconfig ${r.dir}/anonymous.npmrc`);
+      expect(a).toMatch(/--fetch-timeout \d+ --fetch-retries 0/);
+    }
+  }, 30_000);
+
+  it("another hash fails at once, loudly, without asking again", () => {
+    for (const before of [0, 3]) {
+      const r = runCheck([...Array<Answer>(before).fill(NOT_YET), { code: 0, out: OTHER }, SERVED]);
+      expect(r.code, r.log).toBe(1);
+      expect(r.asks.length).toBe(before + 1);
+      expect(r.sleeps.length).toBe(before);
+      expect(r.log).toContain(`::error::the registry serves postern@0.3.0 with ANOTHER hash: ${OTHER}`);
+      expect(r.log).toContain(WANT);
+      expect(r.log).not.toContain("published:");
+    }
+  }, 30_000);
+
+  it("a version never served ends the step by itself after 30 minutes of waiting, with the answers printed", () => {
+    const r = runCheck([REFUSED, NOT_YET]);
+    expect(r.code, r.log).toBe(1);
+    // 30 minutes of waiting, twice npm's stated peak, and one more ask after the last wait.
+    expect(sum(r.sleeps)).toBeGreaterThanOrEqual(30 * 60);
+    expect(r.asks.length).toBe(r.sleeps.length + 1);
+    expect(r.log).toContain("npm error code ECONNREFUSED");
+    const end = r.log.slice(r.log.indexOf("::error::the registry did not serve postern@0.3.0"));
+    expect(end.length).toBeGreaterThan(50); // guard: the closing error was found
+    expect(end).toContain("Do not tag again");
+    expect(end).toContain("npm error 404 No match found for version 0.3.0"); // the last answer, again
+    // If npm itself hangs, the step's own limit ends it, after the waiting and the reads' own limits.
+    const minutes = Number(check()["timeout-minutes"]);
+    expect(minutes).toBeGreaterThan(sum(r.sleeps) / 60);
+    expect(minutes).toBeLessThanOrEqual(60);
+  }, 30_000);
 });
 
 describe("the image install", () => {
