@@ -28,7 +28,7 @@ No container image is published any more. Version 0.1.4 is the last image. The D
 
    The workflow refuses a tag that does not equal `package.json`'s version, and a tag on a commit that is not on `main`.
 
-5. Watch the run. When `publish-npm` is green, the release is out.
+5. Watch the run. When `publish-npm` is green, the release is out. If a job is red, see [A release that stopped half way](#a-release-that-stopped-half-way) before you do anything: when `publish-npm` printed `+ postern@<version>`, the release is out even if a later step is red.
 
 **The `latest` rule:** `latest` moves only on a pushed tag that is not a prerelease. A prerelease (`v0.4.0-rc.1`) goes to npm's `next` tag. A manual run never moves `latest`: it is a re-run or a repair, often of an older tag. If a repair should become the latest, move it by hand: `npm dist-tag add postern@<version> latest` (with your two-factor code).
 
@@ -72,7 +72,39 @@ A manual run without `-f rehearsal=true` is a real release run: it is refused un
 
 ## A release that stopped half way
 
-**What it looks like.** `publish-npm` is red although every proof is green, or it failed after the registry took the upload. The cause is usually outside the code: a registry outage, an expired setting, a permission.
+The first real release met the first two cases below. Find your case before you act: the cure for one is wrong for another.
+
+### A job that GitHub never started
+
+**What it looks like.** One job is red or cancelled after about 15 minutes. It has no steps and no log. Its message is "The job was not acquired by Runner of type hosted even after multiple attempts", and a notice on the run tells of capacity constraints for the runners of that system. The runs of the first release saw this on a macOS job on Apple silicon, twice in three runs. Every job that needs the job is skipped, and so is `publish-npm`. Nothing was published.
+
+**What to do.** Open each red job and check that it has no steps. If every red job is of this kind, choose **Re-run jobs → Re-run failed jobs**. GitHub runs the failed jobs again, then the jobs that were skipped because of them, `publish-npm` included. The jobs that passed do not run again: their outputs and the tarball are used as they are. A re-run keeps the event of the run, so a pushed tag still moves `latest`. If `restore-moved` is among the jobs to re-run, do it within a day: the backups it reads are kept for one day (the tarball for 14 days). After that, start the workflow by hand on the tag. Every job runs again, but a run by hand does not move `latest`: move it by hand after the publish (see the `latest` rule above).
+
+**A proof that ran and failed is another case.** It has steps and a log. Read the log first. Re-run it only when the log shows a cause outside the code that is now gone, such as a download that failed. A proof that failed on the code is a finding: fix the code and release the next version.
+
+**Why the workflow does not retry by itself.** GitHub Actions has no setting that retries a job. A retry would need a second workflow with the right to re-run the release's jobs (`actions: write`), and that workflow would have to tell a job that never started from a job that a person cancelled: neither has steps, and only the text of a message is different. That is more power in the release path, for a fault that publishes nothing and costs one click to cure.
+
+### The publish passed and the last check failed
+
+**What it looks like.** In `publish-npm`, the step "Publish with provenance, unless this very tarball is already out" is green, and its log shows `+ postern@<version>`. npm can also say "Your package is being processed and may take a few minutes to become available". After it, the step "The registry serves the proven tarball" is red.
+
+**The package IS published.** npm scans a new version before it serves it: typically for about five minutes, and at peak times for 15 minutes or more. The step asks every 15 seconds for up to 30 minutes. Do not tag again, do not change the version, and do not publish by hand.
+
+**What to do.** Read the step's log. It shows each new answer of the registry with npm's error text, and the last answer again at the end.
+
+- **`E404` with "No match found for version"**: the registry does not serve the version yet. **A network error** (`ECONNREFUSED`, `ETIMEDOUT`, `ENOTFOUND`, an `E5xx`): the read failed, not the publish. In both cases, wait, and then compare by hand:
+
+  ```bash
+  npm view postern@<version> dist.integrity
+  ```
+
+  When it shows the `sha512-…` hash that the step's log gives for the proven tarball, re-run the failed job (**Re-run failed jobs**). The publish step finds the same bytes and publishes nothing, and the last check passes. If you re-run before the registry serves the version, the publish step does not see it and tries to publish it again. npm refuses a version that exists, so nothing changes, but the job is red again. If the version is still not served after some hours, npm can be holding it for review: look for a message from npm to the owner, and at the version's page on npmjs.com.
+
+- **"ANOTHER hash"**: stop. A file that is not the proven tarball is out under this version. Do not re-run and do not tag again. With trusted publishing and no tokens (settings 1 and 2 below), only this workflow and the owner with a two-factor code can publish. Find out who published it (`npm view postern@<version> _npmUser`). If it was neither, treat it as a compromise of the package: check the package's publishing access and its trusted publisher, deprecate the version (`npm deprecate`), and release the next version from this workflow.
+
+### Another cause
+
+**What it looks like.** `publish-npm` is red although every proof is green, before anything was uploaded. The cause is usually outside the code: a registry outage, an expired setting, a permission.
 
 **How to finish it.** Fix the cause, then re-run the failed job of that run. Or start the workflow by hand (**Actions → release → Run workflow**) with the same tag as the ref; every proof runs again. The publish job looks first: if `postern@<version>` is already out with the same integrity hash, it passes without publishing. If it is out with other bytes, it fails. Nothing is ever overwritten, and a run by hand never moves `latest`.
 
